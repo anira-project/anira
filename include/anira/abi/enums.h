@@ -778,16 +778,19 @@ typedef enum anira_execution {
     /**
      * As inline, a call's inferences shared with the inference threads: a call that runs
      * several inferences (several hops, or where the calls vary in length several windows)
-     * offers every chunk but its first to the inference threads, and the driver thread claims
-     * and runs the chunks no inference thread has taken, on the handler's own executor
-     * (ANIRA_PREPARE_OWN_EXECUTOR at its prepare, beside the shared slots of the model's
-     * ordinary pooled load, which the inference threads claim as a worker's jobs do; an
-     * inference thread that finds no free slot, or jobs waiting for one, leaves the chunk to
-     * the driver thread). A call that runs one inference, or finds every inference thread busy,
-     * runs exactly inline's work, without a look at the clock: with every inference thread busy
-     * a model that fits the host's callback only with their help overruns it, as a forced
-     * inline handler of that model would. The latency is sized as a worker's from the plan's
-     * figure and, once per call, an idle inference thread's worst pickup (the backoff
+     * offers every chunk but its first to the inference threads (on the session's ring of the
+     * run list, in the order of priority and deadline anira_contract_set_scheduling describes),
+     * and the driver thread claims and runs the chunks no inference thread has taken, on the
+     * handler's own executor (ANIRA_PREPARE_OWN_EXECUTOR at its prepare, beside the shared
+     * slots of the model's ordinary pooled load: an inference thread that claims a free slot
+     * takes an offer, one that finds none leaves the chunk to the driver thread, and at the end
+     * of the call the driver thread takes back the offers no inference thread claimed, so none
+     * outlives its call). A call that runs one inference, or finds every inference thread busy,
+     * runs exactly inline's work (the busy one reads the clock once, when it offers its first
+     * chunk; one that runs one inference offers nothing and reads none): with every inference
+     * thread busy a model that fits the host's callback only with their help overruns it, as a
+     * forced inline handler of that model would. The latency is sized as a worker's from the
+     * plan's figure and, once per call, an idle inference thread's worst pickup (the backoff
      * schedule's longest sleep under ANIRA_WAIT_SPIN_BACKOFF, one semaphore wake under
      * ANIRA_WAIT_BLOCKING), with the driver thread as one more parallel inference (k = 1 + the
      * model's shared slots, at most the inference threads) and the driver_ratio as its wait
@@ -821,6 +824,48 @@ typedef enum anira_late_policy {
     ANIRA_LATE_DROP = 1,  /**< Cancel at chunk boundaries; enables admission control at dispatch. */
     ANIRA_LATE_POLICY_FORCE32 = 0x7fffffff
 } anira_late_policy;
+
+/**
+ * @brief A handler's scheduling class (anira_contract_set_scheduling; the contract file's
+ * "scheduling"), with its value: the order in which the inference threads take the
+ * chunks of the handlers of a process, never an OS priority. The numbers order anira's
+ * own run list only: neither reaches the kernel, and anira never interrupts a running
+ * chunk. The threads' OS priority is the context's thread policy per group
+ * (anira_context_config_set_realtime_thread_policy). Every chunk of a handler runs in
+ * its one class, on the thread group of that class.
+ */
+#ifdef __cplusplus
+typedef enum anira_scheduling : int32_t {
+#else
+typedef enum anira_scheduling {
+#endif
+    /**
+     * The default, its value 0: resolved once, at anira_handler_prepare, from the contract
+     * alone: a Hard contract to ANIRA_SCHEDULING_REALTIME at priority 80; an Async contract
+     * with a deadline (anira_contract_async_set_deadline) to ANIRA_SCHEDULING_REALTIME at
+     * priority 50, one without to ANIRA_SCHEDULING_NORMAL at nice 0. anira_contract_scheduling
+     * reads AUTO back as stored; anira_handler_get_scheduling answers the resolved pair once
+     * the handler is prepared.
+     */
+    ANIRA_SCHEDULING_AUTO = 0,
+    /**
+     * On the realtime threads, its value a priority from 1 to 99 (the range of sched(7), the
+     * higher first): the handler with the highest priority goes first; within one priority the
+     * chunk whose deadline comes first (a Hard chunk's is when the driver thread will collect
+     * it: docs/sphinx/latency.rst, "A chunk's deadline"), then the handlers in turn. Two
+     * differences from SCHED_FIFO: anira never interrupts a running chunk, and within one
+     * priority the earliest deadline goes first where the kernel serves arrival order. A Hard
+     * contract is always REALTIME.
+     */
+    ANIRA_SCHEDULING_REALTIME = 1,
+    /**
+     * On the normal threads, its value a nice value from -20 to 19: a weighted fair share as
+     * the kernel's fair class weighs nice (nice 0 weighs 1024, each step about 1.25 times
+     * less). An Async contract's only; a Hard contract refuses it (ANIRA_ERROR_CONFIG).
+     */
+    ANIRA_SCHEDULING_NORMAL = 2,
+    ANIRA_SCHEDULING_FORCE32 = 0x7fffffff
+} anira_scheduling;
 
 /**
  * @brief timeout_ms sentinel of the _wait twins: wait without limit, and for every inference in
@@ -904,13 +949,14 @@ typedef enum anira_wait_strategy {
     ANIRA_WAIT_SPIN_BACKOFF = 0,
     /**
      * The backoff schedule's immediate and paused looks (a few microseconds, no sleep), then
-     * asleep on a semaphore: an idle inference thread on the job queue's, which counts the
-     * jobs, so that a call that submits inferences wakes the threads asleep there once, a
-     * system call on the submitting thread (on Apple platforms one semaphore_signal per thread
-     * woken; the driver thread, outside RealtimeSanitizer's scope); the driver thread on the
-     * chunk's, which a completion releases only for a registered waiter. The default of every
-     * wait natively (both thread groups' idle waits and driver_wait); on WebAssembly neither
-     * the driver thread nor an inference thread blocks.
+     * asleep on a semaphore: an idle inference thread on its thread group's, which counts the
+     * chunks on the run list that may start now, so that a call that pushes such chunks wakes
+     * the threads asleep there once, a system call on the pushing thread made only while a
+     * thread sleeps there (on Apple platforms one semaphore_signal per thread woken; the driver
+     * thread, outside RealtimeSanitizer's scope); the driver thread on the chunk's, which a
+     * completion releases only for a registered waiter. The default of every wait natively
+     * (both thread groups' idle waits and driver_wait); on WebAssembly neither the driver
+     * thread nor an inference thread blocks.
      */
     ANIRA_WAIT_BLOCKING = 1,
     ANIRA_WAIT_STRATEGY_FORCE32 = 0x7fffffff
@@ -1526,12 +1572,13 @@ typedef enum anira_phase {
 
 /**
  * @brief anira_prepare_info.flags bit (anira/abi/lifecycle.h): the handler's inferences run one
- * at a time and in order, under the dispatch gate of a model declared
- * ANIRA_MODEL_STATEFUL or with a declared State pair, with a reset at every stream start
- * (anira_engine_reset_fn). An engine builds what it keeps per stream at this prepare.
- * Where the calls run is ANIRA_PREPARE_OWN_EXECUTOR's to say, not this bit's: such a
- * handler's load has no shared slot, and its prepare carries ANIRA_PREPARE_OWN_EXECUTOR
- * beside this bit. For a processor the bit is informational.
+ * at a time and in order, those of a model declared ANIRA_MODEL_STATEFUL or with a
+ * declared State pair (on the inference threads the run list holds the session while one
+ * of its chunks runs), with a reset at every stream start (anira_engine_reset_fn). An
+ * engine builds what it keeps per stream at this prepare. Where the calls run is
+ * ANIRA_PREPARE_OWN_EXECUTOR's to say, not this bit's: such a handler's load has no
+ * shared slot, and its prepare carries ANIRA_PREPARE_OWN_EXECUTOR beside this bit. For a
+ * processor the bit is informational.
  */
 #define ANIRA_PREPARE_EXCLUSIVE 1u
 

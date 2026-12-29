@@ -7,8 +7,8 @@
 # the anira_* C entries. A consumer's link then binds nothing of its own to anira's internals:
 # hidden alone does not do that inside one static link, where the consumer's objects and the
 # archive's are linked together and a reference of the consumer's binds to the archive's hidden
-# definition like to any object's. (tanh-lib's code and the queue's are kept apart by their
-# namespaces as well, thl::anira and anira_moodycamel, on every platform; the prelink is what
+# definition like to any object's. (tanh-lib's code is kept apart by its namespace as well,
+# thl::anira, on every platform; the prelink is what
 # keeps anira's own C++ out of the consumer's link.) Weak definitions (the COMDAT groups of inline
 # and template instantiations) stay as they are: the final link keeps one group per signature,
 # and a group whose symbols were made local would be discarded under its references; with the

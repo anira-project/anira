@@ -17,6 +17,7 @@
 #include <anira/abi/processor.h>
 #include <anira/abi/status.h>
 #include <anira/abi/tensor.h>
+#include <anira/abi/thread.h>
 #include <gtest/gtest.h>
 
 #include <algorithm>
@@ -177,6 +178,35 @@ struct Context {
     anira_context_config* m_config = nullptr;
     anira_context* m_context = nullptr;
     anira_error m_err = ANIRA_ERROR_INIT;
+};
+
+/// A realtime thread of the host's own on `context` (one without threads of its own, typically)
+/// that the test steps by hand.
+struct HostThread {
+    explicit HostThread(const Context& context) {
+        anira_error err = ANIRA_ERROR_INIT;
+        EXPECT_EQ(anira_inference_thread_create(context.m_context,
+                                                ANIRA_THREAD_REALTIME,
+                                                &m_thread,
+                                                &err),
+                  ANIRA_OK)
+            << err.message;
+    }
+    ~HostThread() { anira_inference_thread_destroy(m_thread); }
+    HostThread(const HostThread&) = delete;
+    HostThread& operator=(const HostThread&) = delete;
+    HostThread(HostThread&&) = delete;
+    HostThread& operator=(HostThread&&) = delete;
+
+    /// Takes every chunk the run list lets it start, on the calling thread: runs it, or passes it
+    /// over (its block already missed). Returns how many it took.
+    size_t take_all() const {
+        size_t taken = 0;
+        while (anira_inference_thread_execute(m_thread) != 0U) { ++taken; }
+        return taken;
+    }
+
+    anira_inference_thread* m_thread = nullptr;
 };
 
 /// The bundled gain model plus the custom row, which a Handler runs on its pass-through (an
@@ -564,7 +594,7 @@ inline anira_processor_desc spinning_processor(const char* id = nullptr,
 /// inference thread inside process, is gone before the object dies; a DestroyFirst declared
 /// after the Handler opens the gate before the handler's destroy drains the in-flight work.
 /// A closed gate holds one inference thread per shared slot of the loaded model inside process;
-/// the jobs beyond them wait on the model's wait list (their threads go back to the queue); a
+/// the chunks beyond them wait on their sessions' rings of the run list (no thread holds one); a
 /// test that needs N calls inside process at once sets max_instances(N).
 class GateEngine {
 public:
@@ -599,10 +629,12 @@ public:
 
     /// One inference: the gate, the failure or run(), the count.
     virtual anira_status process(const anira_engine_ctx& ctx) noexcept {
+        m_in_process.fetch_add(1);
         wait_open();
         anira_status status = failure();
         if (status == ANIRA_OK) { status = run(ctx); }
         m_calls.fetch_add(1);
+        m_in_process.fetch_sub(1);
         return status;
     }
 
@@ -611,6 +643,9 @@ public:
 
     std::atomic<bool> m_open{true};
     std::atomic<int> m_calls{0};
+    std::atomic<int> m_in_process{0};  ///< inferences inside process(): at the gate or running
+    /// Chunks passed over at this gate (copy_oracle.h's pass-over seam), counted once let through.
+    std::atomic<int> m_passed_over{0};
     std::atomic<bool> m_fail{false};                  ///< every inference fails while set
     std::atomic<anira_status> m_fail_next{ANIRA_OK};  ///< the next inference fails with it, once
     uint32_t m_flags = 0;                             ///< the descriptor's, set before engine()
@@ -642,6 +677,43 @@ private:
     }
 
     anira_custom_engine* m_engine = nullptr;
+};
+
+/// The pass-over seam (anira::scheduler::InferenceThread::set_pass_over_seam) of a test whose
+/// engine holds every inference at a gate: a chunk an inference thread passes over (its block
+/// missed, #338) waits at the same gate, inside it as an inference in the engine is (m_in_process),
+/// and is counted once let through (m_passed_over). So it completes no sooner than one that runs,
+/// and what a test reads of the chunks in flight, or of the rings, while the gate is closed does
+/// not depend on whether a thread took a chunk before a miss marked it or after.
+inline void pass_over_at_the_gate(void* gate) noexcept {
+    if (gate == nullptr) { return; }
+    GateEngine& held = *static_cast<GateEngine*>(gate);
+    held.m_in_process.fetch_add(1);
+    while (!held.m_open.load()) { std::this_thread::sleep_for(std::chrono::microseconds(100)); }
+    held.m_passed_over.fetch_add(1);
+    held.m_in_process.fetch_sub(1);
+}
+
+/// Holds every chunk passed over at `gate` while it lives (pass_over_at_the_gate()), and gives the
+/// seam it found back: guards of a test live nested, the last one's gate holding. Declared after
+/// the gate and destroyed after the handler is (its in-flight work drained).
+class PassOversAtTheGate {
+public:
+    explicit PassOversAtTheGate(GateEngine& gate)
+        : m_previous(anira::scheduler::InferenceThread::pass_over_seam()) {
+        anira::scheduler::InferenceThread::set_pass_over_seam(&pass_over_at_the_gate, &gate);
+    }
+    ~PassOversAtTheGate() {
+        anira::scheduler::InferenceThread::set_pass_over_seam(m_previous.m_seam,
+                                                              m_previous.m_context);
+    }
+    PassOversAtTheGate(const PassOversAtTheGate&) = delete;
+    PassOversAtTheGate& operator=(const PassOversAtTheGate&) = delete;
+    PassOversAtTheGate(PassOversAtTheGate&&) = delete;
+    PassOversAtTheGate& operator=(PassOversAtTheGate&&) = delete;
+
+private:
+    anira::scheduler::InferenceThread::PassOverSeam m_previous;
 };
 
 /// The port of test_OneSidedStreaming's ParamFillGeneratorBackend: sleeps m_first_sleep_us on

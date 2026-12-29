@@ -17,7 +17,8 @@ Which engines are supported?
 How does anira stay real-time safe?
    The ``ANIRA_NONBLOCKING`` entries never allocate or lock: the driver thread copies into and out
    of preallocated rings, runs the processor's ``pre_process`` / ``post_process`` (which must keep
-   the processor's real-time promise) and enqueues chunks into a lock-free queue. Under worker
+   the processor's real-time promise) and pushes chunks onto its session's lock-free ring of the
+   run list. Under worker
    execution, what ``auto`` chooses for every built-in engine, the inferences run on the context's
    inference threads, two thread groups per process shared by every handler (:ref:`usage-execution`
    for inline and hybrid). The driver thread waits only where the host asks for it: in a ``_wait``
@@ -78,7 +79,7 @@ Audio Glitches or Dropouts
     5. Check if other processes are consuming CPU resources
     6. Use the benchmark fixture of ``examples/benchmark/fixture/`` (:doc:`benchmarking`) to identify performance bottlenecks
 
-``ANIRA_MISSED`` from a Hard entry, or ``anira_handler_rt_error`` reporting ``ANIRA_ERROR_CAPACITY``, tells the two kinds apart: a missed block (an inference late for its block) and a dropped hop (every inference slot busy, the hop never inferred). Both are filled by the contract's miss policy at their own stream positions, a late result is discarded and never delivered, and the output returns to exactly the reported latency by itself once the inferences keep up again (:doc:`latency`, *When the inference does not keep up*). A host that pops faster than it pushes keeps missing: every sample that arrives is late for a pop it already made.
+``ANIRA_MISSED`` from a Hard entry, or ``anira_handler_rt_error`` reporting ``ANIRA_ERROR_CAPACITY``, tells the two kinds apart: a missed block (an inference late for its block) and a dropped hop (every inference slot busy, the hop never inferred). Both are filled by the contract's miss policy at their own stream positions, a late result is discarded and never delivered (an inference that has not started when its block is missed is passed over, not run, for a stateless model whose outputs all stream, under worker execution, without a processor that fills a phase after ``pre_process``), and the output returns to exactly the reported latency by itself once the inferences keep up again (:doc:`latency`, *When the inference does not keep up*). A host that pops faster than it pushes keeps missing: every sample that arrives is late for a pop it already made.
 
 A model too slow for the stream
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
@@ -218,8 +219,9 @@ under the policy ...``.
   ``rtprio 4`` suffices for anira's default; a higher ``linux_fifo_priority`` needs as much.
 - **The process is killed with SIGXCPU or SIGKILL** where ``RLIMIT_RTTIME`` is set (RTKit asks its
   clients for it; systemd's ``LimitRTTIME``): a ``SCHED_FIFO`` thread that runs past it without
-  blocking is signalled. The realtime threads block whenever their queue runs dry, but under
-  sustained overload, a queue that never empties, they may not: lower the load, or raise the limit.
+  blocking is signalled. The realtime threads block whenever no chunk on the run list may start,
+  but under sustained overload, a run list that never runs dry, they may not: lower the load, or
+  raise the limit.
 
 A host thread anira starts (``anira_inference_thread_start``) carries the name of the classes it
 declared (``anira-realtime`` for one that serves REALTIME work) and the policy of the group that

@@ -302,9 +302,8 @@ std::atomic<uint32_t> s_next_model_serial{1};
 // The loaded models of now, by serial: what a scope's registry measures its objects against
 // when a model was unloaded (anira::em::release_unloaded_js_models). The descriptor's load adds
 // a serial and its unload takes it out, on the control threads; a thread that runs engine calls
-// copies the list. A spin lock of atomics alone, as the scheduler's wait lists have (a Wasm
-// Worker and the main thread wait on it alike), held for a few words and never across a call
-// into JavaScript.
+// copies the list. A spin lock of atomics alone (a Wasm Worker and the main thread wait on it
+// alike), held for a few words and never across a call into JavaScript.
 std::atomic<bool> s_loaded_locked{false};
 std::vector<uint32_t> s_loaded_serials;
 
@@ -352,12 +351,12 @@ anira_status ANIRA_CALL engine_load(const anira_engine_load_info* info,
 }
 
 // The C unload: the control thread of the handler that held the model last, behind the last
-// inference of the model on any thread (a session's release drains its jobs, a removal waits
-// for the chunks of its plans). It cannot call the engine: the engine's objects of this model
-// are in the realms of the threads that ran it. The model leaves the list of the loaded ones,
-// and the wake word brings every parked inference thread to its next look at the queue, where
-// it releases its own (release_unloaded_js_models); a thread inside an inference of another
-// model gets there when that one returns. Nothing here waits for them.
+// inference of the model on any thread (a session's release empties its ring and waits for its
+// chunks in flight, a removal waits for the chunks of its plans). It cannot call the engine: the
+// engine's objects of this model are in the realms of the threads that ran it. The model leaves the
+// list of the loaded ones, and the wake word brings every parked inference thread to its next look
+// at the run list, where it releases its own (release_unloaded_js_models); a thread inside an
+// inference of another model gets there when that one returns. Nothing here waits for them.
 void ANIRA_CALL engine_unload(void* loaded, void* /*user_data*/) noexcept {
     const std::unique_ptr<EngineModel> model(static_cast<EngineModel*>(loaded));
     {

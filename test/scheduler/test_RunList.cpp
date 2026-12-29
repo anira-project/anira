@@ -1,0 +1,687 @@
+// The run list (src/scheduler/RunList.h, #337), white-box: the pick's order (priority, then
+// deadline, then in turn), its hold of a session whose chunks run one at a time, its claim of an
+// instance before a chunk, the look a release owes, what a pick gives back, the reader slots and
+// their sections, the units, a thread's own unit and the wake behind its loop, and the protocol
+// under several picking threads and pushing threads at once. The ring itself: test_Actor.cpp.
+
+#include <gtest/gtest.h>
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <thread>
+#include <vector>
+
+#include "run_list_support.h"
+#include "scheduler/Actor.h"
+#include "scheduler/RunList.h"
+#include "scheduler/SessionElement.h"
+
+namespace {
+
+using anira::SessionElement;
+using anira::scheduler::ChunkRef;
+using anira::scheduler::RunList;
+using anira::scheduler::Taken;
+using anira_test::give_back;
+using anira_test::slots_only;
+using anira_test::SlotsOnly;
+using anira_test::StandIn;
+
+}  // namespace
+
+// ---- the pick ---------------------------------------------------------------------------------
+
+// The higher priority first, then the earlier deadline: the pick reads every session's head and
+// takes the one that goes first, counting it in flight.
+TEST(RunList, APickTakesTheHigherPriorityFirstThenTheEarlierDeadline) {
+    const StandIn a(80, 1);
+    const StandIn b(90, 1);
+    const StandIn c(80, 1);
+    RunList list;
+    const RunList::Reader reader = list.acquire_reader();
+    list.add(a.session());
+    list.add(b.session());
+    list.add(c.session());
+    EXPECT_EQ(list.size(), 3U);
+    ASSERT_TRUE(a.push(0, 300));
+    ASSERT_TRUE(b.push(0, 500));
+    ASSERT_TRUE(c.push(0, 100));
+    std::vector<SessionElement*> order;
+    Taken taken;
+    while (list.take(reader, taken)) {
+        EXPECT_EQ(taken.m_session->m_active_inferences->load(), 1);
+        order.push_back(taken.m_session);
+        give_back(taken);
+    }
+    EXPECT_EQ(order, (std::vector<SessionElement*>{&b.session(), &c.session(), &a.session()}));
+    list.remove(a.session());
+    list.remove(b.session());
+    list.remove(c.session());
+    EXPECT_EQ(list.size(), 0U);
+}
+
+// The hop-64 session's chunks go before a hop-4096 one's when they are due first, though the long
+// hop's chunk went onto its ring first: on one thread, at one priority, the order is the deadline.
+TEST(RunList, ShortHopChunksDueFirstGoBeforeALongHopsChunk) {
+    const StandIn long_hop(80, 1);
+    const StandIn short_hop(80, 8);
+    RunList list;
+    const RunList::Reader reader = list.acquire_reader();
+    list.add(long_hop.session());
+    list.add(short_hop.session());
+    // At 48 kHz: the long hop's chunk is due 85 ms out, the short hop's every 1.3 ms.
+    ASSERT_TRUE(long_hop.push(0, 85'333'333));
+    for (uint32_t chunk = 0; chunk < 8; ++chunk) {
+        ASSERT_TRUE(short_hop.push(chunk, static_cast<int64_t>(chunk + 1) * 1'333'333));
+    }
+    std::vector<SessionElement*> order;
+    Taken taken;
+    while (list.take(reader, taken)) {
+        order.push_back(taken.m_session);
+        give_back(taken);
+    }
+    ASSERT_EQ(order.size(), 9U);
+    EXPECT_TRUE(std::all_of(order.begin(), order.end() - 1, [&](SessionElement* session) {
+        return session == &short_hop.session();
+    }));
+    EXPECT_EQ(order.back(), &long_hop.session());
+    list.remove(long_hop.session());
+    list.remove(short_hop.session());
+}
+
+// Equal sessions are taken in turn: each pick starts its scan one session further on.
+TEST(RunList, EqualSessionsAreTakenInTurn) {
+    const StandIn a(80, 10);
+    const StandIn b(80, 10);
+    RunList list;
+    const RunList::Reader reader = list.acquire_reader();
+    list.add(a.session());
+    list.add(b.session());
+    for (uint32_t chunk = 0; chunk < 10; ++chunk) {
+        ASSERT_TRUE(a.push(chunk, 1000));
+        ASSERT_TRUE(b.push(chunk, 1000));
+    }
+    std::array<int, 2> counts{};
+    Taken taken;
+    for (int pick = 0; pick < 10; ++pick) {
+        ASSERT_TRUE(list.take(reader, taken));
+        ++counts[taken.m_session == &a.session() ? 0 : 1];
+        give_back(taken);
+    }
+    EXPECT_EQ(counts[0], 5);
+    EXPECT_EQ(counts[1], 5);
+    list.remove(a.session());
+    list.remove(b.session());
+}
+
+// A session whose chunks run one at a time is held by the thread that took its chunk: the pick
+// passes over it, whatever its priority, until the holder lets go; its chunks come out in order.
+TEST(RunList, AHeldSessionIsPassedOverUntilItsHolderLetsGo) {
+    const StandIn stateful(99, 2, /*one_at_a_time=*/true);
+    const StandIn other(10, 1);
+    RunList list;
+    const RunList::Reader reader = list.acquire_reader();
+    list.add(stateful.session());
+    list.add(other.session());
+    ASSERT_TRUE(stateful.push(0, 100));
+    ASSERT_TRUE(stateful.push(1, 200));
+    ASSERT_TRUE(other.push(0, 900));
+    Taken first;
+    ASSERT_TRUE(list.take(reader, first));
+    EXPECT_EQ(first.m_session, &stateful.session());
+    EXPECT_EQ(first.m_entry, 0U);
+    EXPECT_TRUE(first.m_held);
+    EXPECT_EQ(first.m_model, nullptr) << "its own executor: no instance";
+    EXPECT_TRUE(stateful.actor().held());
+    Taken second;
+    ASSERT_TRUE(list.take(reader, second));
+    EXPECT_EQ(second.m_session, &other.session()) << "the held session is passed over";
+    EXPECT_FALSE(second.m_held);
+    give_back(second);
+    Taken none;
+    EXPECT_FALSE(list.take(reader, none));
+    EXPECT_FALSE(list.any_startable(reader)) << "the held session's chunk may not start";
+    give_back(first);
+    EXPECT_TRUE(list.any_startable(reader)) << "a let-go owes the look at its own ring";
+    Taken third;
+    ASSERT_TRUE(list.take(reader, third));
+    EXPECT_EQ(third.m_session, &stateful.session());
+    EXPECT_EQ(third.m_entry, 1U);
+    give_back(third);
+    EXPECT_EQ(stateful.active(), 0);
+    list.remove(stateful.session());
+    list.remove(other.session());
+}
+
+// An instance before a chunk: a chunk whose model has no free instance stays on its ring and the
+// pick takes the next session's; a release makes it startable again (the look it owes).
+TEST(RunList, AChunkWhoseModelIsBusyStaysOnItsRing) {
+    auto model = slots_only(1);
+    const StandIn pooled(90, 2);
+    const StandIn other(50, 1);
+    RunList list;
+    const RunList::Reader reader = list.acquire_reader();
+    list.add(pooled.session());
+    list.add(other.session());
+    ASSERT_TRUE(pooled.push(0, 100, model.get()));
+    ASSERT_TRUE(pooled.push(1, 200, model.get()));
+    ASSERT_TRUE(other.push(0, 900));
+    Taken first;
+    ASSERT_TRUE(list.take(reader, first));
+    EXPECT_EQ(first.m_session, &pooled.session());
+    EXPECT_EQ(first.m_model, model.get());
+    EXPECT_EQ(first.m_instance, 0U);
+    EXPECT_EQ(model->free_instances(), 0U);
+    EXPECT_TRUE(list.any_startable(reader)) << "the other session's chunk";
+    Taken second;
+    ASSERT_TRUE(list.take(reader, second));
+    EXPECT_EQ(second.m_session, &other.session()) << "the busy model's chunk waits";
+    give_back(second);
+    EXPECT_FALSE(list.any_startable(reader));
+    Taken none;
+    EXPECT_FALSE(list.take(reader, none));
+    EXPECT_EQ(pooled.actor().size(), 1U) << "nothing was taken without an instance";
+    EXPECT_EQ(pooled.active(), 1);
+    give_back(first);
+    EXPECT_TRUE(list.any_startable(reader)) << "a release owes the look";
+    Taken third;
+    ASSERT_TRUE(list.take(reader, third));
+    EXPECT_EQ(third.m_entry, 1U);
+    give_back(third);
+    EXPECT_EQ(model->free_instances(), 1U);
+    list.remove(pooled.session());
+    list.remove(other.session());
+}
+
+// A session taken off the list is never picked again.
+TEST(RunList, ARemovedSessionIsNotPicked) {
+    const StandIn a(80, 1);
+    RunList list;
+    const RunList::Reader reader = list.acquire_reader();
+    list.add(a.session());
+    ASSERT_TRUE(a.push(0, 100));
+    list.remove(a.session());
+    Taken taken;
+    EXPECT_FALSE(list.take(reader, taken));
+    EXPECT_FALSE(list.any_startable(reader));
+    EXPECT_EQ(a.active(), 0);
+}
+
+// A chunk whose model has no free instance is passed over by the scan, however many such models
+// there are: seventeen sessions of a higher priority, each on a model of one instance held
+// elsewhere, and the chunk of a session without a model behind them is taken.
+TEST(RunList, EveryBusyModelIsPassedOverForAChunkThatMayStart) {
+    constexpr size_t k_busy = 17;
+    std::vector<std::unique_ptr<SlotsOnly>> models;
+    std::vector<std::unique_ptr<StandIn>> busy;
+    RunList list;
+    const RunList::Reader reader = list.acquire_reader();
+    for (size_t index = 0; index < k_busy; ++index) {
+        models.push_back(slots_only(1));
+        uint32_t instance = 0;
+        ASSERT_TRUE(models.back()->try_claim(instance));
+        busy.push_back(std::make_unique<StandIn>(90, 1));
+        ASSERT_TRUE(busy.back()->push(0, 100, models.back().get()));
+        list.add(busy.back()->session());
+    }
+    const StandIn free(10, 1);
+    ASSERT_TRUE(free.push(0, 900));
+    list.add(free.session());
+    Taken taken;
+    ASSERT_TRUE(list.take(reader, taken));
+    EXPECT_EQ(taken.m_session, &free.session());
+    give_back(taken);
+    for (const auto& session : busy) {
+        EXPECT_EQ(session->actor().size(), 1U);
+        list.remove(session->session());
+    }
+    list.remove(free.session());
+    for (const auto& model : models) { model->release(0); }
+}
+
+#if !defined(__EMSCRIPTEN__)
+// A pick that runs out of attempts owes the unit it came with: a storm of stale offers (a session
+// that does not run, whose every offer the pick pops and drops) ends the pick after its bound, the
+// unit owed (Owed::Unit, which its caller adds back) and the rest of the offers on the
+// ring.
+TEST(RunList, APickOutOfAttemptsOwesItsUnit) {
+    const StandIn stale(80, 32);
+    RunList list;
+    const RunList::Reader reader = list.acquire_reader();
+    list.add(stale.session());
+    for (uint32_t offer = 0; offer < 30; ++offer) {
+        ASSERT_TRUE(stale.actor().push(
+            ChunkRef{.m_entry = 0, .m_offer = ChunkRef::k_offer | offer, .m_deadline_ns = 100}));
+    }
+    const uint64_t dropped = RunList::num_offers_dropped();
+    Taken taken;
+    EXPECT_FALSE(list.take(reader, taken));
+    EXPECT_EQ(RunList::num_offers_dropped() - dropped, 18U) << "one stale offer per attempt";
+    EXPECT_EQ(stale.actor().size(), 12U);
+    EXPECT_EQ(taken.m_owed, anira::scheduler::Owed::Unit) << "the pick's unit is not owed back";
+    list.remove(stale.session());
+}
+#endif
+
+// A reader slot given back is the next one handed out; a new one is made only when none is spare.
+TEST(RunList, AReaderSlotGivenBackIsHandedOutAgain) {
+    RunList list;
+    const RunList::Reader first = list.acquire_reader();
+    const RunList::Reader second = list.acquire_reader();
+    EXPECT_FALSE(first == second);
+    list.release_reader(first);
+    EXPECT_TRUE(list.acquire_reader() == first);
+    EXPECT_FALSE(list.acquire_reader() == second) << "a third slot, none spare";
+    EXPECT_FALSE(static_cast<bool>(RunList::Reader{}));
+}
+
+#if defined(ANIRA_TEST_SEAMS)
+namespace {
+
+/// What the seam of the test below does inside the first user's pick, and what it saw.
+struct InsideThePick {
+    RunList* m_list = nullptr;
+    RunList::Reader m_reader;
+    RunList::Reader m_watcher;  ///< a slot of the test's own, which sees the removal's clear
+    SessionElement* m_removed = nullptr;
+    bool m_second_took = true;
+    bool m_second_owes = false;
+    bool m_second_looked = false;
+    std::atomic<bool> m_removal_done{false};
+    bool m_removal_done_inside = true;
+    bool m_entry_cleared = false;
+    std::thread m_remover;
+};
+
+void inside_the_pick(void* context, RunList::PickSeamPoint point) {
+    if (point != RunList::PickSeamPoint::OfferPopped) { return; }
+    auto& inside = *static_cast<InsideThePick*>(context);
+    Taken nested;
+    inside.m_second_took = inside.m_list->take(inside.m_reader, nested);
+    inside.m_second_owes = nested.m_owed == anira::scheduler::Owed::UnitToASleeper;
+    inside.m_second_looked = inside.m_list->any_startable(inside.m_reader);
+    inside.m_remover = std::thread([&inside] {
+        inside.m_list->remove(*inside.m_removed);
+        inside.m_removal_done.store(true);
+    });
+    // The removal clears the other session's entry ahead of its grace period. The first pick's
+    // next scan must read it cleared, so wait until the test's own slot sees no chunk that may
+    // start (the other session's was the one left), not a fixed time: a 50 ms sleep did not cover a
+    // Windows runner's thread start, and that scan took the chunk.
+    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (inside.m_list->any_startable(inside.m_watcher) &&
+           std::chrono::steady_clock::now() < until) {
+        std::this_thread::sleep_for(std::chrono::microseconds(50));
+    }
+    inside.m_entry_cleared = !inside.m_list->any_startable(inside.m_watcher);
+    // The grace period waits for this section, however long it lasts: a removal done by now
+    // missed it.
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    inside.m_removal_done_inside = inside.m_removal_done.load();
+}
+
+}  // namespace
+
+// One reader slot, two users at once (two host threads calling execute() on one thread object):
+// the second, inside the first's pick, reads nothing (its take() takes nothing though a chunk may
+// start, and owes its unit to a sleeper; its any_startable() answers true), and the grace period
+// still waits for the first: a removal on another thread returns only once the first pick ended.
+TEST(RunList, ASecondUserOfOneSlotReadsNothingAndTheGracePeriodWaitsForTheFirst) {
+    auto model = slots_only(1);
+    const StandIn offering(80, 1);
+    offering.session().m_initialized.store(true);
+    offering.session().m_struct_pool[0]->m_completion.form_unclaimed(7);
+    ASSERT_TRUE(offering.actor().push(ChunkRef{.m_entry = 0,
+                                               .m_offer = ChunkRef::k_offer | 7U,
+                                               .m_model = model.get(),
+                                               .m_deadline_ns = 100}));
+    const StandIn other(10, 1);
+    ASSERT_TRUE(other.push(0, 900));
+    RunList list;
+    const RunList::Reader reader = list.acquire_reader();
+    const RunList::Reader watcher = list.acquire_reader();
+    list.add(offering.session());
+    list.add(other.session());
+    InsideThePick inside{.m_list = &list,
+                         .m_reader = reader,
+                         .m_watcher = watcher,
+                         .m_removed = &other.session()};
+    RunList::set_pick_seam(&inside_the_pick, &inside);
+    Taken taken;
+    const bool took = list.take(reader, taken);
+    RunList::set_pick_seam(nullptr, nullptr);
+    inside.m_remover.join();
+    EXPECT_TRUE(inside.m_entry_cleared) << "the removal never cleared the other session's entry";
+    EXPECT_FALSE(inside.m_second_took) << "the second user took the other session's chunk";
+    EXPECT_TRUE(inside.m_second_looked);
+    EXPECT_FALSE(inside.m_removal_done_inside) << "the grace period missed the first user";
+    EXPECT_TRUE(inside.m_removal_done.load());
+    // The offer's chunk carries no plan slot of the model: its claim completes it as zeros.
+    EXPECT_FALSE(took);
+    EXPECT_TRUE(offering.session().m_struct_pool[0]->m_completion.done());
+    EXPECT_EQ(model->free_instances(), 1U);
+    EXPECT_TRUE(inside.m_second_owes) << "the second user's unit is not owed back";
+    list.remove(offering.session());
+    offering.session().m_initialized.store(false);
+}
+#endif
+
+#if defined(ANIRA_TEST_SEAMS)
+namespace {
+
+/// What the pick seam of the test below does: at the hold, it empties the held session's ring
+/// as another holder would have; when the pick found it empty, it pushes a chunk on it, as a
+/// driver thread that finds the session held would (its look posts nothing), and one on a session
+/// of a higher priority, which the pick's scan then takes.
+struct AtTheHold {
+    const StandIn* m_held = nullptr;
+    const StandIn* m_higher = nullptr;
+    int m_points = 0;
+};
+
+void at_the_hold(void* context, RunList::PickSeamPoint point) {
+    auto& at = *static_cast<AtTheHold*>(context);
+    if (point != RunList::PickSeamPoint::Held && point != RunList::PickSeamPoint::FoundEmpty) {
+        return;
+    }
+    ++at.m_points;
+    if (point == RunList::PickSeamPoint::Held) {
+        uint64_t head = 0;
+        ChunkRef ref;
+        ASSERT_TRUE(at.m_held->actor().peek(head, ref));
+        ASSERT_TRUE(at.m_held->actor().pop(head));
+        return;
+    }
+    ASSERT_TRUE(at.m_held->push(1, 200));
+    ASSERT_TRUE(at.m_higher->push(0, 300));
+}
+
+}  // namespace
+
+// A pick that lets a held session go because another holder ran the chunk its scan saw owes a
+// unit when the ring is not empty behind its let-go: a push that found the session held posted
+// nothing, and the pick takes another session's chunk.
+TEST(RunList, ALetGoInsideAPickOwesAUnitForTheChunkBehindIt) {
+    const StandIn held(80, 2, /*one_at_a_time=*/true);
+    const StandIn higher(99, 1);
+    RunList list;
+    const RunList::Reader reader = list.acquire_reader();
+    list.add(held.session());
+    list.add(higher.session());
+    ASSERT_TRUE(held.push(0, 100));
+    AtTheHold at{.m_held = &held, .m_higher = &higher};
+    RunList::set_pick_seam(&at_the_hold, &at);
+    Taken taken;
+    const bool took = list.take(reader, taken);
+    RunList::set_pick_seam(nullptr, nullptr);
+    EXPECT_EQ(at.m_points, 2);
+    ASSERT_TRUE(took);
+    EXPECT_EQ(taken.m_session, &higher.session());
+    EXPECT_EQ(taken.m_owed, anira::scheduler::Owed::Unit)
+        << "the chunk behind the let-go has no unit";
+    EXPECT_FALSE(held.actor().held());
+    EXPECT_EQ(held.actor().size(), 1U);
+    give_back(taken);
+    list.remove(held.session());
+    list.remove(higher.session());
+}
+
+namespace {
+
+/// What the pick seam of the tests below does at an instance's claim: for each race of
+/// `m_races` in turn, it pops the chunk the pick claimed for, as the winner of the race would, and
+/// pushes the race's next chunk (a session of a higher priority, its model), which the pick's scan
+/// chooses next; at the claim behind the last race it does nothing.
+struct Race {
+    const StandIn* m_raced = nullptr;
+    const StandIn* m_next = nullptr;
+    anira::engine::Loaded* m_next_model = nullptr;
+};
+
+struct AtTheClaim {
+    std::vector<Race> m_races;
+    size_t m_done = 0;
+};
+
+void at_the_claim(void* context, RunList::PickSeamPoint point) {
+    auto& at = *static_cast<AtTheClaim*>(context);
+    if (point != RunList::PickSeamPoint::Claimed || at.m_done == at.m_races.size()) { return; }
+    const Race& race = at.m_races[at.m_done++];
+    uint64_t head = 0;
+    ChunkRef ref;
+    ASSERT_TRUE(race.m_raced->actor().peek(head, ref));
+    ASSERT_TRUE(race.m_raced->actor().pop(head));
+    ASSERT_TRUE(race.m_next->push(0, 50, race.m_next_model));
+}
+
+}  // namespace
+
+// A pick that loses the race for a chunk gives the instance it claimed back: it owes a unit when
+// it then takes a chunk of another model or of a session whose chunks run one at a time (a chunk
+// of the raced model may start on the instance given back), and nothing when the chunk it takes
+// is of the same model (it runs on that instance).
+TEST(RunList, ALostRaceOwesAUnitUnlessTheChunkTakenRunsOnItsInstance) {
+    enum class Then : uint8_t { AnotherModel, SameModel, Held };
+    for (const Then then_kind : {Then::AnotherModel, Then::SameModel, Then::Held}) {
+        const bool same_model = then_kind == Then::SameModel;
+        SCOPED_TRACE(static_cast<int>(then_kind));
+        auto raced_model = slots_only(2);
+        auto other_model = slots_only(1);
+        const StandIn raced(80, 1);
+        const StandIn then(90, 1, /*one_at_a_time=*/then_kind == Then::Held);
+        RunList list;
+        const RunList::Reader reader = list.acquire_reader();
+        list.add(raced.session());
+        list.add(then.session());
+        ASSERT_TRUE(raced.push(0, 100, raced_model.get()));
+        anira::engine::Loaded* then_model = other_model.get();
+        if (then_kind == Then::SameModel) { then_model = raced_model.get(); }
+        if (then_kind == Then::Held) { then_model = nullptr; }
+        AtTheClaim at{
+            .m_races = {Race{.m_raced = &raced, .m_next = &then, .m_next_model = then_model}}};
+        RunList::set_pick_seam(&at_the_claim, &at);
+        Taken taken;
+        const bool took = list.take(reader, taken);
+        RunList::set_pick_seam(nullptr, nullptr);
+        ASSERT_TRUE(took);
+        EXPECT_EQ(taken.m_session, &then.session());
+        EXPECT_EQ(taken.m_owed,
+                  same_model ? anira::scheduler::Owed::Nothing : anira::scheduler::Owed::Unit);
+        give_back(taken);
+        EXPECT_EQ(raced_model->free_instances(), 2U);
+        list.remove(raced.session());
+        list.remove(then.session());
+    }
+}
+// Two lost races in one pick, on two models, then a chunk of the second model: the second race's
+// instance runs that chunk, the first's is owed for.
+TEST(RunList, TwoLostRacesOnTwoModelsOweForTheFirst) {
+    auto first_model = slots_only(1);
+    auto second_model = slots_only(2);
+    const StandIn first(80, 1);
+    const StandIn second(90, 1);
+    const StandIn third(95, 1);
+    RunList list;
+    const RunList::Reader reader = list.acquire_reader();
+    list.add(first.session());
+    list.add(second.session());
+    list.add(third.session());
+    ASSERT_TRUE(first.push(0, 100, first_model.get()));
+    AtTheClaim at{
+        .m_races = {
+            Race{.m_raced = &first, .m_next = &second, .m_next_model = second_model.get()},
+            Race{.m_raced = &second, .m_next = &third, .m_next_model = second_model.get()}}};
+    RunList::set_pick_seam(&at_the_claim, &at);
+    Taken taken;
+    const bool took = list.take(reader, taken);
+    RunList::set_pick_seam(nullptr, nullptr);
+    ASSERT_TRUE(took);
+    EXPECT_EQ(at.m_done, 2U);
+    EXPECT_EQ(taken.m_session, &third.session());
+    EXPECT_EQ(taken.m_owed, anira::scheduler::Owed::Unit)
+        << "the first race's instance is not owed for";
+    give_back(taken);
+    EXPECT_EQ(first_model->free_instances(), 1U);
+    EXPECT_EQ(second_model->free_instances(), 2U);
+    list.remove(first.session());
+    list.remove(second.session());
+    list.remove(third.session());
+}
+#endif
+
+// A pop that leaves a new head on another model with a free instance (a plan switched between two
+// pushes) owes a unit: that head's push may have posted for a pick that found the old head
+// blocked. A new head on the same model owes nothing (the taker's release looks behind it).
+TEST(RunList, APopThatLeavesAHeadOnAnotherFreeModelOwesAUnit) {
+    auto first = slots_only(1);
+    auto second = slots_only(1);
+    const StandIn session(80, 3);
+    RunList list;
+    const RunList::Reader reader = list.acquire_reader();
+    list.add(session.session());
+    ASSERT_TRUE(session.push(0, 100, first.get()));
+    ASSERT_TRUE(session.push(1, 200, first.get()));
+    ASSERT_TRUE(session.push(2, 300, second.get()));
+    Taken taken;
+    ASSERT_TRUE(list.take(reader, taken));
+    EXPECT_EQ(taken.m_entry, 0U);
+    EXPECT_EQ(taken.m_owed, anira::scheduler::Owed::Nothing) << "the new head is on the same model";
+    give_back(taken);
+    ASSERT_TRUE(list.take(reader, taken));
+    EXPECT_EQ(taken.m_entry, 1U);
+    EXPECT_EQ(taken.m_owed, anira::scheduler::Owed::Unit)
+        << "the new head is on another model, free";
+    give_back(taken);
+    list.remove(session.session());
+}
+
+// ---- units ------------------------------------------------------------------------------------
+
+#if !defined(__EMSCRIPTEN__)
+// A unit posted is taken once; added without a wake, it is there for the next look all the same,
+// and no system call is made while no thread waits. A thread waiting on the semaphore takes a unit
+// posted (woken by the post, or finding it at its look before it sleeps, when the post's wake then
+// sees no waiter: the wake's count of system calls says nothing here).
+TEST(RunList, AUnitIsTakenOnceAndAWaitingThreadTakesAPost) {
+    RunList list;
+    EXPECT_FALSE(list.try_take_unit());
+    list.post(1);
+    EXPECT_TRUE(list.try_take_unit());
+    EXPECT_FALSE(list.try_take_unit());
+    list.add_units(2);
+    EXPECT_TRUE(list.try_take_unit());
+    EXPECT_TRUE(list.try_take_unit());
+    EXPECT_EQ(list.wake_calls(), 0U) << "no sleeper: no system call";
+
+    std::atomic<bool> woken{false};
+    std::thread sleeper([&] {
+        woken.store(
+            list.take_unit_until(std::chrono::steady_clock::now() + std::chrono::seconds(20)));
+    });
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+    while (list.sleepers() == 0 && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::yield();
+    }
+    ASSERT_EQ(list.sleepers(), 1U);
+    list.post(1);
+    sleeper.join();
+    EXPECT_TRUE(woken.load());
+}
+#endif
+
+// ---- the protocol under load ------------------------------------------------------------------
+
+// Several pushing threads (one per session, as each session has one driver thread) and several
+// picking threads at once, over sessions of mixed priorities, one whose chunks run one at a time
+// and two that share a model of two instances: every chunk is taken exactly once, a held session's
+// in order and by one thread at a time, and never more chunks of the model run at once than it has
+// instances. Run under ThreadSanitizer, this is the claim, hold and pop protocol's race check.
+TEST(RunList, EveryChunkIsTakenOnceUnderManyPickersAndPushers) {
+    constexpr uint32_t k_chunks = 20000;
+    constexpr uint32_t k_ring = 16;
+    constexpr size_t k_pickers = 4;
+    auto model = slots_only(2);
+    std::vector<std::unique_ptr<StandIn>> sessions;
+    sessions.push_back(std::make_unique<StandIn>(90, k_ring, /*one_at_a_time=*/true));
+    sessions.push_back(std::make_unique<StandIn>(80, k_ring));
+    sessions.push_back(std::make_unique<StandIn>(80, k_ring));
+    sessions.push_back(std::make_unique<StandIn>(30, k_ring));
+    RunList list;
+    for (const auto& session : sessions) { list.add(session->session()); }
+    // Sessions 1 and 2 claim an instance of the model.
+    const auto model_of = [&model](size_t session) {
+        return session == 1 || session == 2 ? model.get() : nullptr;
+    };
+
+    std::vector<std::atomic<uint32_t>> taken_count(sessions.size());
+    std::atomic<int> in_model{0};
+    std::atomic<bool> over_instances{false};
+    std::atomic<int> holders{0};
+    std::atomic<bool> two_holders{false};
+    std::atomic<bool> out_of_order{false};
+    std::atomic<uint32_t> next_held{0};
+    std::atomic<uint32_t> total{0};
+    const uint32_t expected_total = k_chunks * static_cast<uint32_t>(sessions.size());
+
+    std::vector<std::thread> pickers;
+    pickers.reserve(k_pickers);
+    for (size_t p = 0; p < k_pickers; ++p) {
+        pickers.emplace_back([&] {
+            const RunList::Reader reader = list.acquire_reader();
+            Taken taken;
+            while (total.load(std::memory_order::relaxed) < expected_total) {
+                if (!list.take(reader, taken)) {
+                    std::this_thread::yield();
+                    continue;
+                }
+                const auto index = static_cast<size_t>(
+                    std::ranges::find_if(
+                        sessions,
+                        [&taken](const auto& s) { return &s->session() == taken.m_session; }) -
+                    sessions.begin());
+                if (taken.m_model != nullptr && in_model.fetch_add(1) + 1 > 2) {
+                    over_instances.store(true);
+                }
+                if (taken.m_held) {
+                    if (holders.fetch_add(1) != 0) { two_holders.store(true); }
+                    const uint32_t expected = next_held.load(std::memory_order::relaxed) % k_ring;
+                    if (taken.m_entry != expected) { out_of_order.store(true); }
+                    next_held.fetch_add(1, std::memory_order::relaxed);
+                    holders.fetch_sub(1);
+                }
+                if (taken.m_model != nullptr) { in_model.fetch_sub(1); }
+                taken_count[index].fetch_add(1, std::memory_order::relaxed);
+                give_back(taken);
+                total.fetch_add(1, std::memory_order::relaxed);
+            }
+        });
+    }
+    std::vector<std::thread> pushers;
+    pushers.reserve(sessions.size());
+    for (size_t s = 0; s < sessions.size(); ++s) {
+        pushers.emplace_back([&, s] {
+            for (uint32_t chunk = 0; chunk < k_chunks; ++chunk) {
+                while (!sessions[s]->push(chunk % k_ring, chunk, model_of(s))) {
+                    std::this_thread::yield();
+                }
+            }
+        });
+    }
+    for (std::thread& pusher : pushers) { pusher.join(); }
+    for (std::thread& picker : pickers) { picker.join(); }
+    for (size_t s = 0; s < sessions.size(); ++s) {
+        EXPECT_EQ(taken_count[s].load(), k_chunks) << "session " << s;
+        EXPECT_EQ(sessions[s]->active(), 0) << "session " << s;
+        EXPECT_TRUE(sessions[s]->actor().empty()) << "session " << s;
+    }
+    EXPECT_FALSE(over_instances.load()) << "more chunks of the model at once than instances";
+    EXPECT_FALSE(two_holders.load()) << "two threads held the one-at-a-time session";
+    EXPECT_FALSE(out_of_order.load()) << "the held session's chunks out of order";
+    EXPECT_EQ(model->free_instances(), 2U);
+    for (const auto& session : sessions) { list.remove(session->session()); }
+}

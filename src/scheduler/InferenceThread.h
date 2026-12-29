@@ -18,6 +18,7 @@
 #endif
 
 #include "../utils/Backoff.h"
+#include "RunList.h"
 #include "SessionElement.h"
 #include "ThreadGroup.h"
 #if defined(_WIN32)
@@ -27,18 +28,11 @@
 #include <immintrin.h>
 #endif
 
-namespace anira {
-
-namespace engine {
-class Loaded;  // src/engines/Adapter.h: the loaded model whose shared instances a job claims
-}  // namespace engine
-class InstanceWaitList;  // src/scheduler/InstanceWaitList.h: the jobs waiting for an instance
-
 /// The 2.x scheduler's own classes. The public thread class of the 3.x C++ face is
 /// anira::InferenceThread of <anira/anira.hpp>; this one is the library's, in its own
 /// namespace so that no class of namespace anira is defined both in libanira and in the
 /// header-only anira.hpp.
-namespace scheduler {
+namespace anira::scheduler {
 
 /// The OS thread name of a group's threads: "anira-realtime", "anira-normal".
 const char* thread_name(ThreadGroup group) noexcept;
@@ -48,8 +42,7 @@ const char* thread_name(ThreadGroup group) noexcept;
  *
  * The InferenceThread class provides a dedicated thread
  * for executing neural network inference operations in real-time audio processing contexts.
- * It manages a concurrent queue of inference requests and processes them with minimal
- * latency while maintaining thread safety and real-time performance guarantees.
+ * It takes the chunks of the sessions on its run list (RunList), one at a time, and runs them.
  *
  * On native builds start() runs the loop on a thl::core::Thread named for the thread's group
  * ("anira-realtime", "anira-normal") under the thread policy it was made with (policy(): the
@@ -65,42 +58,33 @@ const char* thread_name(ThreadGroup group) noexcept;
  * frees its region). A host may instead drive the loop on a thread of
  * its own by calling run_loop() without start(), on every platform.
  *
- * Dequeueing is deliberately done without a moodycamel::ConsumerToken: the
- * non-tokenized try_dequeue scans all producer sub-queues, so any enqueued
- * task is reliably picked up even by a single consumer, and it never
- * allocates — execute() and run_loop() stay allocation-free (but for a thread's first access to
- * the library's thread-local storage, ChunkMark::prime_this_thread()). A
- * ConsumerToken's sticky sub-queue rotation is a many-consumer throughput
- * optimization that can intermittently miss items enqueued via producer
- * tokens (lost inference tasks, see issue #77).
- *
- * Dispatch is instance-aware: a job whose plan runs on a shared instance of a loaded model is
- * run only once an instance is claimed for it. A thread that dequeues such a job while every
- * instance of the model is busy puts the job on the model's wait list (InstanceWaitList) and
- * goes back to the queue, so no thread ever waits with a job in hand and the jobs of other
- * models are not held up behind a busy one; the thread that holds an instance runs the model's
- * waiting jobs, oldest first, before it gives the instance back.
+ * A thread takes a chunk only once it may start it (RunList::take): the instance of the chunk's
+ * model it runs on is claimed before the chunk is taken, so no thread ever waits with a chunk in
+ * hand, and the chunks of other models are not held up behind a busy one. The thread that gives
+ * an instance back, or lets a session whose chunks run one at a time go, posts a unit for what may
+ * start behind it (RunList's posts). execute() and run_loop() allocate nothing (but for a thread's
+ * first access to the library's thread-local storage, ChunkMark::prime_this_thread()): the
+ * object's reader slot of the run list is made with the object (RunList::acquire_reader()).
  */
 class InferenceThread {
 public:
     /**
-     * @brief Constructor that initializes the inference thread with a task queue
+     * @brief An inference thread over a run list
      *
-     * Creates an inference thread that will process inference requests from the
-     * provided concurrent queue. The thread is not started automatically and
-     * must be explicitly started using the start() method.
+     * The thread is not started automatically and must be explicitly started using the start()
+     * method.
      *
-     * @param next_inference Reference to a thread-safe concurrent queue containing
-     *                      inference data structures to process
-     * @param wait_strategy How run_loop() waits for new work when the queue is
-     *                      empty (anira_wait_strategy: spin with backoff, or spin and then
-     *                      block on the queue's semaphore): the idle wait of the thread's group as
+     * @param run_list The run list whose chunks the thread takes (the core's REALTIME list): it
+     *                 outlives the thread
+     * @param wait_strategy How run_loop() waits for new work when no chunk may start (an
+     *                      anira_wait_strategy: spin with backoff, or spin and then block on the
+     *                      list's semaphore): the idle wait of the thread's group as
      *                      the core reconciled it (ANIRA_WAIT_BLOCKING natively unless set).
      *                      Ignored on WebAssembly builds, where an idle Wasm Worker parks on the
      *                      wake word.
      * @param group The thread's group: its name and OS class at start()
      * @param work_classes The work the thread takes (ANIRA_THREAD_REALTIME, ANIRA_THREAD_NORMAL,
-     *                     ORed): the queue carries REALTIME work, every Hard handler's, so a
+     *                     ORed): the run list carries REALTIME work, every Hard handler's, so a
      *                     thread without ANIRA_THREAD_REALTIME takes nothing from it (execute()
      *                     returns false, run_loop() waits for its stop) until NORMAL work exists
      * @param policy The OS policy start() applies, resolved (capi::resolved_policy): the policy
@@ -108,11 +92,11 @@ public:
      *               for the AUTO policy of the thread's own group. Without effect on WebAssembly.
      * @param backoff The schedule the spin-with-backoff wait follows (exponential_backoff()),
      *                and whose spin (its immediate and paused looks) the blocking wait spins
-     *                before it sleeps (wait_for_job()): the library's own for every thread anira
+     *                before it sleeps (wait_for_unit()): the library's own for every thread anira
      *                makes; the backoff probe (test/scheduler/backoff_probe.cpp) passes the one
      *                it measures.
      */
-    InferenceThread(InferenceQueue& next_inference,
+    InferenceThread(RunList& run_list,
                     anira_wait_strategy wait_strategy,
                     ThreadGroup group = ThreadGroup::Realtime,
                     uint32_t work_classes = ANIRA_THREAD_REALTIME,
@@ -125,20 +109,22 @@ public:
     /// The work the thread takes: ANIRA_THREAD_REALTIME, ANIRA_THREAD_NORMAL, ORed.
     uint32_t work_classes() const noexcept { return m_work_classes; }
 
-    /// How run_loop() waits while the queue is empty: the idle wait of the group whose work the
+    /// How run_loop() waits while no chunk may start: the idle wait of the group whose work the
     /// thread runs (Core::make_inference_thread).
     anira_wait_strategy wait_strategy() const noexcept { return m_wait_strategy; }
 
     /// The OS policy start() applies, resolved (no AUTO field left).
     const anira_thread_policy& policy() const noexcept { return m_policy; }
 
-    /// Whether the thread takes the queue's work, REALTIME work (every Hard handler's).
-    bool takes_queue_work() const noexcept { return (m_work_classes & ANIRA_THREAD_REALTIME) != 0; }
+    /// Whether the thread takes REALTIME work, the realtime run list's (every Hard handler's).
+    bool takes_realtime_work() const noexcept {
+        return (m_work_classes & ANIRA_THREAD_REALTIME) != 0;
+    }
 
-    /// The objects alive in the process that take the queue's work (takes_queue_work()), started
+    /// The objects alive in the process that take REALTIME work (takes_realtime_work()), started
     /// or not: with a group of 0 threads, the host's threads that serve REALTIME work (a prepare
     /// warns when there is none).
-    static unsigned int num_queue_takers() noexcept;
+    static unsigned int num_realtime_takers() noexcept;
 
     ~InferenceThread();
 
@@ -148,12 +134,9 @@ public:
     /**
      * @brief Executes a single iteration of inference processing
      *
-     * Attempts to dequeue and process one inference request from the queue.
-     * This method is designed to be called repeatedly in a loop and provides
-     * efficient processing with automatic backoff when no work is available.
-     * A request whose model has no free instance is put on the model's wait list and the call
-     * returns at once; a call that ran a request on an instance also runs the requests waiting
-     * for that model before it returns, so one call may process several.
+     * Takes and runs one chunk of the run list, if one may start now (RunList::take: natively
+     * behind a unit of the list's semaphore). This method is designed to be called repeatedly in
+     * a loop.
      *
      * On WebAssembly the call first releases what the calling thread's JavaScript engines
      * built for models unloaded since its last call (em::release_unloaded_js_models): such an
@@ -162,14 +145,8 @@ public:
      *
      * On Windows the calling thread (a host thread lent to the pool, which calls this through
      * anira_inference_thread_execute) sleeps on this object's high-resolution timer for the
-     * call's duration, as run_loop() does for its life: a backoff inside a request (the engine
-     * room's wait for a free instance) ends close to its time.
-     *
-     * The method handles:
-     * - Dequeuing inference data from the concurrent queue
-     * - Processing the inference request through the appropriate session
-     * - Managing CPU usage through exponential backoff strategies
-     * - Thread-safe access to shared data structures
+     * call's duration, as run_loop() does for its life: a backoff inside a chunk (the engine
+     * room's claim loop) ends close to its time.
      *
      * @return True if an inference operation was executed, false if no work was available
      *
@@ -187,7 +164,7 @@ public:
      * Natively, this is invoked by the inherited HighPriorityThread via the
      * run() override, and waits for work according to the configured
      * wait strategy: either the exponential-backoff polling loop or the backoff's spin and then
-     * a sleep on the queue's semaphore (wait_for_job()). Under Emscripten, JS Workers call this
+     * a sleep on the run list's semaphore (wait_for_unit()). Under Emscripten, JS Workers call this
      * directly and the loop always polls (blocking is not possible there).
      * Returns when should_exit() becomes true; on WebAssembly it first releases whatever the
      * thread's JavaScript engines built for the models still loaded
@@ -204,8 +181,8 @@ public:
      * Wasm Worker that imports the worker module and then runs run_loop() (WebAssembly).
      *
      * Natively it returns once the thread is inside run_loop() (or already left it), so a session
-     * prepared afterwards finds a thread that takes its jobs (a prepare's warm-up pass needs one);
-     * on WebAssembly the Worker enters its loop asynchronously, after start() returned.
+     * prepared afterwards finds a thread that takes its chunks (a prepare's warm-up pass needs
+     * one); on WebAssembly the Worker enters its loop asynchronously, after start() returned.
      *
      * @return False when the thread is already running, or when the operating system (native)
      *         or the browser (WebAssembly) refused to create it; is_running() stays false in
@@ -232,11 +209,9 @@ public:
      * @brief Asks run_loop() to return, without waiting for it: should_exit() is true from
      * here on.
      *
-     * A pool asks every thread first and joins them after (stop()). No thread waits for a free
-     * instance of a loaded model (a job whose model is busy waits on the model's wait list),
-     * and a thread that holds an instance gives every waiting job it takes from there on up
-     * instead of running it (zeros, and ANIRA_ERROR_ENGINE on the session's latch), so a join
-     * waits for the inferences already inside an engine and nothing more.
+     * A group asks every thread first and joins them after (stop()). No thread waits for a free
+     * instance of a loaded model (a chunk is taken only with one claimed), so a join waits for
+     * the inferences already inside an engine and nothing more.
      */
     void request_stop();
 
@@ -258,8 +233,7 @@ public:
     void set_worker_module(std::string url);
 #endif
 
-    /// True once request_stop() or stop() was called; run_loop() polls this, and a thread that
-    /// holds an instance of a loaded model reads it before every waiting job it takes.
+    /// True once request_stop() or stop() was called; run_loop() polls this.
     bool should_exit() const;
 
     /// True from start() until run_loop() has returned (native) / until stop() (WebAssembly).
@@ -278,7 +252,7 @@ public:
     /**
      * @brief Number of inference threads currently active in the process.
      *
-     * Native: threads inside run_loop() right now that take the queue's work — the thread
+     * Native: threads inside run_loop() right now that take REALTIME work — the thread
      * groups' once started plus any user-created threads; the same number as
      * get_num_loop_active().
      * WebAssembly: threads between start() and stop(); counted there (start() creates the
@@ -290,15 +264,15 @@ public:
     static unsigned int get_num_active_threads();
 
     /**
-     * @brief Number of threads inside run_loop() right now that take the queue's work
-     * (takes_queue_work()), on every platform.
+     * @brief Number of threads inside run_loop() right now that take REALTIME work
+     * (takes_realtime_work()), on every platform.
      *
      * Counts run_loop() entries and exits wherever they happen, so on WebAssembly a
      * Worker that is still inside its loop after the main instance called stop() is
      * counted until it leaves (there get_num_active_threads() already says 0).
-     * Core::release_core_if_idle() consults it. A thread that takes none of the queue's work
-     * is left out (it waits for its stop in wait_for_stop(), which touches neither the queue
-     * nor the core's state, so the core may be freed while it waits): a wait or a warm-up pass
+     * Core::release_core_if_idle() consults it. A thread that takes no REALTIME work is left
+     * out (it waits for its stop in wait_for_stop(), which touches neither the run list nor the
+     * core's state, so the core may be freed while it waits): a wait or a warm-up pass
      * that asks whether a thread will run its job never counts on it.
      */
     static unsigned int get_num_loop_active();
@@ -306,50 +280,56 @@ public:
     /**
      * @brief How often an idle thread of the process waited for work, by strategy (test seams)
      *
-     * num_blocking_waits() counts the spin-then-block waits whose first look found no job
-     * (ANIRA_WAIT_BLOCKING, natively: wait_for_job()), num_spin_waits() the backoffs whose
-     * first look found no job (ANIRA_WAIT_SPIN_BACKOFF, and every wait on WebAssembly). So a test
+     * num_blocking_waits() counts the spin-then-block waits whose first look found no unit
+     * (ANIRA_WAIT_BLOCKING, natively: wait_for_unit()), num_spin_waits() the backoffs whose
+     * first look found no chunk (ANIRA_WAIT_SPIN_BACKOFF, and every wait on WebAssembly). So a test
      * sees which strategy the context's pool runs. Counted in a build with tests (ANIRA_TEST_SEAMS,
      * which the library gets with ANIRA_WITH_TESTS or ANIRA_WITH_ABI_TESTS), 0 in a build without
-     * tests: one relaxed increment per wait, none per job that was waiting.
+     * tests: one relaxed increment per wait.
      */
     static uint64_t num_blocking_waits() noexcept;
     static uint64_t num_spin_waits() noexcept;
 
     /**
-     * @brief The hybrid offers the process's inference threads served and dropped (test seams)
+     * @brief A test seam of the pass-over: `seam(context)` is called on the inference thread that
+     * passes a chunk over (its block missed, ThreadSafeStruct::m_undeliverable), ahead of the
+     * chunk's completion as zeros; nullptr removes it
      *
-     * num_offers_served() counts the offers whose offered chunk an inference thread claimed and
-     * ran; num_offers_dropped() those it dropped (the chunk claimed already or of another
-     * formation by then, its session not initialised, no shared slot free at once, or jobs of
-     * the model waiting for one). A dropped offer's chunk is the driver thread's to run.
-     * An offer never goes on a wait list; a drain's offer counts in neither. Counted in a build
-     * with tests (ANIRA_TEST_SEAMS), 0 in a build without tests: one relaxed increment per offer.
+     * A test whose engine holds every inference at a gate (the copy oracle's) holds a
+     * passed-over chunk at the same gate, so that the chunk completes no sooner than one that
+     * runs. Only a build with tests (ANIRA_TEST_SEAMS) calls it; any other build stores nothing.
+     * Set and removed while no thread passes a chunk over.
      */
-    static uint64_t num_offers_served() noexcept;
-    static uint64_t num_offers_dropped() noexcept;
+    static void set_pass_over_seam(void (*seam)(void* context), void* context) noexcept;
+
+    /// The pass-over seam set now and its context (both null in a build without tests), for a
+    /// test that sets its own to give the previous one back.
+    struct PassOverSeam {
+        void (*m_seam)(void* context) = nullptr;
+        void* m_context = nullptr;
+    };
+    static PassOverSeam pass_over_seam() noexcept;
 
     /**
-     * @brief A test seam of serve_ticket(): `seam(context)` is called on the serving thread once
-     * it claimed a shared slot for an offer, before it looks at the model's wait list and claims
-     * the offered chunk; nullptr removes it
+     * @brief A test seam of a thread's entry into its loop: `seam(context)` is called on the
+     * thread between its count in the loop count (any_loop_active()) and its in-loop mark, which
+     * start() waits for; nullptr removes it
      *
-     * The white-box tests of an offer's #197 paths make a job wait for the model there, or let
-     * the driver thread claim the chunk first. Only a build with tests (ANIRA_TEST_SEAMS) calls
-     * it; any other build stores it and never looks. Set and removed while no thread serves an
-     * offer.
+     * A test that holds a thread there sees what a thread taken off its CPU at that point leaves:
+     * start() still waiting, the count already taken. Only a build with tests (ANIRA_TEST_SEAMS)
+     * calls it; any other build stores nothing. Set and removed while no thread starts.
      */
-    static void set_offer_claimed_seam(void (*seam)(void* context), void* context) noexcept;
+    static void set_loop_entry_seam(void (*seam)(void* context) noexcept, void* context) noexcept;
 
     /**
-     * @brief The longest an idle inference thread takes to pick up a job enqueued for it, by the
+     * @brief The longest an idle inference thread takes to pick up a chunk posted for it, by the
      * wait strategy it runs: the pickup margin of every session on the inference threads
      *
      * ANIRA_WAIT_SPIN_BACKOFF: the backoff schedule's longest sleep (detail::k_backoff_schedule's
-     * cap, 100 us natively and on WebAssembly), the most a job that arrives during a sleep of the
+     * cap, 100 us natively and on WebAssembly), the most a chunk that arrives during a sleep of the
      * last phase waits for the thread's next look; on Windows 400 us more (k_timer_lateness in
      * InferenceThread.cpp), since a sleep on the thread's high-resolution timer ends about 0.5 ms
-     * late (#282): 500 us. ANIRA_WAIT_BLOCKING: one wake of a thread asleep on the job queue's
+     * late (#282): 500 us. ANIRA_WAIT_BLOCKING: one wake of a thread asleep on the run list's
      * semaphore, 0.1 ms on every platform (k_semaphore_wake in InferenceThread.cpp). Each is
      * optimistic against anira_backoff_probe's p99 pickups on CI's images (run 50841701910; the
      * table in docs/sphinx/usage/context.rst), since a margin too large only adds latency:
@@ -362,7 +342,7 @@ public:
      * 100 us stays optimistic there until Apple hardware is measured, #255), Linux's timer slack
      * where a thread keeps the kernel's default (about 50 us) or Windows' timer tick (15.6 ms)
      * where Windows gives no high-resolution timer. The sizing of a worker or hybrid session counts
-     * it once per call, as a delay of a job's start beside the inference time
+     * it once per call, as a delay of a chunk's start beside the inference time
      * (HardStream::m_pickup_margin_ms).
      *
      * @param wait The idle wait of the group that runs the thread's work (the core's)
@@ -382,24 +362,22 @@ public:
     /**
      * @brief Number of inferences in flight in the process right now.
      *
-     * A thread holds one from the moment it dequeued a job until it is done with it and with
-     * every job waiting for the same model's instance it ran after it: the hooks and the
-     * engine calls, or the skips of stale or uninitialised jobs. A job on a wait list (its
-     * model's instances were busy) counts as well, from its push until a thread takes it to
-     * run it or, at a stop, to give it up; idle threads waiting for work count nothing. Every
-     * thread that runs jobs keeps it (the pool and user-created threads, and a host driving
-     * execute() itself): two atomic updates per job, none on the audio thread. The library-unload
+     * A thread holds one from the moment it took a chunk (RunList::take) until it is done with
+     * it: the hooks and the engine calls, or the skips of stale or uninitialised chunks; idle
+     * threads waiting for work count nothing. Every thread that runs chunks keeps it (the
+     * groups' and user-created threads, and a host driving execute() itself): two atomic
+     * updates per chunk, none on the audio thread. The library-unload
      * hook waits on it (Core::shutdown()'s backstop at dlclose); the counter has static storage
      * duration like the thread counters. Wait-free.
      */
     static unsigned int get_num_in_flight() noexcept;
 
     /**
-     * @brief True while at least one thread that takes the queue's work is inside run_loop(),
+     * @brief True while at least one thread that takes REALTIME work is inside run_loop(),
      * on every platform.
      *
      * The relaxed read of the same count get_num_loop_active() reports (the thread groups'
-     * threads plus every user-created thread that runs the loop and takes the queue's work),
+     * threads plus every user-created thread that runs the loop and takes REALTIME work),
      * for the waits for a chunk
      * (Core::wait_for_chunk): a wait whose completion no thread could ever signal ends
      * with Core::WaitOutcome::NoThread instead of running to its deadline. A host that
@@ -410,11 +388,11 @@ public:
     static bool any_loop_active() noexcept;
 
     /**
-     * @brief The wake word: says that the inference queue may have work, or that a thread was
+     * @brief The wake word: says that a chunk of the run list may start, or that a thread was
      * told to stop.
      *
-     * Called after every enqueue into the inference queue (Core::enqueue_inference_or_drop, a
-     * stateful session's next dispatch, the drain's requeue), by request_stop() and stop(), and
+     * Called after every post to the run list (a submitting call, a thread's post behind a
+     * let-go or a release), by request_stop() and stop(), and
      * on WebAssembly by the unload of a JavaScript engine's model, whose objects each thread
      * releases at its next execute() (src/platform/emscripten/em_hooks.cpp).
      * On WebAssembly it increments a process-wide word and wakes every Worker parked on it
@@ -422,30 +400,32 @@ public:
      * 5 ms (memory.atomic.wait32) instead of yielding and sleeping, which in that libc spins
      * on the clock and keeps a core busy. A notify that misses a parked thread costs that
      * thread at most the 5 ms bound. Natively it does nothing: the polling loop sleeps and the
-     * blocking one wakes on the queue's semaphore. Wait-free and real-time safe (the audio
+     * blocking one wakes on the run list's semaphore. Wait-free and real-time safe (the audio
      * thread calls it on every submission).
      */
     static void notify_work() noexcept;
 
 private:
     /**
-     * @brief The spin-with-backoff wait for work: runs one job, or returns at a stop.
+     * @brief The spin-with-backoff wait for work: runs one chunk, or returns at a stop.
      *
-     * Retries the dequeue (run_next_job()) with a detail::Backoff of the thread's schedule
-     * (m_backoff) between two empty looks, until a job ran or the thread is told to stop. On
+     * Retries the pick (run_next_chunk()) with a detail::Backoff of the thread's schedule
+     * (m_backoff) between two empty looks, until a chunk ran or the thread is told to stop. On
      * WebAssembly the last phase parks on the wake word instead (notify_work()).
      */
     void exponential_backoff();
 
-    /// execute()'s body, without its scope of the timer on Windows: run_loop() calls it under
-    /// the scope it holds for its whole life.
-    bool run_next_job();
+    /// execute()'s body, without its scope of the timer on Windows: natively takes a unit of
+    /// the run list's semaphore if one is posted and then picks (run_taken()); on WebAssembly
+    /// picks at once. Whether a chunk ran. `looping`: called from the object's own loop, whose
+    /// next look comes at once (pick_and_run(), run_taken()).
+    bool run_next_chunk(bool looping);
 
     /**
-     * @brief The loop of a thread that takes none of the queue's work (takes_queue_work()
-     * false: a host thread of ANIRA_THREAD_NORMAL alone while the realtime group has threads of
-     * its own): waits for should_exit() in slices, natively of 5 ms (the blocking wait's
-     * exit-check interval), on WebAssembly parked on the wake word, which a stop bumps.
+     * @brief The loop of a thread that takes no REALTIME work (takes_realtime_work() false: a
+     * host thread of ANIRA_THREAD_NORMAL alone while the realtime group has threads of its own):
+     * waits for should_exit() in slices, natively of 5 ms (the blocking wait's exit-check
+     * interval), on WebAssembly parked on the wake word, which a stop bumps.
      */
     void wait_for_stop();
 
@@ -453,190 +433,71 @@ private:
     /**
      * @brief Processing loop for ANIRA_WAIT_BLOCKING
      *
-     * Runs every job wait_for_job() takes, until should_exit(). The same last resort as
-     * run_loop(): an exception that reaches the loop body is logged once per prepare
+     * Picks behind every unit wait_for_unit() takes, until should_exit(). The same last resort
+     * as run_loop(): an exception that reaches the loop body is logged once per prepare
      * (anira::RtSite::InferenceThreadBodyThrew) and the loop continues.
      */
     void run_loop_blocking();
 
     /**
-     * @brief The ANIRA_WAIT_BLOCKING wait for one job, into m_inference_data
+     * @brief The ANIRA_WAIT_BLOCKING wait for one unit of the run list's semaphore
      *
      * detail::spin_then_block: the spin of the thread's schedule (m_backoff's immediate and
-     * paused looks, a dequeue each), then asleep on the job queue's semaphore
-     * (detail::JobQueue::wait_dequeue_until) until a job comes, which wakes the thread at once,
-     * in slices of 5 ms (a loose deadline) after each of which it asks should_exit(): a stop is
-     * seen within a slice, as late as the kernel's own timeout allows.
+     * paused looks, a try for a unit each), then asleep on the semaphore
+     * (RunList::take_unit_until) until a unit is posted, which wakes the thread at once, in slices
+     * of 5 ms (a loose deadline) after each of which it asks should_exit(): a stop is seen within
+     * a slice, as late as the kernel's own timeout allows.
      *
-     * @return True with a job dequeued; false at a stop
+     * @return True with a unit taken; false at a stop
      */
-    bool wait_for_job();
+    bool wait_for_unit();
 #endif
 
-    /**
-     * @brief Dispatches the inference request currently held in m_inference_data
-     *
-     * Shared by both wait strategies after a successful dequeue. A request whose plan runs on
-     * a shared instance of a loaded model (wait_list_of()) is run only with an instance
-     * claimed (engine::Loaded::try_claim): when every instance is busy the request goes on the
-     * model's wait list and this returns; when older requests of the model wait, the oldest
-     * runs first and this one queues behind it. Holding an instance, the thread runs the
-     * request, then the model's waiting requests one after the other (take_waiting()), and
-     * gives the instance back when none waits; a waiting request taken after should_exit()
-     * turned true is given up (its chunk fails as zeros) instead of run. Every other request
-     * runs at once (process_job()), on the executor this thread names: a gated session's own
-     * (Core::k_own), any other's through the claim loop on the shared slots
-     * (Core::k_unclaimed), never an own executor beside them.
-     */
-    void process_dequeued_inference();
+    /// The wake owed when the loop ends: a unit this thread added for itself without a wake (it
+    /// takes such a unit at its next look, which a stop may take away) goes to a sleeper.
+    void wake_behind_the_loop() noexcept;
 
     /**
-     * @brief The wait list of the model a request runs on, if its plan claims a shared instance
+     * @brief Picks a chunk (RunList::take) and runs it: whether one was taken
      *
-     * The InstanceWaitList of the plan slot the request's chunk carries
-     * (ThreadSafeStruct::m_slot), with the loaded model in @p loaded, for a live request (not
-     * stale, its session initialized) whose plan's prepared handle claims an instance
-     * (engine::Prepared::claims_instance); nullptr for every other request, which needs no
-     * instance.
+     * The thread holds a unit natively (or none: a pick that finds nothing drops it, a spurious
+     * wake). A unit the pick owes (Taken::m_owed) goes back to the count: added alone when the
+     * thread took nothing and its loop looks again at once (`looping`), and with a wake of a
+     * sleeper otherwise. A unit owed to a sleeper (its reader slot busy) is posted with a wake
+     * always, and a loop refused so sleeps k_busy_slot_pause before its next look.
      */
-    InstanceWaitList* wait_list_of(const InferenceData& job, engine::Loaded*& loaded);
+    bool pick_and_run(bool looping);
 
     /**
-     * @brief The next waiting request of a model, for the thread that holds @p instance of it
+     * @brief Runs a chunk a pick took, and posts what may start behind it
      *
-     * Pops the oldest waiting request into @p job and keeps the instance. When none waits, gives
-     * the instance back and looks again: a request pushed meanwhile whose own claim failed
-     * against this thread's instance is seen, the instance claimed again (into @p instance) and
-     * the request taken, unless another thread claimed the instance first (it takes it then).
-     *
-     * @return True with a request in @p job and @p instance claimed; false with nothing claimed
+     * Skips the chunk if it is stale (its session's generation was bumped by a wait-free reset)
+     * or its session is momentarily uninitialized (a prepare or a release is emptying its ring),
+     * otherwise runs its inference (Core::run_inference) on the executor the pick chose: the
+     * instance it claimed, the session's own (a session whose chunks run one at a time), or the
+     * engine room's claim loop. Then publishes the struct's done signal, and behind it gives back
+     * what the pick took and posts for what may start then: the instance (release-then-look,
+     * RunList::any_startable), the session's hold (a unit when its ring is not empty), the
+     * chunk's count on its plan slot, and last the session's in-flight count. A hybrid call's
+     * offer whose chunk turned out formed under another plan (its 24-bit claim sequence wrapped)
+     * never gets here: the pick completed it (SessionElement::claim_offer). The post behind a
+     * release or a let-go is added alone in the thread's own loop (`looping`), which takes it
+     * at its next look, and posted with a wake otherwise. A last-resort handler completes a
+     * struct that was not signalled yet with zeros (never signalling one twice) and records
+     * ANIRA_ERROR_ENGINE on the session's latch.
      */
-    static bool take_waiting(InstanceWaitList& waiting,
-                             engine::Loaded& loaded,
-                             uint32_t& instance,
-                             InferenceData& job) noexcept;
+    void run_taken(const Taken& taken, bool looping) noexcept;
 
-    /**
-     * @brief A shared instance of a loaded model this thread holds while it serves the model's
-     * waiting requests, and the next of them
-     *
-     * process_job() fills it (take_waiting()) right before its request stops counting for its
-     * session's drain, so the model and its wait list, which that session's plan slot holds,
-     * are alive for the step whatever the release of the session does after it; the request
-     * taken holds its own session.
-     */
-    struct InstanceHold {
-        InstanceWaitList* m_waiting = nullptr;
-        engine::Loaded* m_loaded = nullptr;
-        uint32_t m_instance = 0;  ///< the instance held
-        InferenceData m_next;     ///< the next waiting request, when m_taken
-        bool m_taken = false;     ///< whether m_next holds a request and m_instance is still held
-    };
-
-    /**
-     * @brief Runs a request this thread holds an instance for, then the model's waiting
-     * requests one after the other, until none waits and the instance is given back
-     *
-     * The loop behind a claimed instance (process_dequeued_inference(), serve_ticket()): each
-     * request through process_job() on the held instance, which takes the next waiting request
-     * into @p hold before its request stops counting; a request taken from the wait list after
-     * should_exit() turned true is given up (Core::k_given_up) instead of run.
-     *
-     * @param job The request; empty on return
-     * @param hold The instance held for it
-     * @param from_wait_list Whether @p job was taken from the model's wait list
-     */
-    void run_held(InferenceData& job, InstanceHold& hold, bool from_wait_list);
-
-    /**
-     * @brief Serves a hybrid session's ticket, or drops it: the inference thread's side of a
-     * call the driver thread shares (Core::run_batch)
-     *
-     * Serves it only if it can start at once (D20): the session is initialised, the chunk the
-     * ticket names still holds the ticket's formation and is UNCLAIMED
-     * (SessionElement::ticket_chunk), and the plan's pooled model has a shared slot free
-     * (engine::Loaded::try_claim) with no job waiting for one (InstanceWaitList::has_waiting).
-     * Then it claims the chunk (CompletionWord::claim_for_pool: UNCLAIMED to POOL, one
-     * compare-and-swap; the driver thread may have claimed it first), runs its inference on the
-     * claimed slot (Core::run_inference; not for a chunk a reset made stale meanwhile), completes
-     * its word (DONE, the semaphore released for a registered driver-thread waiter), and ends as
-     * a worker job's holder ends: it takes the model's next waiting job into @p hold before it
-     * gives the slot back (take_waiting(), #197's release-then-look). A slot it claimed for a
-     * ticket it then drops (jobs waiting, or the chunk claimed by the driver thread) goes back
-     * the same way. Otherwise the ticket is dropped and its chunk is the driver thread's. A
-     * ticket never goes on a wait list. The ticket's counts go back on every path
-     * (Core::release_ticket), behind the chunk's own.
-     *
-     * The claim names a formation by its 24-bit claim sequence alone, which wraps: a ticket
-     * that waited in the queue across 2^24 formations of its session may claim a later
-     * formation of its struct whose sequence matches. A chunk claimed that way that runs another
-     * plan than the ticket's (a variant switch between the two) is not run on the slot of the
-     * ticket's model: it is a dropped hop, as a job the queue refused is (RtLatch::record_drop,
-     * ANIRA_ERROR_CAPACITY in the handler's rt_error), which completes as zeros
-     * (SessionElement::complete_with_zeros) and delivers silence at its stream position; the
-     * ticket counts as dropped. One of the ticket's own plan runs as its ticket would have run
-     * it.
-     *
-     * @param ticket The ticket (InferenceData::Kind::Ticket); empty on return
-     * @param hold Receives the held instance and the waiting job taken (InstanceHold::m_taken)
-     * @return Whether a waiting job was taken into @p hold, for run_held()
-     */
-    bool serve_ticket(InferenceData& ticket, InstanceHold& hold);
-
-    /**
-     * @brief Processes one request
-     *
-     * Skips the request if it is stale (its session's generation was bumped by a wait-free
-     * reset) or its session is momentarily uninitialized (a prepare/release drain is in
-     * progress), otherwise runs the chunk's inference on @p instance (Core::run_inference, the
-     * body every inference runs through), then publishes the struct's done signal and, for a
-     * gated task, ends the task's turn on the dispatch chain (the gate freed, the
-     * next pending task dispatched). The stale skip does the same without the inference; the
-     * uninitialized one completes the chunk as zeros and ends the task's turn without a
-     * successor. The chunk's plan slot is taken off the chunk at the start and used from there
-     * (ThreadSafeStruct::take_slot). The chunk's count on that slot and the session's
-     * active-inference count are released and @p job emptied on every
-     * exit path, and a last-resort handler completes a struct that was not signalled yet with
-     * zeros (never signalling one twice), ends its turn on the chain as the end of a job does
-     * (the gate freed and, unless the session is uninitialized by then, the next pending task
-     * dispatched) and records ANIRA_ERROR_ENGINE on the session's latch.
-     *
-     * @param job The request; empty on return
-     * @param instance What Core::run_inference() runs the chunk on (see there)
-     * @param hold The instance this thread holds for the request, or nullptr: on every exit
-     * path, before the request stops counting, the next waiting request of the model is taken
-     * into it (InstanceHold::m_taken) or the instance given back
-     */
-    void process_job(InferenceData& job, uint32_t instance, InstanceHold* hold);
-
-    /**
-     * @brief Hands the session's next pending stateful task to the pool.
-     *
-     * Claims the next pending dispatch (stale entries are filtered to the free
-     * pool by try_acquire_next_dispatch) and enqueues it into the global
-     * inference queue. On a full queue the task completes as zeros at its stream
-     * position, the gate is released and the next pending dispatch claimed in its
-     * turn, until one is in the queue or none is pending: no task is left waiting
-     * behind a free gate. Shared continuation of every gated task
-     * boundary except the uninitialized skip, where the chain stops and the
-     * pending tasks are left to the session's drainer. That exception shortens a
-     * drain; it is not what makes one safe. Every dispatch counts its task on the
-     * session before the enqueue, while the job that dispatches still counts
-     * itself, so a drain never sees the session's count at zero in between: the
-     * end of a job and the stale skip dispatch into a drain's window on that
-     * ground, without a test of the session's initialized flag (process_job).
-     *
-     * @param session Session whose dispatch chain to continue
-     */
-    void dispatch_next_pending(const std::shared_ptr<SessionElement>& session);
+    /// A unit the thread owes the run list (a pick's Taken::m_owed, the post behind a
+    /// release or a let-go): added alone when the thread's own next look comes at once
+    /// (`next_look_now`, and not told to stop), posted with a wake of a sleeper otherwise.
+    void owe_unit(bool next_look_now) noexcept;
 
 private:
-    InferenceQueue& m_next_inference;     ///< Reference to the thread-safe
-                                          ///< queue containing inference
-                                          ///< requests
-    InferenceData m_inference_data;       ///< Current inference data being processed by this thread
-    anira_wait_strategy m_wait_strategy;  ///< How run_loop() waits for new work when the queue
-                                          ///< is empty
+    RunList& m_run_list;                  ///< The run list whose chunks the thread takes
+    RunList::Reader m_reader;             ///< Its reader slot of the list, for this object's life
+    anira_wait_strategy m_wait_strategy;  ///< How run_loop() waits for work while no chunk may
+                                          ///< start
     ThreadGroup m_group;                  ///< The thread's name
     anira_thread_policy m_policy;         ///< The OS policy start() applies, resolved
     uint32_t m_work_classes;              ///< The work it takes (ANIRA_THREAD_* bits)
@@ -674,8 +535,6 @@ private:
 #endif
 };
 
-}  // namespace scheduler
-
-}  // namespace anira
+}  // namespace anira::scheduler
 
 #endif  // ANIRA_INFERENCETHREAD_H

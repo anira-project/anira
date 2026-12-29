@@ -43,6 +43,7 @@
 #include "scheduler/Core.h"
 #include "scheduler/InferenceManager.h"
 #include "scheduler/InferenceThread.h"
+#include "scheduler/RunList.h"
 #include "scheduler/ThreadGroup.h"
 
 namespace {
@@ -838,20 +839,27 @@ TEST(AbiCallWindows, ADropAfterAResetOwesItsFillsToTheNewStream) {
         std::vector<float> output;
         {
             const GateHeld held;
-            static_cast<void>(
-                stream_missing(h, std::vector<size_t>(structs - 2, k_block), 0, false));
             // Every inference thread inside the engine with a chunk of the old stream before the
             // reset: none is left to dequeue the rest, which would complete them as stale at once
-            // and free their structs before the new stream's calls.
+            // and free their structs before the new stream's calls. One call per thread, each
+            // waited into the engine before the next: a later call misses a block, and a thread
+            // still free would pass the chunks of the missed blocks over (#338), completing them.
             const size_t threads =
                 std::min(anira::Core::get_group_size(anira::scheduler::ThreadGroup::Realtime),
                          structs - 2);
             const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(10);
-            while (g_gate_waiting.load(std::memory_order_acquire) < threads &&
-                   std::chrono::steady_clock::now() < until) {
-                std::this_thread::sleep_for(std::chrono::microseconds(100));
+            for (size_t thread = 0; thread < threads; ++thread) {
+                static_cast<void>(stream_missing(h, {k_block}, thread * k_block, false));
+                while (g_gate_waiting.load(std::memory_order_acquire) < thread + 1 &&
+                       std::chrono::steady_clock::now() < until) {
+                    std::this_thread::sleep_for(std::chrono::microseconds(100));
+                }
             }
             ASSERT_GE(g_gate_waiting.load(std::memory_order_acquire), threads);
+            static_cast<void>(stream_missing(h,
+                                             std::vector<size_t>(structs - 2 - threads, k_block),
+                                             threads * k_block,
+                                             false));
             anira_handler_reset(h);
             output = stream_missing(h, std::vector<size_t>(3, k_block), reset_at, false);
             EXPECT_EQ(anira_handler_rt_error(h), ANIRA_ERROR_CAPACITY) << "the third call dropped";
@@ -893,7 +901,8 @@ std::vector<size_t> windows_per_call(const std::vector<size_t>& blocks, const Le
 /// The offers the inference threads took off the queue so far, served or dropped.
 uint64_t offers_taken() {
     using anira::scheduler::InferenceThread;
-    return InferenceThread::num_offers_served() + InferenceThread::num_offers_dropped();
+    using anira::scheduler::RunList;
+    return RunList::num_offers_served() + RunList::num_offers_dropped();
 }
 
 }  // namespace

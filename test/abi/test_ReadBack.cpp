@@ -814,6 +814,83 @@ TEST(AbiReadBack, TheNullAnswersOfTheContract) {
     EXPECT_EQ(anira_contract_edge_cost(nullptr), ANIRA_EDGE_UNKNOWN) << "no limit";
 }
 
+// anira_contract_set_scheduling, common to both kinds as the edge cost: AUTO and 0 until set, a
+// pair read back as stored, each policy's range; a Hard contract refuses NORMAL with CONFIG
+// (a Hard handler is always REALTIME), and a refusal leaves the pair as it was.
+TEST(AbiReadBack, TheSchedulingIsCommonToBothKindsAndHardRefusesNormal) {
+    const Contract hard(1, 1, 1.0);
+    const Contract async_contract;
+    const auto read = [](const anira_contract* contract) {
+        anira_scheduling policy = ANIRA_SCHEDULING_FORCE32;
+        int32_t value = -99;
+        EXPECT_EQ(anira_contract_scheduling(contract, &policy, &value), ANIRA_OK);
+        return std::pair{policy, value};
+    };
+    for (const anira_contract* contract : {hard.m_contract, async_contract.m_contract}) {
+        EXPECT_EQ(read(contract), std::pair(ANIRA_SCHEDULING_AUTO, int32_t{0})) << "never set";
+    }
+
+    // REALTIME on either kind, its priority from 1 to 99; AUTO back again with 0.
+    for (anira_contract* contract : {hard.m_contract, async_contract.m_contract}) {
+        for (const int32_t priority : {1, 60, 99}) {
+            ASSERT_EQ(anira_contract_set_scheduling(contract, ANIRA_SCHEDULING_REALTIME, priority),
+                      ANIRA_OK);
+            EXPECT_EQ(read(contract), std::pair(ANIRA_SCHEDULING_REALTIME, priority));
+        }
+        for (const int32_t priority : {0, 100, -1}) {
+            EXPECT_EQ(anira_contract_set_scheduling(contract, ANIRA_SCHEDULING_REALTIME, priority),
+                      ANIRA_ERROR_INVALID_ARGUMENT)
+                << priority;
+        }
+        EXPECT_EQ(anira_contract_set_scheduling(contract, ANIRA_SCHEDULING_AUTO, 80),
+                  ANIRA_ERROR_INVALID_ARGUMENT)
+            << "AUTO takes 0";
+        EXPECT_EQ(anira_contract_set_scheduling(contract, ANIRA_SCHEDULING_FORCE32, 0),
+                  ANIRA_ERROR_INVALID_ARGUMENT)
+            << "a value anira_scheduling does not name";
+        EXPECT_EQ(read(contract), std::pair(ANIRA_SCHEDULING_REALTIME, int32_t{99}))
+            << "a refusal leaves the pair as it was";
+        ASSERT_EQ(anira_contract_set_scheduling(contract, ANIRA_SCHEDULING_AUTO, 0), ANIRA_OK);
+        EXPECT_EQ(read(contract), std::pair(ANIRA_SCHEDULING_AUTO, int32_t{0}));
+    }
+
+    // NORMAL: an Async contract's, its nice value from -20 to 19.
+    for (const int32_t nice : {-20, 0, 19}) {
+        ASSERT_EQ(
+            anira_contract_set_scheduling(async_contract.m_contract, ANIRA_SCHEDULING_NORMAL, nice),
+            ANIRA_OK);
+        EXPECT_EQ(read(async_contract.m_contract), std::pair(ANIRA_SCHEDULING_NORMAL, nice));
+    }
+    for (const int32_t nice : {-21, 20}) {
+        EXPECT_EQ(
+            anira_contract_set_scheduling(async_contract.m_contract, ANIRA_SCHEDULING_NORMAL, nice),
+            ANIRA_ERROR_INVALID_ARGUMENT)
+            << nice;
+    }
+    // A Hard contract refuses NORMAL whatever its value, a legal nice included.
+    ASSERT_EQ(anira_contract_set_scheduling(hard.m_contract, ANIRA_SCHEDULING_REALTIME, 70),
+              ANIRA_OK);
+    for (const int32_t nice : {0, -20, 19, 40}) {
+        EXPECT_EQ(anira_contract_set_scheduling(hard.m_contract, ANIRA_SCHEDULING_NORMAL, nice),
+                  ANIRA_ERROR_CONFIG)
+            << nice;
+    }
+    EXPECT_EQ(read(hard.m_contract), std::pair(ANIRA_SCHEDULING_REALTIME, int32_t{70}));
+
+    // The NULL answers: nothing written.
+    anira_scheduling policy = ANIRA_SCHEDULING_NORMAL;
+    int32_t value = 7;
+    EXPECT_EQ(anira_contract_set_scheduling(nullptr, ANIRA_SCHEDULING_AUTO, 0),
+              ANIRA_ERROR_INVALID_ARGUMENT);
+    EXPECT_EQ(anira_contract_scheduling(nullptr, &policy, &value), ANIRA_ERROR_INVALID_ARGUMENT);
+    EXPECT_EQ(anira_contract_scheduling(hard.m_contract, nullptr, &value),
+              ANIRA_ERROR_INVALID_ARGUMENT);
+    EXPECT_EQ(anira_contract_scheduling(hard.m_contract, &policy, nullptr),
+              ANIRA_ERROR_INVALID_ARGUMENT);
+    EXPECT_EQ(policy, ANIRA_SCHEDULING_NORMAL);
+    EXPECT_EQ(value, 7);
+}
+
 TEST(AbiReadBack, ALoadedContractFileAnswersTheSame) {
     const Contract hard(anira_test::k_contract_hard_v3);
     ASSERT_EQ(hard.m_status, ANIRA_OK) << hard.m_err.message;
@@ -1430,6 +1507,7 @@ TEST(AbiReadBackCxx, HardRoundTripsFieldByField) {
         .latencies = {{"mask_out", 4096}},
         .variant_state = ANIRA_VARIANT_STATE_KEEP,
         .edge_cost = ANIRA_EDGE_ZERO_COPY,
+        .scheduling = {.policy = ANIRA_SCHEDULING_REALTIME, .value = 60},
     };
     const anira::Hard back = anira::ContractHandle(hard).hard();
     EXPECT_EQ(back.host_block_min, hard.host_block_min);
@@ -1447,11 +1525,32 @@ TEST(AbiReadBackCxx, HardRoundTripsFieldByField) {
     EXPECT_EQ(back.latencies, hard.latencies);
     EXPECT_EQ(back.variant_state, hard.variant_state);
     EXPECT_EQ(back.edge_cost, hard.edge_cost);
+    EXPECT_EQ(back.scheduling, hard.scheduling);
 
     // The handle setters patch what hard() reads, a loaded contract's included.
     anira::ContractHandle loaded = anira::ContractHandle::from_json(anira_test::k_contract_hard_v3);
-    loaded.hard_ring_dtype("audio_in", ANIRA_DTYPE_I16).hard_latency("mask_out", 1024);
+    EXPECT_EQ(loaded.hard().scheduling, anira::Scheduling{}) << "no key: AUTO and 0";
+    loaded.hard_ring_dtype("audio_in", ANIRA_DTYPE_I16)
+        .hard_latency("mask_out", 1024)
+        .scheduling({.policy = ANIRA_SCHEDULING_REALTIME, .value = 90});
     const anira::Hard patched = loaded.hard();
+    EXPECT_EQ(patched.scheduling,
+              (anira::Scheduling{.policy = ANIRA_SCHEDULING_REALTIME, .value = 90}));
+    // A Hard handler is always REALTIME; a refusal leaves the pair as it was.
+    EXPECT_EQ(status_of([&] { loaded.scheduling({.policy = ANIRA_SCHEDULING_NORMAL}); }),
+              ANIRA_ERROR_CONFIG);
+    EXPECT_EQ(status_of([&] {
+                  (void)anira::ContractHandle(
+                      anira::Hard{.budget = anira::Budget::measured(),
+                                  .scheduling = {.policy = ANIRA_SCHEDULING_NORMAL, .value = 0}});
+              }),
+              ANIRA_ERROR_CONFIG)
+        << "minting refuses it too";
+    EXPECT_EQ(status_of([&] { loaded.scheduling({.policy = ANIRA_SCHEDULING_REALTIME}); }),
+              ANIRA_ERROR_INVALID_ARGUMENT)
+        << "a priority of 0";
+    EXPECT_EQ(loaded.hard().scheduling,
+              (anira::Scheduling{.policy = ANIRA_SCHEDULING_REALTIME, .value = 90}));
     EXPECT_EQ(patched.host_block_min, 512u);
     EXPECT_EQ(patched.host_rate, 48000.0);
     EXPECT_EQ(patched.budget.kind(), ANIRA_BUDGET_MEASURED);
@@ -1528,6 +1627,7 @@ void expect_same_async(const anira::Async& back, const anira::Async& async) {
     EXPECT_EQ(back.max_tickets, async.max_tickets);
     EXPECT_EQ(back.window_max, async.window_max);
     EXPECT_EQ(back.edge_cost, async.edge_cost);
+    EXPECT_EQ(back.scheduling, async.scheduling);
 }
 
 }  // namespace
@@ -1542,6 +1642,7 @@ TEST(AbiReadBackCxx, AsyncRoundTripsFieldByField) {
         .max_tickets = 8,
         .window_max = 48000,
         .edge_cost = ANIRA_EDGE_ZERO_COPY,
+        .scheduling = {.policy = ANIRA_SCHEDULING_NORMAL, .value = 5},
     };
     const anira::Async back = anira::ContractHandle(async).async();
     expect_same_async(back, async);

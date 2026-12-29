@@ -28,6 +28,13 @@ fields that refine it, which every thread of the group applies at its start. The
 level stays above the normal threads'.
 _Avoid_: scheduling class (the class of work is REALTIME or NORMAL)
 
+**Scheduling class**:
+A handler's class of work and its value, set on its contract: REALTIME with a priority from 1 to 99
+(every Hard handler; AUTO resolves to 80) or NORMAL with a nice value (an Async contract's). It picks
+the thread group and orders the run list, and never reaches the kernel: the threads' OS priority is
+their group's thread policy.
+_Avoid_: thread priority, OS priority (the thread policy's)
+
 ## Execution
 
 **Worker execution**:
@@ -48,10 +55,30 @@ _Avoid_: hybrid mode, parallel inline
 **Offered chunk**:
 A chunk of a hybrid call that the driver thread offers to the inference threads: an inference thread
 takes it only if it can start at once, and the driver thread runs every offered chunk no inference
-thread took. The offer is what an inference thread finds in the queue: it names one offered chunk.
+thread took. The offer is what an inference thread finds on the session's ring of the run list: it
+names one offered chunk, and the call takes back every offer nobody claimed before it returns.
 _Avoid_: ticket (the Async contract's handle of a submitted job), shared chunk
 
+**Run list**:
+The core's list of the sessions whose inferences run on the inference threads, each with a ring of
+the chunks it handed them; an inference thread takes the chunk of the highest priority first, then
+the one due first, then the sessions in turn. A chunk whose block was already missed, of a stateless
+session under worker execution whose outputs all stream and whose processor fills no phase after
+pre_process, is passed over: zeros, unrun.
+_Avoid_: job queue, inference queue, dispatch gate
+
+**Actor**:
+A session on the run list: its ring of the chunks it handed the inference threads, which its
+driver thread alone pushes, and its hold while its chunks run one at a time (`scheduler::Actor`).
+_Avoid_: queue, producer
+
 ## Latency
+
+**Deadline**:
+When a Hard chunk is due: the start of the first call that pops one of its samples, plus that call's
+wait share under its driver ratio, for the earliest any host of its contract's grid of blocks may
+need it. Within one priority the run list takes the chunk due first.
+_Avoid_: due time, expiry
 
 **Pickup margin**:
 The time a handler's latency allows, once per call, from handing an inference to an idle inference

@@ -34,9 +34,9 @@ namespace {
 //   with (2 to 3 ms and 5 to 7 ms per model), so most jobs end inside one real-time quantum.
 // A real-time thread must block regularly or the kernel demotes it (about 1 s without blocking):
 // both idle waits block between jobs after a few microseconds of spinning (the backoff
-// schedule's 16 immediate and 128 paused looks; utils/Backoff.h), BLOCKING asleep on the job
-// queue's semaphore (detail::spin_then_block, scheduler/JobQueue.h), SPIN_BACKOFF in the sleeps
-// of its last phase (10, 20, 40 and 80 µs, then 100 µs each). Threads whose queue never runs
+// schedule's 16 immediate and 128 paused looks; utils/Backoff.h), BLOCKING asleep on the run
+// list's semaphore (detail::spin_then_block, scheduler/RunList.h), SPIN_BACKOFF in the sleeps
+// of its last phase (10, 20, 40 and 80 µs, then 100 µs each). Threads whose run list never runs
 // dry, under sustained overload, block in neither.
 constexpr double k_default_computation_ms = 7.5;
 constexpr double k_default_constraint_ms = 15.0;

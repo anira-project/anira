@@ -13,6 +13,23 @@ import { logWarning } from './log'
 import type { Fetcher, WithAbi } from './ModelConfig'
 
 /**
+ * A handler's scheduling class and its value, the web's `anira::Scheduling`
+ * (`anira_contract_set_scheduling`, the contract file's `"scheduling"`): the order in which the
+ * inference Workers take the chunks of the handlers of a page, never an OS priority.
+ * `ANIRA_SCHEDULING_REALTIME` with a priority from 1 to 99 (the higher first; within one priority
+ * the chunk whose deadline comes first), `ANIRA_SCHEDULING_NORMAL` with a nice value from -20 to
+ * 19 (an Async contract's only: a Hard contract refuses it with `ANIRA_ERROR_CONFIG`), or
+ * `ANIRA_SCHEDULING_AUTO` with 0, which prepare resolves (a Hard handler: `REALTIME` 80;
+ * `InferenceHandler.getScheduling` answers the pair).
+ */
+export type Scheduling = {
+  /** An `anira_scheduling` value. */
+  policy: number
+  /** The priority under `REALTIME`, the nice value under `NORMAL`, 0 under `AUTO`. */
+  value: number
+}
+
+/**
  * The fields of a Hard contract `ContractHandle.hard` sets, the web's `anira::Hard`: the same
  * fields (camelCase) and the same defaults (a measured budget, the `UNTIL_STABLE` warm-up), with
  * the budget in milliseconds (`std::chrono` on the C++ side).
@@ -135,6 +152,14 @@ export type HardContractOptions = {
    * admitted, an unknown one included.
    */
   edgeCost?: number
+  /**
+   * The handler's scheduling class and value (`anira::Hard::scheduling`,
+   * `anira_contract_set_scheduling`; see `Scheduling`): `REALTIME` with a priority from 1 to 99,
+   * so that two Hard handlers may differ (a main effect at 80, a meter at 60). A Hard handler is
+   * always `REALTIME`: `NORMAL` throws an `AniraError` with `ANIRA_ERROR_CONFIG`. Left out (the
+   * default): `AUTO`, and no setter is called; the prepare resolves it to `REALTIME` 80.
+   */
+  scheduling?: Scheduling
 }
 
 /**
@@ -187,6 +212,12 @@ export type AsyncContractOptions = {
    * (`anira::Async::edge_cost`). Left out (the default): no limit.
    */
   edgeCost?: number
+  /**
+   * The handler's scheduling class and value (`anira::Async::scheduling`; see `Scheduling`).
+   * Left out (the default): `AUTO`, which the prepare resolves to `REALTIME` 50 under a deadline
+   * and to `NORMAL` 0 without one.
+   */
+  scheduling?: Scheduling
 }
 
 /**
@@ -270,6 +301,7 @@ export class ContractHandle {
       if (options.variantState !== undefined)
         contract.hardVariantState(options.variantState)
       if (options.edgeCost !== undefined) contract.edgeCost(options.edgeCost)
+      if (options.scheduling !== undefined) contract.scheduling(options.scheduling)
     } catch (error) {
       contract.destroy()
       throw error
@@ -294,6 +326,7 @@ export class ContractHandle {
       )
       if (options.windowMax !== undefined) contract.asyncWindowMax(options.windowMax)
       if (options.edgeCost !== undefined) contract.edgeCost(options.edgeCost)
+      if (options.scheduling !== undefined) contract.scheduling(options.scheduling)
     } catch (error) {
       contract.destroy()
       throw error
@@ -474,11 +507,12 @@ export class ContractHandle {
   /**
    * The Async contract this handle holds, read back into its options
    * (`anira_contract_async_deadline`, `anira_contract_async_policy`,
-   * `anira_contract_async_window_max`, `anira_contract_edge_cost`; `anira::ContractHandle::async()`),
-   * a loaded one alike: every field present, an auto `parallel` or `maxTickets` as 0, and
-   * `deadlineMs`, `windowMax` and `edgeCost` `undefined` for none, no limit (`ANIRA_UNBOUNDED`)
-   * and no limit. Passing it to `ContractHandle.async` gives an equal contract. Throws an
-   * `AniraError` with `ANIRA_ERROR_WRONG_CONTRACT` on a Hard contract.
+   * `anira_contract_async_window_max`, `anira_contract_edge_cost`, `anira_contract_scheduling`;
+   * `anira::ContractHandle::async()`), a loaded one alike: every field present, an auto
+   * `parallel` or `maxTickets` as 0, an auto `scheduling` as `AUTO` and 0, and `deadlineMs`,
+   * `windowMax` and `edgeCost` `undefined` for none, no limit (`ANIRA_UNBOUNDED`) and no limit.
+   * Passing it to `ContractHandle.async` gives an equal contract. Throws an `AniraError` with
+   * `ANIRA_ERROR_WRONG_CONTRACT` on a Hard contract.
    */
   async(): AsyncContractOptions {
     const deadlineMs = this.abi.anira_contract_async_deadline(this.contract)
@@ -492,7 +526,24 @@ export class ContractHandle {
       maxTickets: policy.max_tickets,
       windowMax: windowMax === ANIRA_UNBOUNDED ? undefined : Number(windowMax),
       edgeCost: edgeCost === anira_edge_class.ANIRA_EDGE_UNKNOWN ? undefined : edgeCost,
+      scheduling: this.abi.anira_contract_scheduling(this.contract),
     }
+  }
+
+  /**
+   * The handler's scheduling class and value, on either contract kind
+   * (`anira_contract_set_scheduling`, `anira::ContractHandle::scheduling`; see `Scheduling`):
+   * `{ policy: ANIRA_SCHEDULING_AUTO, value: 0 }` restores `AUTO`. A refusal leaves the pair as
+   * it was: `NORMAL` on a Hard contract throws an `AniraError` with `ANIRA_ERROR_CONFIG`, a value
+   * outside the policy's range one with `ANIRA_ERROR_INVALID_ARGUMENT`.
+   */
+  scheduling(scheduling: Scheduling): this {
+    this.abi.anira_contract_set_scheduling(
+      this.contract,
+      scheduling.policy,
+      scheduling.value
+    )
+    return this
   }
 
   /**

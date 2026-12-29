@@ -407,6 +407,14 @@ void Loaded::release(uint32_t instance) noexcept {
     m_busy[instance].store(false, std::memory_order::seq_cst);
 }
 
+uint32_t Loaded::free_instances() const noexcept {
+    uint32_t free = 0;
+    for (uint32_t i = 0; i < m_num_instances; ++i) {
+        if (!m_busy[i].load(std::memory_order::seq_cst)) { ++free; }
+    }
+    return free;
+}
+
 // ---- Prepared -------------------------------------------------------------------------------
 
 anira_status Prepared::run_own(const anira_engine_ctx& ctx, bool reset_first) noexcept {
@@ -417,7 +425,7 @@ anira_status Prepared::run_own(const anira_engine_ctx& ctx, bool reset_first) no
     anira_engine_ctx call = ctx;
     call.loaded = m_loaded->engine_loaded();
     // The session's own executor: no claim; one call on it at a time is the caller's (a
-    // stateful session's dispatch gate).
+    // stateful session's hold on the run list).
     call.instance = 0;
     call.flags |= ANIRA_ENGINE_CALL_OWN_EXECUTOR;
     if (reset_first) { reset(call); }

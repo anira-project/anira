@@ -412,7 +412,7 @@ TEST(AbiThreadGroups, AHostThreadOfASharedGroupWaitsByTheServingGroupsIdleWait) 
         const std::unique_ptr<scheduler::InferenceThread> thread =
             Core::make_inference_thread(classes);
         EXPECT_EQ(thread->wait_strategy(), ANIRA_WAIT_SPIN_BACKOFF);
-        EXPECT_TRUE(thread->takes_queue_work()) << "the normal threads run REALTIME work";
+        EXPECT_TRUE(thread->takes_realtime_work()) << "the normal threads run REALTIME work";
     }
 }
 

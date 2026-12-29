@@ -3,6 +3,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <numeric>
 #include <vector>
 
 namespace anira {
@@ -36,7 +37,7 @@ struct CallAnchorHops;
  *   measured in hop periods (@f$f_s@f$ is the contract's host_rate, in samples of the reference
  *   stream per second).
  * - @f$\kappa_\mu@f$, the pickup @f$\mu@f$ (ms: the session's pickup margin, the longest an idle
- *   inference thread takes to dequeue a job; 0 for a session whose inferences no inference
+ *   inference thread takes to pick a chunk up; 0 for a session whose inferences no inference
  *   thread runs) in hop periods, by the same formula.
  * - @f$\beta@f$, the contract's driver ratio as the prepare resolved it: the driver thread
  *   waits @f$\beta@f$ host block periods for results inside every callback.
@@ -183,6 +184,16 @@ public:
         int64_t last_multiple() const noexcept { return (m_last - 1) / m_quantum * m_quantum; }
         /// Whether a multiple of the quantum lies strictly between the two ends.
         bool has_multiples() const noexcept { return first_multiple() <= last_multiple(); }
+        /// The greatest common divisor of the blocks: every sum of them, so every position of a
+        /// stream of these blocks, is a multiple of it (ChunkDeadline's lattice).
+        int64_t lattice() const noexcept {
+            int64_t divisor = std::gcd(m_first, m_last);
+            if (has_multiples()) {
+                divisor = std::gcd(divisor, first_multiple());
+                if (first_multiple() < last_multiple()) { divisor = std::gcd(divisor, m_quantum); }
+            }
+            return divisor;
+        }
     };
 
     /**

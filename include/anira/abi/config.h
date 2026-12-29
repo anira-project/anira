@@ -1084,6 +1084,42 @@ ANIRA_API anira_status ANIRA_CALL anira_contract_set_edge_cost(anira_contract* c
                                                                anira_edge_class worst_allowed) ANIRA_NOEXCEPT;
 
 /**
+ * @brief The handler's scheduling class and its value (anira_scheduling), common to both
+ * contract kinds like anira_contract_set_edge_cost: the order in which the inference
+ * threads take the chunks of the handlers of the process. Within one REALTIME priority a
+ * chunk's deadline orders it; a Hard chunk's is when the driver thread will collect it
+ * (docs/sphinx/latency.rst, "A chunk's deadline"). Two Hard handlers may differ: a main
+ * effect at 80, a meter at 60. The numbers order anira's own run list and never reach
+ * the kernel; the threads' OS priority is the context's thread policy
+ * (anira_context_config_set_realtime_thread_policy). AUTO resolves once, at
+ * anira_handler_prepare, from the contract alone (Hard: REALTIME 80), and the prepare's
+ * Info record and anira_handler_get_scheduling name the pair it runs with. In a contract
+ * file the key is a top-level "scheduling": {"policy": "realtime", "priority": 80},
+ * {"policy": "normal", "nice": 0} or {"policy": "auto"}; without the key, AUTO. A
+ * refusal leaves the pair as it was. The run list orders by them: of the handlers whose
+ * next chunk may start now, an inference thread takes the highest priority's first,
+ * within one priority the chunk due first, and handlers equal in both in turn, so under
+ * overload a higher-priority handler goes first and a hop-64 handler's chunks that are
+ * due first are taken before a hop-4096 handler's pushed earlier; a running chunk is
+ * never interrupted.
+ * @param contract Either contract kind.
+ * @param policy ANIRA_SCHEDULING_AUTO (the default), ANIRA_SCHEDULING_REALTIME or
+ *        ANIRA_SCHEDULING_NORMAL (an Async contract's only).
+ * @param value Under REALTIME the priority, 1 to 99; under NORMAL the nice value, -20 to 19;
+ *        under AUTO 0.
+ * @return ANIRA_OK; ANIRA_ERROR_CONFIG for ANIRA_SCHEDULING_NORMAL on a Hard contract (a Hard
+ *         handler is always REALTIME); ANIRA_ERROR_INVALID_ARGUMENT for a NULL contract, a
+ *         policy anira_scheduling does not name, or a value outside the policy's range (a
+ *         priority outside 1 to 99, a nice value outside -20 to 19, anything but 0 under AUTO).
+ * @par Thread contract
+ * [main-thread]
+ * @since ABI 0.5
+ */
+ANIRA_API anira_status ANIRA_CALL anira_contract_set_scheduling(anira_contract* contract,
+                                                                anira_scheduling policy,
+                                                                int32_t value) ANIRA_NOEXCEPT;
+
+/**
  * @brief The host-end domain of one tensor, common to both contract kinds like
  * anira_contract_set_edge_cost: the domain anira allocates the ring, the model tensor
  * and the Static store of the slot in, and the domain all four phases of a processor,
@@ -1286,9 +1322,10 @@ ANIRA_API anira_status ANIRA_CALL anira_context_config_set_realtime_threads(anir
  * anira_context_create refuses it on a realtime group set to ANIRA_THREADS_SHARED
  * (ANIRA_ERROR_CONFIG): no thread of its own waits.
  * @param config The config.
- * @param wait BLOCKING (the default natively; a call that submits inferences wakes the threads
- *        asleep on the job queue once, a system call on the driver thread) or SPIN_BACKOFF
- *        (the default on WebAssembly; a submit signals nothing).
+ * @param wait BLOCKING (the default natively; a call that pushes chunks to the run list wakes
+ *        the threads asleep on the group's semaphore once, a system call on the driver
+ *        thread while a thread sleeps there) or SPIN_BACKOFF (the default on WebAssembly;
+ *        a push signals nothing).
  * @return ANIRA_OK, or ANIRA_ERROR_INVALID_ARGUMENT for a NULL config or an unknown wait
  *         strategy.
  * @par Thread contract
@@ -2939,6 +2976,22 @@ ANIRA_API anira_status ANIRA_CALL anira_contract_async_window_max(const anira_co
  */
 ANIRA_API anira_edge_class ANIRA_CALL anira_contract_edge_cost(const anira_contract* contract)
                                                                ANIRA_NOEXCEPT;
+
+/**
+ * @brief The scheduling class and value as anira_contract_set_scheduling or the contract file's
+ * "scheduling" stored them: ANIRA_SCHEDULING_AUTO and 0 when never set. AUTO stays AUTO
+ * here; what a prepared handler runs with is anira_handler_get_scheduling's to say.
+ * @param contract Either contract kind.
+ * @param policy Receives the scheduling class as stored.
+ * @param value Receives its value as stored: the priority, the nice value, or 0 under AUTO.
+ * @return ANIRA_OK; ANIRA_ERROR_INVALID_ARGUMENT for a NULL contract or a NULL out-parameter.
+ * @par Thread contract
+ * [main-thread]
+ * @since ABI 0.5
+ */
+ANIRA_API anira_status ANIRA_CALL anira_contract_scheduling(const anira_contract* contract,
+                                                            anira_scheduling* policy,
+                                                            int32_t* value) ANIRA_NOEXCEPT;
 
 /**
  * @brief The realtime threads' count as anira_context_config_set_realtime_threads (or a context

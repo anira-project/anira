@@ -68,6 +68,7 @@ export interface AbiModule {
   _anira_contract_async_set_policy(_0: number, _1: number, _2: number, _3: number): number
   _anira_contract_async_set_window_max(_0: number, _1: bigint): number
   _anira_contract_set_edge_cost(_0: number, _1: number): number
+  _anira_contract_set_scheduling(_0: number, _1: number, _2: number): number
   _anira_contract_set_host_domain(_0: number, _1: number, _2: number): number
   _anira_contract_set_ext(_0: number, _1: number, _2: number): number
   _anira_contract_set_ext_json(_0: number, _1: number, _2: number, _3: number, _4: number): number
@@ -173,6 +174,7 @@ export interface AbiModule {
   _anira_contract_async_policy(_0: number, _1: number, _2: number, _3: number): number
   _anira_contract_async_window_max(_0: number, _1: number): number
   _anira_contract_edge_cost(_0: number): number
+  _anira_contract_scheduling(_0: number, _1: number, _2: number): number
   _anira_context_config_realtime_threads(_0: number): number
   _anira_context_config_realtime_idle_wait(_0: number): number
   _anira_context_config_normal_threads(_0: number): number
@@ -251,6 +253,7 @@ export interface AbiModule {
   _anira_handler_get_plan(_0: number): number
   _anira_handler_get_driver_ratio(_0: number): number
   _anira_handler_get_execution(_0: number): number
+  _anira_handler_get_scheduling(_0: number, _1: number, _2: number): number
   _anira_handler_set_variant(_0: number, _1: number): number
   _anira_handler_set_backend(_0: number, _1: number): number
   _anira_handler_add_variant(_0: number, _1: number, _2: number, _3: number): number
@@ -2006,6 +2009,47 @@ export class AniraBindings {
   }
 
   /**
+   * The handler's scheduling class and its value (anira_scheduling), common to both
+   * contract kinds like anira_contract_set_edge_cost: the order in which the inference
+   * threads take the chunks of the handlers of the process. Within one REALTIME priority
+   * a chunk's deadline orders it; a Hard chunk's is when the driver thread will collect
+   * it (docs/sphinx/latency.rst, "A chunk's deadline"). Two Hard handlers may differ: a
+   * main effect at 80, a meter at 60. The numbers order anira's own run list and never
+   * reach the kernel; the threads' OS priority is the context's thread policy
+   * (anira_context_config_set_realtime_thread_policy). AUTO resolves once, at
+   * anira_handler_prepare, from the contract alone (Hard: REALTIME 80), and the prepare's
+   * Info record and anira_handler_get_scheduling name the pair it runs with. In a
+   * contract file the key is a top-level "scheduling": {"policy": "realtime", "priority":
+   * 80}, {"policy": "normal", "nice": 0} or {"policy": "auto"}; without the key, AUTO. A
+   * refusal leaves the pair as it was. The run list orders by them: of the handlers whose
+   * next chunk may start now, an inference thread takes the highest priority's first,
+   * within one priority the chunk due first, and handlers equal in both in turn, so under
+   * overload a higher-priority handler goes first and a hop-64 handler's chunks that are
+   * due first are taken before a hop-4096 handler's pushed earlier; a running chunk is
+   * never interrupted.
+   *
+   * @param contract Either contract kind.
+   * @param policy ANIRA_SCHEDULING_AUTO (the default), ANIRA_SCHEDULING_REALTIME or
+   *   ANIRA_SCHEDULING_NORMAL (an Async contract's only).
+   * @param value Under REALTIME the priority, 1 to 99; under NORMAL the nice value, -20
+   *   to 19; under AUTO 0.
+   * @returns ANIRA_OK; ANIRA_ERROR_CONFIG for ANIRA_SCHEDULING_NORMAL on a Hard contract
+   *   (a Hard handler is always REALTIME); ANIRA_ERROR_INVALID_ARGUMENT for a NULL
+   *   contract, a policy anira_scheduling does not name, or a value outside the policy's
+   *   range (a priority outside 1 to 99, a nice value outside -20 to 19, anything but 0
+   *   under AUTO). A failed status throws an AniraError.
+   * Thread: [main-thread]
+   */
+  anira_contract_set_scheduling(contract: number, policy: number, value: number): number {
+    const m = this.module
+    return checkStatus(
+      m,
+      m._anira_contract_set_scheduling(contract, policy, value),
+      'anira_contract_set_scheduling'
+    )
+  }
+
+  /**
    * The host-end domain of one tensor, common to both contract kinds like
    * anira_contract_set_edge_cost: the domain anira allocates the ring, the model tensor
    * and the Static store of the slot in, and the domain all four phases of a processor,
@@ -2203,9 +2247,10 @@ export class AniraBindings {
    * ANIRA_THREADS_SHARED (ANIRA_ERROR_CONFIG): no thread of its own waits.
    *
    * @param config The config.
-   * @param wait BLOCKING (the default natively; a call that submits inferences wakes the
-   *   threads asleep on the job queue once, a system call on the driver thread) or
-   *   SPIN_BACKOFF (the default on WebAssembly; a submit signals nothing).
+   * @param wait BLOCKING (the default natively; a call that pushes chunks to the run list
+   *   wakes the threads asleep on the group's semaphore once, a system call on the driver
+   *   thread while a thread sleeps there) or SPIN_BACKOFF (the default on WebAssembly; a
+   *   push signals nothing).
    * @returns ANIRA_OK, or ANIRA_ERROR_INVALID_ARGUMENT for a NULL config or an unknown
    *   wait strategy. A failed status throws an AniraError.
    * Thread: [main-thread]
@@ -4777,6 +4822,37 @@ export class AniraBindings {
   }
 
   /**
+   * The scheduling class and value as anira_contract_set_scheduling or the contract
+   * file's "scheduling" stored them: ANIRA_SCHEDULING_AUTO and 0 when never set. AUTO
+   * stays AUTO here; what a prepared handler runs with is anira_handler_get_scheduling's
+   * to say.
+   *
+   * @param contract Either contract kind.
+   * @returns What the entry writes to policy, value. A failed status throws an
+   *   AniraError.
+   * Thread: [main-thread]
+   */
+  anira_contract_scheduling(contract: number): { policy: number; value: number } {
+    const m = this.module
+    const sp = m.stackSave()
+    try {
+      const policy_ = stackSlot(m)
+      const value_ = stackSlot(m)
+      checkStatus(
+        m,
+        m._anira_contract_scheduling(contract, policy_, value_),
+        'anira_contract_scheduling'
+      )
+      return {
+        policy: heap(m).HEAPU32[policy_ >>> 2],
+        value: heap(m).HEAP32[value_ >>> 2],
+      }
+    } finally {
+      m.stackRestore(sp)
+    }
+  }
+
+  /**
    * The realtime threads' count as anira_context_config_set_realtime_threads (or a
    * context file's "realtime_threads") stored it, unresolved.
    *
@@ -5277,8 +5353,8 @@ export class AniraBindings {
   }
 
   /**
-   * Creates an inference thread bound to the core's queue, a host thread of the group of
-   * its classes: the realtime group's for a thread that serves REALTIME work (alone or
+   * Creates an inference thread bound to the core's run list, a host thread of the group
+   * of its classes: the realtime group's for a thread that serves REALTIME work (alone or
    * with NORMAL), the normal group's for NORMAL alone. It waits for work by that group's
    * idle wait as the core reconciled it (the first user's), and
    * anira_inference_thread_start gives it the group's name and OS class. The classes are
@@ -5329,15 +5405,20 @@ export class AniraBindings {
   }
 
   /**
-   * One step of the loop: dequeues and dispatches one inference if any is pending. The
-   * dequeue is allocation-free; the engine call and host callbacks may allocate and
-   * block. A thread's first call may allocate what its platform allocates at a thread's
-   * first access to the library's thread-local storage (an Apple dynamic library, a
-   * dlopen'ed library on glibc); later calls do not, but on glibc one may once after the
-   * process loaded or unloaded another library with thread-local storage.
+   * One step of the loop: takes one chunk from the run list and runs it, if one may start
+   * now. One object serves one caller at a time: a call on an object whose own loop runs
+   * (anira_inference_thread_start, _run_loop), or from a second thread while the first is
+   * inside its pick, takes nothing and returns 0. The pick is allocation-free; the engine
+   * call and host callbacks may allocate and block. A thread's first call may allocate
+   * what its platform allocates at a thread's first access to the library's thread-local
+   * storage (an Apple dynamic library, a dlopen'ed library on glibc); later calls do not,
+   * but on glibc one may once after the process loaded or unloaded another library with
+   * thread-local storage.
    *
    * @param thread The object.
-   * @returns Nonzero when an inference was dispatched.
+   * @returns Nonzero when a chunk was run; 0 when none may start now (a hybrid offer the
+   *   driver thread claimed first included), beside the object's own loop, and for a second
+   *   caller of the object at once.
    * Thread: [inference-thread]
    */
   anira_inference_thread_execute(thread: number): boolean {
@@ -6910,6 +6991,40 @@ export class AniraBindings {
   }
 
   /**
+   * The scheduling class and value the last prepare resolved from its contract
+   * (anira_contract_set_scheduling): the pair the contract set, or what
+   * ANIRA_SCHEDULING_AUTO resolved to (a Hard handler: ANIRA_SCHEDULING_REALTIME,
+   * priority 80), never AUTO once prepared; the pair the prepare's Info record names.
+   * ANIRA_SCHEDULING_AUTO and 0, nothing resolved, while the handler is unprepared or
+   * NULL, as anira_handler_get_execution answers ANIRA_EXECUTION_AUTO. One relaxed load.
+   * Not while anira_handler_prepare runs.
+   *
+   * @param handler The handler.
+   * @returns What the entry writes to policy, value. A failed status throws an
+   *   AniraError.
+   * Thread: [thread-safe] ANIRA_NONBLOCKING
+   */
+  anira_handler_get_scheduling(handler: number): { policy: number; value: number } {
+    const m = this.module
+    const sp = m.stackSave()
+    try {
+      const policy_ = stackSlot(m)
+      const value_ = stackSlot(m)
+      checkStatus(
+        m,
+        m._anira_handler_get_scheduling(handler, policy_, value_),
+        'anira_handler_get_scheduling'
+      )
+      return {
+        policy: heap(m).HEAPU32[policy_ >>> 2],
+        value: heap(m).HEAP32[value_ >>> 2],
+      }
+    } finally {
+      m.stackRestore(sp)
+    }
+  }
+
+  /**
    * Selects the variant the next submitted chunk runs, on the backend that runs now: the
    * plan of that variant on the engine and the provider of the selected plan. One axis of
    * the selection moves, the other stays; anira_handler_set_backend moves the other one,
@@ -7119,28 +7234,27 @@ export class AniraBindings {
    * call then waits until no entry of the driver thread that could still stamp one of the
    * plans is running (a _wait twin inside its wait is waited for, for its timeout) and
    * until every chunk stamped with one of them has left the inference threads: a running
-   * inference of the variant is waited for, without a timeout, and so, under
-   * ANIRA_EXECUTION_HYBRID, is every chunk of the variant still offered to the inference
-   * threads in the queue (with every inference thread busy the call returns once they
-   * take the offers, which they let go at once). Chunks of the variant that were in
-   * flight are delivered normally, and a driver thread that is not running holds nothing
-   * back. Beside an inline stream (ANIRA_EXECUTION_INLINE) the entry waited for is the
-   * one call that runs, its inferences included, and nothing is in flight behind it.
-   * Then, on the calling thread, the engines' prepared handles are given back (a
-   * registered engine's unprepare) and the loaded models are released: a model that no
-   * other plan of any handler runs is unloaded (the engine's unload), one that another
-   * handler, or another variant of this one, still runs stays loaded. The call returns
-   * when the memory is released. The variant's index is not given out again:
-   * anira_handler_add_variant continues behind the highest index the stage has had, and a
-   * later anira_handler_prepare keeps the indices of the variants that remain and numbers
-   * the plans anew, without the removed rows. The selection (unless it raced), the entry
-   * count and the processor's prepared pointer do not change, and neither does the
-   * latency: the handler keeps reporting what its last prepare computed, also when the
-   * removed variant had the largest internal latency, until a prepare computes it again.
-   * The callbacks of the call (an engine's unprepare and unload) run on the calling
-   * thread beside the playing stream: from inside one, every control entry of the handler
-   * is refused with ANIRA_ERROR_INVALID_STATE; the getters answer and the two Static
-   * entries work.
+   * inference of the variant is waited for, without a timeout. Under
+   * ANIRA_EXECUTION_HYBRID no offer of the variant is left to wait for: the call that
+   * offered it takes back, before it returns, every offer no inference thread claimed.
+   * Chunks of the variant that were in flight are delivered normally, and a driver thread
+   * that is not running holds nothing back. Beside an inline stream
+   * (ANIRA_EXECUTION_INLINE) the entry waited for is the one call that runs, its
+   * inferences included, and nothing is in flight behind it. Then, on the calling thread,
+   * the engines' prepared handles are given back (a registered engine's unprepare) and
+   * the loaded models are released: a model that no other plan of any handler runs is
+   * unloaded (the engine's unload), one that another handler, or another variant of this
+   * one, still runs stays loaded. The call returns when the memory is released. The
+   * variant's index is not given out again: anira_handler_add_variant continues behind
+   * the highest index the stage has had, and a later anira_handler_prepare keeps the
+   * indices of the variants that remain and numbers the plans anew, without the removed
+   * rows. The selection (unless it raced), the entry count and the processor's prepared
+   * pointer do not change, and neither does the latency: the handler keeps reporting what
+   * its last prepare computed, also when the removed variant had the largest internal
+   * latency, until a prepare computes it again. The callbacks of the call (an engine's
+   * unprepare and unload) run on the calling thread beside the playing stream: from
+   * inside one, every control entry of the handler is refused with
+   * ANIRA_ERROR_INVALID_STATE; the getters answer and the two Static entries work.
    *
    * @param handler The handler; prepared or not.
    * @param variant The variant to remove: its index in the inference stage
@@ -7209,23 +7323,29 @@ export class AniraBindings {
    * over all of them (anira_handler_process_multi); separate single-slot calls per stream
    * keep the streams aligned but lose ANIRA_MISS_BYPASS (the call that does not carry the
    * anchored slot fills zeros on a miss) and measure the driver ratio's wait of the other
-   * call by the block the last anchored call moved. The submit: a call that submits
-   * inferences to the inference threads (worker execution, a hybrid call's offered
-   * chunks) wakes the threads asleep on the context's job queue once, for all of them,
+   * call by the block the last anchored call moved. The submit: a call that hands chunks
+   * to the inference threads (worker execution, a hybrid call's offered chunks) pushes
+   * them onto the session's ring of the run list, which the inference threads take in the
+   * order anira_contract_set_scheduling describes, and wakes the threads asleep on the
+   * semaphore of the thread group that runs the handler's work once, for all of them,
    * under ANIRA_WAIT_BLOCKING, the idle wait of the thread group that runs the handler's
    * work (the default natively: anira_context_config_set_realtime_idle_wait;
    * anira_context_config_set_normal_idle_wait under a realtime ANIRA_THREADS_SHARED): a
    * system call on the driver thread while an inference thread sleeps there (on Apple
    * platforms one semaphore_signal per thread woken), made outside RealtimeSanitizer's
    * scope (the wake alone); under ANIRA_WAIT_SPIN_BACKOFF, and while no inference thread
-   * sleeps, the submit makes no system call. The wait: at a resolved driver_ratio of 0
+   * sleeps, the submit makes no system call. Such a call reads the monotonic clock once,
+   * when it pushes its first chunk (or at its start, when it waits under a finite
+   * budget), and its chunks' deadlines count from that read (docs/sphinx/latency.rst, "A
+   * chunk's deadline"); a call that hands no chunk to the inference threads reads none
+   * for them. The wait: at a resolved driver_ratio of 0
    * (anira_contract_hard_set_driver_ratio; ANIRA_DRIVER_RATIO_AUTO resolves to 0 under
-   * worker execution) the call never waits and reads no clock. Above 0, a call that
-   * requests a Streamed output (shape[1] of out above 0) waits for its block from the
-   * call's start, at most the ratio's share of the call's block's period (shape[1] of the
-   * anchored tensor at the contract's host_rate; a call that does not carry the anchored
-   * slot takes the block the last call that carried it moved, at most host_block_max),
-   * and only until the block is deliverable, as a _wait twin with a finite timeout waits
+   * worker execution) the call never waits. Above 0, a call that requests a Streamed
+   * output (shape[1] of out above 0) waits for its block from the call's start, at most
+   * the ratio's share of the call's block's period (shape[1] of the anchored tensor at
+   * the contract's host_rate; a call that does not carry the anchored slot takes the
+   * block the last call that carried it moved, at most host_block_max), and only until
+   * the block is deliverable, as a _wait twin with a finite timeout waits
    * (anira_handler_process_wait), and until the inferences the call submitted are
    * collected where the latency counts on that (a range whose every call's inferences,
    * run from idle inference threads, end inside the call's own wait; that deadline is
@@ -7435,11 +7555,12 @@ export class AniraBindings {
    * Collects the completed inferences and pops one block from the output ring of the
    * slot; on a generator the request also pulls the next inference, whose submit wakes a
    * sleeping inference thread as anira_handler_process's does. At a resolved driver_ratio
-   * of 0 it never waits and reads no clock; above 0 a request (shape[1] above 0) waits
-   * for its block as anira_handler_process does (over a range whose calls collect what
-   * they submit, also for the inferences the push before it submitted), at most the
-   * ratio's share of the call's block's period from the call's start: the pop's own
-   * request on the anchored output of a generator, else the block the last push or
+   * of 0 it never waits, and it reads the clock only to date the chunks it hands to the
+   * inference threads, once, as anira_handler_process does; above 0 a request (shape[1]
+   * above 0) waits for its block as anira_handler_process does (over a range whose calls
+   * collect what they submit, also for the inferences the push before it submitted), at
+   * most the ratio's share of the call's block's period from the call's start: the pop's
+   * own request on the anchored output of a generator, else the block the last push or
    * process carried on the anchored input (at most host_block_max). Accepts a planar
    * tensor. A missed block follows the miss policy and returns ANIRA_MISSED, where
    * ANIRA_MISS_BYPASS delivers zeros (a pop has no input block to pass through).
@@ -7710,17 +7831,16 @@ export class AniraBindings {
    * driver-thread entry that overlapped another one) or ANIRA_ERROR_ENGINE after a failed
    * inference (its output is zeros), or ANIRA_ERROR_CAPACITY after a hop the scheduler
    * dropped because no inference slot was free (its output is the miss policy's fill, at
-   * its stream position) or because a queue of the core had no room for its chunk (its
-   * output is zeros at its stream position: an inference thread stalled inside its
-   * dequeue while the handler's other chunks went round the room its prepare reserved, or
-   * no memory for a drain's requeue). An entry's ANIRA_ERROR_CAPACITY return is
-   * back-pressure and never lands here, and neither does the ANIRA_ERROR_CONCURRENT_CALL
-   * of a selection entry or of anira_handler_set_static_input, a legal overlap.
-   * Last-wins; cleared by prepare and reset. Each kind is logged once per prepare or
-   * reset through the real-time queue (a violation flagged
-   * ANIRA_LOG_RECORD_CONTRACT_VIOLATION), later occurrences are counted and the drain
-   * reports a persisting condition at most every 10 seconds. One relaxed load: readable
-   * from any thread, a callback, a crash handler.
+   * its stream position) or because its session's ring of the run list had no room for
+   * its chunk (its output is zeros at its stream position; the ring holds the whole chunk
+   * pool, so only an anira bug gets there, logged once per prepare). An entry's
+   * ANIRA_ERROR_CAPACITY return is back-pressure and never lands here, and neither does
+   * the ANIRA_ERROR_CONCURRENT_CALL of a selection entry or of
+   * anira_handler_set_static_input, a legal overlap. Last-wins; cleared by prepare and
+   * reset. Each kind is logged once per prepare or reset through the real-time queue (a
+   * violation flagged ANIRA_LOG_RECORD_CONTRACT_VIOLATION), later occurrences are counted
+   * and the drain reports a persisting condition at most every 10 seconds. One relaxed
+   * load: readable from any thread, a callback, a crash handler.
    *
    * @param handler The handler.
    * @returns ANIRA_OK when nothing was recorded since the last prepare or reset (or for a
@@ -8348,12 +8468,12 @@ export class AniraBindings {
 
   /**
    * The inference threads inside their loops now, the thread groups' and the user-driven
-   * ones alike (a user-driven thread that takes none of the queue's work is not counted).
-   * A Wasm Worker anira starts enters its loop asynchronously, once the browser has
-   * started it (the main thread must yield to its event loop first) and its worker module
-   * is imported and booted: a host that waits for the inferences of a prepared handler on
-   * the main thread (an offline render, anira_handler_process_wait) first waits,
-   * yielding, until this reaches anira_num_realtime_threads plus
+   * ones alike (a user-driven thread that takes none of the run list's work is not
+   * counted). A Wasm Worker anira starts enters its loop asynchronously, once the browser
+   * has started it (the main thread must yield to its event loop first) and its worker
+   * module is imported and booted: a host that waits for the inferences of a prepared
+   * handler on the main thread (an offline render, anira_handler_process_wait) first
+   * waits, yielding, until this reaches anira_num_realtime_threads plus
    * anira_num_normal_threads; natively the thread groups are inside their loops by the
    * time anira_handler_prepare returns. A Worker whose boot failed enters its loop too
    * and is counted: read anira_em_inference_thread_boot_failure beside the count.

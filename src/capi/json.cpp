@@ -996,6 +996,30 @@ void load_async_v3(const Json& node,
     }
 }
 
+// A contract file's "scheduling" (anira_contract_set_scheduling): {"policy": "realtime",
+// "priority": n}, {"policy": "normal", "nice": n} or {"policy": "auto"}, the policy's one value key
+// (scheduling_value_word) and no other. The setter's rule is the caller's, once the kind is known.
+anira::capi::Scheduling load_scheduling(const Json& node, const std::string& path) {
+    constexpr const char* k_scheduling_rule =
+        R"(scheduling is {"policy": "realtime", "priority": 1 to 99}, {"policy": "normal", "nice": -20 to 19} or {"policy": "auto"})";
+    require_object(node, path);
+    if (!node.contains("policy")) { fail_json(path, k_scheduling_rule); }
+    anira::capi::Scheduling scheduling;
+    scheduling.m_policy =
+        vocabulary(node["policy"], child(path, "policy"), anira::capi::k_scheduling_words);
+    // The policy's value key: none under auto.
+    const char* const value_key = anira::capi::scheduling_value_word(scheduling.m_policy);
+    for (const auto& [key, value] : node.items()) {
+        if (key == "policy") { continue; }
+        if (value_key == nullptr || key != value_key) {
+            fail_json(child(path, key.c_str()), k_scheduling_rule);
+        }
+        scheduling.m_value = require_i32(value, child(path, key.c_str()));
+    }
+    if (value_key != nullptr && !node.contains(value_key)) { fail_json(path, k_scheduling_rule); }
+    return scheduling;
+}
+
 void load_contract_v3(const Json& root, anira_contract& contract) {
     const bool has_hard = root.contains("hard");
     const bool has_async = root.contains("async");
@@ -1013,6 +1037,10 @@ void load_contract_v3(const Json& root, anira_contract& contract) {
             contract.m_kind = async_part;
         } else if (key == "edge_cost") {
             contract.m_edge_cost = vocabulary(value, key, anira::capi::k_edge_class_words);
+        } else if (key == "scheduling") {
+            // Common to both kinds, like edge_cost; checked against the kind below, which a later
+            // key may set.
+            contract.m_scheduling = load_scheduling(value, key);
         } else if (key == "host_domains") {
             // Common to both kinds, like edge_cost: the declared host-end domain per tensor.
             require_object(value, key);
@@ -1025,6 +1053,15 @@ void load_contract_v3(const Json& root, anira_contract& contract) {
             set_ext_from_json(contract.m_ext, key, value, "");
         }
     }
+    // What anira_contract_set_scheduling would refuse, refused where the file says it, under the
+    // kind the file has: NORMAL for a Hard contract is ANIRA_ERROR_CONFIG, as the setter's; a value
+    // outside its policy's range the file's fault.
+    const anira::capi::SchedulingRefusal refusal =
+        anira::capi::scheduling_refusal(contract.is_hard(), contract.m_scheduling);
+    if (refusal.m_status == ANIRA_ERROR_CONFIG) {
+        throw StatusError(ANIRA_ERROR_CONFIG, "scheduling: " + refusal.m_why);
+    }
+    if (refusal.m_status != ANIRA_OK) { fail_json("scheduling", refusal.m_why); }
 }
 
 // ---- version 2 documents (8.4) ------------------------------------------------------------
@@ -1837,7 +1874,7 @@ anira_status ANIRA_CALL anira_contract_from_json(const char* utf8,
                        "contract: NULL JSON text");
     const Json root = parse_text(utf8, len);
     if (is_v2(root)) {
-        refuse_mixed_roots(root, {"hard", "async", "edge_cost"});
+        refuse_mixed_roots(root, {"hard", "async", "edge_cost", "scheduling"});
         anira_model_config cfg;
         upgrade_model_v2(root, nullptr, cfg);
         warn_upgraded_once("contract document");

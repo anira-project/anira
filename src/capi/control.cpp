@@ -53,7 +53,6 @@
 #include "../scheduler/FigureKey.h"
 #include "../scheduler/HardStream.h"
 #include "../scheduler/InferenceManager.h"
-#include "../scheduler/InferenceThread.h"
 #include "../scheduler/LatencyCalculator.h"
 #include "../scheduler/SessionElement.h"
 #include "../scheduler/ThreadGroup.h"
@@ -3139,6 +3138,22 @@ struct ExecutionChoice {
     bool m_auto_inline = false;
 };
 
+// The Info record of the scheduling class and value a prepare resolved (D15): one per prepare,
+// naming the pair the handler runs with and whether the contract set it or AUTO resolved it.
+void log_scheduling([[maybe_unused]] anira::capi::Scheduling asked,
+                    [[maybe_unused]] anira::capi::Scheduling resolved) {
+    // A resolved class is never AUTO, so its value has a word.
+    [[maybe_unused]] const char* const value_word =
+        anira::capi::scheduling_value_word(resolved.m_policy);
+    ANIRA_LOG_INFO(anira::log_group::k_capi,
+                   "anira_handler_prepare: scheduling %s, %s %d (%s)",
+                   anira::capi::scheduling_word(resolved.m_policy),
+                   value_word != nullptr ? value_word : "value",
+                   static_cast<int>(resolved.m_value),
+                   asked.m_policy == ANIRA_SCHEDULING_AUTO ? "auto resolves the contract to it"
+                                                           : "as the contract sets it");
+}
+
 // The Info record of what ANIRA_EXECUTION_AUTO resolved to, and why (D14): one per prepare. When
 // auto's inline build did not stand, the record is worker's, and its reason names the plan whose
 // inline pass's figure did not fit and says the handler was built again as worker.
@@ -3528,6 +3543,12 @@ void prepare_handler(anira_handler& handler, const anira_contract& contract) {
                        "WebAssembly: the driver thread (the audio worklet, the page's main thread) "
                        "may not block, so its waits spin");
     }
+    // The scheduling class and value (D15), resolved once, from the contract alone: what the
+    // snapshot holds, anira_handler_get_scheduling answers and the inference threads order the
+    // handler's chunks by. One Info record names the pair.
+    const anira::capi::Scheduling asked_scheduling = snapshot.m_scheduling;
+    snapshot.m_scheduling = anira::capi::resolved_scheduling(snapshot);
+    log_scheduling(asked_scheduling, snapshot.m_scheduling);
     const anira::capi::HardContract& hard = *snapshot.hard();
     // The processor's promise for the phases the execution runs on the driver thread: under auto
     // those every Hard execution runs there, the inference hooks being auto's own question
@@ -3680,6 +3701,9 @@ BuildOutcome build_handler(anira_handler& handler,
                                                       prepared_contract.m_edge_cost,
                                                       "anira_handler_prepare",
                                                       make_session);
+    // The handler's resolved scheduling pair (prepare_handler resolved AUTO above): its priority
+    // is what the run list orders the session's chunks by (D15). A Hard handler is REALTIME.
+    handler.m_manager->session().m_priority = prepared_contract.m_scheduling.m_value;
     handler.m_manager->set_miss_policy(prepared_hard.m_on_miss);
     handler.m_miss_fn = prepared_hard.m_miss_fn;
     handler.m_miss_user_data = prepared_hard.m_miss_user_data;
@@ -3840,6 +3864,7 @@ BuildOutcome build_handler(anira_handler& handler,
     // selection by build_plans).
     handler.m_driver_ratio.store(prepared_hard.m_driver_ratio, std::memory_order_relaxed);
     handler.m_execution.store(prepared_hard.m_execution, std::memory_order_relaxed);
+    handler.m_scheduling.store(prepared_contract.m_scheduling, std::memory_order_relaxed);
     handler.m_published_report.store(&report, std::memory_order_release);
     handler.m_prepared.store(true, std::memory_order_release);
 
@@ -4055,7 +4080,7 @@ private:
 //   holds, and a prepare or a destroy would tear down what the entry runs on;
 // - on an inference thread while it runs a chunk of a session of the same handler (a
 //   processor's inference hook, an engine's call), where a removal of the chunk's variant would
-//   wait for the chunk's count on its plan slot, a prepare for the session's drain, and any of
+//   wait for the chunk's count on its plan slot, a prepare for the session's quiesce, and any of
 //   them for a control entry of another thread that waits for the chunk (#307).
 void refuse_reentry(const anira_handler& handler, const char* entry) {
     if (inside_driver_entry(handler)) {
@@ -4567,6 +4592,8 @@ size_t add_variant_live(anira_handler& handler, const anira_model_config& added)
                                                     k_entry,
                                                     make_session);
     anira::SessionElement& built = build.m_manager->session();
+    // The build runs under the handler's scheduling pair, as its playing session does.
+    built.m_priority = handler.m_scheduling.load(std::memory_order_relaxed).m_value;
 
     // The rows of the new plans, in the build's order, which is the order they join the table in.
     std::vector<anira::capi::Plan> plans;
@@ -4696,7 +4723,7 @@ size_t add_variant_live(anira_handler& handler, const anira_model_config& added)
     // No inference thread is inside a job of the pass any more (a job gives its count on the
     // slot back behind its done signal): the slots move, and the handler has the variant.
     for (const std::shared_ptr<anira::SessionElement::PlanSlot>& slot : built.m_plans) {
-        anira::Core::wait_until_unused(build.m_manager->shared_session(), *slot);
+        anira::Core::wait_until_unused(*slot);
     }
     commit_added_plans(handler,
                        build.m_manager->shared_session(),
@@ -4806,8 +4833,8 @@ struct MovedSelection {
 //    session's for its life), and the wait for the leases of the driver thread's entries
 //    (synchronize_plans): no entry that could still stamp one of the plans is running.
 // 4. The wait for the chunks stamped with one of the plans to leave the inference threads
-//    (Core::wait_until_unused, which also keeps a gated session's dispatch chain moving,
-//    so a driver thread that never calls again holds nothing back). Such chunks are
+//    (Core::wait_until_unused, then the run list's grace period, behind which no pick reads a
+//    ring entry that named one of the plans' models). Such chunks are
 //    delivered as every chunk is: their results are in their structs, whose slot nothing on
 //    the driver thread reads.
 // 5. The release, on this thread: the prepared handle of each plan goes back (a registered
@@ -4866,7 +4893,7 @@ std::optional<MovedSelection> finish_removal(anira_handler& handler,
 
     for (std::shared_ptr<anira::SessionElement::PlanSlot>& slot : taken) {
         if (slot == nullptr) { continue; }
-        anira::Core::wait_until_unused(session, *slot);
+        anira::Core::wait_until_unused(*slot);
         slot->m_prepared.reset();
         std::shared_ptr<anira::engine::Loaded> loaded = std::move(slot->m_loaded);
         slot.reset();
@@ -5537,7 +5564,7 @@ void ANIRA_CALL anira_handler_destroy(anira_handler* handler) ANIRA_NOEXCEPT try
     // entry of this handler, or from inside one of its driver-thread entries (a processor's
     // phase or hook, the miss callback), would free the handler under that entry, and one on an
     // inference thread inside a chunk of the handler's session would wait for that chunk in the
-    // session's drain: it does nothing, and says so (the entry has no status to return).
+    // session's quiesce: it does nothing, and says so (the entry has no status to return).
     if (holds_control(*handler)) {
         ANIRA_LOG_ERROR(anira::log_group::k_capi,
                         "anira_handler_destroy: called from inside a callback of a control entry "

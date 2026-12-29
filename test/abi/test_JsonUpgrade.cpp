@@ -405,4 +405,12 @@ TEST(AbiJsonUpgrade, AMixedRootIsRefusedByName) {
         ANIRA_ERROR_JSON);
     EXPECT_EQ(contract, nullptr);
     EXPECT_NE(std::strstr(err.message, "hard"), nullptr) << err.message;
+    // The scheduling class is a 3.x root key as well.
+    const char* mixed_scheduling =
+        R"({"inference_config": {"model_data": []}, "scheduling": {"policy": "auto"}})";
+    EXPECT_EQ(
+        anira_contract_from_json(mixed_scheduling, std::strlen(mixed_scheduling), &contract, &err),
+        ANIRA_ERROR_JSON);
+    EXPECT_EQ(contract, nullptr);
+    EXPECT_NE(std::strstr(err.message, "scheduling"), nullptr) << err.message;
 }

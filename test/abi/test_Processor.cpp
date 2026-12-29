@@ -2709,7 +2709,11 @@ TEST(AbiProcessor, TheEntryIsStableWithinAChunkAndDistinctAcrossChunksInFlight) 
     ProcessorHandler handler(context, stream_model(), {processor}, {}, gate.engine());
     ASSERT_EQ(handler.m_create_status, ANIRA_OK) << handler.m_err.message;
     EXPECT_EQ(anira_handler_num_entries(handler.m_handler), 0U) << "unprepared";
-    ASSERT_EQ(handler.prepare(zeros_contract()), ANIRA_OK) << handler.m_err.message;
+    // A latency of four blocks: the calls below deliver its zeros and miss no block, so every
+    // chunk runs all four phases (a missed block's chunk would be passed over).
+    anira::ContractHandle contract = zeros_contract();
+    contract.hard_latency("out", static_cast<uint32_t>(4 * k_hop));
+    ASSERT_EQ(handler.prepare(contract), ANIRA_OK) << handler.m_err.message;
     anira_handler* h = handler.m_handler;
     const uint32_t num_entries = anira_handler_num_entries(h);
     ASSERT_GE(num_entries, 2U);
@@ -2718,8 +2722,7 @@ TEST(AbiProcessor, TheEntryIsStableWithinAChunkAndDistinctAcrossChunksInFlight) 
 
     gate.m_open.store(false);
     // One block per chunk while nothing completes: every chunk in flight has its own entry.
-    // The call is ANIRA_OK while the latency's zeros last and ANIRA_MISSED after (the policy
-    // fills zeros), a success either way.
+    // Every call delivers the latency's zeros.
     const uint32_t in_flight = std::min(num_entries, 4U);
     anira_test::FloatFace face(h);
     for (uint32_t k = 0; k < in_flight; ++k) {

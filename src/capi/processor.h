@@ -181,6 +181,14 @@ public:
         return m_session != nullptr ? static_cast<uint32_t>(m_session->m_struct_pool.size()) : 0U;
     }
 
+    /// Whether the processor fills a phase that sees a chunk after its pre_process
+    /// (before_inference, after_inference, post_process): what such a phase keeps of one chunk
+    /// (an overlap buffer, a filter's history) reaches the next, so every chunk of its session
+    /// runs (InferenceManager::mark_undeliverable).
+    bool fills_a_phase_after_pre_process() const noexcept {
+        return m_fills_before || m_fills_after || m_fills_post;
+    }
+
     /// The handler's ports, indexed by slot; the session reads the rings of its Streamed slots
     /// through them (HardStream::send_ring / receive_ring).
     Ports& input_ports() noexcept { return m_input_ports; }
@@ -190,7 +198,7 @@ public:
 
     /// The four phases of a chunk, each returning its status (ANIRA_OK, or the status of the
     /// callback or the default body that failed, recorded): pre_process on the driver thread,
-    /// whose failure completes the chunk as zeros without enqueueing it (Core::pre_process);
+    /// whose failure completes the chunk as zeros without pushing it (Core::pre_process);
     /// before_inference and after_inference on the thread that runs the chunk's inference,
     /// whose failure skips the rest and zeroes the outputs (Core::run_inference); post_process
     /// on the driver thread, which every chunk reaches (the rings stay aligned whatever it

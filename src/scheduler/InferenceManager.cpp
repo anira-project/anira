@@ -12,14 +12,18 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <optional>
+#include <ranges>
 #include <utility>
 #include <vector>
 
 #include "../capi/handles.h"
+#include "../capi/processor.h"
 #include "../engines/Adapters.h"
 #include "../utils/Logger.h"
 #include "../utils/RtLatch.h"
+#include "ChunkDeadline.h"
 #include "Core.h"
 #include "HardStream.h"
 #include "InferenceThread.h"
@@ -79,6 +83,7 @@ void InferenceManager::prepare(const CustomLatencies& custom_latencies,
                                const RingDtypes& ring_dtypes) {
     m_last_missed = false;  // no block of the new stream has been processed
     m_reference_block = 0;  // no call of the new stream has carried the reference tensor
+    m_reference_request = 0;
     m_ratio_waits = 0;
 
     Core::prepare_session(m_session, custom_latencies, ring_dtypes);
@@ -86,6 +91,7 @@ void InferenceManager::prepare(const CustomLatencies& custom_latencies,
     const size_t num_outputs = m_session->num_outputs();
     m_missing_samples.clear();
     m_missing_samples.resize(num_outputs, 0);
+    m_undeliverable_ahead.assign(num_outputs, 0);
 
     // What the copy path knows about every slot: a streamed slot has its ring's element type
     // and the config's channel count; a non-streamable slot has no ring and is not the copy
@@ -338,16 +344,14 @@ void InferenceManager::place() {
 
 // ---- The tensor stems --------------------------------------------------------------------------
 
-namespace {
-
-// The start a wait of `budget` counts from, read before anything of the call moves: the clock for
-// a finite budget; none for duration::max() (every chunk, without limit), which reads no clock.
-Core::Deadline wait_start(std::chrono::steady_clock::duration budget) noexcept {
-    return budget == std::chrono::steady_clock::duration::max() ? Core::Deadline{}
-                                                                : std::chrono::steady_clock::now();
+Core::Deadline InferenceManager::wait_start(std::chrono::steady_clock::duration budget) noexcept
+    ANIRA_NONBLOCKING {
+    if (budget == std::chrono::steady_clock::duration::max()) { return Core::Deadline{}; }
+    // Read before anything of the call moves: the wait counts from it, and the deadlines of the
+    // chunks the call hands to the inference threads (one read for both).
+    m_call_start = std::chrono::steady_clock::now();
+    return m_call_start;
 }
-
-}  // namespace
 
 void InferenceManager::load_counts(const anira_tensor* tensors,
                                    const std::vector<SlotCopy>& slots,
@@ -368,7 +372,7 @@ void InferenceManager::load_call_counts(const anira_tensor* inputs,
 
 void InferenceManager::submit(const SessionElement::PlanTable* plans, bool share) {
     if (plans != nullptr) {
-        Core::new_data_submitted(m_session, *plans, share);
+        Core::new_data_submitted(m_session, *plans, share, reference_block_of_call(), m_call_start);
         return;
     }
     // A caller without a lease: one for this submission.
@@ -376,13 +380,34 @@ void InferenceManager::submit(const SessionElement::PlanTable* plans, bool share
     // The reader slot is held: nothing is stamped in this call. What the call made ready stays
     // in the send rings, and the next call submits it.
     if (!lease.has_value()) { return; }
-    Core::new_data_submitted(m_session, lease->data(), share);
+    Core::new_data_submitted(m_session,
+                             lease->data(),
+                             share,
+                             reference_block_of_call(),
+                             m_call_start);
+}
+
+double InferenceManager::reference_block_of_call() const noexcept {
+    const ChunkDeadline& rule = m_stream.m_deadline_rule;
+    if (m_session->reference_is_input()) {
+        return rule
+            .reference_range(static_cast<double>(m_input_counts[m_session->reference_slot()]))
+            .m_least;
+    }
+    // A generator's request, or the request on an output reference of a call that carries one.
+    if (!m_stream.m_input_driven || m_reference_request > 0) {
+        return rule.reference_range(static_cast<double>(m_reference_request)).m_least;
+    }
+    // An input-driven call that carries none (a push): the least its inputs' counts allow.
+    return m_stream.inputs_anchor_range([this](size_t slot) { return m_input_counts[slot]; })
+        .m_least;
 }
 
 const size_t* InferenceManager::process_nowait(const anira_tensor* inputs,
                                                const anira_tensor* outputs,
                                                const SessionElement::PlanTable* plans,
                                                bool share) {
+    begin_call();
     load_call_counts(inputs, outputs);
     return process_nowait_loaded(inputs, outputs, plans, share);
 }
@@ -406,6 +431,7 @@ const size_t* InferenceManager::process_wait(const anira_tensor* inputs,
                                              Core::Waiter waiter,
                                              bool share) {
     // A finite budget counts from the call's start: the clock is read before anything moves.
+    begin_call();
     const Core::Deadline start = wait_start(budget);
     load_call_counts(inputs, outputs);
     return process_wait_loaded(inputs, outputs, budget, start, outcome, plans, waiter, share);
@@ -437,6 +463,7 @@ const size_t* InferenceManager::pop_data_wait(const anira_tensor* outputs,
                                               Core::Waiter waiter,
                                               bool share) {
     // As process_wait(): the clock is read before anything moves.
+    begin_call();
     const Core::Deadline start = wait_start(budget);
     load_call_counts(m_empty_inputs.data(), outputs);
     return pop_data_wait_loaded(outputs, budget, start, outcome, plans, waiter, share);
@@ -467,9 +494,11 @@ const size_t* InferenceManager::process(const anira_tensor* inputs,
                                         const SessionElement::PlanTable* plans) {
     // The ordinary entry: under a driver ratio above 0 it waits for the call's block up to the
     // ratio's share of the block's period, the wait the latency was sized for. Every other
-    // call is the wait-free stem, which reads no clock. Whether a hybrid call shares its chunks
-    // is decided here, once, for the wait and the batch runner alike, and the call's counts are
-    // loaded here, once, for the wait decision and the stem's body alike.
+    // call is the wait-free stem, which reads the clock only to date a chunk it hands to the
+    // inference threads (begin_call()). Whether a hybrid call shares its chunks is decided here,
+    // once, for the wait and the batch runner alike, and the call's counts are loaded here, once,
+    // for the wait decision and the stem's body alike.
+    begin_call();
     const bool share = shares_call();
     load_call_counts(inputs, outputs);
     if (!waits_by_ratio(inputs, outputs, share)) {
@@ -495,6 +524,7 @@ const size_t* InferenceManager::pop_data(const anira_tensor* outputs,
     // The ordinary pop, as process(): of an input-driven session it carries no reference
     // block, and the wait is the ratio's share of the block the last push or process carried.
     // A pop carries no input: its input counts are the empty tensors' (0).
+    begin_call();
     const bool share = shares_call();
     load_call_counts(m_empty_inputs.data(), outputs);
     if (!waits_by_ratio(nullptr, outputs, share)) {
@@ -516,6 +546,7 @@ const size_t* InferenceManager::pop_data(const anira_tensor* outputs,
 const size_t* InferenceManager::pop_data(const anira_tensor* outputs,
                                          std::chrono::steady_clock::time_point wait_until) {
     // The 2.x deadline form keeps its own body: the driver ratio branch and its record.
+    begin_call();
     load_call_counts(m_empty_inputs.data(), outputs);
     request_output(m_output_counts.data());
     const size_t in_flight = m_stream.m_time_stamps.size();
@@ -712,7 +743,10 @@ bool InferenceManager::rings_hold_block(const anira_tensor* outputs,
 
 void InferenceManager::push_data(const anira_tensor* inputs,
                                  const SessionElement::PlanTable* plans) {
+    begin_call();
     load_counts(inputs, m_input_slots, m_input_counts);
+    // A push carries no output: no request on an output reference (reference_block_of_call()).
+    m_reference_request = 0;
     process_input(inputs, m_input_counts.data());
     // Collect finished inferences before claiming a struct for this chunk (issue #99): a
     // push-only host -- an analyser reading its non-streamable outputs -- would otherwise
@@ -738,6 +772,9 @@ void InferenceManager::request_output(const size_t* num_output_samples) {
     if (!m_stream.m_input_driven) {
         m_stream.m_pending_pull_samples += num_output_samples[m_session->reference_slot()];
     }
+    // The call's request on an output reference, its block (reference_block_of_call()).
+    m_reference_request =
+        m_session->reference_is_input() ? 0 : num_output_samples[m_session->reference_slot()];
     // The reference block of an output-anchored session, for a later call that does not carry
     // it (ratio_budget()).
     if (!m_session->reference_is_input() && num_output_samples[m_session->reference_slot()] > 0) {
@@ -754,6 +791,7 @@ void InferenceManager::collect_nonblocking() {
 const size_t* InferenceManager::pop_data_nowait(const anira_tensor* outputs,
                                                 const SessionElement::PlanTable* plans,
                                                 bool share) {
+    begin_call();
     load_call_counts(m_empty_inputs.data(), outputs);
     return pop_data_nowait_loaded(outputs, plans, share);
 }
@@ -965,7 +1003,73 @@ size_t* InferenceManager::process_output(const anira_tensor* outputs,
         }
         num_samples[i] = 0;  // Set num_samples to 0 if not enough samples are available
     }
+    mark_undeliverable();
     return num_samples;  // Return the updated num_samples
+}
+
+void InferenceManager::mark_undeliverable() {
+    // A stateless session under worker execution alone: a stateful session runs every chunk, in
+    // order, since its state carries from one to the next, and the chunks of a session on the
+    // driver thread are the call's own (an inference thread's offer is the call's, and the call
+    // takes back what it did not claim).
+    if (m_session->stateful() || m_session->execution() != ANIRA_EXECUTION_WORKER) { return; }
+    // Every output streamed: a chunk's Static output reaches the host whenever it is collected,
+    // late or not (the handler's store keeps the latest), so a session with one delivers part of
+    // every chunk. Below, every output has a ring.
+    for (size_t i = 0; i < m_session->num_outputs(); ++i) {
+        if (m_session->output_hop(i) == 0) { return; }
+    }
+    // A processor that sees a chunk after its pre_process (before_inference, after_inference,
+    // post_process) may carry what it saw into the next chunk (an overlap buffer, a filter's
+    // history): a chunk passed over unrun would change samples the host is delivered.
+    if (m_session->m_processor.fills_a_phase_after_pre_process()) { return; }
+    // The receive rings take the stream in order (the catch-up's premise above): what a ring
+    // holds, then the fills owed ahead of the oldest chunk in flight, then each chunk in flight
+    // in collection order with the fills of the hops dropped behind it. The oldest
+    // m_missing_samples[i] of those samples are the late ones of the missed blocks, which the
+    // catch-up discards as they arrive, whatever they hold. A chunk all of whose samples, on
+    // every output, lie among them is undeliverable: no call delivers a sample of it,
+    // whatever the host does next (a later or longer call, a call later than its period) and
+    // whatever the contract (a range, a driver ratio), since the missed blocks are what fixed
+    // them. One sample beyond them on any output, or an output whose samples the missed blocks
+    // did not stand for, and the chunk runs. A fill's length is taken at its longest, the
+    // smallest anchor hop's output hop or the output's own (HardStream::place_pending_fills): a
+    // longer guess places the chunks later and passes fewer over, never one too many.
+    HardStream& stream = m_stream;
+    const size_t num_outputs = m_session->num_outputs();
+    const auto fill_hop = [this, &stream](size_t slot) {
+        return std::max(m_session->output_hop(slot),
+                        m_session->output_hop_at(slot, stream.m_call_hops.m_smallest));
+    };
+    for (size_t i = 0; i < num_outputs; ++i) {
+        m_undeliverable_ahead[i] =
+            stream.receive_ring(i).available(0) + (stream.m_pending_fills * fill_hop(i));
+    }
+    const uint64_t generation = m_session->m_generation.load(std::memory_order::relaxed);
+    for (const unsigned long stamp : std::views::reverse(stream.m_time_stamps)) {
+        SessionElement::ThreadSafeStruct* chunk = nullptr;
+        for (const std::shared_ptr<SessionElement::ThreadSafeStruct>& candidate :
+             m_session->m_struct_pool) {
+            if (candidate->m_time_stamp == stamp &&
+                candidate->m_dispatch_generation == generation) {
+                chunk = candidate.get();
+                break;
+            }
+        }
+        // A stale stamp (a wait-free reset's): the order of what follows is not known here.
+        if (chunk == nullptr) { return; }
+        for (size_t i = 0; i < num_outputs; ++i) {
+            const size_t end =
+                m_undeliverable_ahead[i] + m_session->output_hop_at(i, chunk->m_anchor_hop);
+            if (end > m_missing_samples[i]) { return; }
+        }
+        // Behind a release: the struct is in flight, so its clear (pre_process) is older.
+        chunk->m_undeliverable.store(true, std::memory_order::release);
+        for (size_t i = 0; i < num_outputs; ++i) {
+            m_undeliverable_ahead[i] += m_session->output_hop_at(i, chunk->m_anchor_hop) +
+                                        (chunk->m_fills_after * fill_hop(i));
+        }
+    }
 }
 
 void InferenceManager::hold_output(const anira_tensor& output,

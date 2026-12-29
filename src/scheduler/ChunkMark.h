@@ -4,16 +4,16 @@
 /**
  * @file ChunkMark.h
  * @brief Whether the calling thread runs a chunk of a handler's session: the mark an inference
- * thread makes around each job, which refuses a control entry of that handler called inside it
+ * thread makes around each chunk, which refuses a control entry of that handler called inside it
  *
- * An inference thread runs every job of a session inside a ChunkMark of the session
- * (InferenceThread::process_job, and serve_ticket for a hybrid chunk it took): the processor's
+ * An inference thread runs every chunk of a session inside a ChunkMark of the session
+ * (InferenceThread::run_taken, a worker chunk and a hybrid offer it took alike): the processor's
  * inference hooks and the engine call of the chunk run inside it, and so does whatever a later
- * job kind runs there for the session. A control entry of a handler (anira_handler_prepare,
+ * kind of work runs there for the session. A control entry of a handler (anira_handler_prepare,
  * anira_handler_add_variant, anira_handler_remove_variant, anira_handler_destroy) asks
  * runs_chunk_of() before it takes the handler's control lock: called on an inference thread
  * inside a chunk of the handler's session, it could wait for that very chunk (a removal of the
- * chunk's variant for its plan slot, a prepare or a destroy for the session's drain, any of them
+ * chunk's variant for its plan slot, a prepare or a destroy for the session's quiesce, any of them
  * behind a control entry of another thread that waits for the chunk), so it is refused instead,
  * whatever it names (#307). The driver thread is not marked here: a driver-thread entry marks
  * the handler itself (DriverEntry, src/capi/hard.cpp), and a chunk it runs inline runs inside
@@ -26,8 +26,8 @@
  * nothing is atomic and nothing waits: a mark is two stores of a thread-local pointer and a
  * query a walk of the chain. A first access to a library's thread-local storage may allocate on
  * some platforms (an Apple dynamic library's thread-local variables, a dlopen'ed library's on
- * glibc), so a thread makes that first access before its first job (prime_this_thread():
- * InferenceThread::run_loop before its loop, InferenceThread::execute before its dequeue), and a
+ * glibc), so a thread makes that first access before its first chunk (prime_this_thread():
+ * InferenceThread::run_loop before its loop, InferenceThread::execute before its pick), and a
  * mark makes none. glibc may still update a thread's table of thread-local blocks once at its next
  * access after the process loaded or unloaded another library with thread-local storage, as for
  * every thread-local variable of a dynamically linked library.
@@ -76,7 +76,7 @@ public:
      * What a platform allocates for a thread at the first access to the library's thread-local
      * storage (an Apple dynamic library's, a dlopen'ed library's on glibc) it allocates here.
      * InferenceThread::run_loop calls it before its loop, InferenceThread::execute before its
-     * dequeue: one thread-local read.
+     * pick: one thread-local read.
      */
     static void prime_this_thread() noexcept;
 

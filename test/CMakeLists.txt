@@ -150,6 +150,7 @@ endif()
 # the private headers.
 
 anira_add_test_binary(test_scheduler WHITE_BOX
+	scheduler/test_ChunkDeadline.cpp
 	scheduler/test_PlanSwitch.cpp
 	scheduler/test_PlanSlot.cpp
 	scheduler/test_ConcurrentLifecycle.cpp
@@ -160,9 +161,10 @@ anira_add_test_binary(test_scheduler WHITE_BOX
 	scheduler/test_CreateSessionFailure.cpp
 	scheduler/test_FallbackPaths.cpp
 	scheduler/test_InferenceManager.cpp
-	scheduler/test_InferenceQueue.cpp
+	scheduler/test_RunListSessions.cpp
 	scheduler/test_InferenceThread.cpp
-	scheduler/test_JobQueue.cpp
+	scheduler/test_Actor.cpp
+	scheduler/test_RunList.cpp
 	scheduler/test_LatencyCalculator.cpp
 	scheduler/test_OneSidedStreamingInternals.cpp
 	scheduler/test_Overload.cpp
@@ -189,6 +191,15 @@ if(NOT TANH_OPERATING_SYSTEM MATCHES "^(Android|iOS|Emscripten)$")
     target_include_directories(anira_backoff_probe PRIVATE "${anira_SOURCE_DIR}/src")
     if (TARGET anira_test_runtime_dlls)
         add_dependencies(anira_backoff_probe anira_test_runtime_dlls)
+    endif ()
+    # The real-time harness (scheduler/realtime_harness.cpp): how many blocks a host paced at its
+    # device period misses, and how long its calls take, through the public API alone (it builds
+    # against 3.0.0-alpha.5 too, for #338's comparison). A measurement as the probe is, no ctest
+    # entry: contributing/testing.rst says how to run it.
+    add_executable(anira_realtime_harness scheduler/realtime_harness.cpp)
+    target_link_libraries(anira_realtime_harness anira::anira)
+    if (TARGET anira_test_runtime_dlls)
+        add_dependencies(anira_realtime_harness anira_test_runtime_dlls)
     endif ()
 endif()
 
@@ -248,6 +259,7 @@ anira_add_test_binary(test_abi WHITE_BOX
 	abi/test_HandlerWait.cpp
 	abi/test_DriverRatio.cpp
 	abi/test_Execution.cpp
+	abi/test_Scheduling.cpp
 	abi/test_Hybrid.cpp
 	abi/test_DriverWait.cpp
 	abi/test_InstanceDispatch.cpp
@@ -272,8 +284,9 @@ anira_add_test_binary(test_abi WHITE_BOX
 add_subdirectory(abi)
 
 # What a call allocates and what an allocation that fails does to it: a control entry's
-# (anira_handler_add_variant, anira_handler_remove_variant) and the scheduler's drain
-# (Core::drain_inference_queue). An executable of its own: support/allocation_probe.cpp replaces
+# (anira_handler_add_variant, anira_handler_remove_variant), a Hard entry's (none) and the run
+# list's add and removal (scheduler/test_RunListAllocation.cpp). An
+# executable of its own: support/allocation_probe.cpp replaces
 # the global operator new and operator delete, to count the requests of a call and to make the
 # n-th one fail, which no other test should run under.
 # White-box, so the library's objects are part of the executable and their allocations go
@@ -293,7 +306,7 @@ if(TANH_OPERATING_SYSTEM MATCHES "^(Linux|macOS)$" AND NOT ANIRA_WITH_TSAN AND N
     anira_add_test_binary(test_allocation WHITE_BOX
         abi/test_VariantSetAllocation.cpp
         abi/test_HardEntryAllocation.cpp
-        scheduler/test_DrainAllocation.cpp
+        scheduler/test_RunListAllocation.cpp
         support/allocation_probe.cpp
     )
 endif()

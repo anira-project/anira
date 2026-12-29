@@ -738,7 +738,8 @@ bool drop_hook(void* ctx,
 // table handed to the stem), the stem, the counts the stem returns, the status. The process and
 // pop stems wait for the call's block under a resolved driver_ratio above 0 when the call
 // requests a Streamed output (InferenceManager::waits_by_ratio), the wait outside
-// RealtimeSanitizer's scope; at 0 they read no clock and never wait. A push never waits.
+// RealtimeSanitizer's scope; at 0 they never wait, and read the clock once only to date the
+// chunks a call hands to the inference threads (none under inline execution). A push never waits.
 
 anira_status ANIRA_CALL anira_handler_process(anira_handler* handler,
                                               const anira_tensor* in,
@@ -938,6 +939,23 @@ anira_execution ANIRA_CALL anira_handler_get_execution(const anira_handler* hand
     }
     // The handler's own atomic, stored by prepare from its resolved snapshot, as the ratio's.
     return handler->m_execution.load(std::memory_order_relaxed);
+}
+
+anira_status ANIRA_CALL anira_handler_get_scheduling(const anira_handler* handler,
+                                                     anira_scheduling* policy,
+                                                     int32_t* value)
+    ANIRA_NOEXCEPT ANIRA_NONBLOCKING {
+    if (policy == nullptr || value == nullptr) { return ANIRA_ERROR_INVALID_ARGUMENT; }
+    // Nothing resolved: AUTO, as the execution's getter answers.
+    anira::capi::Scheduling scheduling;
+    if (handler != nullptr && handler->m_prepared.load(std::memory_order_acquire)) {
+        // The handler's own word, stored by prepare from its resolved snapshot, as the
+        // execution's: the class and its value never tear.
+        scheduling = handler->m_scheduling.load(std::memory_order_relaxed);
+    }
+    *policy = scheduling.m_policy;
+    *value = scheduling.m_value;
+    return ANIRA_OK;
 }
 
 // ==== latencies, the ring state, reset, rt_error =============================================

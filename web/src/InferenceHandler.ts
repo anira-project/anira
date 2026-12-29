@@ -4,7 +4,7 @@ import { anira_tensor } from './abi/layout'
 import { AniraError } from './AniraError'
 import { createAudioNode, type AniraAudioNode, type AudioNodeOptions } from './AudioNode'
 import type { Context } from './Context'
-import type { ContractHandle } from './ContractHandle'
+import type { ContractHandle, Scheduling } from './ContractHandle'
 import type { ModelConfig } from './ModelConfig'
 import type { Pipeline } from './Pipeline'
 import {
@@ -195,6 +195,17 @@ export class InferenceHandler {
   }
 
   /**
+   * The scheduling class and value the last prepare resolved from its contract
+   * (`anira_handler_get_scheduling`, as `anira::InferenceHandler::get_scheduling`):
+   * `HardContractOptions.scheduling`, or what `AUTO` resolved to (a Hard handler:
+   * `ANIRA_SCHEDULING_REALTIME`, priority 80), never `AUTO` once prepared; `AUTO` and 0, nothing
+   * resolved, while unprepared, as `getExecution` answers `ANIRA_EXECUTION_AUTO`.
+   */
+  getScheduling(): Scheduling {
+    return this.abi.anira_handler_get_scheduling(this.handler)
+  }
+
+  /**
    * Select the variant the next chunk runs, on the backend that runs now
    * (`anira_handler_set_variant`, as `anira::InferenceHandler::set_variant`): the plan of `variant`
    * (its position in the list `Pipeline.addInference` took) on the selected plan's engine and
@@ -306,7 +317,7 @@ export class InferenceHandler {
    * (their chunks are delivered; a node that is not rendering holds nothing back), and releases
    * the models: a model no other plan of any handler runs is unloaded. It returns when the
    * module's memory is released; what a JavaScript engine loaded for the model in the Workers
-   * (its `Engine.Loaded` objects) is destroyed by each Worker at its next look at the queue, at
+   * (its `Engine.Loaded` objects) is destroyed by each Worker at its next look at the run list, at
    * once for a parked one, which this call does not wait for.
    *
    * The variant's index is never given out again (`addVariant` continues behind the highest
