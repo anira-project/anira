@@ -112,8 +112,9 @@ is concave then, and lies on or above the line over the whole range, closer to a
 sublinearly. One formula covers both, :math:`T_{est}(L) = \max(\text{line}(L),
 \text{parabola}(L))`, evaluated only between the smallest and the largest window, never
 extrapolated. A time that bends more sharply than a parabola between the points (a cliff, such as a
-cache size crossed) is underestimated, which shows as misses under the overload contract; a prepare
-never refuses a model for being slow. The plan row reports the three points, not the curve
+cache size crossed) is underestimated, which shows as misses under the overload contract, and under
+inline execution as a call that overruns the host's period; a prepare never refuses a model for
+being slow. The plan row reports the three points, not the curve
 (``measured_low_window``, ``measured_mid_window``, ``measured_high_window`` and their
 ``measured_low_ms``, ``measured_mid_ms``, ``measured_high_ms``; :ref:`usage-plan-report`),
 ``budget_ms`` the largest window's figure under a measured budget and ``rt_factor`` the worst
@@ -175,7 +176,7 @@ blocks (:doc:`../latency`). Declare one:
 
 A dynamic Time axis without a declared window derives the flexible window ``[1, unbounded]``
 (:ref:`usage-windows`), so it needs per-call lengths too. Up to 3.0.0-alpha.5 prepare pinned a
-flexible window to one length from the host's largest block (the plan report's ``window``), on any
+flexible window to one length, the largest legal window at or below ``host_block_max``, on any
 engine; a model that relied on that declares that length as its fixed window:
 
 .. code-block:: cpp
