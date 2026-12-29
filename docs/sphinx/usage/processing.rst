@@ -385,8 +385,9 @@ twins, the 2.x class's ``set_non_realtime`` and deadline ``pop_data``, and the w
 
 A call that does not wait (a driver ratio of 0, a push, a call that requests no Streamed output)
 reads the completion words alone and touches no semaphore, under either. ``driver_wait`` and the
-context's strategy are independent: the context's (``threads(n, wait)``, :doc:`context`) is how an
-idle inference thread waits for work, and nothing else, so all four combinations work. Each slot
+context's idle waits are independent: a thread group's idle wait (``realtime_idle_wait(wait)``,
+``normal_idle_wait(wait)``, :ref:`usage-thread-groups`) is how an idle inference thread waits for
+work, and nothing else, so all four combinations work. Each slot
 row of the plan report (``wait_strategy``, the plan line's ``wait``) says the handler's
 ``driver_wait`` as the prepare resolved it.
 
