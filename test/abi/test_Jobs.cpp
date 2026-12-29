@@ -1724,6 +1724,60 @@ TEST(AbiJobs, AFollowerOfAnAnchorExtentNearInt64sEndIsRefused) {
     EXPECT_EQ(ticket, ANIRA_TICKET_INVALID);
 }
 
+// A follower's range counts whole multiples of its ratio's denominator (an anchor window k * den
+// gives k * num), with no rest product: under the ratio (2^31 + 1)/(2^32 + 1) the anchor window
+// 2^32 + 1 gives 2^31 + 1, though the anchor's smallest 2^32 by the numerator passes int64. It
+// prepares: no storage under ZERO_COPY, the Static output's alone (64 bits: the anchor's 16 GiB).
+TEST(AbiJobs, AFollowersRangeCountsWholeMultiplesOfItsDenominator) {
+    const Context context;
+    ModelConfig model = custom_model();
+    TensorSpec in = buffer_tensor("in", (int64_t{1} << 32) + 1);
+    in.window(int64_t{1} << 32, (int64_t{1} << 32) + 1, 0);
+    model.input(in);
+    TensorSpec cond = buffer_tensor("cond", k_window_max, /*window=*/false);
+    cond.time_ratio((int64_t{1} << 31) + 1, (int64_t{1} << 32) + 1);
+    model.input(cond);
+    model.output(anira_test::static_tensor("copy", {4}));
+    anira::Async async;
+    async.edge_cost = ANIRA_EDGE_ZERO_COPY;
+    const IdentityHandler handler(context, ContractHandle(async), std::move(model));
+    EXPECT_EQ(handler.m_status, ANIRA_OK) << handler.m_handler.m_err.message;
+}
+
+// A padded job's window is counted without an addition past int64: a one-byte anchor of window
+// [1, INT64_MAX] on quantum 5 (its largest INT64_MAX - 2) and a job of INT64_MAX - 3 under
+// ANIRA_PAD_ZEROS pads to INT64_MAX - 2, which ANIRA_EDGE_ZERO_COPY cannot stage: refused at
+// submit, no ticket (the sum wrapped, and the job ran off the grid in place). 64 bits.
+TEST(AbiJobs, APaddedWindowNearInt64sEndIsCountedWithoutOverflow) {
+    const Context context;
+    ModelConfig model = custom_model();
+    TensorSpec in("in", ANIRA_DTYPE_I8, ANIRA_ROLE_BUFFER);
+    in.axis(0, ANIRA_AXIS_ANY, 1).axis(1, ANIRA_AXIS_TIME, ANIRA_DYNAMIC);
+    in.window(1, INT64_MAX, 0).window_quantum(5);
+    model.input(in);
+    model.output(anira_test::static_tensor("copy", {4}));
+    anira::Async async;
+    async.edge_cost = ANIRA_EDGE_ZERO_COPY;
+    const IdentityHandler handler(context, ContractHandle(async), std::move(model));
+    ASSERT_EQ(handler.m_status, ANIRA_OK) << handler.m_handler.m_err.message;
+    anira_job_options* options = nullptr;
+    anira_error err = ANIRA_ERROR_INIT;
+    ASSERT_EQ(anira_job_options_create(&options, &err), ANIRA_OK);
+    ASSERT_EQ(anira_job_options_set_pad(options, ANIRA_PAD_ZEROS), ANIRA_OK);
+    std::array<int8_t, 8> bytes{};
+    anira_tensor input{};
+    const std::array<int64_t, 2> shape{1, INT64_MAX - 3};
+    anira_tensor_init_host(&input, bytes.data(), ANIRA_DTYPE_I8, 2, shape.data());
+    AlignedFloats copy(4);
+    const anira_tensor output = of_shape(copy.data(), {4});
+    anira_ticket ticket = ANIRA_TICKET_INVALID;
+    EXPECT_EQ(
+        anira_handler_submit(handler.get(), &input, 1, &output, 1, options, -1.0, nullptr, &ticket),
+        ANIRA_ERROR_CONFIG);
+    EXPECT_EQ(ticket, ANIRA_TICKET_INVALID);
+    anira_job_options_destroy(options);
+}
+
 // A follower's ratio counts in lowest terms: 2^61/2^60 is 2/1, so an anchor window of 4 gives the
 // follower 8, which the spec's terms would carry past int64 (the prepare refused it as such).
 TEST(AbiJobs, AFollowersRatioCountsInLowestTerms) {
@@ -2105,8 +2159,9 @@ TEST(AbiJobs, AStaticOnlyModelRunsUnderABeforeInferenceProcessorAndZeroCopy) {
 // ZERO_COPY over such a plan (no plan left), a processor's before_inference under the edge cost
 // ZERO_COPY over a Buffer input (every input staged), a slot without storage whose bytes at its
 // largest window pass the address space, an independent input, a slot without a Time axis or a
-// data-dependent output past it, a follower left no legal window (its own window against the
-// anchor's range by its ratio, a first multiple of its quantum past int64), a follower whose
+// data-dependent output past it, a follower left no legal window (no anchor window a multiple of
+// its ratio's denominator, its own window against the anchor's range by its ratio, a first
+// multiple of its quantum past int64), a follower whose
 // smallest window passes int64 or, without a window of its own, whose largest does, and a chunk
 // whose slots fit the address space one by one but not together (with a Time axis or without).
 TEST(AbiJobs, ThePrepareRefusesWhatNoJobCouldRun) {
@@ -2316,22 +2371,21 @@ TEST(AbiJobs, ThePrepareRefusesWhatNoJobCouldRun) {
         EXPECT_NE(message.find("no legal window"), std::string::npos) << message;
     }
     {
-        // The follower's range counts whole multiples of its ratio's denominator: under the
-        // ratio (2^31 + 1)/(2^32 + 1) the anchor window 2^32 + 1 gives 2^31 + 1, though the
-        // anchor's window_min 2^32 by the numerator passes int64 (a rest product would). It
-        // prepares: no storage under ZERO_COPY, the Static output's alone.
+        // No anchor window of [4, 5] is a multiple of the ratio 2/3's denominator: no whole
+        // count for the follower (it was admitted, every job refused at submit).
         ModelConfig model = custom_model();
-        TensorSpec in = buffer_tensor("in", (int64_t{1} << 32) + 1);
-        in.window(int64_t{1} << 32, (int64_t{1} << 32) + 1, 0);
+        TensorSpec in = buffer_tensor("in", 5);
+        in.window(4, 5, 0);
         model.input(in);
         TensorSpec cond = buffer_tensor("cond", k_window_max, /*window=*/false);
-        cond.time_ratio((int64_t{1} << 31) + 1, (int64_t{1} << 32) + 1);
+        cond.time_ratio(2, 3);
         model.input(cond);
-        model.output(anira_test::static_tensor("copy", {4}));
-        anira::Async async;
-        async.edge_cost = ANIRA_EDGE_ZERO_COPY;
-        const IdentityHandler handler(context, ContractHandle(async), std::move(model));
-        EXPECT_EQ(handler.m_status, ANIRA_OK) << handler.m_handler.m_err.message;
+        model.output(buffer_tensor("out", 5, /*window=*/false));
+        const IdentityHandler handler(context, async_contract(), std::move(model));
+        EXPECT_EQ(handler.m_status, ANIRA_ERROR_CONFIG);
+        const std::string message = handler.m_handler.m_err.message;
+        EXPECT_NE(message.find("'cond'"), std::string::npos) << message;
+        EXPECT_NE(message.find("denominator 3"), std::string::npos) << message;
     }
     {
         // A follower without a window of its own whose largest window (the anchor's by its

@@ -284,7 +284,8 @@ void check_spec(const anira_tensor_spec& spec, bool is_input, DerivedSpec& out) 
             config_error(where + window_text(out.m_window_min, out.m_window_max) +
                          (out.m_window_derived ? " (derived from the Time extent)" : "") +
                          " holds no multiple of its window_quantum " +
-                         std::to_string(spec.m_window_quantum) + ": no window would be legal");
+                         std::to_string(spec.m_window_quantum) +
+                         " within int64: no window would be legal");
         }
     } else {
         if (spec.m_window_min != 0 || spec.m_window_max != 0 || spec.m_overlap != 0) {

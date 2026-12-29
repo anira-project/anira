@@ -3688,11 +3688,10 @@ std::optional<LegalWindows> legal_windows(int64_t window_min,
 // the anchor's windows [anchor_min, anchor_max]: a whole count only where the anchor's window is
 // a multiple of den (k * den gives k * num), so its smallest is the first such multiple's and its
 // largest the last's (ANIRA_UNBOUNDED under an unbounded anchor, or past int64). No rest product:
-// a largest below the smallest leaves no window, and the smallest past int64 is `m_min_past`.
+// a largest below the smallest means no anchor window is such a multiple.
 struct FollowerRange {
-    int64_t m_min = 0;
-    int64_t m_max = 0;
-    bool m_min_past = false;
+    std::optional<int64_t> m_min;  ///< nothing: the smallest passes int64
+    int64_t m_max = ANIRA_UNBOUNDED;
 };
 
 FollowerRange follower_range(int64_t anchor_min,
@@ -3701,13 +3700,7 @@ FollowerRange follower_range(int64_t anchor_min,
                              int64_t den) noexcept {
     FollowerRange range;
     const int64_t first = (anchor_min / den) + (anchor_min % den != 0 ? 1 : 0);
-    if (first > INT64_MAX / num) {
-        range.m_min_past = true;
-        range.m_min = ANIRA_UNBOUNDED;
-    } else {
-        range.m_min = first * num;
-    }
-    range.m_max = ANIRA_UNBOUNDED;
+    if (first <= INT64_MAX / num) { range.m_min = first * num; }
     if (anchor_max != ANIRA_UNBOUNDED) {
         const int64_t last = anchor_max / den;
         if (last <= INT64_MAX / num) { range.m_max = last * num; }
@@ -3895,19 +3888,31 @@ anira::scheduler::JobForm job_form(const anira_model_config& model,
                                                                anchor.m_max,
                                                                slot.m_ratio_num,
                                                                slot.m_ratio_den);
-                    const int64_t follower_min = range.m_min;
-                    const int64_t follower_max = range.m_max;
                     const std::string ratio_text =
                         std::to_string(slot.m_ratio_num) + "/" + std::to_string(slot.m_ratio_den);
                     // The smallest past int64: no anchor window gives the follower a count.
-                    if (range.m_min_past) {
+                    if (!range.m_min.has_value()) {
                         throw StatusError(ANIRA_ERROR_CONFIG,
                                           "model: " + job_slot_text(is_input, i, spec) +
-                                              ": its smallest window, the anchor's window_min " +
+                                              ": its smallest window, the anchor's smallest " +
                                               std::to_string(anchor.m_min) + " by its time ratio " +
                                               ratio_text +
                                               ", passes int64: no job could run; set a smaller "
                                               "window_min of the anchor or a smaller time ratio");
+                    }
+                    const int64_t follower_min = *range.m_min;
+                    const int64_t follower_max = range.m_max;
+                    // No anchor window in range a multiple of the denominator: no whole count.
+                    if (follower_max != ANIRA_UNBOUNDED && follower_max < follower_min) {
+                        throw StatusError(
+                            ANIRA_ERROR_CONFIG,
+                            "model: " + job_slot_text(is_input, i, spec) +
+                                ": no window of the anchor's [" + std::to_string(anchor.m_min) +
+                                ", " + std::to_string(anchor.m_max) +
+                                "] is a multiple of its time ratio's denominator " +
+                                std::to_string(slot.m_ratio_den) + " (ratio " + ratio_text +
+                                "), the windows that give it a whole count: no job could run; "
+                                "widen the anchor's window or change the ratio");
                     }
                     // A bounded anchor whose largest window by the ratio passes int64 leaves a
                     // follower without a window of its own no bound a job could reach: refused,
