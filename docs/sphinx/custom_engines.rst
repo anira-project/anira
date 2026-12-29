@@ -445,8 +445,10 @@ built-in one's are its own, below); a bit the header does not define is
   Alone it promises nothing in real time: a call at a length the engine has not run yet may
   allocate, which worker execution allows. With ``ANIRA_ENGINE_FLAG_REALTIME_SAFE`` beside it the
   engine promises that a call at any legal length allocates nothing, takes no lock and makes no
-  system call once prepare's warm-up has run (it runs the largest window a call runs first, then
-  the smallest and one between): inline and hybrid execution of a flexible window need both bits.
+  system call after prepare. Prepare's warm-up pass, where it runs, calls the largest window a
+  call runs first, then the smallest and one between; where none runs (a reused figure, no
+  warm-up), the engine makes room for the largest itself at load or prepare, whose templates
+  carry it. Inline and hybrid execution of a flexible window need both bits.
   Reported.
 - ``ANIRA_ENGINE_FLAG_STATE_ALIAS``: the engine keeps its own aliasing of a State pair: one stable
   buffer as both halves, never flipped (:ref:`engines-state`). Honoured per plan.
