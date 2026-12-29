@@ -3714,10 +3714,12 @@ std::string job_slot_text(bool is_input, size_t slot, const anira_tensor_spec& s
 // model does not have.
 anira::scheduler::JobForm job_form(const anira_model_config& model,
                                    const anira::capi::Derived& derived,
-                                   const anira_contract& snapshot) {
+                                   const anira_contract& snapshot,
+                                   bool stage_inputs) {
     const anira::capi::AsyncContract& contract = *snapshot.asynchronous();
     anira::scheduler::JobForm form;
     form.m_edge_cost = snapshot.m_edge_cost;
+    form.m_stage_inputs = stage_inputs;
     form.m_deadline_ms = contract.m_deadline_ms;
     form.m_deadline_orders = snapshot.m_scheduling.m_policy == ANIRA_SCHEDULING_REALTIME;
     const bool anchored = derived.m_has_anchor && derived.m_anchor_is_input &&
@@ -3821,25 +3823,18 @@ anira::scheduler::JobForm job_form(const anira_model_config& model,
                 }
             }
             // The chunk's storage of the slot: none for a State slot, a data-dependent output
-            // (its adapter writes the destination) and an unbounded Time axis.
+            // (its adapter writes the destination), an unbounded Time axis, and a Buffer input
+            // under the edge cost ANIRA_EDGE_ZERO_COPY, which no job can stage (submit binds it
+            // in place or refuses it; a Buffer input is never empty).
+            const bool never_staged = is_input && spec.m_role == ANIRA_ROLE_BUFFER &&
+                                      snapshot.m_edge_cost == ANIRA_EDGE_ZERO_COPY;
             const bool stored = spec.m_role != ANIRA_ROLE_STATE &&
-                                !slot.m_data_dependent_axis.has_value() && !slot.unbounded();
+                                !slot.m_data_dependent_axis.has_value() && !slot.unbounded() &&
+                                !never_staged;
             if (stored) {
                 slot.m_storage_dims = slot.m_dims;
                 if (slot.m_time_axis.has_value()) {
                     slot.m_storage_dims[*slot.m_time_axis] = slot.m_window_max;
-                }
-                // The chunk holds the slot at its effective maximum: a size past the address
-                // space (a window_max of that order) is refused before anything allocates.
-                if (!anira::scheduler::job_tensor::bytes_of(slot.m_storage_dims, slot.m_dtype)
-                         .has_value()) {
-                    throw StatusError(
-                        ANIRA_ERROR_CONFIG,
-                        "contract: window_max " + std::to_string(contract.m_window_max) +
-                            " makes " + job_slot_text(is_input, i, spec) +
-                            " larger than this address space holds at its effective "
-                            "maximum window " +
-                            std::to_string(slot.m_window_max) + ": set a smaller window_max");
                 }
             }
         }
@@ -3859,7 +3854,20 @@ anira::scheduler::JobForm job_form(const anira_model_config& model,
 void check_async_contract(const anira_model_config& model,
                           const anira::capi::ProcessorCarrier* processor,
                           bool stateful,
-                          const anira::capi::AsyncContract& contract) {
+                          const anira_contract& snapshot) {
+    const anira::capi::AsyncContract& contract = *snapshot.asynchronous();
+    // A processor's before_inference stages every input of a job, and the edge cost
+    // ANIRA_EDGE_ZERO_COPY refuses a staged tensor: no job with an input of the host's could run.
+    if (processor != nullptr && processor->desc().before_inference != nullptr &&
+        snapshot.m_edge_cost == ANIRA_EDGE_ZERO_COPY) {
+        for (const anira_tensor_spec& spec : model.m_inputs) {
+            if (spec.m_role != ANIRA_ROLE_BUFFER && spec.m_role != ANIRA_ROLE_STATIC) { continue; }
+            throw StatusError(ANIRA_ERROR_CONFIG,
+                              "contract: the edge cost is ANIRA_EDGE_ZERO_COPY, and the processor "
+                              "fills before_inference, which stages every input of a job (it may "
+                              "write the inputs it sees): no job with an input could run");
+        }
+    }
     for (const bool is_input : {true, false}) {
         const std::vector<anira_tensor_spec>& specs = is_input ? model.m_inputs : model.m_outputs;
         for (size_t i = 0; i < specs.size(); ++i) {
@@ -3900,15 +3908,11 @@ void check_async_contract(const anira_model_config& model,
 // (D3: anira holds nothing of the job's size; ANIRA_ERROR_CONFIG naming window_max), and a
 // data-dependent output whose engine side has another rank or order than its spec (a layout:
 // the destination's description is the spec's, ANIRA_ERROR_NOT_SUPPORTED naming the plan).
-// Last, a Buffer input that no job can stage keeps no storage in the chunks (the spec's "a slot
-// bound in place gets no chunk storage"): under the edge cost ANIRA_EDGE_ZERO_COPY, where every
-// plan binds it in place and no processor's before_inference stages it.
 void bind_job_plans(const anira_handler& handler,
                     anira::SessionElement& session,
-                    anira::scheduler::JobForm& form) {
+                    const anira::scheduler::JobForm& form) {
     const anira_model_config& model =
         handler.m_pipeline.m_variants[handler.m_pipeline.first_variant()];
-    std::vector<uint8_t> every_plan_binds(form.m_inputs.size(), 1);
     for (size_t index = 0; index < session.m_plans.size(); ++index) {
         anira::SessionElement::PlanSlot* plan = session.m_plans[index].get();
         if (plan == nullptr || plan->m_loaded == nullptr) { continue; }
@@ -3960,15 +3964,6 @@ void bind_job_plans(const anira_handler& handler,
         };
         plan->m_in_place_inputs = side(true);
         plan->m_in_place_outputs = side(false);
-        for (size_t i = 0; i < every_plan_binds.size(); ++i) {
-            every_plan_binds[i] = every_plan_binds[i] != 0 && plan->m_in_place_inputs[i] != 0;
-        }
-    }
-    if (form.m_edge_cost != ANIRA_EDGE_ZERO_COPY || form.m_stage_inputs) { return; }
-    for (size_t i = 0; i < form.m_inputs.size(); ++i) {
-        if (form.m_inputs[i].m_role == ANIRA_ROLE_BUFFER && every_plan_binds[i] != 0) {
-            form.m_inputs[i].m_storage_dims.clear();
-        }
     }
 }
 
@@ -4004,8 +3999,7 @@ void prepare_async_handler(anira_handler& handler, const anira_contract& contrac
     std::vector<anira::capi::Derived> variants =
         validate_variants(handler.m_pipeline, &snapshot, processors, engines);
     const anira::capi::Derived& derived = variants[first_variant];
-    const anira::capi::AsyncContract& async = *snapshot.asynchronous();
-    check_async_contract(model, processor, derived.m_stateful, async);
+    check_async_contract(model, processor, derived.m_stateful, snapshot);
     // The scheduling class and value (D15), from the contract alone: AUTO is REALTIME 50 with a
     // contract deadline, NORMAL 0 without.
     const anira::capi::Scheduling asked_scheduling = snapshot.m_scheduling;
@@ -4027,10 +4021,13 @@ void prepare_async_handler(anira_handler& handler, const anira_contract& contrac
                                variants[variant],
                                ANIRA_EXECUTION_WORKER);
     }
-    anira::scheduler::JobForm form = job_form(model, derived, snapshot);
     // A processor's before_inference sees the model inputs and may write them: every input of a
     // job is staged (D10's count says so), never the host's memory.
-    form.m_stage_inputs = processor != nullptr && processor->desc().before_inference != nullptr;
+    anira::scheduler::JobForm form =
+        job_form(model,
+                 derived,
+                 snapshot,
+                 processor != nullptr && processor->desc().before_inference != nullptr);
     const anira::VariantBounds bounds = variant_bounds(handler.m_pipeline);
     // The processor's init, as a Hard prepare runs it.
     if (processor != nullptr) { init_processor(handler, *processor); }

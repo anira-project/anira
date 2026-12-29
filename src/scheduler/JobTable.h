@@ -65,8 +65,8 @@ namespace scheduler {
 /// The host tensors of a job as anira reads and writes them (submit's checks, the run's staging).
 namespace job_tensor {
 
-/// Whether `tensor` is empty: rank 0 with no element is never one; an extent of 0 on any axis
-/// (shape[0] == 0 of a zeroed record included) is.
+/// Whether `tensor` is empty: a rank of 1 or more with an extent of 0 on any axis, as the _multi
+/// forms read the empty tensor. Rank 0 is one element (a zeroed record's too): never empty.
 bool is_empty(const anira_tensor& tensor) noexcept ANIRA_NONBLOCKING;
 
 /// The element strides of a host tensor's description: all-zero strides are packed row-major
@@ -82,11 +82,6 @@ bool conforms(const anira_tensor& tensor, size_t alignment) noexcept ANIRA_NONBL
 
 /// The first element of a host tensor that is not planar: its memory plus byte_offset.
 void* first_element(const anira_tensor& tensor) noexcept ANIRA_NONBLOCKING;
-
-/// The bytes of a packed tensor of these extents (a negative one counts 0) and dtype; nothing when
-/// the count does not fit in size_t (a window_max of the address space's size or more).
-std::optional<size_t> bytes_of(const std::vector<int64_t>& extents,
-                               anira_dtype dtype) noexcept ANIRA_NONBLOCKING;
 
 /// Copies the box `extents` (one extent per axis of the two tensors' rank, at most each one's
 /// shape) from `from` to `to`, both host tensors of one dtype described in any of the three ways
@@ -228,8 +223,10 @@ struct JobRecord {
     uint64_t m_stream = 0;
     /// Whether any tensor of the job is the host's (a non-empty one): such a pending ticket is
     /// not closed (D29). Written by the submitter before its publication, read by a close, which
-    /// may race a later submit's claim of the slot: an atomic (relaxed; the close's compare-and-
-    /// swap of the word decides).
+    /// may race a later submit's claim of the slot: an atomic (relaxed). A close that reads it
+    /// clear decides by its compare-and-swap of the word; one that reads it set looks at the word
+    /// again behind an acquire fence (the claim's release fence pairs with it), stale when the
+    /// record holds another job by then.
     std::atomic<bool> m_borrows{false};
 
     // ---- what the accessors read: relaxed atomics ---------------------------------------------

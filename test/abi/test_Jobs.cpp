@@ -1853,6 +1853,15 @@ TEST(AbiJobs, RefusalsAroundTheTableAnswerTheirStatus) {
                                                &err),
                   ANIRA_ERROR_OUT_OF_MEMORY)
             << err.message;
+        EXPECT_EQ(anira_handler_allocate_output(handler.get(),
+                                                0,
+                                                ANIRA_DOMAIN_HOST,
+                                                2,
+                                                huge.data(),
+                                                &tensor,
+                                                &err),
+                  ANIRA_ERROR_OUT_OF_MEMORY)
+            << err.message;
     }
 }
 
@@ -1938,6 +1947,127 @@ TEST(AbiJobs, TheSelectionPicksTheJobsPlan) {
     const anira_ticket ticket = submit_row(handler.get(), row(in.data(), 16), row(out.data(), 16));
     ASSERT_EQ(wait_ended(handler.get(), ticket), ANIRA_TICKET_DONE);
     EXPECT_EQ(info_of(handler.get(), ticket).plan, 0U);
+}
+
+namespace {
+
+/// An engine's edge statement: every output copied into the engine's own memory.
+anira_status ANIRA_CALL copying_outputs(void* /*loaded*/,
+                                        uint32_t is_input,
+                                        uint32_t /*slot*/,
+                                        anira_engine_edge* out,
+                                        void* /*user_data*/) noexcept {
+    if (is_input == 0U) { out->edge_class = static_cast<uint32_t>(ANIRA_EDGE_COPY); }
+    return ANIRA_OK;
+}
+
+/// The rig's pass-through as an engine that copies its outputs (a plan row of ANIRA_EDGE_COPY).
+class CopyingEngine {
+public:
+    explicit CopyingEngine(IdentityRig& rig) {
+        anira_engine_desc desc = rig.m_engine.desc();
+        desc.edge = copying_outputs;
+        anira_error err = ANIRA_ERROR_INIT;
+        EXPECT_EQ(anira_custom_engine_create(anira_test::k_custom, &desc, &m_engine, &err),
+                  ANIRA_OK)
+            << err.message;
+    }
+    ~CopyingEngine() { anira_custom_engine_destroy(m_engine); }
+    CopyingEngine(const CopyingEngine&) = delete;
+    CopyingEngine& operator=(const CopyingEngine&) = delete;
+    CopyingEngine(CopyingEngine&&) = delete;
+    CopyingEngine& operator=(CopyingEngine&&) = delete;
+
+    anira_custom_engine* get() const noexcept { return m_engine; }
+
+private:
+    anira_custom_engine* m_engine = nullptr;
+};
+
+}  // namespace
+
+// The prepare refusals of round 3's review: a plan that copies a slot under an unbounded window
+// (nothing of the job's size is staged), the edge cost ZERO_COPY over such a plan (no plan left),
+// a processor's before_inference under the edge cost ZERO_COPY (every input staged), and a chunk
+// whose slots fit the address space one by one but not together.
+TEST(AbiJobs, ThePrepareRefusesWhatNoJobCouldRun) {
+    const Context context;
+    const std::vector<anira_backend_id> candidates = custom_candidates();
+    {
+        IdentityRig rig;
+        const CopyingEngine engine(rig);
+        ModelConfig model = custom_model();
+        model.input(buffer_tensor("in", k_window_max, /*window=*/false));
+        model.output(buffer_tensor("out", k_window_max, /*window=*/false));
+        Handler handler(context, model, candidates, {}, engine.get());
+        anira_error err = ANIRA_ERROR_INIT;
+        EXPECT_EQ(handler.prepare(async_contract(), &err), ANIRA_ERROR_CONFIG);
+        EXPECT_NE(std::string(err.message).find("window_max"), std::string::npos) << err.message;
+        EXPECT_EQ(handler.prepare(async_contract(0, 0, 50, 1024), &err), ANIRA_OK) << err.message;
+    }
+    {
+        IdentityRig rig;
+        const CopyingEngine engine(rig);
+        Handler handler(context, identity_model(), candidates, {}, engine.get());
+        anira::Async async;
+        async.edge_cost = ANIRA_EDGE_ZERO_COPY;
+        anira_error err = ANIRA_ERROR_INIT;
+        EXPECT_EQ(handler.prepare(ContractHandle(async), &err), ANIRA_ERROR_EDGE_UNREACHABLE)
+            << err.message;
+    }
+    {
+        anira_processor_desc processor = ANIRA_PROCESSOR_DESC_INIT;
+        processor.before_inference = quiet_hook;
+        const std::array<anira_processor_desc, 1> processors{processor};
+        anira::Async async;
+        async.edge_cost = ANIRA_EDGE_ZERO_COPY;
+        const IdentityHandler handler(context, ContractHandle(async), identity_model(), processors);
+        EXPECT_EQ(handler.m_status, ANIRA_ERROR_CONFIG);
+        EXPECT_NE(std::string(handler.m_handler.m_err.message).find("before_inference"),
+                  std::string::npos)
+            << handler.m_handler.m_err.message;
+    }
+    {
+        // Each slot 2^63 bytes on 64 bits (2^29 on 32), the two together past the address space.
+        constexpr int64_t k_rows = 512;
+        const int64_t window = sizeof(size_t) == 8 ? int64_t{1} << 52 : int64_t{1} << 18;
+        ModelConfig model = custom_model();
+        TensorSpec in("in", ANIRA_DTYPE_F32, ANIRA_ROLE_BUFFER);
+        in.axis(0, ANIRA_AXIS_ANY, k_rows).axis(1, ANIRA_AXIS_TIME, ANIRA_DYNAMIC);
+        model.input(in);
+        TensorSpec out("out", ANIRA_DTYPE_F32, ANIRA_ROLE_BUFFER);
+        out.axis(0, ANIRA_AXIS_ANY, k_rows).axis(1, ANIRA_AXIS_TIME, ANIRA_DYNAMIC);
+        model.output(out);
+        const IdentityHandler handler(context, async_contract(0, 0, 50, window), std::move(model));
+        EXPECT_EQ(handler.m_status, ANIRA_ERROR_CONFIG);
+        EXPECT_NE(std::string(handler.m_handler.m_err.message).find("address space"),
+                  std::string::npos)
+            << handler.m_handler.m_err.message;
+    }
+}
+
+// The plan a job runs on is the one selected at its submit: with two variants, set_plan to the
+// second one's plan stamps the next job with it.
+TEST(AbiJobs, AJobRunsOnThePlanSelectedAtItsSubmit) {
+    const Context context;
+    IdentityRig rig;
+    const std::vector<anira_backend_id> candidates = custom_candidates();
+    const ModelConfig first = identity_model();
+    const ModelConfig second = identity_model();
+    const std::array<const anira_model_config*, 2> variants{first.native(), second.native()};
+    Handler handler(context, variants, candidates, {}, rig.m_engine.engine());
+    ASSERT_EQ(handler.prepare(async_contract()), ANIRA_OK) << handler.m_err.message;
+    AlignedFloats in(16);
+    AlignedFloats out(16);
+    const anira_ticket before =
+        submit_row(handler.m_handler, row(in.data(), 16), row(out.data(), 16));
+    ASSERT_EQ(wait_ended(handler.m_handler, before), ANIRA_TICKET_DONE);
+    EXPECT_EQ(info_of(handler.m_handler, before).plan, 0U);
+    ASSERT_EQ(anira_handler_set_plan(handler.m_handler, 1), ANIRA_OK);
+    const anira_ticket after =
+        submit_row(handler.m_handler, row(in.data(), 16), row(out.data(), 16));
+    ASSERT_EQ(wait_ended(handler.m_handler, after), ANIRA_TICKET_DONE);
+    EXPECT_EQ(info_of(handler.m_handler, after).plan, 1U);
 }
 
 // ============================================================================================

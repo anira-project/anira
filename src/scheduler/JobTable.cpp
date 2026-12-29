@@ -151,17 +151,6 @@ void copy_box(const anira_tensor& from,
     }
 }
 
-std::optional<size_t> bytes_of(const std::vector<int64_t>& extents,
-                               anira_dtype dtype) noexcept ANIRA_NONBLOCKING {
-    size_t bytes = tensor_run::dtype_size(dtype);
-    for (const int64_t extent : extents) {
-        const size_t count = extent > 0 ? static_cast<size_t>(extent) : 0U;
-        if (count != 0 && bytes > SIZE_MAX / count) { return std::nullopt; }
-        bytes *= count;
-    }
-    return bytes;
-}
-
 }  // namespace job_tensor
 
 namespace {

@@ -1,13 +1,16 @@
-// An Async session's ticket table (src/scheduler/JobTable.h, #341), white-box: the states of a
-// slot and the ticket that names it, the free stack, cancel and close against the run, the
+// An Async session's ticket table (src/scheduler/JobTable.h, #341), white-box: the host tensors of
+// a job (job_tensor: empty, strides, conforming, the first element, the copy of a box), the states
+// of a slot and the ticket that names it, the free stack, cancel and close against the run, the
 // generations within a table and across the handler's next one, the counts, the claim of a
 // Static store, and the table under several submitting, running and closing threads at once.
 // The C entries over it: test/abi/test_Jobs.cpp.
 
 #include <anira/abi/enums.h>
 #include <anira/abi/status.h>
+#include <anira/abi/tensor.h>
 #include <gtest/gtest.h>
 
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -53,6 +56,120 @@ uint32_t state_of(const JobTable& table, anira_ticket ticket) {
 }
 
 }  // namespace
+
+// ---- the host tensors of a job --------------------------------------------------------------
+
+namespace job_tensor = anira::scheduler::job_tensor;
+
+// A tensor is empty with a rank of 1 or more and an extent of 0 on any axis, never at rank 0 (one
+// element); all-zero strides read as packed, a planar tensor's axis 0 picks the plane.
+TEST(JobTensor, EmptyAndStrides) {
+    std::array<float, 8> data{};
+    anira_tensor packed{};
+    const std::array<int64_t, 2> shape{2, 4};
+    anira_tensor_init_host(&packed, data.data(), ANIRA_DTYPE_F32, 2, shape.data());
+    EXPECT_FALSE(job_tensor::is_empty(packed));
+    EXPECT_FALSE(job_tensor::is_empty(anira_tensor{}))
+        << "rank 0 is one element, a zeroed record's too (the _multi forms' empty tensor has a "
+           "rank of 1 or more)";
+    anira_tensor none = packed;
+    none.shape[1] = 0;
+    EXPECT_TRUE(job_tensor::is_empty(none));
+    anira_tensor scalar{};
+    anira_tensor_init_host(&scalar, data.data(), ANIRA_DTYPE_F32, 0, nullptr);
+    EXPECT_FALSE(job_tensor::is_empty(scalar)) << "rank 0 holds one element";
+
+    const std::array<int64_t, ANIRA_MAX_RANK> strides = job_tensor::strides_of(packed);
+    EXPECT_EQ(strides[0], 4);
+    EXPECT_EQ(strides[1], 1);
+    anira_tensor strided = packed;
+    strided.strides[0] = 1;
+    strided.strides[1] = 2;
+    EXPECT_EQ(job_tensor::strides_of(strided)[0], 1);
+    EXPECT_EQ(job_tensor::strides_of(strided)[1], 2);
+    const std::array<const void*, 2> planes{data.data(), data.data() + 4};
+    anira_tensor planar{};
+    anira_tensor_init_host_planar(&planar,
+                                  static_cast<const void*>(planes.data()),
+                                  2,
+                                  ANIRA_DTYPE_F32,
+                                  2,
+                                  shape.data());
+    EXPECT_EQ(job_tensor::strides_of(planar)[0], 0) << "axis 0 picks the plane";
+    EXPECT_EQ(job_tensor::strides_of(planar)[1], 1);
+}
+
+// A tensor conforms (binds in place) when it is packed, not planar and its first element (memory
+// plus byte_offset) sits on the alignment.
+TEST(JobTensor, ConformingAndTheFirstElement) {
+    alignas(64) std::array<float, 32> data{};
+    const std::array<int64_t, 2> shape{1, 16};
+    anira_tensor packed{};
+    anira_tensor_init_host(&packed, data.data(), ANIRA_DTYPE_F32, 2, shape.data());
+    EXPECT_TRUE(job_tensor::conforms(packed, 64));
+    EXPECT_EQ(job_tensor::first_element(packed), data.data());
+    anira_tensor explicit_packed = packed;
+    explicit_packed.strides[0] = 16;
+    explicit_packed.strides[1] = 1;
+    EXPECT_TRUE(job_tensor::conforms(explicit_packed, 64)) << "the packed strides, spelled out";
+    anira_tensor offset = packed;
+    offset.byte_offset = sizeof(float);
+    EXPECT_EQ(job_tensor::first_element(offset), data.data() + 1);
+    EXPECT_FALSE(job_tensor::conforms(offset, 64)) << "off the boundary";
+    EXPECT_TRUE(job_tensor::conforms(offset, 0)) << "no boundary asked";
+    anira_tensor strided = packed;
+    strided.strides[0] = 32;
+    strided.strides[1] = 2;
+    EXPECT_FALSE(job_tensor::conforms(strided, 64));
+    const std::array<const void*, 1> planes{data.data()};
+    anira_tensor planar{};
+    anira_tensor_init_host_planar(&planar,
+                                  static_cast<const void*>(planes.data()),
+                                  1,
+                                  ANIRA_DTYPE_F32,
+                                  2,
+                                  shape.data());
+    EXPECT_FALSE(job_tensor::conforms(planar, 64));
+}
+
+// copy_box copies a box element by element between any two descriptions: strided into packed,
+// planar into packed, packed into strided, and a box smaller than either tensor.
+TEST(JobTensor, CopyBoxBetweenTheThreeDescriptions) {
+    // Source [2, 3]: rows 0 1 2 / 10 11 12, as an interleaved buffer (strides {1, 2}).
+    std::array<float, 6> interleaved{0, 10, 1, 11, 2, 12};
+    const std::array<int64_t, 2> shape{2, 3};
+    anira_tensor from{};
+    anira_tensor_init_host(&from, interleaved.data(), ANIRA_DTYPE_F32, 2, shape.data());
+    from.strides[0] = 1;
+    from.strides[1] = 2;
+    std::array<float, 6> packed_data{};
+    anira_tensor packed{};
+    anira_tensor_init_host(&packed, packed_data.data(), ANIRA_DTYPE_F32, 2, shape.data());
+    job_tensor::copy_box(from, packed, shape.data(), sizeof(float));
+    EXPECT_EQ(packed_data, (std::array<float, 6>{0, 1, 2, 10, 11, 12}));
+
+    const std::array<float, 3> row0{5, 6, 7};
+    const std::array<float, 3> row1{8, 9, 4};
+    const std::array<const void*, 2> planes{row0.data(), row1.data()};
+    anira_tensor planar{};
+    anira_tensor_init_host_planar(&planar,
+                                  static_cast<const void*>(planes.data()),
+                                  2,
+                                  ANIRA_DTYPE_F32,
+                                  2,
+                                  shape.data());
+    job_tensor::copy_box(planar, packed, shape.data(), sizeof(float));
+    EXPECT_EQ(packed_data, (std::array<float, 6>{5, 6, 7, 8, 9, 4}));
+
+    std::array<float, 6> out{};
+    anira_tensor to_strided{};
+    anira_tensor_init_host(&to_strided, out.data(), ANIRA_DTYPE_F32, 2, shape.data());
+    to_strided.strides[0] = 1;
+    to_strided.strides[1] = 2;
+    const std::array<int64_t, 2> box{2, 2};
+    job_tensor::copy_box(packed, to_strided, box.data(), sizeof(float));
+    EXPECT_EQ(out, (std::array<float, 6>{5, 8, 6, 9, 0, 0})) << "the box alone, the rest untouched";
+}
 
 // ---- a slot and its ticket --------------------------------------------------------------------
 

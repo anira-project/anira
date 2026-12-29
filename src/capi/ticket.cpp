@@ -1055,7 +1055,7 @@ anira_status allocate_tensor(anira_handler* handler,
             dims[axis] = shape[axis];
         }
     }
-    const std::optional<size_t> bytes = anira::scheduler::job_tensor::bytes_of(dims, spec.m_dtype);
+    const std::optional<size_t> bytes = anira::tensor_run::bytes_of(dims, spec.m_dtype);
     ANIRA_CAPI_REQUIRE_AT(entry,
                           bytes.has_value(),
                           err,

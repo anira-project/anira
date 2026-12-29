@@ -29,6 +29,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <optional>
+#include <span>
 
 namespace anira::tensor_run {
 
@@ -44,6 +46,26 @@ inline size_t dtype_size(anira_dtype dtype) noexcept {
     const size_t bits = static_cast<size_t>(ANIRA_DTYPE_BITS(dtype)) *
                         static_cast<size_t>(ANIRA_DTYPE_LANES(dtype));
     return bits % 8 == 0 ? bits / 8 : 0;
+}
+
+/// The bytes of a packed tensor of these extents (a negative one counts 0) and dtype; nothing when
+/// the count does not fit in size_t (an extent of the address space's order: a window_max of 2^52
+/// on 64 bits, 2^32 on 32 bits, truncated by no cast). The one sizing of a chunk's buffers and of
+/// anira's own tensors.
+inline std::optional<size_t> bytes_of(std::span<const int64_t> extents,
+                                      anira_dtype dtype) noexcept {
+    size_t bytes = dtype_size(dtype);
+    for (const int64_t extent : extents) {
+        if (extent <= 0) {
+            bytes = 0;
+            continue;
+        }
+        if (static_cast<uint64_t>(extent) > SIZE_MAX) { return std::nullopt; }
+        const auto count = static_cast<size_t>(extent);
+        if (bytes > SIZE_MAX / count) { return std::nullopt; }
+        bytes *= count;
+    }
+    return bytes;
 }
 
 /// Whether the tensor names one pointer per channel (ANIRA_TENSOR_PLANAR).
