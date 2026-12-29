@@ -417,6 +417,14 @@ _patch_sphinx_js_static_instance_twins()
 templates_path = ['@SPHINX_SOURCE_DIR@/_templates']
 exclude_patterns = ['_build', 'Thumbs.db', '.DS_Store', 'venv']
 
+# index.rst and getting_started.rst include README.md in pieces through the MyST parser, and the
+# include parses each piece as a document of its own. A piece starts where its README section
+# does, at ``##`` or ``###``, and its sections land under the including page's section, which is
+# the nesting the pages want; MyST's check that a document's headings start at H1 does not fit a
+# piece. The check has one type for that and for a skipped heading level, so the suppression also
+# mutes a skipped level in README.md and CHANGELOG.md, the only Markdown the docs read.
+suppress_warnings = ['myst.header']
+
 # -- Options for HTML output -------------------------------------------------
 # https://www.sphinx-doc.org/en/master/usage/configuration.html#options-for-html-output
 
