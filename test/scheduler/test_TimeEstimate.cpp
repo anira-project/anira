@@ -5,6 +5,7 @@
 // measures (the smallest legal window, the largest a call runs, the legal window nearest their
 // middle). Plain arithmetic over dyadic times, which every step represents exactly.
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <string>
@@ -235,6 +236,72 @@ TEST(TimeEstimate, TheLargestTimePerHopIsTheBruteForcesOverTheLegalHops) {
             }
         }
     }
+}
+
+// How far a window's time exceeds a time per anchor element (#330: a queue of windows ahead of
+// the needed one, each adding its time beyond the stream's time of its elements) equals the brute
+// force over every legal hop: the line (an end decides), the curves (the top between two legal
+// hops decides where it lies inside), a flat figure (the smallest hop), with and without an
+// overlap, at per-element times that put the top at each end and inside.
+TEST(TimeEstimate, TheLargestExcessOverATimePerElementIsTheBruteForcesOverTheLegalHops) {
+    const MeasuredPoints steep{.m_low = {.m_window = k_low, .m_ms = 0.01},
+                               .m_mid = {.m_window = k_mid, .m_ms = 3.0},
+                               .m_high = {.m_window = k_high, .m_ms = 3.2}};
+    const std::vector<std::pair<std::string, MeasuredPoints>> cases{
+        {"linear", measured(linear)},
+        {"sublinear", measured(sublinear)},
+        {"convex", measured(convex)},
+        {"steep", steep}};
+    size_t inside = 0;
+    for (const auto& [name, points] : cases) {
+        for (const int64_t overlap : {int64_t{0}, int64_t{16}}) {
+            MeasuredPoints shifted = points;
+            shifted.m_low.m_window += overlap;
+            shifted.m_mid.m_window += overlap;
+            shifted.m_high.m_window += overlap;
+            const TimeEstimate estimate = TimeEstimate::through(shifted);
+            for (const double per_element : {0.0, 0.0001, 0.0005, 0.001, 0.01}) {
+                for (const int64_t step : {int64_t{1}, int64_t{8}, k_step}) {
+                    double brute = -1e300;
+                    int64_t at = 0;
+                    for (int64_t hop = k_low; hop <= k_high; hop += step) {
+                        const double above =
+                            estimate.at(hop + overlap) - (per_element * static_cast<double>(hop));
+                        if (above > brute) {
+                            brute = above;
+                            at = hop;
+                        }
+                    }
+                    EXPECT_NEAR(estimate.largest_above(
+                                    {.m_smallest = k_low, .m_step = step, .m_largest = k_high},
+                                    overlap,
+                                    per_element),
+                                brute,
+                                1e-12)
+                        << name << ", overlap " << overlap << ", " << per_element
+                        << " ms per element, step " << step << ", at hop " << at;
+                    if (at > k_low && at + step <= k_high) { ++inside; }
+                }
+            }
+        }
+    }
+    EXPECT_GT(inside, 4U) << "the cases must include a top between the ends";
+    // A flat figure: the smallest hop decides, one legal hop alone its own.
+    EXPECT_DOUBLE_EQ(
+        TimeEstimate::flat(2.0).largest_above({.m_smallest = 64, .m_step = 1, .m_largest = 128},
+                                              0,
+                                              0.01),
+        2.0 - 0.64);
+    EXPECT_DOUBLE_EQ(
+        TimeEstimate::flat(2.0).largest_above({.m_smallest = 64, .m_step = 0, .m_largest = 64},
+                                              0,
+                                              0.01),
+        2.0 - 0.64);
+    // Estimates measured over other windows are not judged to cover each other.
+    const TimeEstimate other = TimeEstimate::through(
+        {.m_low = {.m_window = 32, .m_ms = 5.0}, .m_high = {.m_window = 128, .m_ms = 6.0}});
+    EXPECT_FALSE(other.covers(TimeEstimate::through(measured(linear))))
+        << "above it everywhere both are defined, but over other windows";
 }
 
 // Scaled into another unit (hop periods) the estimate keeps its shape: every figure times the

@@ -3064,8 +3064,10 @@ namespace {
 /// anchor elements (blocks of `m_first`, `m_last` and every multiple of `m_quantum` between them),
 /// times in `m_time_scale` units per position unit (a block's period is its units times that). The
 /// windows are the legal anchor hops `m_hops` (a fixed window: one hop), and an inference of w
-/// elements takes `m_overhead` + `m_per_element` w time units (D34's line); an idle executor picks
-/// a job up `m_pickup` time units after its call; n executors; the driver ratio `m_beta_num` /
+/// elements takes `m_overhead` + `m_per_element` w time units (D34's line), plus `m_bow` (w - lo)
+/// (hi - w) between the smallest and the largest window a call runs (D34's curve, its parabola
+/// through the three points exact); an idle inference thread picks a job up `m_pickup` time units
+/// after its call; n parallel inferences; the driver ratio `m_beta_num` /
 /// `m_beta_den` (m_time_scale a multiple of the denominator: every wait whole). The output follows
 /// the anchor, one sample per element.
 struct TimedCase {
@@ -3083,8 +3085,14 @@ struct TimedCase {
     int64_t m_beta_num = 0;
     int64_t m_beta_den = 4;
     double m_host_rate = 8000.0;
+    int64_t m_bow = 0;
+    int64_t m_curve_high = 0;  // the largest window a call runs, where m_bow is above 0
 
-    int64_t time_of(int64_t window) const { return m_overhead + (m_per_element * window); }
+    int64_t time_of(int64_t window) const {
+        const int64_t bow =
+            m_bow > 0 ? m_bow * (window - m_hops.m_first) * (m_curve_high - window) : 0;
+        return m_overhead + (m_per_element * window) + bow;
+    }
     /// A time in ms at the host rate.
     double ms(int64_t time) const {
         return static_cast<double>(time) / static_cast<double>(m_time_scale * m_units) /
@@ -3104,14 +3112,18 @@ struct TimedCase {
                                 ms(time_of(m_hops.m_first)),
                                 static_cast<double>(m_beta_num) / static_cast<double>(m_beta_den));
     }
-    /// D34's estimate of the session: the line through the smallest and the largest window a call
-    /// runs, or the one window's figure.
+    /// D34's estimate of the session: through the smallest and the largest window a call runs (and
+    /// the middle one, which the curve's bow lifts), or the one window's figure.
     TimeEstimate estimate() const {
         if (!m_varying) { return TimeEstimate::flat(ms(time_of(m_hops.m_first))); }
         const capi::CallAnchorHops calls = capi::call_anchor_hops(derived(), contract());
-        return TimeEstimate::through(
-            {.m_low = {.m_window = calls.m_smallest, .m_ms = ms(time_of(calls.m_smallest))},
-             .m_high = {.m_window = calls.m_largest, .m_ms = ms(time_of(calls.m_largest))}});
+        MeasuredPoints points{
+            .m_low = {.m_window = calls.m_smallest, .m_ms = ms(time_of(calls.m_smallest))},
+            .m_high = {.m_window = calls.m_largest, .m_ms = ms(time_of(calls.m_largest))}};
+        if (const int64_t middle = calls.middle_hop(); middle != 0) {
+            points.m_mid = {.m_window = middle, .m_ms = ms(time_of(middle))};
+        }
+        return TimeEstimate::through(points);
     }
     LatencyCalculator calculator() const {
         return {derived(), contract(), static_cast<uint32_t>(m_n), estimate(), ms(m_pickup)};
@@ -3131,9 +3143,10 @@ struct TimedCase {
         text << (m_varying ? "windows " : "window ") << m_hops.m_first;
         if (m_varying) { text << " + i " << m_hops.m_step << " to " << m_hops.m_last; }
         text << ", blocks " << m_first << " to " << m_last << " by " << m_quantum << " of 1/"
-             << m_units << ", inference " << m_overhead << " + " << m_per_element << " w, pickup "
-             << m_pickup << " (units of 1/" << m_time_scale << "), n " << m_n << ", beta "
-             << m_beta_num << "/" << m_beta_den;
+             << m_units << ", inference " << m_overhead << " + " << m_per_element << " w + "
+             << m_bow << " (w - lo)(" << m_curve_high << " - w), pickup " << m_pickup
+             << " (units of 1/" << m_time_scale << "), n " << m_n << ", beta " << m_beta_num << "/"
+             << m_beta_den;
         return text.str();
     }
 };
@@ -3285,26 +3298,36 @@ Periods random_periods(const TimedCase& c, std::mt19937& random, size_t count, b
     return periods;
 }
 
-/// A host's worst pattern, `rounds` times: up to the smallest block before a smallest window ends,
-/// then a period of the smallest block alone that ends it, `tiny` periods of the smallest block,
-/// and a full period (a burst host: the largest blocks that fit, closed by the smallest; a paced
-/// one: the largest block).
+/// A host's worst pattern, `rounds` times: up to the smallest block before the next window ends
+/// (the elements that wait reach the smallest legal window, tracked as the session forms its
+/// windows), then a period of the smallest block alone that ends it, `tiny` periods of the smallest
+/// block, and a full period (a burst host: the largest blocks that fit, closed by the smallest; a
+/// paced one: the largest block).
 Periods adversarial_periods(const TimedCase& c, int64_t tiny, bool burst, size_t rounds) {
     const std::vector<int64_t> blocks = c.blocks();
-    const int64_t window_units = c.m_hops.m_first * c.m_units;
     Periods periods;
     int64_t position = 0;
+    int64_t formed = 0;
+    // A block brought as a call brings it: the windows its elements allow are formed, greedily.
+    const auto bring = [&](int64_t block) {
+        position += block;
+        const int64_t elements = position / c.m_units;
+        for (int64_t hop = c.m_hops.largest_at_or_below(elements - formed); hop > 0;
+             hop = c.m_hops.largest_at_or_below(elements - formed)) {
+            formed += hop;
+        }
+    };
     for (size_t round = 0; round < rounds; ++round) {
-        const int64_t target = ((position / window_units) + 1) * window_units;
-        while (target - c.m_first - position >= c.m_first) {
+        const int64_t target = (formed + c.m_hops.m_first) * c.m_units;
+        while (target - position > c.m_first) {
             const int64_t block =
                 std::max(largest_block_within(blocks, target - c.m_first - position), c.m_first);
             periods.push_back({block});
-            position += block;
+            bring(block);
         }
         for (int64_t i = 0; i <= tiny; ++i) {
             periods.push_back({c.m_first});
-            position += c.m_first;
+            bring(c.m_first);
         }
         std::vector<int64_t> full;
         if (burst && 2 * c.m_first <= c.m_last) {
@@ -3317,7 +3340,7 @@ Periods adversarial_periods(const TimedCase& c, int64_t tiny, bool burst, size_t
         } else {
             full.push_back(c.m_last);
         }
-        for (const int64_t block : full) { position += block; }
+        for (const int64_t block : full) { bring(block); }
         periods.push_back(full);
     }
     return periods;
@@ -3489,6 +3512,9 @@ TEST(LatencyCalculatorSequences, RandomAndWorstSequencesNeverMiss) {
     size_t checked = 0;
     size_t reached = 0;
     size_t raised = 0;
+    size_t raised_reached = 0;
+    size_t raised_needed = 0;
+    size_t curves = 0;
     for (int i = 0; i < 160; ++i) {
         TimedCase c;
         c.m_varying = pick(0, 1) == 1;
@@ -3513,9 +3539,25 @@ TEST(LatencyCalculatorSequences, RandomAndWorstSequencesNeverMiss) {
         // overhead up to two smallest windows' time and a slope below one element's time.
         c.m_overhead = pick(0, 8 * window_units);
         c.m_per_element = pick(0, 3) * c.m_units;
+        // A third of the flexible windows on D34's curve: a bow that lifts the middle well above
+        // the line, beyond the warm-up's tolerance (20 % of the middle's figure).
+        if (c.m_varying && pick(0, 2) == 0) {
+            const capi::CallAnchorHops calls = capi::call_anchor_hops(c.derived(), c.contract());
+            const int64_t middle = calls.middle_hop();
+            if (middle != 0) {
+                c.m_curve_high = calls.m_largest;
+                const int64_t span = (middle - c.m_hops.m_first) * (calls.m_largest - middle);
+                c.m_bow = std::max<int64_t>(1, c.time_of(middle) / std::max<int64_t>(span, 1));
+                if (!c.estimate().is_curve()) { c.m_bow = 0; }
+            }
+        }
         // Keep up at every legal window with a margin: below 0.9 n of the window's time.
         bool keeps_up = true;
-        for (int64_t hop = c.m_hops.m_first; hop <= c.m_hops.m_last; hop += c.m_hops.m_step) {
+        const int64_t largest_run =
+            c.m_varying ? capi::call_anchor_hops(c.derived(), c.contract()).m_largest
+                        : c.m_hops.m_first;
+        for (int64_t hop = c.m_hops.m_first; hop <= std::min(c.m_hops.m_last, largest_run);
+             hop += c.m_hops.m_step) {
             if (10 * c.time_of(hop) >= 9 * c.m_n * hop * 4 * c.m_units) { keeps_up = false; }
             if (!c.m_varying) { break; }
         }
@@ -3536,51 +3578,74 @@ TEST(LatencyCalculatorSequences, RandomAndWorstSequencesNeverMiss) {
         const auto reported = static_cast<int64_t>(calculator.get_synced_output_latencies()[0]);
         EXPECT_GE(calculator.get_latency_hops_over_sequences(),
                   calculator.get_latency_hops_over_grid() - 1e-12);
+        const bool sequence_raises = calculator.get_latency_hops_over_sequences() >
+                                     calculator.get_latency_hops_over_grid() + 1e-12;
         if (check.m_needed == reported) { ++reached; }
-        if (calculator.get_latency_hops_over_sequences() >
-            calculator.get_latency_hops_over_grid() + 1e-12) {
+        if (sequence_raises) {
             ++raised;
+            // How close the worst sequences found come to the figure the bound raised it to.
+            if (check.m_needed == reported) { ++raised_reached; }
+            if (check.m_needed >
+                static_cast<int64_t>(std::floor(calculator.get_latency_hops_over_grid() *
+                                                static_cast<double>(c.m_hops.m_first)))) {
+                ++raised_needed;
+            }
         }
+        if (c.m_bow > 0) { ++curves; }
         ++checked;
     }
     EXPECT_GT(checked, 80U);
     EXPECT_GT(raised, 10U) << "the cases must include ranges whose sequences need more";
     EXPECT_GT(reached, 10U) << "the worst sequences found reach the reported latency in some cases";
+    EXPECT_GT(raised_needed, raised / 2)
+        << "where the bound raises the figure, the worst sequences mostly need more than every "
+           "block held";
+    EXPECT_GT(raised_reached, 3U) << "and some reach the raised figure exactly";
+    EXPECT_GT(curves, 5U) << "the cases must include D34's curve";
 }
 
 // The closed forms for constant blocks equal the time-based simulation: a fixed contract's one
-// block, called by a paced host, needs exactly the latency it reports, and holds exactly its
-// slots in flight (the oracle timings of the closed forms, whole blocks).
+// block, called by a paced host, needs exactly the latency it reports (the oracle timings of the
+// closed forms, whole and fractional blocks, positions in units of 1/q elements), and a whole
+// block holds no more than its slots in flight. A fractional block can hold one more where an
+// inference takes one hop's period (R of 1, an inference of one sample): at blocks of half a
+// sample, two parallel inferences and a driver ratio of 1, the window a call forms ends two calls
+// later, the call between needs nothing and returns at once, and the next forms its window before
+// it collects the one before; the closed form's S counts that window collected by the call between,
+// whose deadline its end meets. That count predates #330 and is a follow-up of its own.
 TEST(LatencyCalculatorSequences, ConstantBlocksStillEqualTheClosedForms) {
     size_t checked = 0;
     for (const OracleCase& o : oracle_timings()) {
-        if (o.m_q != 1 || o.m_reference == 512) { continue; }
+        if (o.m_reference == 512 || o.m_q > 32) { continue; }
+        // A block of p R / q elements: p R units of 1/q elements.
         const int64_t block = o.m_p * o.m_reference;
         const TimedCase c{.m_hops = {.m_first = o.m_reference, .m_last = o.m_reference},
-                          .m_units = 1,
+                          .m_units = o.m_q,
                           .m_first = block,
                           .m_quantum = block,
                           .m_last = block,
                           .m_time_scale = 4,
-                          .m_overhead = 4 * o.m_inference_samples,
-                          .m_pickup = 4 * o.m_pickup_samples,
+                          .m_overhead = 4 * o.m_q * o.m_inference_samples,
+                          .m_pickup = 4 * o.m_q * o.m_pickup_samples,
                           .m_n = o.m_n,
                           .m_beta_num = o.m_beta_quarters,
                           .m_beta_den = 4};
         const LatencyCalculator calculator = c.calculator();
         if (!calculator.is_feasible()) { continue; }
-        const Periods constant(200 + static_cast<size_t>(8 * o.m_inference_samples / block),
+        const Periods constant(static_cast<size_t>(60 * o.m_q) +
+                                   static_cast<size_t>(8 * o.m_q * o.m_inference_samples / block) +
+                                   200,
                                std::vector<int64_t>{block});
         EXPECT_EQ(least_latency(c, constant, false),
                   static_cast<int64_t>(calculator.get_synced_output_latencies()[0]))
             << c.describe();
         EXPECT_LE(simulate_timed(c, constant, calculator.get_synced_output_latencies()[0], false)
                       .m_in_flight,
-                  calculator.get_num_structs())
+                  calculator.get_num_structs() + (o.m_q == 1 ? 0 : 1))
             << c.describe();
         ++checked;
     }
-    EXPECT_GT(checked, 200U);
+    EXPECT_GT(checked, 400U);
 }
 
 // Inline execution, sized for no inference time: with every host block a legal window (a flexible
@@ -3616,4 +3681,34 @@ TEST(LatencyCalculatorSequences, InlineDeliversEveryBlockWithTheChunkingAlone) {
         }
         if (chunking > 0) { EXPECT_EQ(needed, chunking) << "the chunking needs all of it"; }
     }
+}
+
+// The paths where no sequence bound stands: a range whose windows keep up neither one by one nor
+// call by call (windows of 64 to 4096, 100 ms each at 8000 Hz) is flagged, and sized without a
+// throw; a range whose sequences need a latency past what the units count (2^48: a pickup margin
+// of 2^48 - 1 ms on blocks of 1 and 2 samples at 1000 Hz) is refused, where 1 ms less, or the
+// one block of 1 sample (no sequences), is sized.
+TEST(LatencyCalculatorSequences, ARangeNoPoolKeepsUpWithIsFlaggedAndOnePastTheUnitsRefused) {
+    const capi::Derived flexible = varying_streams({.m_first = 64, .m_step = 1, .m_last = 4096});
+    capi::HardContract slow = hard_contract(4096.0, 8000.0, 100.0, 0.0);
+    slow.m_host_block_min = 64.0;
+    const LatencyCalculator flagged(flexible, slow, 2, 100.0, 0.0);
+    EXPECT_FALSE(flagged.is_feasible());
+    EXPECT_NO_THROW(static_cast<void>(flagged.get_synced_output_latencies()));
+
+    const double past = std::ldexp(1.0, 48) - 1.0;
+    capi::HardContract range = hard_contract(2.0, 1000.0, 0.5, 0.0);
+    range.m_host_block_min = 1.0;
+    const LatencyCalculator sized(streams({1}, {1}), range, 1, 0.5, past - 1.0);
+    EXPECT_DOUBLE_EQ(sized.get_latency_hops_over_sequences(), std::ldexp(1.0, 48));
+    try {
+        const LatencyCalculator refused(streams({1}, {1}), range, 1, 0.5, past);
+        ADD_FAILURE() << "a range whose sequences need 2^48 units and more is refused";
+    } catch (const std::invalid_argument& error) {
+        EXPECT_NE(std::string(error.what()).find("too large to represent"), std::string::npos)
+            << error.what();
+    }
+    EXPECT_NO_THROW(static_cast<void>(
+        LatencyCalculator(streams({1}, {1}), hard_contract(1.0, 1000.0, 0.5, 0.0), 1, 0.5, past)))
+        << "the one block has no sequences to refuse";
 }
