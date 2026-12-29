@@ -173,8 +173,10 @@ typedef struct anira_job_counts {
  * that conforms binds in place where the plan binds the slot in place, every other one
  * is staged (see the header); under an unbounded effective maximum anira stages nothing
  * of the job's size, and a tensor that would be staged, or a job off the grid, is
- * refused. A refusal returns at once, records nothing in anira_handler_rt_error and
- * leaves no ticket.
+ * refused. A refusal returns at once and leaves no ticket; every one but
+ * ANIRA_ERROR_CAPACITY is recorded in anira_handler_rt_error and logged once through the
+ * real-time queue, naming the slot, while ANIRA_ERROR_CAPACITY is back-pressure, counted
+ * as refused (anira_handler_job_counts) and not recorded.
  * @param handler A handler prepared under an Async contract.
  * @param inputs One tensor per slot of the model config's input list (see the header): a Buffer
  *        input's whole tensor, a Static input's value or the empty tensor, the empty

@@ -6785,12 +6785,14 @@ export class AniraBindings {
 
   /**
    * The entries of the prepared handler: the chunks that can be in flight at once, each
-   * holding one chunk from its pre_process to its post_process. anira_processor_ctx.entry
-   * names one of them, 0 .. num_entries - 1, in every phase callback: the size of a
-   * processor's per-chunk scratch, allocated in its prepare function (the handler counts
-   * as prepared there, and anira_prepare_info.num_entries carries the same count) and
-   * indexed by the entry at run time. Fixed by anira_handler_prepare for the life of the
-   * session; the next prepare may change it.
+   * holding one chunk from its pre_process to its post_process (under an Async contract
+   * the pool of parallel chunks, anira_contract_async_set_policy, each holding one job's
+   * inference). anira_processor_ctx.entry names one of them, 0 .. num_entries - 1, in
+   * every phase callback: the size of a processor's per-chunk scratch, allocated in its
+   * prepare function (the handler counts as prepared there, and
+   * anira_prepare_info.num_entries carries the same count) and indexed by the entry at
+   * run time. Fixed by anira_handler_prepare for the life of the session; the next
+   * prepare may change it.
    *
    * @param handler A prepared handler.
    * @returns The count; 0 for a NULL or unprepared handler.
@@ -7772,7 +7774,8 @@ export class AniraBindings {
    * @param handler A prepared handler.
    * @param slot The slot: the tensor's position in the model config's output list.
    * @returns The latency; 0 for an output that is not Streamed (Static, State), a NULL or
-   *   unprepared handler or an index out of range.
+   *   unprepared handler, a handler prepared under an Async contract (no stream) or an
+   *   index out of range.
    * Thread: [thread-safe] ANIRA_NONBLOCKING
    */
   anira_handler_get_latency(handler: number, slot: number): number {
@@ -7788,8 +7791,9 @@ export class AniraBindings {
    * @param handler A prepared handler.
    * @param count In: the capacity of out; out: the number of output tensors.
    * @param out Receives one latency per output slot, in slot order: one entry per tensor
-   *   of the model config's output list, 0 for one that is not Streamed (Static, State); or
-   *   NULL to ask for the count.
+   *   of the model config's output list, 0 for one that is not Streamed (Static, State) and
+   *   for every slot of a handler prepared under an Async contract; or NULL to ask for the
+   *   count.
    * @returns ANIRA_OK; ANIRA_INCOMPLETE when out is too short (count holds the total);
    *   ANIRA_ERROR_INVALID_ARGUMENT for a NULL handler or count; ANIRA_ERROR_NOT_PREPARED
    *   before a successful prepare. A failed status throws an AniraError.
@@ -8118,8 +8122,10 @@ export class AniraBindings {
    * A tensor that conforms binds in place where the plan binds the slot in place, every
    * other one is staged (see the header); under an unbounded effective maximum anira
    * stages nothing of the job's size, and a tensor that would be staged, or a job off the
-   * grid, is refused. A refusal returns at once, records nothing in
-   * anira_handler_rt_error and leaves no ticket.
+   * grid, is refused. A refusal returns at once and leaves no ticket; every one but
+   * ANIRA_ERROR_CAPACITY is recorded in anira_handler_rt_error and logged once through
+   * the real-time queue, naming the slot, while ANIRA_ERROR_CAPACITY is back-pressure,
+   * counted as refused (anira_handler_job_counts) and not recorded.
    *
    * @param handler A handler prepared under an Async contract.
    * @param inputs One tensor per slot of the model config's input list (see the header):

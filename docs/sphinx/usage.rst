@@ -82,8 +82,15 @@ What this pre-release does not run yet
 
    * - Not yet
      - Refused with
-   * - the Async contract
+   * - an Async job of a model with a Streamed tensor (a job cut into windows)
+     - ``ANIRA_ERROR_NOT_SUPPORTED`` at prepare, naming the tensor
+   * - an Async contract over a processor that fills ``pre_process`` or ``post_process``
      - ``ANIRA_ERROR_NOT_SUPPORTED`` at prepare
+   * - a variant added to or removed from a prepared Async handler
+     - ``ANIRA_ERROR_NOT_SUPPORTED``
+   * - an Async job's deadline judged (``LATE``, ``ANIRA_LATE_DROP``); ``NORMAL`` Async work on the
+       normal threads
+     - a job past its deadline ends ``DONE``; ``NORMAL`` jobs run on the realtime threads
    * - a Buffer spec under a Hard contract
      - ``ANIRA_ERROR_NOT_SUPPORTED`` at prepare, naming the tensor
    * - a host domain other than ``ANIRA_DOMAIN_HOST``

@@ -48,8 +48,9 @@ number where the C entry takes a 64-bit integer, bounded by ``Number.MAX_SAFE_IN
 ``undefined`` is no limit, and a value that is no positive safe integer throws
 ``ANIRA_ERROR_INVALID_ARGUMENT``), and
 a handle's ``async()`` reads an Async contract back into those options, a loaded file's alike:
-``ContractHandle.async(anira, contract.async())`` gives an equal contract. An Async contract is
-refused at prepare in this pre-release; the Async calls on a Hard contract, and the Hard ones on an
+``ContractHandle.async(anira, contract.async())`` gives an equal contract. A handler prepares
+under an Async contract, whose jobs a page submits through the C entries in this pre-release (the
+TypeScript ``Ticket`` comes later in M3); the Async calls on a Hard contract, and the Hard ones on an
 Async contract, throw ``ANIRA_ERROR_WRONG_CONTRACT``.
 
 .. js:autoclass:: ContractHandle.ContractHandle

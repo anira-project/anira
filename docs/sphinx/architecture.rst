@@ -48,8 +48,9 @@ the State pair. Its life, under a Hard contract:
 
 The pool of chunks is sized at prepare from the latency's closed form (twice the chunks the stream
 keeps in flight, so a wait-free ``reset`` never runs short; :doc:`latency`, *Inference slots*).
-Under an Async contract, refused at prepare in this pre-release, every phase runs on an inference
-thread.
+Under an Async contract every phase of a job runs on an inference thread, on a chunk of a pool
+of ``parallel`` chunks that the job claims when a thread takes it; its tensors are bound in place
+or staged into the chunk's storage (:ref:`usage-async`).
 
 The plan table
 --------------

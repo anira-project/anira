@@ -85,17 +85,17 @@
  * plans are one per variant, model entry of that variant and candidate naming that entry's
  * engine and a provider it accepts (anira_pipeline_add_inference: the variants of an inference
  * stage are models of one form, which one stream runs and anira_handler_set_plan switches
- * between), an Async contract is refused at prepare, and a ring dtype that differs from its
- * spec's dtype is refused at prepare unless the pipeline's processor fills the phase that moves
- * that ring (pre_process for an input, post_process for an output), since nothing in anira
- * converts. Every tensor of either side has one declared host-end domain
- * (anira_contract_set_host_domain, default ANIRA_DOMAIN_HOST): the domain anira allocates the
- * ring, the model tensor, the Static store and, overriding the backend's domain of the plans
- * that run the pair (host memory for every backend of this pre-release), the state buffers of
- * the slot in, and the domain all four processor phases work in; the plan report's slot rows
- * carry it as from_domain of an input and to_domain of an output, against the backend's domain
- * on the other side. Anything but ANIRA_DOMAIN_HOST is ANIRA_ERROR_NOT_SUPPORTED at prepare in
- * this pre-release.
+ * between), an Async contract's jobs are one inference over Buffer, Static and State tensors
+ * (anira/abi/ticket.h), and a ring dtype that differs from its spec's dtype is refused at
+ * prepare unless the pipeline's processor fills the phase that moves that ring (pre_process for
+ * an input, post_process for an output), since nothing in anira converts. Every tensor of
+ * either side has one declared host-end domain (anira_contract_set_host_domain, default
+ * ANIRA_DOMAIN_HOST): the domain anira allocates the ring, the model tensor, the Static store
+ * and, overriding the backend's domain of the plans that run the pair (host memory for every
+ * backend of this pre-release), the state buffers of the slot in, and the domain all four
+ * processor phases work in; the plan report's slot rows carry it as from_domain of an input and
+ * to_domain of an output, against the backend's domain on the other side. Anything but
+ * ANIRA_DOMAIN_HOST is ANIRA_ERROR_NOT_SUPPORTED at prepare in this pre-release.
  */
 
 #include <stddef.h>
@@ -1140,12 +1140,14 @@ ANIRA_API const anira_plan_report* ANIRA_CALL anira_handler_plan_report(const an
 
 /**
  * @brief The entries of the prepared handler: the chunks that can be in flight at once, each
- * holding one chunk from its pre_process to its post_process. anira_processor_ctx.entry
- * names one of them, 0 .. num_entries - 1, in every phase callback: the size of a
- * processor's per-chunk scratch, allocated in its prepare function (the handler counts
- * as prepared there, and anira_prepare_info.num_entries carries the same count) and
- * indexed by the entry at run time. Fixed by anira_handler_prepare for the life of the
- * session; the next prepare may change it.
+ * holding one chunk from its pre_process to its post_process (under an Async contract
+ * the pool of parallel chunks, anira_contract_async_set_policy, each holding one job's
+ * inference). anira_processor_ctx.entry names one of them, 0 .. num_entries - 1, in
+ * every phase callback: the size of a processor's per-chunk scratch, allocated in its
+ * prepare function (the handler counts as prepared there, and
+ * anira_prepare_info.num_entries carries the same count) and indexed by the entry at run
+ * time. Fixed by anira_handler_prepare for the life of the session; the next prepare may
+ * change it.
  * @param handler A prepared handler.
  * @return The count; 0 for a NULL or unprepared handler.
  * @par Thread contract
@@ -1748,15 +1750,17 @@ ANIRA_API anira_status ANIRA_CALL anira_handler_remove_variant(anira_handler* ha
  *         multiple of the element size; and a shape[1] above one host block of host_block_max
  *         on the slot's stream (ceil of the block); ANIRA_ERROR_NOT_SUPPORTED for a flag bit
  *         this library does not know; ANIRA_ERROR_CONFIG for a dtype other than the slot's;
- *         ANIRA_ERROR_NOT_PREPARED before a successful prepare. A tensor is checked in the
- *         order rank, domain, flags, shape, dtype, memory and strides, then its count against
- *         the block, in before out. Every failure but the NULL handler is recorded in
- *         anira_handler_rt_error. ANIRA_ERROR_CONCURRENT_CALL, behind every check and before
- *         anything moved, when another driver-thread entry of the handler is inside its call
- *         (the Hard entries, their _wait twins and anira_handler_get_available_samples read the
- *         plan table through one reader slot, each for the length of its call): two threads
- *         drive one handler, which the thread contract forbids, recorded like every other
- *         failure. One driver thread never meets it.
+ *         ANIRA_ERROR_NOT_PREPARED before a successful prepare; ANIRA_ERROR_WRONG_CONTRACT on a
+ *         handler prepared under an Async contract (its jobs go through anira_handler_submit),
+ *         before any tensor is read. A tensor is checked in the order rank, domain, flags,
+ *         shape, dtype, memory and strides, then its count against the block, in before out.
+ *         Every failure but the NULL handler is recorded in anira_handler_rt_error.
+ *         ANIRA_ERROR_CONCURRENT_CALL, behind every check and before anything moved, when
+ *         another driver-thread entry of the handler is inside its call (the Hard entries,
+ *         their _wait twins and anira_handler_get_available_samples read the plan table through
+ *         one reader slot, each for the length of its call): two threads drive one handler,
+ *         which the thread contract forbids, recorded like every other failure. One driver
+ *         thread never meets it.
  * @par Thread contract
  * [driver-thread] ANIRA_NONBLOCKING
  * @since ABI 0.2
@@ -2040,7 +2044,8 @@ ANIRA_API anira_status ANIRA_CALL anira_handler_get_static_output(anira_handler*
  * @param handler A prepared handler.
  * @param slot The slot: the tensor's position in the model config's output list.
  * @return The latency; 0 for an output that is not Streamed (Static, State), a NULL or
- *         unprepared handler or an index out of range.
+ *         unprepared handler, a handler prepared under an Async contract (no stream) or an
+ *         index out of range.
  * @par Thread contract
  * [thread-safe] ANIRA_NONBLOCKING
  * @since ABI 0.2
@@ -2055,8 +2060,9 @@ ANIRA_API uint32_t ANIRA_CALL anira_handler_get_latency(const anira_handler* han
  * @param handler A prepared handler.
  * @param count In: the capacity of out; out: the number of output tensors.
  * @param out Receives one latency per output slot, in slot order: one entry per tensor of the
- *        model config's output list, 0 for one that is not Streamed (Static, State); or
- *        NULL to ask for the count.
+ *        model config's output list, 0 for one that is not Streamed (Static, State) and for
+ *        every slot of a handler prepared under an Async contract; or NULL to ask for the
+ *        count.
  * @return ANIRA_OK; ANIRA_INCOMPLETE when out is too short (count holds the total);
  *         ANIRA_ERROR_INVALID_ARGUMENT for a NULL handler or count; ANIRA_ERROR_NOT_PREPARED
  *         before a successful prepare.
@@ -2078,7 +2084,8 @@ ANIRA_API anira_status ANIRA_CALL anira_handler_get_latencies(const anira_handle
  * @param out Receives the samples waiting in the output ring of that channel: 0 for an output
  *        without a ring (Static, State), and 0 on a failure.
  * @return ANIRA_OK; ANIRA_ERROR_INVALID_ARGUMENT for a NULL handler or out, or an index or a
- *         channel out of range; ANIRA_ERROR_NOT_PREPARED before a successful prepare. Every
+ *         channel out of range; ANIRA_ERROR_NOT_PREPARED before a successful prepare;
+ *         ANIRA_ERROR_WRONG_CONTRACT on a handler prepared under an Async contract. Every
  *         failure but the NULL handler is recorded in anira_handler_rt_error.
  *         ANIRA_ERROR_CONCURRENT_CALL as anira_handler_process.
  * @par Thread contract

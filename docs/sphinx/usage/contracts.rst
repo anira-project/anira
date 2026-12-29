@@ -5,8 +5,8 @@ Contracts
 
 A **contract** names the run. A **Hard** contract is the real-time stream: the host blocks, the
 inference budget, the warm-up, what a missed block delivers, the driver ratio. An **Async** contract
-is for jobs without a real-time deadline (refused at prepare in this pre-release,
-:ref:`usage-pre-release`). Its file form is the contract file (:ref:`usage-json`).
+is for jobs, each one inference over Buffer and Static tensors in this pre-release
+(:ref:`usage-async`). Its file form is the contract file (:ref:`usage-json`).
 
 .. code-block:: cpp
 
@@ -756,8 +756,38 @@ Async
 -----
 
 An **Async** contract is for jobs without a real-time deadline, the offline posture: a host hands
-anira a whole job and collects it by its ticket. An Async contract is refused at prepare in this
-pre-release; its fields are declared, stored and read back.
+anira a whole job and collects it by its ticket. In this pre-release a job is one inference: its
+tensors are Buffer tensors (the whole tensor of the inference, a token sequence, an image, a clip)
+and Static ones, and a model with a Streamed tensor is refused at prepare (jobs cut into windows
+come later in M3). The C entries are ``anira/abi/ticket.h``'s; the C++ ``Ticket`` and the jobs guide
+follow.
+
+.. code-block:: c
+
+    /* prepared under an Async contract; in and out are host tensors of the slots' specs */
+    anira_ticket ticket = ANIRA_TICKET_INVALID;
+    anira_status status = anira_handler_submit(handler, &in, 1, &out, 1, NULL, -1.0, NULL, &ticket);
+    /* ANIRA_ERROR_CAPACITY: every ticket is open (back-pressure); close one and submit again */
+    while (anira_handler_ticket_status(handler, ticket) == ANIRA_TICKET_PENDING) { /* ... */ }
+    /* ended: DONE, LATE, CANCELLED or FAILED (anira_handler_ticket_error says why) */
+    anira_handler_ticket_close(handler, ticket);
+
+``anira_handler_submit`` is ``ANIRA_NONBLOCKING`` and thread-safe: any thread submits, a host's
+audio thread included. It checks every tensor against its slot (the role, the dtype, the rank, the
+extents, a Buffer's Time extent against its legal windows, the ``pad`` job option), claims a free
+ticket and queues the job on the run list; the ticket names the job until the host closes it
+(``anira_handler_ticket_close``). The accessors (``_ticket_status``, ``_ticket_info``,
+``_ticket_error``, ``_ticket_user_data``, ``_ticket_input_released``, ``_ticket_output_ready``,
+``_ticket_output_extent``), ``anira_handler_ticket_cancel`` and ``anira_handler_job_counts`` are
+nonblocking too. A ticket a host closed answers ``ANIRA_ERROR_TICKET_STALE``. A job's tensor is
+bound in place where the plan binds the slot in place (its slot row ``ANIRA_EDGE_ZERO_COPY``) and the
+tensor is packed host memory on the plan's alignment; any other is staged (copied into the chunk's
+storage and counted in ``anira_ticket_info``), and ``anira_handler_allocate_input`` and
+``_allocate_output`` hand out tensors that conform. The memory of a job is borrowed: the host keeps
+it valid until the job has ended, and a pending ticket whose job borrows host memory is not closed
+(cancel it, then close it once it has ended). A handler prepared under an Async contract loads its
+models apart from a Hard handler of the same model (an offline job never holds an instance a Hard
+latency was sized for); Async handlers of one model share their load.
 
 .. code-block:: cpp
 
