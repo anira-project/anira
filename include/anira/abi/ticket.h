@@ -176,18 +176,20 @@ typedef struct anira_job_counts {
  * anchor by a time ratio in its own elements by that ratio), on the window quantum's
  * grid; a job below window_min or off the grid is refused (ANIRA_PAD_REJECT, the
  * default) or padded with zeros up to the next legal window and its outputs trimmed back
- * (ANIRA_PAD_ZEROS, staged); a job above the effective maximum is refused: a Buffer is
- * one inference, never cut. Every other Buffer tensor follows the anchor by its time
- * ratio, exactly, or, an input without a ratio, is a legal window of its own; the extent
- * a follower's inference runs at (the anchor's run extent by the ratio, a discarded
- * output's too) must be a legal window of the follower's own spec, else the job is
- * refused. A tensor that conforms binds in place where the plan binds the slot in place,
- * every other one is staged (see the header); under an unbounded effective maximum anira
- * stages nothing of the job's size, and a tensor that would be staged, or a job off the
- * grid, is refused. A refusal returns at once and leaves no ticket; every one but
- * ANIRA_ERROR_CAPACITY is recorded in anira_handler_rt_error and logged once through the
- * real-time queue, naming the slot, while ANIRA_ERROR_CAPACITY is back-pressure, counted
- * as refused (anira_handler_job_counts) and not recorded.
+ * (ANIRA_PAD_ZEROS, staged; ANIRA_ERROR_CONFIG over a data-dependent output with a Time
+ * axis the job sets, which the engine writes at the padded window and nothing trims
+ * back); a job above the effective maximum is refused: a Buffer is one inference, never
+ * cut. Every other Buffer tensor follows the anchor by its time ratio, exactly, or, an
+ * input without a ratio, is a legal window of its own; the extent a follower's inference
+ * runs at (the anchor's run extent by the ratio, a discarded output's too) must be a
+ * legal window of the follower's own spec, else the job is refused. A tensor that
+ * conforms binds in place where the plan binds the slot in place, every other one is
+ * staged (see the header); under an unbounded effective maximum anira stages nothing of
+ * the job's size, and a tensor that would be staged, or a job off the grid, is refused.
+ * A refusal returns at once and leaves no ticket; every one but ANIRA_ERROR_CAPACITY is
+ * recorded in anira_handler_rt_error and logged once through the real-time queue, naming
+ * the slot, while ANIRA_ERROR_CAPACITY is back-pressure, counted as refused
+ * (anira_handler_job_counts) and not recorded.
  * @param handler A handler prepared under an Async contract.
  * @param inputs One tensor per slot of the model config's input list (see the header): a Buffer
  *        input's whole tensor, a Static input's value or the empty tensor, the empty
