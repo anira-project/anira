@@ -996,8 +996,11 @@ ANIRA_API anira_status ANIRA_CALL anira_contract_async_set_deadline(anira_contra
  * @brief The scheduling policy of an Async contract: what a job past its deadline does, how
  * many of the handler's inferences run at once, and how many tickets it holds open (the
  * contract file's "on_late", "parallel" and "max_tickets" of the async object). Read at
- * anira_handler_prepare, which refuses an Async contract in this pre-release
- * (ANIRA_ERROR_NOT_SUPPORTED). A refusal leaves the policy as it was.
+ * anira_handler_prepare, which resolves the two autos and refuses a parallel above 1 for
+ * a stateful model (ANIRA_ERROR_NOT_SUPPORTED) and a max_tickets above 65536, the slots
+ * a ticket's 16 bits number (ANIRA_ERROR_CONFIG). In this pre-release a job past its
+ * deadline ends ANIRA_TICKET_DONE whatever on_late says. A refusal leaves the policy as
+ * it was.
  * @param contract An Async contract.
  * @param on_late FINISH (default) or DROP (cancels at chunk boundaries, enables admission
  *        control).
@@ -1037,8 +1040,9 @@ ANIRA_API anira_status ANIRA_CALL anira_contract_async_set_policy(anira_contract
  * effective maximum is cut into windows of at most that size; a Buffer job above it is
  * refused at submit. An unbounded effective maximum stages nothing of the job's size:
  * prepare refuses a slot that could need staging, naming this field. Read at
- * anira_handler_prepare, which refuses an Async contract in this pre-release
- * (ANIRA_ERROR_NOT_SUPPORTED). A refusal leaves the limit as it was.
+ * anira_handler_prepare, which refuses a window_max below the anchor's window_min, or
+ * one that holds no legal window of it (ANIRA_ERROR_CONFIG). A refusal leaves the limit
+ * as it was.
  * @param contract An Async contract.
  * @param window_max The largest window one inference of a job takes, in Time-axis elements of
  *        the model's anchor tensor (anira_model_config_set_anchor), from 1 to

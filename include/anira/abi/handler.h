@@ -1053,29 +1053,47 @@ ANIRA_API void ANIRA_CALL anira_handler_destroy(anira_handler* handler) ANIRA_NO
  * a host thread in anira_inference_thread_run_loop; on WebAssembly the context's
  * inference Workers must have started) and fails with ANIRA_ERROR_INVALID_STATE without
  * one or when an inference of the pass has not completed within 10 s; an inference of
- * the pass that fails fails it with ANIRA_ERROR_ENGINE naming the plan. Refused in this
- * pre-release: an Async contract (ANIRA_ERROR_NOT_SUPPORTED), a MEASURED budget whose
- * warm-up runs no inference (ANIRA_WARMUP_NONE, FIXED 0; ANIRA_ERROR_CONFIG naming the
- * warm-up), ANIRA_MISS_BYPASS when the anchor is an output or when a streamed output's
- * channel count or ring dtype differs from the anchored input's, ANIRA_MISS_CALLBACK
- * without a function (anira_contract_hard_set_miss_fn), a ring dtype that names no
- * Streamed tensor, or one that differs from its spec's dtype while the processor does
- * not fill the phase that moves that ring (ANIRA_ERROR_CONFIG naming the field), and a
- * processor with a filled pre_process, post_process or reset whose bit is missing from
- * its realtime_phases, since under a Hard contract those three phases run on the driver
- * thread (ANIRA_ERROR_CONFIG naming the phase and realtime_phases).
+ * the pass that fails fails it with ANIRA_ERROR_ENGINE naming the plan. Under an Async
+ * contract (anira/abi/ticket.h) the prepare validates every variant against its Async
+ * half (the effective window, parallel and max_tickets), loads the models of its own (a
+ * Hard handler and an Async handler of one model hold two loads, so an offline job never
+ * holds an instance a Hard latency was sized for; Async handlers of one model share
+ * one), builds the plan report (every row's execution ANIRA_EXECUTION_WORKER), builds
+ * the ticket table of max_tickets and the pool of parallel chunks, each with storage for
+ * its slots at their effective maximum (none for a slot whose effective maximum is
+ * unbounded, for a data-dependent output and for a State slot), prepares the registered
+ * engines and the processor, and puts the handler's session on the run list by its
+ * scheduling class; it runs no warm-up pass in this pre-release. It refuses there: a
+ * Streamed tensor (jobs cut into windows arrive later in M3), a processor that fills
+ * pre_process or post_process (its views of a job's tensors arrive later in M3), a
+ * parallel above 1 for a stateful model (ANIRA_ERROR_NOT_SUPPORTED), a max_tickets above
+ * 65536, a window_max below the anchor's window_min, and under an unbounded effective
+ * window a slot that could need staging, a plan whose edge for it is not
+ * ANIRA_EDGE_ZERO_COPY (ANIRA_ERROR_CONFIG naming window_max). Refused in this
+ * pre-release: a MEASURED budget whose warm-up runs no inference (ANIRA_WARMUP_NONE,
+ * FIXED 0; ANIRA_ERROR_CONFIG naming the warm-up), ANIRA_MISS_BYPASS when the anchor is
+ * an output or when a streamed output's channel count or ring dtype differs from the
+ * anchored input's, ANIRA_MISS_CALLBACK without a function
+ * (anira_contract_hard_set_miss_fn), a ring dtype that names no Streamed tensor, or one
+ * that differs from its spec's dtype while the processor does not fill the phase that
+ * moves that ring (ANIRA_ERROR_CONFIG naming the field), and a processor with a filled
+ * pre_process, post_process or reset whose bit is missing from its realtime_phases,
+ * since under a Hard contract those three phases run on the driver thread
+ * (ANIRA_ERROR_CONFIG naming the phase and realtime_phases).
  * @param handler The handler.
  * @param contract A Hard contract, copied; the handle may be destroyed when the call returns.
  * @param err Nullable.
  * @return ANIRA_OK; ANIRA_ERROR_INVALID_ARGUMENT for a NULL handler or contract;
  *         ANIRA_ERROR_CONFIG for a rule the configuration breaks, with the offending field
  *         named in the message; ANIRA_ERROR_NOT_SUPPORTED for what this pre-release cannot do,
- *         a Buffer spec under a Hard contract included (Buffer tensors arrive with the Async
- *         contract; the message names the tensor), and on WebAssembly a forced
- *         ANIRA_EXECUTION_HYBRID and a forced ANIRA_EXECUTION_INLINE over a plan on a
- *         JavaScript engine (the message names the plan and the engine); a model of a flexible
- *         window (window_min below window_max on a dynamic Time axis) whose plans' engines lack
- *         per-call lengths (ANIRA_ERROR_NOT_SUPPORTED naming the engine and the tensor:
+ *         a Buffer spec under a Hard contract included (a Buffer tensor is a job's, the Async
+ *         contract's; the message names the tensor), and under an Async contract a Streamed
+ *         tensor, a processor that fills pre_process or post_process and a parallel above 1 for
+ *         a stateful model, and on WebAssembly a forced ANIRA_EXECUTION_HYBRID and a forced
+ *         ANIRA_EXECUTION_INLINE over a plan on a JavaScript engine (the message names the plan
+ *         and the engine); a model of a flexible window (window_min below window_max on a
+ *         dynamic Time axis, a Streamed or a Buffer one) whose plans' engines lack per-call
+ *         lengths (ANIRA_ERROR_NOT_SUPPORTED naming the engine and the tensor:
  *         ANIRA_ENGINE_FLAG_DYNAMIC_TIME, and under a forced inline or hybrid execution
  *         ANIRA_ENGINE_FLAG_REALTIME_SAFE beside it), and under an inline execution a flexible
  *         window whose calls cannot fit their period (naming the block);

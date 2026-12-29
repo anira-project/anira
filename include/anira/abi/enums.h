@@ -163,9 +163,8 @@ typedef enum anira_dtype_code {
  * ANIRA_ERROR_CAPACITY, the needed extent in the message, nothing truncated. ONNX
  * Runtime and LibTorch return such an output (the plan row's slot: ANIRA_EDGE_COPY,
  * ANIRA_MOVER_ANIRA); TensorFlow Lite, LiteRT, ExecuTorch and a registered engine refuse
- * the marker at prepare, ANIRA_ERROR_NOT_SUPPORTED naming the engine. In this
- * pre-release an Async contract is refused at prepare, and a Hard contract refuses every
- * Buffer spec.
+ * the marker at prepare, ANIRA_ERROR_NOT_SUPPORTED naming the engine. A Hard contract
+ * refuses every Buffer spec at prepare.
  */
 #define ANIRA_DATA_DEPENDENT ((int64_t)-2)
 

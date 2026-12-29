@@ -645,8 +645,12 @@ def validate(reg: dict) -> None:
                     err(f"{where}: {t} is a function type; a parameter or a return names it through a pointer ({t}*)")
                 if nb and name not in WIDE_INT_ALLOWLIST and re.search(r"\b(u?int64_t)\b", t) and "*" not in t:
                     err(f"{where}: an ANIRA_NONBLOCKING declaration carries no 64-bit integer ({t})")
-                if nb and t.replace(" ", "") == "anira_error*":
-                    err(f"{where}: an ANIRA_NONBLOCKING declaration never takes anira_error*")
+            # The failure channel (a parameter named err) formats the entry's own failure; an
+            # anira_error* that is the result (anira_handler_ticket_error's out, a copy of the
+            # record a job ended with) is no such channel.
+            for p in ent.get("params", []):
+                if nb and p["type"].replace(" ", "") == "anira_error*" and p["name"] == "err":
+                    err(f"{where}: an ANIRA_NONBLOCKING declaration never takes anira_error* err")
         elif kind == "verbatim":
             if "text" not in ent:
                 err(f"{where}: verbatim without text")
