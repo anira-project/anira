@@ -5442,27 +5442,35 @@ headers:
       submit with none free is ANIRA_ERROR_CAPACITY, back-pressure, counted as refused and not
       recorded in anira_handler_rt_error. A ticket's job is pending (ANIRA_TICKET_PENDING) until
       anira ends it: its status is final (DONE, LATE, CANCELLED or FAILED), its outputs are
-      written and anira no longer touches the host's memory. A slot's generation starts at 1 and
-      skips 0, so no ticket ever equals ANIRA_TICKET_INVALID; a ticket the host closed, whose slot
-      a later job took, is stale: an accessor that returns a status answers
-      ANIRA_ERROR_TICKET_STALE, anira_handler_ticket_status answers ANIRA_TICKET_FAILED. A ticket
-      kept across 65535 reuses of its slot names the slot's job again (the generation wraps). The
+      written and anira no longer touches the host's memory. A slot's generation skips 0, so no
+      ticket ever equals ANIRA_TICKET_INVALID; a ticket the host closed, whose slot a later job
+      took, is stale: an accessor that returns a status answers ANIRA_ERROR_TICKET_STALE,
+      anira_handler_ticket_status answers ANIRA_TICKET_FAILED. A ticket kept across 65535 reuses
+      of its slot names the slot's job again (the generation wraps). The tickets do not outlive the
+      handler's session in this pre-release: a prepare or a destroy cancels the queued jobs, waits
+      for the running ones and drops the table, and a ticket of it answers stale from then on (the
+      next prepare's table starts past every generation the dropped one handed out). The
       jobs run on the inference threads, from the run list every prepared session is on: a
       REALTIME Async handler's jobs by its priority, then by their deadlines (earliest first, a
       job without one last), a handler's own jobs starting in submit order; at most parallel of
       them at once (anira_contract_async_set_policy), each on a chunk of the handler's pool of
       parallel chunks (anira_handler_num_entries) and an instance of the plan's model. In this
       pre-release a NORMAL Async handler's jobs run on the realtime threads too, behind every
-      REALTIME handler's. A tensor of a job is bound in place, the chunk's descriptor pointing at
+      REALTIME handler's, in submit order (under NORMAL a deadline orders nothing). A tensor of a
+      job is bound in place, the chunk's descriptor pointing at
       the host's memory, where the plan binds the slot in place (its slot row
       ANIRA_EDGE_ZERO_COPY, moved by nobody) and the tensor conforms: host memory, packed (all-zero
       strides, or the packed strides), its data on the plan's buffer alignment (64 bytes for every
       built-in engine), not ANIRA_TENSOR_PLANAR. Every other tensor is staged, copied by anira into
       the chunk's own storage (an input ahead of the inference, an output back behind it) and
       counted (anira_ticket_info.input_copies, output_copies); under the contract's edge cost
-      ANIRA_EDGE_ZERO_COPY a tensor that would be staged is refused at submit. A tensor of a job is
-      borrowed: the host keeps its memory valid, and an input unchanged, until the job has ended,
-      and calls its release itself (anira_tensor_release_proc), never anira.
+      ANIRA_EDGE_ZERO_COPY a tensor that would be staged is refused at submit. When the pipeline's
+      processor fills before_inference, which sees the model inputs and may write them, every input
+      of a job is staged: the host's memory is never handed to it. A tensor of a job is borrowed:
+      the host keeps its memory valid, and an input unchanged, until the job has ended, and calls
+      its release itself (anira_tensor_release_proc), never anira. The tensors of one job do not
+      overlap (an output over an input reads or writes what the other holds, in no order anira
+      states).
     includes: ["<stddef.h>", "<stdint.h>", "export.h", "status.h", "enums.h", "tensor.h"]
     entities:
 
@@ -5499,7 +5507,7 @@ headers:
         fields:
           - {name: struct_size, type: uint32_t, doc: "sizeof(anira_job_counts) of the caller's header."}
           - {name: submitted, type: uint32_t, doc: "The submits that returned a ticket."}
-          - {name: refused, type: uint32_t, doc: "The submits refused with ANIRA_ERROR_CAPACITY: no free ticket (back-pressure)."}
+          - {name: refused, type: uint32_t, doc: "The submits refused with ANIRA_ERROR_CAPACITY: no free ticket (back-pressure), or, rarely, no free reader slot of the plan table or ring position (anira_handler_submit)."}
           - {name: open, type: uint32_t, doc: "The tickets open now: submitted and not closed, and closed while pending whose job has not ended; at most max_tickets."}
           - {name: pending, type: uint32_t, doc: "The jobs not ended yet."}
           - {name: done, type: uint32_t, doc: "The jobs ended ANIRA_TICKET_DONE."}
@@ -5521,15 +5529,15 @@ headers:
           - {type: const anira_tensor*, name: outputs, doc: "One tensor per slot of the output list: a Buffer output's destination, its Time extent the job's anchor extent by the output's time ratio (1:1 without one), a data-dependent axis (ANIRA_DATA_DEPENDENT) at the capacity the host gives it; a Static output's destination; or the empty tensor, which discards the output (not for a data-dependent output, whose destination is its capacity). Never ANIRA_TENSOR_READ_ONLY. The descriptors are copied; the memory is borrowed and written until the job has ended."}
           - {type: uint32_t, name: num_outputs, doc: "The length of outputs: the number of tensors of the model config's output list, State tensors included."}
           - {type: const anira_job_options*, name: options, doc: "The job's options, or NULL for the defaults (ANIRA_PAD_REJECT); read during the call. An extension on them that nothing consumes fails the job (anira_job_options_set_ext)."}
-          - {type: double, name: deadline_ms, doc: "The job's absolute deadline in anira_now_ms; negative for the contract's relative deadline from now (anira_contract_async_set_deadline), or none without one. It orders the job among its handler's priority's jobs (earliest first); in this pre-release a job past it still ends ANIRA_TICKET_DONE."}
+          - {type: double, name: deadline_ms, doc: "The job's absolute deadline in anira_now_ms; negative for the contract's relative deadline from now (anira_contract_async_set_deadline), or none without one. It orders the job among its handler's priority's jobs (earliest first) under REALTIME, and nothing under NORMAL (submit order); one past the clock's range (about 292 years) is none; not finite is refused. In this pre-release a job past it still ends ANIRA_TICKET_DONE."}
           - {type: void*, name: job_user_data, doc: "The host's pointer for the job, read back by anira_handler_ticket_user_data; never dereferenced."}
           - {type: anira_ticket*, name: out, doc: "Receives the ticket; ANIRA_TICKET_INVALID on every failure."}
         thread: thread-safe
         nonblocking: true
         status: promised
         since: "0.5"
-        doc: "Submits a job and hands out its ticket, from any thread, a host's audio thread included: the tensors are checked against their slots (domain, rank, extents, dtype, flags, the window), a free ticket is claimed, the descriptors are copied into the job's record with the plan selected now, and the job joins the end of its handler's queue on the run list; one inference thread asleep on the run list is woken when the job may start now (one system call, outside RealtimeSanitizer's scope for that call alone). Nothing is allocated and no lock is taken. A Buffer input whose Time axis the job sets must hold a legal window: its extent within [window_min, the effective maximum], the effective maximum being the smaller of the spec's window_max and the contract's window_max (counted in the anchor's elements; a tensor that follows the anchor by a time ratio in its own elements by that ratio), on the window quantum's grid; a job below window_min or off the grid is refused (ANIRA_PAD_REJECT, the default) or padded with zeros up to the next legal window and its outputs trimmed back (ANIRA_PAD_ZEROS, staged); a job above the effective maximum is refused: a Buffer is one inference, never cut. Every other Buffer tensor follows the anchor by its time ratio, exactly, or, an input without a ratio, is a legal window of its own. A tensor that conforms binds in place where the plan binds the slot in place, every other one is staged (see the header); under an unbounded effective maximum anira stages nothing of the job's size, and a tensor that would be staged, or a job off the grid, is refused. A refusal returns at once and leaves no ticket; every one but ANIRA_ERROR_CAPACITY is recorded in anira_handler_rt_error and logged once through the real-time queue, naming the slot, while ANIRA_ERROR_CAPACITY is back-pressure, counted as refused (anira_handler_job_counts) and not recorded."
-        return_doc: "ANIRA_OK and the ticket; ANIRA_ERROR_INVALID_ARGUMENT for a NULL handler, NULL out, a NULL array with a length above 0, a length other than the list's, a non-empty tensor of a State slot, an empty Buffer input, NULL memory, a negative stride, memory that does not start on a multiple of the element size, or ANIRA_TENSOR_READ_ONLY on an output; ANIRA_ERROR_NOT_PREPARED before a successful prepare; ANIRA_ERROR_WRONG_CONTRACT on a handler prepared under a Hard contract; ANIRA_ERROR_NOT_SUPPORTED for a domain other than host memory, an acquire token of any kind but ANIRA_SYNC_NONE, or a flag bit this library does not know; ANIRA_ERROR_CONFIG for a dtype or a rank other than the spec's, an extent other than the spec's or its window's (the message names the slot, the extent and the window), a tensor that would be staged under the edge cost ANIRA_EDGE_ZERO_COPY or under an unbounded effective window (the message names window_max), an empty destination of a data-dependent output; ANIRA_ERROR_CAPACITY when every ticket is open (back-pressure, counted as refused), or when the reader slots of the plan table are all held by other submits at once (submit again)."
+        doc: "Submits a job and hands out its ticket, from any thread, a host's audio thread included: the tensors are checked against their slots (domain, rank, extents, dtype, flags, the window), a free ticket is claimed, the descriptors are copied into the job's record with the plan selected now, and the job joins the end of its handler's queue on the run list; one inference thread asleep on the run list is woken when the job may start now (one system call, outside RealtimeSanitizer's scope for that call alone). Nothing is allocated and no lock is taken. A Buffer input whose Time axis the job sets must hold a legal window: its extent within [window_min, the effective maximum], the effective maximum being the smaller of the spec's window_max and the contract's window_max (counted in the anchor's elements; a tensor that follows the anchor by a time ratio in its own elements by that ratio), on the window quantum's grid; a job below window_min or off the grid is refused (ANIRA_PAD_REJECT, the default) or padded with zeros up to the next legal window and its outputs trimmed back (ANIRA_PAD_ZEROS, staged); a job above the effective maximum is refused: a Buffer is one inference, never cut. Every other Buffer tensor follows the anchor by its time ratio, exactly, or, an input without a ratio, is a legal window of its own; the extent a follower's inference runs at (the anchor's run extent by the ratio, a discarded output's too) must be a legal window of the follower's own spec, else the job is refused. A tensor that conforms binds in place where the plan binds the slot in place, every other one is staged (see the header); under an unbounded effective maximum anira stages nothing of the job's size, and a tensor that would be staged, or a job off the grid, is refused. A refusal returns at once and leaves no ticket; every one but ANIRA_ERROR_CAPACITY is recorded in anira_handler_rt_error and logged once through the real-time queue, naming the slot, while ANIRA_ERROR_CAPACITY is back-pressure, counted as refused (anira_handler_job_counts) and not recorded."
+        return_doc: "ANIRA_OK and the ticket; ANIRA_ERROR_INVALID_ARGUMENT for a NULL handler, NULL out, a NULL array with a length above 0, a length other than the list's, a deadline_ms that is not finite, a non-empty tensor of a State slot, an empty Buffer input, NULL memory, a negative extent, a negative stride, memory that does not start on a multiple of the element size, or ANIRA_TENSOR_READ_ONLY on an output; ANIRA_ERROR_NOT_PREPARED before a successful prepare; ANIRA_ERROR_WRONG_CONTRACT on a handler prepared under a Hard contract; ANIRA_ERROR_NOT_SUPPORTED for a domain other than host memory, an acquire token of any kind but ANIRA_SYNC_NONE, or a flag bit this library does not know; ANIRA_ERROR_CONFIG for a dtype or a rank other than the spec's, an extent other than the spec's or its window's (the message names the slot, the extent and the window), a follower whose run extent is no legal window of its own, a tensor that would be staged under the edge cost ANIRA_EDGE_ZERO_COPY or under an unbounded effective window (the message names window_max), an empty destination of a data-dependent output; ANIRA_ERROR_CAPACITY when every ticket is open (back-pressure, counted as refused), when the reader slots of the plan table are all held by other submits at once, or when the session's ring has no free position because an inference thread was preempted between the two steps of a pop (rare; each counted as refused: submit again)."
 
       - kind: function
         name: anira_handler_ticket_status

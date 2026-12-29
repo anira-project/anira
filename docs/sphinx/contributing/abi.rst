@@ -104,7 +104,9 @@ Writing a registry entry
   becomes the ``@par Thread contract`` line.
 
   - The generator refuses an entry without a tag, and a nonblocking entry with a 64-bit argument
-    or an ``anira_error*``.
+    or an ``anira_error*`` named ``err`` (the failure channel of a blocking entry). An
+    ``anira_error*`` under another name is a record the entry fills, as
+    ``anira_handler_ticket_error``'s ``out``.
   - The dual tag ``driver-thread | inference-thread`` (a processor callback, the six context
     accessors, the two default bodies) requires ``nonblocking: true`` on an entry, as
     ``driver-thread`` does, but no attribute on the callback typedef ``anira_processor_fn``: whether

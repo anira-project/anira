@@ -8118,14 +8118,16 @@ export class AniraBindings {
    * default) or padded with zeros up to the next legal window and its outputs trimmed
    * back (ANIRA_PAD_ZEROS, staged); a job above the effective maximum is refused: a
    * Buffer is one inference, never cut. Every other Buffer tensor follows the anchor by
-   * its time ratio, exactly, or, an input without a ratio, is a legal window of its own.
-   * A tensor that conforms binds in place where the plan binds the slot in place, every
-   * other one is staged (see the header); under an unbounded effective maximum anira
-   * stages nothing of the job's size, and a tensor that would be staged, or a job off the
-   * grid, is refused. A refusal returns at once and leaves no ticket; every one but
-   * ANIRA_ERROR_CAPACITY is recorded in anira_handler_rt_error and logged once through
-   * the real-time queue, naming the slot, while ANIRA_ERROR_CAPACITY is back-pressure,
-   * counted as refused (anira_handler_job_counts) and not recorded.
+   * its time ratio, exactly, or, an input without a ratio, is a legal window of its own;
+   * the extent a follower's inference runs at (the anchor's run extent by the ratio, a
+   * discarded output's too) must be a legal window of the follower's own spec, else the
+   * job is refused. A tensor that conforms binds in place where the plan binds the slot
+   * in place, every other one is staged (see the header); under an unbounded effective
+   * maximum anira stages nothing of the job's size, and a tensor that would be staged, or
+   * a job off the grid, is refused. A refusal returns at once and leaves no ticket; every
+   * one but ANIRA_ERROR_CAPACITY is recorded in anira_handler_rt_error and logged once
+   * through the real-time queue, naming the slot, while ANIRA_ERROR_CAPACITY is
+   * back-pressure, counted as refused (anira_handler_job_counts) and not recorded.
    *
    * @param handler A handler prepared under an Async contract.
    * @param inputs One tensor per slot of the model config's input list (see the header):
@@ -8152,8 +8154,10 @@ export class AniraBindings {
    *   (anira_job_options_set_ext).
    * @param deadline_ms The job's absolute deadline in anira_now_ms; negative for the
    *   contract's relative deadline from now (anira_contract_async_set_deadline), or none
-   *   without one. It orders the job among its handler's priority's jobs (earliest first);
-   *   in this pre-release a job past it still ends ANIRA_TICKET_DONE.
+   *   without one. It orders the job among its handler's priority's jobs (earliest first)
+   *   under REALTIME, and nothing under NORMAL (submit order); one past the clock's range
+   *   (about 292 years) is none; not finite is refused. In this pre-release a job past it
+   *   still ends ANIRA_TICKET_DONE.
    * @param job_user_data The host's pointer for the job, read back by
    *   anira_handler_ticket_user_data; never dereferenced.
    * @returns What the entry writes to out. A failed status throws an AniraError.

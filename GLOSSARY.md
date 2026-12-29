@@ -69,15 +69,32 @@ _Avoid_: job queue, inference queue, dispatch gate
 
 **Actor**:
 A session on the run list: its ring of the chunks it handed the inference threads, which its
-driver thread alone pushes, and its hold while its chunks run one at a time (`scheduler::Actor`).
+driver thread alone pushes (an Async session's: every thread that submits a job), and its hold
+while its chunks run one at a time (`scheduler::Actor`).
 _Avoid_: queue, producer
+
+## Jobs
+
+**Job**:
+One piece of work a host hands an Async handler with `anira_handler_submit`: its input tensors and
+the destinations of its outputs, which travel with it. In this pre-release a job is one inference
+over Buffer and Static tensors; anira binds a tensor in place or stages it.
+_Avoid_: request, task, offline chunk
+
+**Ticket**:
+The handle of a submitted job: its slot in the handler's ticket table and the slot's generation.
+The host reads the job's status and progress through it, cancels it, and closes it once the job has
+ended; a closed ticket is stale.
+_Avoid_: job id, handle, future
 
 ## Latency
 
 **Deadline**:
 When a Hard chunk is due: the start of the first call that pops one of its samples, plus that call's
 wait share under its driver ratio, for the earliest any host of its contract's grid of blocks may
-need it. Within one priority the run list takes the chunk due first.
+need it. A job's deadline is the submit's, or the contract's counted from the submit. Within one
+priority the run list takes the chunk or the job due first (a NORMAL handler's jobs in submit
+order).
 _Avoid_: due time, expiry
 
 **Pickup margin**:
