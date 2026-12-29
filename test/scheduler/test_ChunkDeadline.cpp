@@ -115,21 +115,21 @@ TEST(ChunkDeadline, TheThreeCasesByHand) {
               stamp_of(0.5));
     EXPECT_EQ(range.after_call_of_elements(ElementRange{.m_least = 199.0, .m_most = 201.0}, 512.0),
               stamp_of(256.0));
-    // A count whose rounding kept its phase across a reset shows 300 where 270 wait, at a lead of
-    // 290 (the true gap 20: a later call's, at 16 for a block of 32): read either way within 63,
-    // the range straddles the lead; read only upwards, it would not, and the forming call's own
-    // collection at 127.5 would be late.
-    const ChunkDeadline kept_phase(ChunkDeadline::Facts{.m_lead = 290.0,
+    // A control count (one value per 64) whose rounding kept its phase across a reset shows 320
+    // where 290 wait, at a lead of 310 (the true gap 20: a later call's, at 16 for a block of 32):
+    // read either way within 63, the range straddles the lead; read only upwards, it would not,
+    // and the forming call's own collection at 127.5 would be late.
+    const ChunkDeadline kept_phase(ChunkDeadline::Facts{.m_lead = 310.0,
                                                         .m_smallest_block = 32.0,
                                                         .m_largest_block = 512.0,
                                                         .m_lattice_numerator = 1,
                                                         .m_driver_ratio = 0.5,
                                                         .m_host_rate = k_rate});
-    EXPECT_DOUBLE_EQ(kept_phase.after_call(270.0, 255.0), seconds(16.0));
-    EXPECT_EQ(kept_phase.after_call_of_elements(ElementRange::around(300.0, 63.0), 255.0),
+    EXPECT_DOUBLE_EQ(kept_phase.after_call(290.0, 255.0), seconds(16.0));
+    EXPECT_EQ(kept_phase.after_call_of_elements(ElementRange::around(320.0, 63.0), 255.0),
               stamp_of(16.0));
     EXPECT_EQ(
-        kept_phase.after_call_of_elements(ElementRange{.m_least = 300.0, .m_most = 363.0}, 255.0),
+        kept_phase.after_call_of_elements(ElementRange{.m_least = 320.0, .m_most = 383.0}, 255.0),
         stamp_of(127.5));
     // A lead of 2000: the needing call ends at least 1999 past a block of 64, so its period starts
     // no earlier than 1999 - 512 past this call's end.
@@ -808,14 +808,13 @@ TEST(ChunkDeadline, AnOutputReferenceIsNeverLaterThanItsTruePosition) {
                         ElementRange::exactly(static_cast<double>(control_left * k_per_control)),
                         static_cast<double>(block));
                     if (by_ring > due) { ++ring_late; }
-                    // What one-sided readings, [x, x + u] of the ring and x of a push's carried
-                    // count, would stamp.
+                    // What a push's carried count read one-sided, x, would stamp beside the ring
+                    // read as the session reads it.
                     const auto held = static_cast<double>(control_left * k_per_control);
                     const double carried = pushes ? static_cast<double>(controls * k_per_control)
                                                   : static_cast<double>(block);
                     const auto one_sided = rule.after_call_of_elements(
-                        ElementRange{.m_least = held,
-                                     .m_most = held + rule.floor_shortfall(2, k_hop)},
+                        ElementRange::around(held, rule.floor_shortfall(2, k_hop)),
                         carried);
                     if (one_sided > due) { ++one_sided_late; }
                     control_left -= 2;
