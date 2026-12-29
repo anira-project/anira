@@ -736,10 +736,12 @@ group ``anira.capi`` (:doc:`../logging`).
   variant whose internal latency is not the reported one plays early or late by the difference,
   until a prepare computes the latency again.
 - **An added variant slower than the stream.** A playing stream is sized for the budget of its
-  last prepare: under a measured budget, the figure of the slowest plan it was prepared with. An
-  added plan whose inference time (its row's ``measured_ms``, the hooks' estimate included) is
-  above that budget can miss blocks while it is selected, until a prepare sizes the stream again;
-  its row carries its own figure and verdict.
+  last prepare: under a measured budget, the figure of the slowest plan it was prepared with, and
+  where the calls vary in length an estimate at or above every plan's at each window. An added
+  plan whose inference time (its row's ``measured_ms``, the hooks' estimate included) is above
+  that budget, at any window where the calls vary in length, can miss blocks while it is
+  selected, until a prepare sizes the stream again; the Warning names its time and the stream's,
+  and its row carries its own figure and verdict.
 - **An added variant that auto would not run inline.** An inline stream is sized for no inference
   time, so it has no budget to exceed: what fits is the verdict of each row. Beside a stream
   whose inline execution ``ANIRA_EXECUTION_AUTO`` chose, an add names, in one record, every plan
