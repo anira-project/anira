@@ -2008,7 +2008,9 @@ struct Context {
  * do; process under a blocking ratio and pop_data with a deadline wait for their own block alone,
  * from the start of the call (2.x waited for every inference in flight, from after the submit):
  * an inference the block does not need is collected by a later call, its Static output with it,
- * unless it is done by then; every wait spins through the backoff schedule's immediate and paused
+ * unless it is done by then (over a range whose calls collect what they submit, which
+ * allow_smaller_buffers can make, they also wait for the inferences in flight, to the same
+ * deadline); every wait spins through the backoff schedule's immediate and paused
  * looks and then sleeps on the inference's semaphore, the contract's driver_wait default (polling
  * with a backoff on WebAssembly), where 2.x polled without a blocking ratio; set_non_realtime still
  * waits for every inference, and is never refused (a wait without an inference loop fails the call
@@ -2223,7 +2225,7 @@ public:
     /// inference's semaphore): for this block alone,
     /// not for later inferences in flight (2.x waited for each of them), but over a range whose
     /// calls collect what they submit also for the inferences in flight, at most until
-    /// wait_until (anira_handler_process_wait); under set_non_realtime
+    /// wait_until (anira_handler_pop_data_multi_wait); under set_non_realtime
     /// without limit and for every inference, as in 2.x.
     size_t pop_data(float* const* output_data,
                     size_t num_output_samples,

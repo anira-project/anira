@@ -107,7 +107,8 @@ single forms carry one slot per side; a block above the ``HostConfig`` buffer si
 ``pop_data`` with a deadline also waits on a handler without a blocking ratio, and every
 wait sleeps on the inference's semaphore (the contract's ``driver_wait``, :ref:`usage-driver-wait`);
 ``process`` under a blocking ratio and ``pop_data`` with a deadline wait for their own
-block alone, timed from the start of the call;
+block alone (over a range whose calls collect what they submit, also for the inferences in
+flight, :ref:`usage-wait`), timed from the start of the call;
 ``set_non_realtime`` is never refused (a waiting call without an inference loop fails instead);
 ``set_inference_backend`` of a backend without a plan logs and keeps the selection;
 ``get_num_inference_threads`` is the pool size, 3.x's realtime threads, 0 until the first

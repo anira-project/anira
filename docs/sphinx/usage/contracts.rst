@@ -673,7 +673,8 @@ Driver ratio, ring dtypes, latencies, variant state, host domains, edge cost
   to that share of the call's own block's period, and the latency counts on that wait
   (:ref:`usage-ratio-wait`, :doc:`../latency`); a push, and a call that requests no Streamed output,
   never waits. The ratio is each handler's own: handlers that share a driver thread add up. A
-  wait is for the call's own block alone, from the start of the call, by the contract's
+  wait is for the call's own block alone (over a range whose calls collect what they submit, also
+  for the inferences in flight, :ref:`usage-wait`), from the start of the call, by the contract's
   ``driver_wait`` (below). It replaces the alpha's ``wait_ratio`` and is the 2.x
   ``blocking_ratio``.
 - **Driver wait** (``driver_wait``, ``hard_driver_wait``; ``"driver_wait"`` in the file:

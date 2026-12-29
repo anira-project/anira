@@ -87,7 +87,8 @@ export type HardContractOptions = {
    * The share of each host block's period the driver thread may spend on inference, running it
    * or waiting for it (`anira::Hard::driver_ratio`, `anira_contract_hard_set_driver_ratio`): a
    * share from 0 to 1. Under worker execution a process call that requests a Streamed block
-   * waits for it up to that share of the call's block, and the latency is sized for that wait;
+   * waits for it (over a range whose calls collect what they submit, for the inferences in flight
+   * too) up to that share of the call's block, and the latency is sized for that wait;
    * under inline execution nothing waits, and a plan is comfortable while its inferences take
    * less than that share of a block's period (`PlanInfo.rtVerdict`). Left out (the default):
    * `ANIRA_DRIVER_RATIO_AUTO`, and no setter is called; the prepare resolves it with the
