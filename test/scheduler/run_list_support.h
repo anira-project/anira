@@ -71,6 +71,8 @@ public:
     anira::SessionElement& session() const { return *m_session; }
     anira::scheduler::Actor& actor() const { return m_session->m_actor; }
     int active() const { return m_session->m_active_inferences->load(); }
+    /// The session as the core's entries take it.
+    const std::shared_ptr<anira::SessionElement>& shared() const { return m_session; }
 
     /// A chunk reference onto the ring, as the driver thread pushes one.
     bool push(uint32_t entry, int64_t deadline_ns, anira::engine::Loaded* model = nullptr) const {

@@ -410,29 +410,30 @@ public:
         // plan's engine reset compare it as they compare the generation: a chunk of a new
         // epoch starts its plan's state over ahead of its inference. Unlike the generation
         // it makes no chunk stale: what is in flight across a variant switch is delivered.
-        // Plain field, synced by the queue handoffs like the stamps above.
+        // Plain field, synced by the ring's push and pop like the stamps above.
         uint64_t m_state_epoch{0};
         // When the driver thread will collect this chunk, counted from the start of the call
         // that formed it (ChunkDeadline, D15): stamped in Core::pre_process ahead of the chunk's
         // dispatch for a chunk the inference threads may run, under worker execution by the
         // rule of HardStream::m_deadline_rule, under hybrid execution the call's own share, which
         // its offered chunks carry; 0 for an inline chunk, which its call runs, and for a warm-up
-        // pass's. The run list (#337) adds the call's start. Plain field: a worker's or a stateful
-        // session's job owns its struct until DONE, so the queue handoffs sync it like the stamps
-        // above; a hybrid chunk's only after a successful claim (CompletionWord::claim_for_pool),
-        // since the driver thread may form another chunk in the struct while an offer is still
-        // queued: whatever orders offers before their claim carries the deadline in the offer.
+        // pass's. The run list adds the call's start (ChunkRef::m_deadline_ns). Plain field: a
+        // worker's or a stateful session's job owns its struct until DONE, so the ring's push and
+        // pop sync it like the stamps above; a hybrid chunk's only after a successful claim
+        // (CompletionWord::claim_for_pool), since the driver thread may form another chunk in the
+        // struct while an offer is still on its ring: the offer carries the deadline itself
+        // (ChunkRef::m_deadline_ns).
         std::chrono::nanoseconds m_deadline_after_call{0};
         // The plan this chunk runs on: the dense index into SessionElement::m_plans,
         // stamped in Core::pre_process from SessionElement::m_current_plan with one load
         // (SessionElement::stamp_plan, which stamps the plan's slot and its copies below with
         // it). The hooks, the engine call and post_process all use what was stamped and never
         // read the session's atomic or its table again, so a plan switch that lands while the
-        // chunk is queued or in flight cannot split it across two plans (or run two engines, or
-        // none, for it). The index and not the backend: two plans may run on one backend (two
-        // variants of a model, two providers of an engine), and only the index tells them apart.
-        // Plain field: written on the driver thread at dispatch, stable for the dispatch's
-        // lifetime, synced by the queue handoffs like the two stamps above.
+        // chunk waits on its ring or is in flight cannot split it across two plans (or run two
+        // engines, or none, for it). The index and not the backend: two plans may run on one
+        // backend (two variants of a model, two providers of an engine), and only the index tells
+        // them apart. Plain field: written on the driver thread at dispatch, stable for the
+        // dispatch's lifetime, synced by the ring's push and pop like the two stamps above.
         uint32_t m_plan{0};
         // The slot of that plan, for the worker side alone: the chunk counts on it from the
         // stamp (PlanSlot::active_chunks) until whoever finishes the chunk's worker side took
@@ -441,7 +442,7 @@ public:
         // inference (post_process, the collection, the miss path) have the copies below and
         // never a slot, which nothing keeps alive for them. Plain field: written by the thread
         // that holds the chunk (the stamp; the taker, ahead of the chunk's done signal or of
-        // its return to the free pool), synced by the queue handoffs like the stamps above.
+        // its return to the free pool), synced by the ring's push and pop like the stamps above.
         PlanSlot* m_slot = nullptr;
         // What the chunk's plan reports, copied off its slot at the stamp: the variant and the
         // backend every phase's processor context names (PlanSlot::m_variant, m_engine,
@@ -459,11 +460,11 @@ public:
         const char* m_provider_id = nullptr;
         bool m_state_alias = false;
         // Whether the chunk completed as zeros: dropped (SessionElement::complete_with_zeros:
-        // a full queue, a failed pre_process, a stale or unclaimable task) or failed on the
+        // a full ring, a failed pre_process, a stale or wrapped chunk) or failed on the
         // inference thread (a throw, a failed before_inference or after_inference), its output
         // buffers zeroed. Core::pre_process resets it. The processor runner reads it in
         // post_process: such a chunk does not overwrite the handler's Static output store.
-        // Plain field, synced by the queue handoffs like the stamps above (written before the
+        // Plain field, synced by the ring's push and pop like the stamps above (written before the
         // done signal, read after it).
         bool m_completed_as_zeros{false};
         // Whether the chunk's inference is timed: set by a warm-up pass for its chunk
@@ -471,7 +472,7 @@ public:
         // chunk reads the clock (Core::run_inference, the processor runner's two inference
         // hooks) and writes the three times below; a stream's chunk reads none and leaves them
         // as they were, since nothing reads a stream chunk's times. Plain field, synced by the
-        // queue handoffs like the stamps above.
+        // ring's push and pop like the stamps above.
         bool m_timed{false};
         // The hops dropped while this chunk was the youngest one not yet collected: no slot
         // was free for them (HardStream::owe_fills). Their fill follows this chunk's
@@ -510,12 +511,12 @@ public:
         // forms or times it (the driver thread, a prepare's control thread), read there and in the
         // collection and post_process of the driver thread: no inference thread reads it. What it
         // shapes, the descriptors' Time extents, reaches an inference thread with the chunk by the
-        // queue handoffs, like the stamps above.
+        // ring's push and pop, like the stamps above.
         int64_t m_anchor_hop{0};
         // One descriptor per slot of either side over the chunk's storage (built by the
         // constructor; a State slot's bound by the processor runner per inference): the engine
         // call's anira_engine_ctx names these arrays, a processor context copies one for a
-        // slot. Written by the thread that holds the struct, synced by the queue handoffs like
+        // slot. Written by the thread that holds the struct, synced by the ring's push and pop like
         // the fields above.
         std::vector<anira_tensor> m_input_tensors;
         std::vector<anira_tensor> m_output_tensors;
@@ -629,7 +630,7 @@ public:
          * runs its own executor: after a reset each plan is reset at its own first inference
          * of the new stream, whichever plan ran first, and a plan switch alone is no boundary.
          * Read and written by the one thread that runs the session's inferences: an inference
-         * thread between the gate's acquire and release, the driver thread inside its call
+         * thread while it holds the session on the run list, the driver thread inside its call
          * under inline execution, prepare's thread in a warm-up pass of such a session; set to
          * k_no_generation by prepare, at quiescence. A shared (pooled) adapter
          * is never reset: only a stateful session gets here.
@@ -1033,8 +1034,7 @@ public:
     /// k = 1 + the count the variants declare for a hybrid one, the driver thread's executor
     /// beside the shared slots, else the count the variants declare; ANIRA_INSTANCES_AUTO
     /// resolved and the declared count clamped to the pool): the count the session is sized for
-    /// (LatencyCalculator's n under a Hard contract, the chunk pool's size without one), and the
-    /// pending dispatch queue of a gated session is sized by it.
+    /// (LatencyCalculator's n under a Hard contract, the chunk pool's size without one).
     const uint32_t m_num_instances;
 
     RtLatch m_rt_own;  ///< The session's own real-time latch: what m_rt points at when the

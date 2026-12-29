@@ -877,7 +877,8 @@ returns once its thread is inside its loop, so a prepare may follow at once;
 ``ANIRA_ERROR_INVALID_STATE`` for a thread already running, ``ANIRA_ERROR_OUT_OF_MEMORY`` when the
 system refused it) or ``_run_loop``, ``_stop`` (natively it joins), ``_has_exited`` (true once the
 loop returned: what a WebAssembly Worker's owner polls), ``_execute`` (one pass, for a host that
-pumps itself) and ``_destroy``. ``anira_num_realtime_threads`` is 0 then.
+pumps itself: one caller per object at a time, and none beside the object's own loop; such a call
+takes nothing and returns 0) and ``_destroy``. ``anira_num_realtime_threads`` is 0 then.
 
 - **The classes** are ``ANIRA_THREAD_REALTIME``, ``ANIRA_THREAD_NORMAL``, or both ORed (REALTIME
   work first); ``0`` is ``ANIRA_ERROR_INVALID_ARGUMENT``. A thread is of the group of its classes:

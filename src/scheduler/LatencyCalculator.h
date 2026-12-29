@@ -37,7 +37,7 @@ struct CallAnchorHops;
  *   measured in hop periods (@f$f_s@f$ is the contract's host_rate, in samples of the reference
  *   stream per second).
  * - @f$\kappa_\mu@f$, the pickup @f$\mu@f$ (ms: the session's pickup margin, the longest an idle
- *   inference thread takes to dequeue a job; 0 for a session whose inferences no inference
+ *   inference thread takes to pick a chunk up; 0 for a session whose inferences no inference
  *   thread runs) in hop periods, by the same formula.
  * - @f$\beta@f$, the contract's driver ratio as the prepare resolved it: the driver thread
  *   waits @f$\beta@f$ host block periods for results inside every callback.

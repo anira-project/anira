@@ -112,7 +112,7 @@ struct RtLatch {
     /**
      * @brief Records a hop the scheduler dropped because no inference slot was free
      * (Core::new_data_submitted): ANIRA_ERROR_CAPACITY under RtKind::Dropped. The operational
-     * site RtSite::NoFreeInferenceQueue logs it.
+     * site RtSite::NoFreeSlot logs it.
      * @return True on the first drop since the last re-arm.
      */
     bool record_drop() noexcept ANIRA_NONBLOCKING {
@@ -162,7 +162,7 @@ private:
 
 /// The operational real-time sites of the scheduler, one process-wide latch each.
 enum class RtSite : uint8_t {
-    NoFreeInferenceQueue,      // S1  Core: no free inference queue in the session
+    NoFreeSlot,                // S1  Core: no free struct (inference slot) in the session's pool
     RingFull,                  // S2  Core: the session's ring of the run list refused the chunk
     OutputNotConsumed,         // S4  InferenceManager: a receive buffer is full
     DeadlinePopWithoutRatio,   // S5  InferenceManager: a 2.x deadline pop without a ratio
@@ -175,7 +175,7 @@ enum class RtSite : uint8_t {
 
 /// One short phrase per site, for the summary and the tests (index = the enum value).
 inline constexpr std::array<const char*, static_cast<size_t>(RtSite::Count)> k_rt_site_names = {
-    "no free inference queue",
+    "no free inference slot",
     "inference dropped (session ring full)",
     "output stream not consumed",
     "deadline pop without a driver ratio",

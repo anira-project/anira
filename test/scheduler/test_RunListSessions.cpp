@@ -24,7 +24,10 @@
 #include "../abi/handler_support.h"
 #include "../support/log_record_collector.h"
 #include "gtest/gtest.h"
+#include "run_list_support.h"
+#include "scheduler/Actor.h"
 #include "scheduler/Core.h"
+#include "scheduler/RunList.h"
 #include "scheduler/SessionElement.h"
 #include "scheduler/ThreadGroup.h"
 
@@ -428,10 +431,11 @@ TEST(RunListSessions, AChunkItsRingHasNoRoomForIsADroppedHop) {
 // context's one realtime thread, at one priority, the order is the deadline (when the driver thread
 // will collect the chunk: the next call, 1.3 ms out for the short hop, 85 ms for the long one),
 // whichever went onto its ring first. Twice: the long hop's chunk pushed first (a first-in-first-
-// out pick would run it first), then last (so would a last-in-first-out one). A third handler's
-// chunk holds the thread inside its engine while the two push, so that both are on the list when
-// it looks.
-TEST(RunListSessions, ShortHopChunksDueFirstGoBeforeALongHopsChunk) {
+// out pick would run it first), then last (so would a last-in-first-out one); and a third time
+// due first, pushed more than its deadline's distance before them, where it goes first (a pick by
+// the deadline's offset after its call alone would run it last). A third handler's chunk holds the
+// thread inside its engine while the two push, so that both are on the list when it looks.
+TEST(RunListSessions, TheChunkDueFirstGoesFirstWhateverItsHop) {
     if (!fresh_core()) { GTEST_SKIP() << "the core is held by another test's objects"; }
     RunOrder order;
     InsideGate blocker;
@@ -477,6 +481,25 @@ TEST(RunListSessions, ShortHopChunksDueFirstGoBeforeALongHopsChunk) {
     ASSERT_TRUE(order.wait_for(2 * (1 + shorts))) << order.tags();
     EXPECT_EQ(order.tags().substr(1 + shorts), std::string(shorts, 'S') + "L")
         << "the long hop's chunk, pushed last, went before short-hop chunks due first";
+
+    // A third time, the long hop's chunk due first: pushed well over its deadline's distance
+    // before the short hop's, it goes first, though its offset after its call is the larger (a
+    // pick that ordered by the offset alone, not the absolute deadline, would run it last).
+    blocker.m_open.store(false);
+    static_cast<void>(process_block(busy.m_handler, 64));
+    ASSERT_TRUE(blocker.wait_inside(1));
+    static_cast<void>(process_block(long_hop.m_handler, 4096));
+    const auto long_latency_ms =
+        static_cast<int64_t>(static_cast<double>(anira_handler_get_latency(long_hop.m_handler, 0)) *
+                             1000.0 / anira_test::k_rate);
+    std::this_thread::sleep_for(std::chrono::milliseconds(long_latency_ms + 100));
+    for (size_t call = 0; call < shorts; ++call) {
+        static_cast<void>(process_block(short_hop.m_handler, 64));
+    }
+    blocker.m_open.store(true);
+    ASSERT_TRUE(order.wait_for(3 * (1 + shorts))) << order.tags();
+    EXPECT_EQ(order.tags().substr(2 * (1 + shorts)), "L" + std::string(shorts, 'S'))
+        << "the long hop's chunk, due first, went after short-hop chunks due later";
     EXPECT_EQ(anira_handler_rt_error(short_hop.m_handler), ANIRA_OK);
     EXPECT_EQ(anira_handler_rt_error(long_hop.m_handler), ANIRA_OK);
 }
@@ -569,11 +592,12 @@ TEST(RunListSessions, ManySessionsWithResetsAndDestroysMidFlightRunCleanly) {
     constexpr std::array<int32_t, 4> k_priorities{90, 30, 80, 60};
     const anira_test::Context context(3);
     std::atomic<int> failures{0};
+    std::atomic<int> stalls{0};
     std::atomic<int> inferences{0};
     std::vector<std::thread> drivers;
     drivers.reserve(k_sessions);
     for (size_t index = 0; index < k_sessions; ++index) {
-        drivers.emplace_back([&context, &failures, &inferences, &k_priorities, index] {
+        drivers.emplace_back([&context, &failures, &stalls, &inferences, &k_priorities, index] {
             const int64_t hop = int64_t{64} << (index % 4);
             const bool stateful = (index / 4) == 1;
             anira_test::GateEngine engine;
@@ -596,8 +620,22 @@ TEST(RunListSessions, ManySessionsWithResetsAndDestroysMidFlightRunCleanly) {
                     }
                     if (call % 37 == 36) { anira_handler_reset(handler.m_handler); }
                 }
-                // Destroyed with chunks in flight: its release takes it off the run list and
-                // waits for them.
+                if (life == k_lives - 1) {
+                    // The last life settles first: every chunk on the ring is taken and run, so
+                    // a chunk left without a unit while the threads sleep would stall here.
+                    const std::shared_ptr<SessionElement> session =
+                        anira_test::session_of(handler.m_handler);
+                    const auto deadline =
+                        std::chrono::steady_clock::now() + std::chrono::seconds(20);
+                    while (
+                        (!session->m_actor.empty() || session->m_active_inferences->load() != 0) &&
+                        std::chrono::steady_clock::now() < deadline) {
+                        std::this_thread::sleep_for(std::chrono::microseconds(200));
+                    }
+                    if (!session->m_actor.empty()) { stalls.fetch_add(1); }
+                }
+                // Destroyed with chunks in flight (the first life) or settled (the last): its
+                // release takes it off the run list and waits for what is in flight.
                 handler.destroy();
             }
             inferences.fetch_add(engine.m_calls.load());
@@ -605,5 +643,26 @@ TEST(RunListSessions, ManySessionsWithResetsAndDestroysMidFlightRunCleanly) {
     }
     for (std::thread& driver : drivers) { driver.join(); }
     EXPECT_EQ(failures.load(), 0);
+    EXPECT_EQ(stalls.load(), 0) << "a chunk stayed on its ring with every thread asleep";
     EXPECT_GT(inferences.load(), 0) << "no chunk ran";
+}
+
+// ---- a release's quiesce ------------------------------------------------------------------------
+
+// A release's or a prepare's quiesce completes what is left on the session's ring: a chunk as
+// zeros, an offer counted as dropped (every offer is counted once, served or dropped). A call takes
+// its offers back before it returns, so an offer here would be anira's own slip.
+TEST(RunListSessions, AQuiesceCompletesAChunkAndCountsAnOfferAsDropped) {
+    const anira_test::StandIn session(80, 2);
+    ASSERT_TRUE(
+        session.actor().push(scheduler::ChunkRef{.m_entry = 0,
+                                                 .m_offer = scheduler::ChunkRef::k_offer | 3U,
+                                                 .m_deadline_ns = 100}));
+    ASSERT_TRUE(session.push(1, 200));
+    const uint64_t dropped = scheduler::RunList::num_offers_dropped();
+    Core::quiesce_session(session.shared());
+    EXPECT_EQ(scheduler::RunList::num_offers_dropped() - dropped, 1U);
+    EXPECT_TRUE(session.actor().empty());
+    EXPECT_TRUE(session.session().m_struct_pool[1]->m_completion.done())
+        << "the chunk completed as zeros";
 }

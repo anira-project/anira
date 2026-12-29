@@ -386,8 +386,9 @@ private:
 
     /// execute()'s body, without its scope of the timer on Windows: natively takes a unit of
     /// the run list's semaphore if one is posted and then picks (run_taken()); on WebAssembly
-    /// picks at once. Whether a chunk ran.
-    bool run_next_chunk();
+    /// picks at once. Whether a chunk ran. `looping`: called from the object's own loop, whose
+    /// next look comes at once (pick_and_run(), run_taken()).
+    bool run_next_chunk(bool looping);
 
     /**
      * @brief The loop of a thread that takes no REALTIME work (takes_realtime_work() false: a
@@ -429,9 +430,11 @@ private:
      * @brief Picks a chunk (RunList::take) and runs it: whether one was taken
      *
      * The thread holds a unit natively (or none: a pick that finds nothing drops it, a spurious
-     * wake).
+     * wake). A unit the pick owes (Taken::m_owes_unit) goes back to the count: added alone when
+     * the thread took nothing and its loop looks again at once (`looping`), and with a wake of
+     * a sleeper otherwise.
      */
-    bool pick_and_run();
+    bool pick_and_run(bool looping);
 
     /**
      * @brief Runs a chunk a pick took, and posts what may start behind it
@@ -444,12 +447,14 @@ private:
      * what the pick took and posts for what may start then: the instance (release-then-look,
      * RunList::any_startable), the session's hold (a unit when its ring is not empty), the
      * chunk's count on its plan slot, and last the session's in-flight count. A hybrid call's
-     * offer whose chunk turned out formed under another plan than the one whose instance was
-     * claimed (its 24-bit claim sequence wrapped) is a dropped hop: zeros, ANIRA_ERROR_CAPACITY.
-     * A last-resort handler completes a struct that was not signalled yet with zeros (never
-     * signalling one twice) and records ANIRA_ERROR_ENGINE on the session's latch.
+     * offer whose chunk turned out formed under another plan (its 24-bit claim sequence wrapped)
+     * never gets here: the pick completed it (SessionElement::claim_offer). The post behind a
+     * release or a let-go is added alone in the thread's own loop (`looping`), which takes it
+     * at its next look, and posted with a wake otherwise. A last-resort handler completes a
+     * struct that was not signalled yet with zeros (never signalling one twice) and records
+     * ANIRA_ERROR_ENGINE on the session's latch.
      */
-    void run_taken(const Taken& taken) noexcept;
+    void run_taken(const Taken& taken, bool looping) noexcept;
 
 private:
     RunList& m_run_list;                  ///< The run list whose chunks the thread takes

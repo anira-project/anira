@@ -42,10 +42,11 @@ namespace anira {
  *   release store: what the chunk's formation wrote is the claimer's to read once its claim
  *   acquired the word). Each claim is one compare-and-swap from that exact value, the driver
  *   thread's and an inference thread's alike, so exactly one of them runs the chunk.
- * - The completer (an inference thread at the end of its job, a drain, the driver thread for a
- *   chunk it drops) sets DONE with one fetch_or (acq_rel: the chunk's outputs are published by
- *   it) and calls the semaphore's release only when WAITER was set before it. The fetch_or is
- *   its last access of the word; the release that may follow touches the semaphore alone.
+ * - The completer (an inference thread at the end of its run, a release's or a prepare's
+ *   quiesce, the driver thread for a chunk it drops) sets DONE with one fetch_or (acq_rel: the
+ * chunk's outputs are published by it) and calls the semaphore's release only when WAITER was set
+ * before it. The fetch_or is its last access of the word; the release that may follow touches the
+ * semaphore alone.
  * - A waiter (wait_until(): the driver thread inside a bounded or unbounded wait, prepare's
  *   thread in a warm-up pass) sets WAITER with a fetch_or (acq_rel) and sleeps only when DONE
  *   was not set before it. It gives up at its deadline by clearing WAITER with a fetch_and

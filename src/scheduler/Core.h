@@ -603,7 +603,8 @@ public:
      * inference hook is timed inside it (m_before_inference_ns, m_after_inference_ns), which the
      * figure carries beside the whole. What the pass leaves in the session
      * (the structs' outputs, the declared state, a stateful engine's state) is the caller's to
-     * clear: prepare_session() again, which drains, bumps the generation and rebuilds the pool.
+     * clear: prepare_session() again, which quiesces the session, bumps the generation and
+     * rebuilds the pool.
      *
      * The window lengths (D34): every inference of a pass runs one window length, the chunk
      * shaped for its anchor hop (SessionElement::shape_chunk). The pass runs the largest window a

@@ -16,7 +16,7 @@
  *             the shared call slots (instances) and their busy flags: a shared call runs on
  *             a slot claimed for it (the first whose busy flag was clear), and the claimed
  *             slot's index travels in the context. The inference thread claims before it
- *             takes a job and never waits for a slot (try_claim, release, run_claimed); the
+ *             takes a chunk and never waits for a slot (try_claim, release, run_claimed); the
  *             claim loop the five 2.x processors each carried (claim_and_run, under
  *             run_shared) is here once more for a caller that runs a shared call directly.
  *   Prepared  one session's handle over a loaded model (the C prepared pointer): what
@@ -687,9 +687,9 @@ public:
     /// index into `instance`; false, and nothing claimed, when every slot is busy or the model
     /// has none. Never waits. A slot whose flag reads set is skipped without a write; every
     /// read and write is sequentially consistent, so a claim that failed and a release() that
-    /// follows it are ordered for the dispatch of InferenceThread (a job that waits for a slot
-    /// is seen by the thread that releases one). The caller runs the call on the slot
-    /// (Prepared::run_claimed) and gives it back with release().
+    /// follows it are ordered for the run list (a chunk that waits on its ring for a slot is
+    /// seen by the thread that releases one, scheduler::RunList::any_startable). The caller runs
+    /// the call on the slot (Prepared::run_claimed) and gives it back with release().
     bool try_claim(uint32_t& instance) noexcept;
 
     /// Gives back a slot try_claim() claimed (sequentially consistent, after the call on it).
@@ -729,7 +729,7 @@ private:
     /// A shared call run directly (Prepared::run_shared): claims a free slot of the model
     /// (try_claim; the flag is released on every path out), writes its index into the call and
     /// runs the prepared's process on it. The inference thread never gets here for a pooled
-    /// model: it claims before it takes a job (InferenceThread) and runs the call with
+    /// model: it claims before it takes a chunk (scheduler::RunList::take) and runs the call with
     /// Prepared::run_claimed; this loop serves the callers that run a shared call themselves
     /// (the engine room's tests drive it from several threads). While every slot is busy it waits
     /// with the backoff of the inference thread's loop (src/utils/Backoff.h: spins, pause

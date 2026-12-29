@@ -4,7 +4,6 @@
 // their sections, the units, a thread's own unit and the wake behind its loop, and the protocol
 // under several picking threads and pushing threads at once. The ring itself: test_Actor.cpp.
 
-#include <anira/abi/enums.h>
 #include <gtest/gtest.h>
 
 #include <algorithm>
@@ -19,7 +18,6 @@
 
 #include "run_list_support.h"
 #include "scheduler/Actor.h"
-#include "scheduler/InferenceThread.h"
 #include "scheduler/RunList.h"
 #include "scheduler/SessionElement.h"
 
@@ -247,10 +245,11 @@ TEST(RunList, EveryBusyModelIsPassedOverForAChunkThatMayStart) {
 }
 
 #if !defined(__EMSCRIPTEN__)
-// A pick that runs out of attempts gives its unit back: a storm of stale offers (a session that
-// does not run, whose every offer the pick pops and drops) ends the pick after its bound, with
-// the unit back in the count and the rest of the offers on the ring.
-TEST(RunList, APickOutOfAttemptsGivesItsUnitBack) {
+// A pick that runs out of attempts owes the unit it came with: a storm of stale offers (a session
+// that does not run, whose every offer the pick pops and drops) ends the pick after its bound, the
+// unit owed (Taken::m_owes_unit, which its caller adds back) and the rest of the offers on the
+// ring.
+TEST(RunList, APickOutOfAttemptsOwesItsUnit) {
     const StandIn stale(80, 32);
     RunList list;
     const RunList::Reader reader = list.acquire_reader();
@@ -264,8 +263,7 @@ TEST(RunList, APickOutOfAttemptsGivesItsUnitBack) {
     EXPECT_FALSE(list.take(reader, taken));
     EXPECT_EQ(RunList::num_offers_dropped() - dropped, 18U) << "one stale offer per attempt";
     EXPECT_EQ(stale.actor().size(), 12U);
-    EXPECT_TRUE(list.try_take_unit()) << "the pick's unit went back";
-    EXPECT_FALSE(list.try_take_unit());
+    EXPECT_TRUE(taken.m_owes_unit) << "the pick's unit is not owed back";
     list.remove(stale.session());
 }
 #endif
@@ -291,6 +289,7 @@ struct InsideThePick {
     RunList::Reader m_reader;
     SessionElement* m_removed = nullptr;
     bool m_second_took = true;
+    bool m_second_owes = false;
     bool m_second_looked = false;
     std::atomic<bool> m_removal_done{false};
     bool m_removal_done_inside = true;
@@ -301,6 +300,7 @@ void inside_the_pick(void* context) {
     auto& inside = *static_cast<InsideThePick*>(context);
     Taken nested;
     inside.m_second_took = inside.m_list->take(inside.m_reader, nested);
+    inside.m_second_owes = nested.m_owes_unit;
     inside.m_second_looked = inside.m_list->any_startable(inside.m_reader);
     inside.m_remover = std::thread([&inside] {
         inside.m_list->remove(*inside.m_removed);
@@ -314,7 +314,7 @@ void inside_the_pick(void* context) {
 
 // One reader slot, two users at once (two host threads calling execute() on one thread object):
 // the second, inside the first's pick, reads nothing (its take() takes nothing though a chunk may
-// start, and gives its unit back; its any_startable() answers true), and the grace period still
+// start, and owes its unit back; its any_startable() answers true), and the grace period still
 // waits for the first: a removal on another thread returns only once the first pick has ended.
 TEST(RunList, ASecondUserOfOneSlotReadsNothingAndTheGracePeriodWaitsForTheFirst) {
     auto model = slots_only(1);
@@ -345,13 +345,93 @@ TEST(RunList, ASecondUserOfOneSlotReadsNothingAndTheGracePeriodWaitsForTheFirst)
     EXPECT_FALSE(took);
     EXPECT_TRUE(offering.session().m_struct_pool[0]->m_completion.done());
     EXPECT_EQ(model->free_instances(), 1U);
-#if !defined(__EMSCRIPTEN__)
-    EXPECT_TRUE(list.try_take_unit()) << "the second user's unit went back";
-#endif
+    EXPECT_TRUE(inside.m_second_owes) << "the second user's unit is not owed back";
     list.remove(offering.session());
     offering.session().m_initialized.store(false);
 }
 #endif
+
+#if defined(ANIRA_TEST_SEAMS)
+namespace {
+
+/// What the hold seam of the test below does: at the hold, it empties the held session's ring
+/// as another holder would have; when the pick found it empty, it pushes a chunk on it, as a
+/// driver thread that finds the session held would (its look posts nothing), and one on a session
+/// of a higher priority, which the pick's scan then takes.
+struct AtTheHold {
+    const StandIn* m_held = nullptr;
+    const StandIn* m_higher = nullptr;
+    int m_points = 0;
+};
+
+void at_the_hold(void* context, RunList::HoldSeamPoint point) {
+    auto& at = *static_cast<AtTheHold*>(context);
+    ++at.m_points;
+    if (point == RunList::HoldSeamPoint::Held) {
+        uint64_t head = 0;
+        ChunkRef ref;
+        ASSERT_TRUE(at.m_held->actor().peek(head, ref));
+        ASSERT_TRUE(at.m_held->actor().pop(head));
+        return;
+    }
+    ASSERT_TRUE(at.m_held->push(1, 200));
+    ASSERT_TRUE(at.m_higher->push(0, 300));
+}
+
+}  // namespace
+
+// A pick that lets a held session go because another holder ran the chunk its scan saw owes a
+// unit when the ring is not empty behind its let-go: a push that found the session held posted
+// nothing, and the pick takes another session's chunk.
+TEST(RunList, ALetGoInsideAPickOwesAUnitForTheChunkBehindIt) {
+    const StandIn held(80, 2, /*one_at_a_time=*/true);
+    const StandIn higher(99, 1);
+    RunList list;
+    const RunList::Reader reader = list.acquire_reader();
+    list.add(held.session());
+    list.add(higher.session());
+    ASSERT_TRUE(held.push(0, 100));
+    AtTheHold at{.m_held = &held, .m_higher = &higher};
+    RunList::set_hold_seam(&at_the_hold, &at);
+    Taken taken;
+    const bool took = list.take(reader, taken);
+    RunList::set_hold_seam(nullptr, nullptr);
+    EXPECT_EQ(at.m_points, 2);
+    ASSERT_TRUE(took);
+    EXPECT_EQ(taken.m_session, &higher.session());
+    EXPECT_TRUE(taken.m_owes_unit) << "the chunk behind the let-go has no unit";
+    EXPECT_FALSE(held.actor().held());
+    EXPECT_EQ(held.actor().size(), 1U);
+    give_back(taken);
+    list.remove(held.session());
+    list.remove(higher.session());
+}
+#endif
+
+// A pop that leaves a new head on another model with a free instance (a plan switched between two
+// pushes) owes a unit: that head's push may have posted for a pick that found the old head
+// blocked. A new head on the same model owes nothing (the taker's release looks behind it).
+TEST(RunList, APopThatLeavesAHeadOnAnotherFreeModelOwesAUnit) {
+    auto first = slots_only(1);
+    auto second = slots_only(1);
+    const StandIn session(80, 3);
+    RunList list;
+    const RunList::Reader reader = list.acquire_reader();
+    list.add(session.session());
+    ASSERT_TRUE(session.push(0, 100, first.get()));
+    ASSERT_TRUE(session.push(1, 200, first.get()));
+    ASSERT_TRUE(session.push(2, 300, second.get()));
+    Taken taken;
+    ASSERT_TRUE(list.take(reader, taken));
+    EXPECT_EQ(taken.m_entry, 0U);
+    EXPECT_FALSE(taken.m_owes_unit) << "the new head is on the same model";
+    give_back(taken);
+    ASSERT_TRUE(list.take(reader, taken));
+    EXPECT_EQ(taken.m_entry, 1U);
+    EXPECT_TRUE(taken.m_owes_unit) << "the new head is on another model, free";
+    give_back(taken);
+    list.remove(session.session());
+}
 
 // ---- units ------------------------------------------------------------------------------------
 
@@ -383,66 +463,6 @@ TEST(RunList, AUnitIsTakenOnceAndAPostWakesASleeper) {
     sleeper.join();
     EXPECT_TRUE(woken.load());
     EXPECT_GE(list.wake_calls(), 1U);
-}
-#endif
-
-#if !defined(__EMSCRIPTEN__)
-namespace {
-
-/// Waits until `done` holds, at most 20 s; whether it held.
-template <typename Done>
-bool eventually(Done&& done) {
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
-    while (!done()) {
-        if (std::chrono::steady_clock::now() > deadline) { return false; }
-        std::this_thread::sleep_for(std::chrono::microseconds(100));
-    }
-    return true;
-}
-
-}  // namespace
-
-// A thread in its loop that gives an instance back takes the unit for the chunk behind it itself:
-// two threads asleep, one woken for the first of two chunks of a model of one instance, and the
-// second chunk runs without a second wake (the other thread sleeps on).
-TEST(RunList, AFinisherInItsLoopTakesItsOwnUnitWithoutAWake) {
-    auto model = slots_only(1);
-    const StandIn session(80, 2);
-    RunList list;
-    list.add(session.session());
-    {
-        anira::scheduler::InferenceThread first(list, ANIRA_WAIT_BLOCKING);
-        anira::scheduler::InferenceThread second(list, ANIRA_WAIT_BLOCKING);
-        ASSERT_TRUE(first.start());
-        ASSERT_TRUE(second.start());
-        ASSERT_TRUE(eventually([&list] { return list.sleepers() == 2; }));
-        const uint32_t wakes = list.wake_calls();
-        ASSERT_TRUE(session.push(0, 100, model.get()));
-        ASSERT_TRUE(session.push(1, 200, model.get()));
-        list.post(1);
-        ASSERT_TRUE(eventually([&session] {
-            return session.session().m_struct_pool[0]->m_completion.done() &&
-                   session.session().m_struct_pool[1]->m_completion.done();
-        }));
-        EXPECT_EQ(list.wake_calls() - wakes, 1U) << "the finisher woke a sleeper for its own unit";
-        EXPECT_EQ(model->free_instances(), 1U);
-    }
-    list.remove(session.session());
-}
-
-// A loop that ends wakes one thread asleep on the run list, for a unit it added for itself and
-// had no turn left to take: two threads asleep, one stopped, and the other is woken.
-TEST(RunList, ALoopThatEndsWakesAThreadAsleep) {
-    RunList list;
-    anira::scheduler::InferenceThread first(list, ANIRA_WAIT_BLOCKING);
-    anira::scheduler::InferenceThread second(list, ANIRA_WAIT_BLOCKING);
-    ASSERT_TRUE(first.start());
-    ASSERT_TRUE(second.start());
-    ASSERT_TRUE(eventually([&list] { return list.sleepers() == 2; }));
-    const uint32_t wakes = list.wake_calls();
-    first.stop();
-    EXPECT_GE(list.wake_calls() - wakes, 1U) << "the ending loop woke nobody";
-    second.stop();
 }
 #endif
 

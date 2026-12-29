@@ -20,6 +20,7 @@
 #include "../../extras/models/model_files.h"
 #include "../abi/handler_support.h"
 #include "gtest/gtest.h"
+#include "run_list_support.h"
 #include "scheduler/Core.h"
 #include "scheduler/InferenceThread.h"
 #include "scheduler/RunList.h"
@@ -544,5 +545,111 @@ TEST(InferenceThreadWait, ABlockingThreadAsleepOnTheRunListStops) {
     thread.stop();
     EXPECT_LT(std::chrono::steady_clock::now() - stop, std::chrono::seconds(1));
     EXPECT_EQ(list.sleepers(), 0U);
+}
+#endif
+
+// ---- the units a thread owes
+// ----------------------------------------------------------------------
+
+#if !defined(__EMSCRIPTEN__)
+namespace {
+
+/// Waits until `done` holds, at most 20 s; whether it held.
+template <typename Done>
+bool eventually(Done&& done) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+    while (!done()) {
+        if (std::chrono::steady_clock::now() > deadline) { return false; }
+        std::this_thread::sleep_for(std::chrono::microseconds(100));
+    }
+    return true;
+}
+
+}  // namespace
+
+// A thread in its loop that gives an instance back takes the unit for the chunk behind it itself:
+// two threads asleep, one woken for the first of two chunks of a model of one instance, and the
+// second chunk runs without a second wake (the other thread sleeps on).
+TEST(InferenceThreadUnits, AFinisherInItsLoopTakesItsOwnUnitWithoutAWake) {
+    auto model = anira_test::slots_only(1);
+    const anira_test::StandIn session(80, 2);
+    scheduler::RunList list;
+    list.add(session.session());
+    {
+        scheduler::InferenceThread first(list, ANIRA_WAIT_BLOCKING);
+        scheduler::InferenceThread second(list, ANIRA_WAIT_BLOCKING);
+        ASSERT_TRUE(first.start());
+        ASSERT_TRUE(second.start());
+        ASSERT_TRUE(eventually([&list] { return list.sleepers() == 2; }));
+        const uint32_t wakes = list.wake_calls();
+        ASSERT_TRUE(session.push(0, 100, model.get()));
+        ASSERT_TRUE(session.push(1, 200, model.get()));
+        list.post(1);
+        ASSERT_TRUE(eventually([&session] {
+            return session.session().m_struct_pool[0]->m_completion.done() &&
+                   session.session().m_struct_pool[1]->m_completion.done();
+        }));
+        EXPECT_EQ(list.wake_calls() - wakes, 1U) << "the finisher woke a sleeper for its own unit";
+        EXPECT_EQ(model->free_instances(), 1U);
+    }
+    list.remove(session.session());
+}
+
+// A loop that ends wakes one thread asleep on the run list, for a unit it added for itself and
+// had no turn left to take: two threads asleep, one stopped, and the other is woken.
+TEST(InferenceThreadUnits, ALoopThatEndsWakesAThreadAsleep) {
+    scheduler::RunList list;
+    scheduler::InferenceThread first(list, ANIRA_WAIT_BLOCKING);
+    scheduler::InferenceThread second(list, ANIRA_WAIT_BLOCKING);
+    ASSERT_TRUE(first.start());
+    ASSERT_TRUE(second.start());
+    ASSERT_TRUE(eventually([&list] { return list.sleepers() == 2; }));
+    const uint32_t wakes = list.wake_calls();
+    first.stop();
+    EXPECT_GE(list.wake_calls() - wakes, 1U) << "the ending loop woke nobody";
+    second.stop();
+}
+
+// A host's execute() that runs a chunk posts for the chunk behind its release with a wake: it
+// looks no more. A model of one instance, its two chunks, one thread of the host's own and one in
+// its loop, asleep: the host runs the first and the sleeper is woken for the second.
+TEST(InferenceThreadUnits, AHostsExecuteWakesASleeperForTheChunkBehindIt) {
+    auto model = anira_test::slots_only(1);
+    const anira_test::StandIn session(80, 2);
+    scheduler::RunList list;
+    list.add(session.session());
+    {
+        scheduler::InferenceThread host(list, ANIRA_WAIT_BLOCKING);
+        scheduler::InferenceThread looping(list, ANIRA_WAIT_BLOCKING);
+        ASSERT_TRUE(looping.start());
+        ASSERT_TRUE(eventually([&list] { return list.sleepers() == 1; }));
+        ASSERT_TRUE(session.push(0, 100, model.get()));
+        ASSERT_TRUE(session.push(1, 200, model.get()));
+        list.add_units(1);
+        const uint32_t wakes = list.wake_calls();
+        EXPECT_TRUE(host.execute()) << "the first chunk";
+        EXPECT_EQ(list.wake_calls() - wakes, 1U) << "the host's post woke nobody";
+        EXPECT_TRUE(eventually(
+            [&session] { return session.session().m_struct_pool[1]->m_completion.done(); }));
+    }
+    list.remove(session.session());
+}
+
+// An object whose own loop runs serves no execute() beside it: its loop is the one user of its
+// reader slot. The call takes nothing and returns false, though a chunk may start.
+TEST(InferenceThreadUnits, ExecuteBesideTheObjectsOwnLoopTakesNothing) {
+    const anira_test::StandIn session(80, 1);
+    scheduler::RunList list;
+    list.add(session.session());
+    {
+        scheduler::InferenceThread thread(list, ANIRA_WAIT_BLOCKING);
+        ASSERT_TRUE(thread.start());
+        ASSERT_TRUE(eventually([&list] { return list.sleepers() == 1; }));
+        ASSERT_TRUE(session.push(0, 100));
+        list.add_units(1);
+        EXPECT_FALSE(thread.execute());
+        thread.stop();
+    }
+    list.remove(session.session());
 }
 #endif

@@ -87,16 +87,18 @@ ANIRA_API void ANIRA_CALL anira_inference_thread_run_loop(anira_inference_thread
 
 /**
  * @brief One step of the loop: takes one chunk from the run list and runs it, if one may start
- * now. One object serves one caller at a time: a second thread that calls it on the same
- * object while the first is inside its pick (or beside the object's own loop) takes
- * nothing and returns 0. The pick is allocation-free; the engine call and host callbacks
- * may allocate and block. A thread's first call may allocate what its platform allocates
- * at a thread's first access to the library's thread-local storage (an Apple dynamic
- * library, a dlopen'ed library on glibc); later calls do not, but on glibc one may once
- * after the process loaded or unloaded another library with thread-local storage.
+ * now. One object serves one caller at a time: a call on an object whose own loop runs
+ * (anira_inference_thread_start, _run_loop), or from a second thread while the first is
+ * inside its pick, takes nothing and returns 0. The pick is allocation-free; the engine
+ * call and host callbacks may allocate and block. A thread's first call may allocate
+ * what its platform allocates at a thread's first access to the library's thread-local
+ * storage (an Apple dynamic library, a dlopen'ed library on glibc); later calls do not,
+ * but on glibc one may once after the process loaded or unloaded another library with
+ * thread-local storage.
  * @param thread The object.
  * @return Nonzero when a chunk was run; 0 when none may start now (a hybrid offer the driver
- *         thread claimed first included) and for a second caller of the object at once.
+ *         thread claimed first included), beside the object's own loop, and for a second caller
+ *         of the object at once.
  * @par Thread contract
  * [inference-thread]
  * @since ABI 0.2

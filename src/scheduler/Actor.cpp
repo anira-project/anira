@@ -49,8 +49,9 @@ bool Actor::peek(uint64_t& head, ChunkRef& ref) const noexcept ANIRA_NONBLOCKING
 }
 
 bool Actor::pop(uint64_t head) noexcept ANIRA_NONBLOCKING {
-    // acq_rel: the entry's reads above are ordered before the producer's later overwrite of the
-    // slot, which waits for the head to pass it (push's acquire of the head).
+    // Sequentially consistent, which includes what it needs of acquire-release: the entry's
+    // reads above are ordered before the producer's later overwrite of the slot, which waits for
+    // the head to pass it (push's acquire of the head).
     return m_head.compare_exchange_strong(head,
                                           head + 1,
                                           std::memory_order::seq_cst,

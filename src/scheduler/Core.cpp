@@ -1929,7 +1929,7 @@ void Core::new_data_submitted(const std::shared_ptr<SessionElement>& session,
             }
             stream.owe_fills(dropped);
             static_cast<void>(session->m_rt->record_drop());
-            ANIRA_LOG_RT_WARNING_ONCE(RtSite::NoFreeInferenceQueue,
+            ANIRA_LOG_RT_WARNING_ONCE(RtSite::NoFreeSlot,
                                       log_group::k_core,
                                       "No free inference slot in session %d: %zu hops dropped, "
                                       "filled under the miss policy",
@@ -2359,12 +2359,12 @@ bool Core::push_chunk(const std::shared_ptr<SessionElement>& session,
     }
     // Behind the push (sequentially consistent, Actor::push), this push's own look whether the
     // chunk may start now: a thread that lets the session go or gives an instance back after
-    // this look sees the chunk in its own look and posts for it (scheduler::RunList.h). A
-    // session's chunks behind its first wait for the holder's let-go anyway: their units are
-    // spurious ones when the first one's thread has not taken the session yet.
+    // this look sees the chunk in its own look and posts for it (scheduler::RunList.h).
     bool may_start = true;
     if (actor.one_at_a_time()) {
-        may_start = !actor.held();
+        // The head alone may start, while no thread holds the session: a chunk behind an
+        // earlier one waits for that one's holder, whose let-go looks at the ring.
+        may_start = !actor.held() && actor.holds_one_at_most();
     } else if (model != nullptr) {
         may_start = model->free_instances() > 0;
     }

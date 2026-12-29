@@ -16,6 +16,14 @@ class Loaded;  // src/engines/Adapter.h: the loaded model whose shared instance 
 
 namespace scheduler {
 
+/// How far apart two atomics that different threads write are kept: 128 bytes on 64-bit ARM,
+/// whose cores (Apple's among them) move lines of 128 bytes between them, 64 elsewhere.
+#if defined(__aarch64__) || defined(_M_ARM64)
+inline constexpr size_t k_false_sharing_span = 128;
+#else
+inline constexpr size_t k_false_sharing_span = 64;
+#endif
+
 /**
  * @brief One chunk of a session as the run list names it: a reference, never the chunk
  *
@@ -101,6 +109,13 @@ public:
         return m_head.load(std::memory_order::seq_cst) == m_tail.load(std::memory_order::seq_cst);
     }
 
+    /// Whether the ring holds one reference at most: nothing ahead of the one its producer just
+    /// pushed (sequentially consistent, the push's look: Core::push_chunk).
+    bool holds_one_at_most() const noexcept ANIRA_NONBLOCKING {
+        return m_tail.load(std::memory_order::seq_cst) - m_head.load(std::memory_order::seq_cst) <=
+               1;
+    }
+
     /// How many chunk references the ring holds now (a relaxed snapshot; a test seam).
     size_t size() const noexcept {
         return static_cast<size_t>(m_tail.load(std::memory_order::relaxed) -
@@ -151,14 +166,14 @@ private:
 
     /// The next entry to pop: the consumers' (compare-and-swap). On the consumers' line, beside
     /// what a pick reads with it and the hold it takes; the producer's tail on a line of its own.
-    alignas(64) std::atomic<uint64_t> m_head{0};
+    alignas(k_false_sharing_span) std::atomic<uint64_t> m_head{0};
     std::unique_ptr<Slot[]> m_slots;  // NOLINT(modernize-avoid-c-arrays) sized at prepare
     size_t m_capacity = 0;
     int32_t m_priority = 0;
     std::atomic<uint32_t> m_held{0};
     bool m_one_at_a_time = false;
     /// The next entry to push: the producer's alone.
-    alignas(64) std::atomic<uint64_t> m_tail{0};
+    alignas(k_false_sharing_span) std::atomic<uint64_t> m_tail{0};
 };
 
 }  // namespace scheduler

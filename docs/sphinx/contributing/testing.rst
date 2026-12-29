@@ -48,12 +48,13 @@ directory decides the binary (``test/CMakeLists.txt``).
   objects with ``src/`` on the include path and ``ANIRA_STATIC``; every other binary links
   ``anira::anira`` and sees only what a consumer sees.
 - ``test_allocation`` (``test/abi/test_VariantSetAllocation.cpp``,
-  ``test/abi/test_HardEntryAllocation.cpp``) is a binary of its own because it replaces the global
+  ``test/abi/test_HardEntryAllocation.cpp``, ``test/scheduler/test_RunListAllocation.cpp``) is a
+  binary of its own because it replaces the global
   ``operator new`` and ``operator delete`` (``test/support/allocation_probe.h``): it counts what a
   thread allocates and makes the n-th request fail, so that a suite fails each allocation of a
   control entry in turn, and checks that the Hard entries of an inline handler, of a
   worker handler under a driver ratio above 0 and of a hybrid handler, ask for nothing on the
-  driver thread. It is built
+  driver thread, and that the run list's removal of a session allocates nothing. It is built
   on Linux and macOS, and not under ThreadSanitizer or LeakSanitizer, whose runtimes define these
   operators themselves (``test/CMakeLists.txt`` has the reasons).
 - ``test_clock`` (``test/abi/test_DriverClock.cpp``) is a binary of its own because it defines

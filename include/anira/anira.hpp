@@ -4830,7 +4830,8 @@ public:
     /// host's is asked to return only (poll has_exited()).
     void stop() noexcept { anira_inference_thread_stop(m_thread); }
     /// anira_inference_thread_execute: one pick from the run list on the caller's thread; whether
-    /// it ran a chunk.
+    /// it ran a chunk. One caller per object at a time, and none beside the object's own loop:
+    /// such a call takes nothing and returns false.
     bool execute() noexcept { return anira_inference_thread_execute(m_thread) != 0U; }
     /// anira_inference_thread_run_loop: the loop on the caller's thread, until stop().
     void run_loop() noexcept { anira_inference_thread_run_loop(m_thread); }

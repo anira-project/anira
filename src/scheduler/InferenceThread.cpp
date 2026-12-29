@@ -419,7 +419,7 @@ void InferenceThread::run_loop_blocking() {
     while (!should_exit()) {
         // The same last resort as run_loop()'s polling loop.
         try {
-            if (wait_for_unit()) { static_cast<void>(pick_and_run()); }
+            if (wait_for_unit()) { static_cast<void>(pick_and_run(/*looping=*/true)); }
         } catch (const std::exception& e) {
             ANIRA_LOG_RT_ERROR_ONCE(RtSite::InferenceThreadBodyThrew,
                                     log_group::k_scheduler,
@@ -468,7 +468,7 @@ void InferenceThread::exponential_backoff() {
         // once instead of missing the chunk.
         const uint32_t seen = s_wake.load(std::memory_order::acquire);
 #endif
-        if (run_next_chunk()) { return; }
+        if (run_next_chunk(/*looping=*/true)) { return; }
         count_wait(s_num_spin_waits, counted);
 #ifdef ANIRA_INFERENCE_WAKE_WORD
         // WebAssembly: the last phase parks on the wake word, bounded, instead of the Backoff's
@@ -496,9 +496,10 @@ bool InferenceThread::execute() {
     // chunk marks is made here, ahead of the chunk's mark (run_loop()). The object's reader slot
     // of the run list it reads through was made with the object.
     ChunkMark::prime_this_thread();
-    // A thread that takes no REALTIME work runs nothing (wait_for_stop()).
-    if (!takes_realtime_work()) { return false; }
-    return run_next_chunk();
+    // A thread that takes no REALTIME work runs nothing (wait_for_stop()), nor does an object
+    // whose own loop runs: its loop is the object's one user of its reader slot.
+    if (!takes_realtime_work() || is_in_loop()) { return false; }
+    return run_next_chunk(/*looping=*/false);
 }
 
 void InferenceThread::wait_for_stop() {
@@ -518,7 +519,7 @@ void InferenceThread::wait_for_stop() {
     }
 }
 
-bool InferenceThread::run_next_chunk() {
+bool InferenceThread::run_next_chunk(bool looping) {
 #ifdef __EMSCRIPTEN__
     // WebAssembly: a JavaScript engine's object of a loaded model lives in the realm of the
     // thread that runs its calls, so the model's unload cannot release it from the control
@@ -526,23 +527,36 @@ bool InferenceThread::run_next_chunk() {
     // model was unloaded since its last look (the unload bumps the wake word, so a parked
     // Worker gets here at once). No unit to take: the list is looked at on every wake.
     em::release_unloaded_js_models();
-    return pick_and_run();
+    return pick_and_run(looping);
 #else
     // Holding a unit, the thread finds a chunk to start, or the unit was a spurious one
     // (RunList.h).
     if (!m_run_list.try_take_unit()) { return false; }
-    return pick_and_run();
+    return pick_and_run(looping);
 #endif
 }
 
-bool InferenceThread::pick_and_run() {
+bool InferenceThread::pick_and_run(bool looping) {
     Taken taken;
-    if (!m_run_list.take(m_reader, taken)) { return false; }
-    run_taken(taken);
+    const bool took = m_run_list.take(m_reader, taken);
+    if (taken.m_owes_unit) {
+        // A unit the pick gave back, or one for a chunk it made startable and did not take. A
+        // thread in its loop that took nothing looks again at once and takes it itself; one that
+        // runs a chunk now, one outside its loop (a host's execute()) and one told to stop wake
+        // a sleeper for it.
+        if (!took && looping && !should_exit()) {
+            m_run_list.add_units(1);
+        } else {
+            m_run_list.post(1);
+        }
+        notify_work();
+    }
+    if (!took) { return false; }
+    run_taken(taken, looping);
     return true;
 }
 
-void InferenceThread::run_taken(const Taken& taken) noexcept {
+void InferenceThread::run_taken(const Taken& taken, bool looping) noexcept {
     // In flight from the pick until this thread is done with the chunk (declared first: it ends
     // last).
     s_num_in_flight.fetch_add(1, std::memory_order::acq_rel);
@@ -641,7 +655,7 @@ void InferenceThread::run_taken(const Taken& taken) noexcept {
         // loop takes that unit itself at its next look, so it adds it and wakes nobody (no
         // system call); a thread outside its loop (a host's execute()) or told to stop wakes
         // one that sleeps.
-        if (m_in_loop.load(std::memory_order::relaxed) && !should_exit()) {
+        if (looping && !should_exit()) {
             m_run_list.add_units(1);
         } else {
             m_run_list.post(1);

@@ -7,7 +7,7 @@
  *
  * The list. Each session is an actor (Actor.h): its own single-producer ring of chunk
  * references. The list itself is a table of entries, each naming a session or none, published
- * through an atomic pointer: a control thread (the core's, under its lifecycle lock) puts a
+ * through an atomic pointer: a control thread (the core's, under the list's own mutex) puts a
  * session in a free entry at its prepare (add(): a new table, with one entry more, only when no
  * entry is free) and takes it out at its release (remove(): the entry's pointer cleared), and an
  * inference thread reads the table inside a read section that lasts one pick (take()), never the
@@ -52,7 +52,10 @@
  *   the release (release-then-look).
  * One release or let-go makes one chunk startable at most, so its thread posts one unit, which a
  * thread inside its loop takes itself at its next look: it adds the unit and wakes nobody; a
- * thread outside its loop (a host's execute()) wakes one.
+ * thread outside its loop (a host's execute()) wakes one. A pick owes a unit too where it gave
+ * one back or made a chunk startable that it did not take (Taken::m_owes_unit); a chunk whose
+ * ring holds an earlier one gets no unit from its push when its session's chunks run one at a
+ * time (the holder of the earlier one looks behind its let-go).
  * Each pair is a store and a load on either side, all sequentially consistent: a push and the
  * pusher's look at the hold or the instances against a let-go or a release and that thread's
  * look at the ring. Either the pusher sees the session free or the instance given back and
@@ -97,6 +100,12 @@ struct Taken {
     uint32_t m_instance = 0;
     /// The pick holds the session (one at a time) and gives the hold back behind the chunk.
     bool m_held = false;
+    /// The pick owes the count a unit, whether it took a chunk or not: it gave back the unit it
+    /// came with (a second user of its slot, out of attempts), or it made a chunk startable
+    /// that its own scan did not take (a let-go, an instance given back, a new head behind its
+    /// pop). Its caller adds the unit, and wakes a sleeper for it unless its own next look
+    /// comes at once (InferenceThread::pick_and_run).
+    bool m_owes_unit = false;
 };
 
 /**
@@ -106,7 +115,7 @@ struct Taken {
 class RunList {
     /// One reader's slot (acquire_reader()): the word of its read sections, on a line of its own.
     struct ReaderSlot {
-        alignas(64) std::atomic<uint64_t> m_section{0};  ///< odd while inside a section
+        alignas(k_false_sharing_span) std::atomic<uint64_t> m_section{0};  ///< odd in a section
     };
 
 public:
@@ -133,7 +142,7 @@ public:
     RunList(RunList&&) = delete;
     RunList& operator=(RunList&&) = delete;
 
-    /// Adds `session` to the list: control thread, under the core's lifecycle lock; allocates
+    /// Adds `session` to the list: control thread, under the list's own mutex; allocates
     /// when no entry is free (a new table, published, and the old one freed behind a grace
     /// period). Its actor is prepared (Actor::prepare) and its ring empty. A throw leaves the
     /// list as it was.
@@ -143,7 +152,7 @@ public:
      * @brief Takes `session` out of the list and waits until no pick that could see it still
      * runs
      *
-     * Control thread, under the core's lifecycle lock, never inside a pick; blocks for as long
+     * Control thread, under the list's own mutex, never inside a pick; blocks for as long
      * as one pick takes; allocates nothing. Behind it no inference thread pops the session's ring
      * or reads its entries any more: the caller empties the ring itself (Core::release_session,
      * prepare_session) and waits for the chunks taken before (the session's in-flight count).
@@ -195,8 +204,9 @@ public:
      */
     bool any_startable(Reader reader) const noexcept;
 
-    /// Adds `count` units without waking anybody: the caller owes wake(count) once after its
-    /// last add of the call. Nothing on WebAssembly.
+    /// Adds `count` units without waking anybody: a driver thread's call wakes once behind its
+    /// last add (wake()); an inference thread adds without a wake only for a unit it takes itself
+    /// at its next look. Nothing on WebAssembly.
     void add_units([[maybe_unused]] uint32_t count) noexcept ANIRA_NONBLOCKING {
 #if !defined(__EMSCRIPTEN__)
         if (count != 0) { m_units.add(count); }
@@ -269,6 +279,25 @@ public:
      * while no thread picks an offer.
      */
     static void set_offer_claimed_seam(void (*seam)(void* context), void* context) noexcept;
+
+    /// Where take()'s hold seam is called (set_hold_seam()).
+    enum class HoldSeamPoint : uint8_t {
+        Held,        ///< the pick took the hold of a session its scan found a chunk on
+        FoundEmpty,  ///< ... and then found its ring empty, before it lets go
+    };
+
+    /**
+     * @brief A test seam of take(): `seam(context, point)` is called on the picking thread at the
+     * points of HoldSeamPoint while it holds a session whose chunks run one at a time; nullptr
+     * removes it
+     *
+     * The white-box test of the let-go's look empties the ring at Held, as another holder would
+     * have, and pushes at FoundEmpty, as a driver thread that finds the session held would. The
+     * seam runs inside the pick's read section. Only a build with tests (ANIRA_TEST_SEAMS) calls
+     * it. Set and removed while no thread picks.
+     */
+    static void set_hold_seam(void (*seam)(void* context, HoldSeamPoint point),
+                              void* context) noexcept;
 
 private:
     /// One entry of the table: the session it names, none while free. Owned by the list, never

@@ -26,8 +26,8 @@
  * nothing is atomic and nothing waits: a mark is two stores of a thread-local pointer and a
  * query a walk of the chain. A first access to a library's thread-local storage may allocate on
  * some platforms (an Apple dynamic library's thread-local variables, a dlopen'ed library's on
- * glibc), so a thread makes that first access before its first job (prime_this_thread():
- * InferenceThread::run_loop before its loop, InferenceThread::execute before its dequeue), and a
+ * glibc), so a thread makes that first access before its first chunk (prime_this_thread():
+ * InferenceThread::run_loop before its loop, InferenceThread::execute before its pick), and a
  * mark makes none. glibc may still update a thread's table of thread-local blocks once at its next
  * access after the process loaded or unloaded another library with thread-local storage, as for
  * every thread-local variable of a dynamically linked library.
@@ -76,7 +76,7 @@ public:
      * What a platform allocates for a thread at the first access to the library's thread-local
      * storage (an Apple dynamic library's, a dlopen'ed library's on glibc) it allocates here.
      * InferenceThread::run_loop calls it before its loop, InferenceThread::execute before its
-     * dequeue: one thread-local read.
+     * pick: one thread-local read.
      */
     static void prime_this_thread() noexcept;
 

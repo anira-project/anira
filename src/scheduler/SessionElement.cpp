@@ -437,7 +437,7 @@ size_t SessionElement::output_model_latency(size_t slot) const noexcept {
 }
 
 void SessionElement::clear() {
-    // Wait-free: NO drain is required, so worker threads may still be mid-inference
+    // Wait-free: NO quiesce is required, so inference threads may still be mid-inference
     // on this session's in-flight structs. We therefore reset only state the audio
     // thread owns exclusively right now:
     //   - the Hard stream's rings, timestamp bookkeeping and latency priming

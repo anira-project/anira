@@ -36,6 +36,30 @@ bool offer_is_open(const SessionElement& session, const ChunkRef& ref) noexcept 
     return session.offer_chunk(ref.m_entry, ref.sequence()) != nullptr;
 }
 
+/// The ring head of `session` that a thread could start now, read into `head` and `ref`: none
+/// while a thread holds a session whose chunks run one at a time, none for an empty ring, and
+/// none while every instance of the head's model is busy (the thread that gives one back looks
+/// at the list behind its release). An offer's own check (offer_is_open) is the caller's.
+bool head_may_start(const SessionElement& session, uint64_t& head, ChunkRef& ref) noexcept {
+    const Actor& actor = session.m_actor;
+    if (actor.one_at_a_time() && actor.held()) { return false; }
+    if (!actor.peek(head, ref)) { return false; }
+    return ref.m_model == nullptr || ref.m_model->free_instances() > 0;
+}
+
+#ifdef ANIRA_TEST_SEAMS
+std::atomic<void (*)(void*, RunList::HoldSeamPoint)> s_hold_seam{nullptr};
+std::atomic<void*> s_hold_context{nullptr};
+
+void hold_seam(RunList::HoldSeamPoint point) noexcept {
+    if (void (*const seam)(void*, RunList::HoldSeamPoint) =
+            s_hold_seam.load(std::memory_order::acquire);
+        seam != nullptr) {
+        seam(s_hold_context.load(std::memory_order::acquire), point);
+    }
+}
+#endif
+
 // The offers' test seams (RunList::num_offers_served, num_offers_dropped,
 // set_offer_claimed_seam): file-scope statics, not inline static members, which GCC would bind
 // STB_GNU_UNIQUE (see Core).
@@ -63,6 +87,17 @@ void RunList::note_offer_served() noexcept {
 void RunList::note_offer_dropped() noexcept {
 #ifdef ANIRA_TEST_SEAMS
     s_num_offers_dropped.fetch_add(1, std::memory_order::relaxed);
+#endif
+}
+
+void RunList::set_hold_seam(void (*seam)(void* context, HoldSeamPoint point),
+                            void* context) noexcept {
+#ifdef ANIRA_TEST_SEAMS
+    s_hold_context.store(context, std::memory_order::release);
+    s_hold_seam.store(seam, std::memory_order::release);
+#else
+    static_cast<void>(seam);
+    static_cast<void>(context);
 #endif
 }
 
@@ -211,127 +246,143 @@ void RunList::release_reader(Reader reader) noexcept {
 }
 
 bool RunList::take(Reader reader, Taken& out) noexcept {
+    out = Taken{};
     // One read section per pick, on the caller's slot. A second user of the slot at once takes
-    // nothing, and gives its unit back for the first.
+    // nothing, and owes the unit it came with.
     const Section section(*this, reader);
     if (!section.open()) {
-        add_units(1);
+        out.m_owes_unit = true;
         return false;
     }
     if (section.table() == nullptr) { return false; }
     const Table& table = *section.table();
-    {
-        const size_t count = table.m_entries.size();
-        if (count == 0) { return false; }
-        const size_t start = m_turn.fetch_add(1, std::memory_order::relaxed) % count;
-        // Every attempt below that does not take a chunk lost a race to another thread: the
-        // last free instance of a model the scan read free, the chunk, or the hold of a session
-        // whose chunk another holder took; or it dropped a stale offer. The bound only keeps a
-        // pick finite under a storm of them.
-        const size_t attempts = (2 * count) + 16;
-        for (size_t attempt = 0; attempt < attempts; ++attempt) {
-            SessionElement* chosen = nullptr;
-            ChunkRef chosen_ref;
-            uint64_t chosen_head = 0;
-            for (size_t i = 0; i < count; ++i) {
-                SessionElement* const session =
-                    Section::session_of(table.m_entries[(start + i) % count]);
-                if (session == nullptr) { continue; }
-                const Actor& actor = session->m_actor;
-                if (actor.one_at_a_time() && actor.held()) { continue; }
-                uint64_t head = 0;
-                ChunkRef ref;
-                if (!actor.peek(head, ref)) { continue; }
-                // A chunk whose model has no free instance waits on its ring: passed over (the
-                // thread that gives one back looks at the list behind its release).
-                if (ref.m_model != nullptr && ref.m_model->free_instances() == 0) { continue; }
-                if (chosen == nullptr || goes_before(actor.priority(),
-                                                     ref.m_deadline_ns,
-                                                     chosen->m_actor.priority(),
-                                                     chosen_ref.m_deadline_ns)) {
-                    chosen = session;
-                    chosen_ref = ref;
-                    chosen_head = head;
-                }
+    const size_t count = table.m_entries.size();
+    if (count == 0) { return false; }
+    const size_t start = m_turn.fetch_add(1, std::memory_order::relaxed) % count;
+    // Whether this pick made a chunk startable that its scan may not take: it owes a unit then,
+    // also when it takes another chunk (Taken::m_owes_unit).
+    bool owes = false;
+    // Every attempt below that does not take a chunk lost a race to another thread: the last
+    // free instance of a model the scan read free, the chunk, or the hold of a session whose
+    // chunk another holder took; or it dropped a stale offer. The bound only keeps a pick finite
+    // under a storm of them.
+    const size_t attempts = (2 * count) + 16;
+    for (size_t attempt = 0; attempt < attempts; ++attempt) {
+        SessionElement* chosen = nullptr;
+        ChunkRef chosen_ref;
+        uint64_t chosen_head = 0;
+        for (size_t i = 0; i < count; ++i) {
+            SessionElement* const session =
+                Section::session_of(table.m_entries[(start + i) % count]);
+            if (session == nullptr) { continue; }
+            uint64_t head = 0;
+            ChunkRef ref;
+            if (!head_may_start(*session, head, ref)) { continue; }
+            if (chosen == nullptr || goes_before(session->m_actor.priority(),
+                                                 ref.m_deadline_ns,
+                                                 chosen->m_actor.priority(),
+                                                 chosen_ref.m_deadline_ns)) {
+                chosen = session;
+                chosen_ref = ref;
+                chosen_head = head;
             }
-            if (chosen == nullptr) { return false; }
-            Actor& actor = chosen->m_actor;
-            if (actor.one_at_a_time()) {
-                // The hold first: from it on this thread alone pops the session's ring, so its
-                // head is the chunk to run (in order), and nobody runs another chunk of it.
-                if (!actor.try_hold()) { continue; }
-                if (!actor.peek(chosen_head, chosen_ref)) {
-                    // Another holder ran the chunk the scan saw. This let-go owes its look as a
-                    // taker's does: a push that found the session held meanwhile posted nothing,
-                    // and the scan below may take another session's chunk.
-                    actor.let_go();
-                    if (!actor.empty()) { add_units(1); }
-                    continue;
-                }
-                chosen->m_active_inferences->fetch_add(1, std::memory_order::seq_cst);
-                static_cast<void>(actor.pop(chosen_head));
-                out = Taken{.m_session = chosen, .m_entry = chosen_ref.m_entry, .m_held = true};
-                return true;
-            }
-            // A stale offer (its chunk claimed by the driver thread, or its session not running)
-            // is popped and dropped, and the list looked at again.
-            if (chosen_ref.offer() && !offer_is_open(*chosen, chosen_ref)) {
-                if (actor.pop(chosen_head)) { note_offer_dropped(); }
-                continue;
-            }
-            // An instance of the chunk's model before the chunk: never a chunk in hand without
-            // one.
-            uint32_t instance = 0;
-            if (chosen_ref.m_model != nullptr && !chosen_ref.m_model->try_claim(instance)) {
-                // Another thread claimed the last free one since the scan: the next scan reads
-                // the model busy.
-                continue;
-            }
-            // In flight before the pop, inside this read section: a release that takes the
-            // session out of the list waits for the section, then for the count.
-            chosen->m_active_inferences->fetch_add(1, std::memory_order::seq_cst);
-            bool taken = actor.pop(chosen_head);
+        }
+        if (chosen == nullptr) {
+            out.m_owes_unit = owes;
+            return false;
+        }
+        Actor& actor = chosen->m_actor;
+        if (actor.one_at_a_time()) {
+            // The hold first: from it on this thread alone pops the session's ring, so its head
+            // is the chunk to run (in order), and nobody runs another chunk of it.
+            if (!actor.try_hold()) { continue; }
 #ifdef ANIRA_TEST_SEAMS
-            if (taken && chosen_ref.offer()) {
-                if (void (*const seam)(void*) =
-                        s_offer_claimed_seam.load(std::memory_order::acquire);
-                    seam != nullptr) {
-                    seam(s_offer_claimed_context.load(std::memory_order::acquire));
-                }
-            }
+            hold_seam(HoldSeamPoint::Held);
 #endif
-            if (taken && chosen_ref.offer()) {
-                // The chunk is the inference threads' from this claim on; the driver thread
-                // may have claimed it between the look above and the pop, or formed a later
-                // chunk of the same sequence on another plan in the struct, which the claim
-                // completes as zeros while this section still protects the offer's model.
-                taken =
-                    chosen->claim_offer(chosen_ref.m_entry,
-                                        chosen_ref.sequence(),
-                                        chosen_ref.m_model) == SessionElement::OfferClaim::Claimed;
-                if (!taken) { note_offer_dropped(); }
-            }
-            if (!taken) {
-                chosen->m_active_inferences->fetch_sub(1, std::memory_order::release);
-                // Given back inside this pick, whose scan goes on behind the release: the look
-                // a release owes (any_startable) is this pick's own.
-                if (chosen_ref.m_model != nullptr) { chosen_ref.m_model->release(instance); }
+            if (!actor.peek(chosen_head, chosen_ref)) {
+                // Another holder ran the chunk the scan saw. This let-go owes its look as a
+                // taker's does: a push that found the session held meanwhile posted nothing.
+#ifdef ANIRA_TEST_SEAMS
+                hold_seam(HoldSeamPoint::FoundEmpty);
+#endif
+                actor.let_go();
+                owes = owes || !actor.empty();
                 continue;
             }
+            chosen->m_active_inferences->fetch_add(1, std::memory_order::seq_cst);
+            static_cast<void>(actor.pop(chosen_head));
             out = Taken{.m_session = chosen,
                         .m_entry = chosen_ref.m_entry,
-                        .m_offer = chosen_ref.offer(),
-                        .m_model = chosen_ref.m_model,
-                        .m_instance = instance};
+                        .m_held = true,
+                        .m_owes_unit = owes};
             return true;
         }
-        // Out of attempts with a chunk perhaps startable: this
-        // pick's unit goes back to the count (no wake: the thread looks again at its next turn,
-        // or wakes a sleeper when its loop ends), so that a chunk whose post this pick consumed
-        // is not left without one.
-        add_units(1);
-        return false;
+        // A stale offer (its chunk claimed by the driver thread, or its session not running) is
+        // popped and dropped, and the list looked at again.
+        if (chosen_ref.offer() && !offer_is_open(*chosen, chosen_ref)) {
+            if (actor.pop(chosen_head)) { note_offer_dropped(); }
+            continue;
+        }
+        // An instance of the chunk's model before the chunk: never a chunk in hand without one.
+        uint32_t instance = 0;
+        if (chosen_ref.m_model != nullptr && !chosen_ref.m_model->try_claim(instance)) {
+            // Another thread claimed the last free one since the scan: the next scan reads the
+            // model busy.
+            continue;
+        }
+        // In flight before the pop, inside this read section: a release that takes the session
+        // out of the list waits for the section, then for the count.
+        chosen->m_active_inferences->fetch_add(1, std::memory_order::seq_cst);
+        bool taken = actor.pop(chosen_head);
+#ifdef ANIRA_TEST_SEAMS
+        if (taken && chosen_ref.offer()) {
+            if (void (*const seam)(void*) = s_offer_claimed_seam.load(std::memory_order::acquire);
+                seam != nullptr) {
+                seam(s_offer_claimed_context.load(std::memory_order::acquire));
+            }
+        }
+#endif
+        if (taken && chosen_ref.offer()) {
+            // The chunk is the inference threads' from this claim on; the driver thread may have
+            // claimed it between the look above and the pop, or formed a later chunk of the same
+            // sequence on another plan in the struct, which the claim completes as zeros while
+            // this section still protects the offer's model.
+            taken = chosen->claim_offer(chosen_ref.m_entry,
+                                        chosen_ref.sequence(),
+                                        chosen_ref.m_model) == SessionElement::OfferClaim::Claimed;
+            if (!taken) { note_offer_dropped(); }
+        }
+        if (!taken) {
+            chosen->m_active_inferences->fetch_sub(1, std::memory_order::release);
+            // An instance given back inside this pick: its look is the scan below, which may
+            // take another session's chunk, so the pick owes a unit.
+            if (chosen_ref.m_model != nullptr) {
+                chosen_ref.m_model->release(instance);
+                owes = true;
+            }
+            continue;
+        }
+        // The new head behind the pop, on another model with a free instance (a plan switched
+        // between the two pushes): its push's unit may have gone to a pick that found the old
+        // head blocked, so this pick owes one.
+        uint64_t next_head = 0;
+        ChunkRef next;
+        if (actor.peek(next_head, next) && next.m_model != chosen_ref.m_model &&
+            (next.m_model == nullptr || next.m_model->free_instances() > 0)) {
+            owes = true;
+        }
+        out = Taken{.m_session = chosen,
+                    .m_entry = chosen_ref.m_entry,
+                    .m_offer = chosen_ref.offer(),
+                    .m_model = chosen_ref.m_model,
+                    .m_instance = instance,
+                    .m_owes_unit = owes};
+        return true;
     }
+    // Out of attempts with a chunk perhaps startable: the pick owes the unit it came with, so
+    // that a chunk whose post it consumed is not left without one.
+    out.m_owes_unit = true;
+    return false;
 }
 
 bool RunList::any_startable(Reader reader) const noexcept {
@@ -340,22 +391,16 @@ bool RunList::any_startable(Reader reader) const noexcept {
     // spurious unit at worst, never a lost one).
     if (!section.open()) { return true; }
     if (section.table() == nullptr) { return false; }
-    const Table& table = *section.table();
-    {
-        for (const Entry* const entry : table.m_entries) {
-            SessionElement* const session = Section::session_of(entry);
-            if (session == nullptr) { continue; }
-            const Actor& actor = session->m_actor;
-            if (actor.one_at_a_time() && actor.held()) { continue; }
-            uint64_t head = 0;
-            ChunkRef ref;
-            if (!actor.peek(head, ref)) { continue; }
-            if (ref.offer() && !offer_is_open(*session, ref)) { continue; }
-            if (ref.m_model != nullptr && ref.m_model->free_instances() == 0) { continue; }
-            return true;
-        }
-        return false;
+    for (const Entry* const entry : section.table()->m_entries) {
+        const SessionElement* const session = Section::session_of(entry);
+        if (session == nullptr) { continue; }
+        uint64_t head = 0;
+        ChunkRef ref;
+        if (!head_may_start(*session, head, ref)) { continue; }
+        if (ref.offer() && !offer_is_open(*session, ref)) { continue; }
+        return true;
     }
+    return false;
 }
 
 void RunList::wake([[maybe_unused]] uint32_t count) noexcept ANIRA_NONBLOCKING {
