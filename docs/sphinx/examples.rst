@@ -184,6 +184,16 @@ Benchmarks, minimal inference, C
   engine's own API, without the anira runtime. The ExecuTorch example does not link anira (anira
   embeds its own ExecuTorch runtime, which a second copy must stay isolated from) and spells the
   path and the shapes out.
+- ``examples/minimal-inference/per-call-windows/`` (target ``minimal-per-call-windows``): per-call
+  windows through the anira runtime (:ref:`usage-flexible-windows`), the case of no added latency.
+  A model whose Time axis the call sets, with the flexible window ``[1, 4096]``, runs inline under
+  host blocks of 1 to 512 samples at 48 kHz, on an engine of the example's own: a gain of 2
+  without a model file that promises per-call lengths and real-time safety, which inline execution
+  of a flexible window needs and no built-in engine promises. Every block is a legal window, so
+  each call runs one inference of its own block and the latency is 0. It streams the block pattern
+  of `#228 <https://github.com/anira-project/anira/issues/228>`_, prints the windows each call ran
+  and the warm-up's three points, and fails unless every block comes back at once, unchanged but
+  for the gain; the examples legs of CI run it on every platform.
 - ``test/contracts/install/main_c.c`` (``consumer_c``): a C host against the installed package, a
   registered engine, a handler prepared on the defaults, every plan's figure, factor and verdict
   printed, one block through ``anira_handler_process``.
