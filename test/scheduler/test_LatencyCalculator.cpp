@@ -3233,7 +3233,8 @@ struct TimedRun {
 
 /// What a call waits for (InferenceManager::wait_for_block): its block alone, or, where the
 /// calculator counts on every call collecting what it formed
-/// (LatencyCalculator::calls_collect_what_they_form), also the windows it formed.
+/// (LatencyCalculator::calls_collect_what_they_form), also every window in flight, the call's own
+/// among them.
 enum class CallWait { Block, Formed };
 
 /// The wait of a session's calls: the calculator's.
@@ -3248,9 +3249,9 @@ CallWait call_wait_of(const LatencyCalculator& calculator) {
 /// allow, each a job on the first of n executors to be free (a pickup after the call where one is
 /// idle; at once on the driver thread under `inline_execution`), and waits up to its block's share
 /// of the driver ratio for the outputs it pops at `latency` samples: it returns once the jobs
-/// those need are done (under CallWait::Formed, where it formed windows, once every window in
-/// flight is done, at most at the deadline), collecting in order what is done then; a block not
-/// deliverable at that deadline is a miss.
+/// those need are done (under CallWait::Formed once every window in flight is done, at most at
+/// the deadline), collecting in order what is done then; a block not deliverable at that deadline
+/// is a miss.
 TimedRun simulate_timed(const TimedCase& c,
                         const Periods& periods,
                         int64_t latency,
@@ -3271,7 +3272,6 @@ TimedRun simulate_timed(const TimedCase& c,
             if (!burst) { time = position * c.m_time_scale; }
             position += block;
             const int64_t elements = position / c.m_units;
-            const size_t formed_before = windows.size();
             for (int64_t hop = c.m_hops.largest_at_or_below(elements - formed); hop > 0;
                  hop = c.m_hops.largest_at_or_below(elements - formed)) {
                 int64_t end = time;
@@ -3304,7 +3304,7 @@ TimedRun simulate_timed(const TimedCase& c,
                 returned = std::max(time, done);
                 // Samples come out in order: the windows a call formed are collected once every
                 // window in flight is done.
-                if (wait == CallWait::Formed && windows.size() > formed_before) {
+                if (wait == CallWait::Formed) {
                     for (size_t j = collected; j < windows.size(); ++j) {
                         returned = std::max(returned, std::min(deadline, ends[j]));
                     }
