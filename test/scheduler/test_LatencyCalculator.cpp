@@ -2662,6 +2662,24 @@ TEST(LatencyCalculatorVarying, InlineWaitsOnlyForTheSmallestWindow) {
     EXPECT_EQ(varying_calculator(accumulating, 1.0, 512.0).get_num_structs(), 2U);
 }
 
+// What the guides state of a smallest anchor hop above 1 (latency.rst, "Calls that vary in
+// length"): the adaptation is counted whatever the blocks, an upper bound where every block of the
+// grid is itself a legal window. Windows from 64 under blocks of 64 to 512 on the quantum 64: each
+// block, held or in any order, runs as one window and leaves nothing waiting, yet the inline
+// latency is 63.
+TEST(LatencyCalculatorVarying, ASmallestWindowAboveOneCountsItsAdaptationWhateverTheBlocks) {
+    const LegalHops hops{.m_first = 64, .m_step = 1, .m_last = 0};
+    for (int64_t block = 64; block <= 512; block += 64) {
+        EXPECT_EQ(simulate_varying({.m_hops = hops, .m_block = block}, 64).m_latency, 0)
+            << "a block of " << block << " leaves nothing waiting";
+    }
+    capi::HardContract hard = hard_contract(512.0, 8000.0, 0.0, 0.0);
+    hard.m_host_block_min = 64.0;
+    hard.m_host_block_quantum = 64.0;
+    const LatencyCalculator calculator(varying_streams(hops), hard, 1, hard.m_budget_ms, 0.0);
+    EXPECT_EQ(calculator.get_synced_output_latencies()[0], 63U);
+}
+
 namespace {
 
 /// The most windows a call of `block` elements forms by the rule over every leftover an earlier
