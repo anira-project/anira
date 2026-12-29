@@ -103,7 +103,9 @@ Threads
   last handler is destroyed. A host may bring its own (``anira_inference_thread_create``, declaring
   the classes each serves) instead. Natively the realtime threads run at real-time priority where
   the system grants it, on macOS and iOS under the Mach time-constraint policy
-  (:ref:`usage-thread-scheduling`). On the web the inference threads are Wasm Workers
+  (:ref:`usage-thread-scheduling`). That OS priority is the group's thread policy alone: a
+  handler's scheduling priority orders the run list and never reaches the kernel
+  (:doc:`scheduling`). On the web the inference threads are Wasm Workers
   (:doc:`web-api/architecture`).
 - **The log drain thread** (``anira-log``, low priority) delivers the real-time log records,
   natively by default; under ``ANIRA_LOG_DRAIN_MANUAL`` and on the web the host pumps
@@ -153,7 +155,9 @@ that one was pushed earlier. anira never interrupts a running chunk. A chunk who
 already missed, of a stateless session under worker execution whose outputs all stream and whose
 processor fills no phase after ``pre_process``, is passed over when a thread takes it: it
 completes as zeros without running, since the catch-up discards its samples anyway
-(:doc:`latency`, *When the inference does not keep up*).
+(:doc:`latency`, *When the inference does not keep up*). :doc:`scheduling` has the order from a
+host's side: the classes and their defaults, its two differences from ``SCHED_FIFO``, a chunk's
+deadline with an example, what the order does under overload, and what it costs.
 
 A stateless model runs on the *instances* of its loaded model, one inference at a time on each,
 shared by every handler that runs the model. ``max_instances`` is their ceiling: by default

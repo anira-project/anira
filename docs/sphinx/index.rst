@@ -28,6 +28,7 @@ Anira Documentation
     custom_engines
     logging
     latency
+    scheduling
     benchmarking
 
 .. toctree::

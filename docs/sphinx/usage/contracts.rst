@@ -747,7 +747,8 @@ Driver ratio, ring dtypes, latencies, variant state, host domains, edge cost, sc
   handlers whose next chunk may start now, an inference thread takes the highest priority's first,
   within one priority the chunk due first, and handlers equal in both in turn. Under overload a
   higher-priority handler goes first, and a hop-64 handler's chunks that are due first are taken
-  before a hop-4096 handler's pushed earlier; a running chunk is never interrupted.
+  before a hop-4096 handler's pushed earlier; a running chunk is never interrupted. The whole order,
+  its differences from ``SCHED_FIFO`` and what it does under overload are on :doc:`../scheduling`.
 
 .. _usage-async:
 
