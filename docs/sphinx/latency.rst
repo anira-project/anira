@@ -161,6 +161,23 @@ The slots then cover every window formed after the first one not yet done at the
 
 For example, a fixed window of 512 at 48 kHz under blocks of 1 to 512, a 0.05 ms inference and the 0.1 ms pickup margin (7.2 samples in all): a hop that a 1-sample block completes can be needed 7 samples later by a full period of 512, so the latency is :math:`511 - 1 + 512 + 7.2`, 1030 samples, where every block held from call to call needs 1023. A plugin's range of 32 to 512 over a hop of 128 at the same times needs the period alone, :math:`127 + 512 = 639` samples, which the largest block held from call to call already needs.
 
+.. _latency-deadline:
+
+A chunk's deadline
+------------------
+
+A Hard chunk is due when the driver thread will collect it: the start of the first call that pops one of its samples, plus that call's wait share :math:`\beta b` (`#336 <https://github.com/anira-project/anira/issues/336>`_). Within one scheduling priority (:ref:`usage-contract-options`, ``scheduling``) the inference threads take the chunk due first. The deadline follows from the latency and the grid of blocks above, and the driver thread stamps it on each chunk as the call that forms it.
+
+In anchor elements: the call brings a block :math:`b` and ends the stream at :math:`P`; the chunk's window starts :math:`A` elements behind :math:`P` (the elements waiting as it forms, its own first among them). The stream's outputs are primed with the latency, so a call needs the window once its block ends at least :math:`\Lambda^+` past the window's first element, :math:`\Lambda^+` the zeros an output's ring is primed with plus one sample, over the output's samples per anchor element (the least over the Streamed outputs; a sink's latency in elements plus one). The call that needs the window therefore ends at least :math:`g = \Lambda^+ - A` past this one. The host's next blocks are not known yet, so the deadline is the earliest any host of the grid may need the window, the burst host above, which bounds a paced one. Counted from the start of the forming call, at the host rate:
+
+* :math:`g \le 0`, the forming call needs it itself: :math:`\beta b`;
+* :math:`b + \max(g, M) \le X`, a later call of the same device period may need it, at once after this call returns: :math:`\beta M`;
+* otherwise a later period needs it, which starts no earlier than this call's block has passed and no earlier than one period before its needing call ends, on the lattice :math:`q` of the stream's positions (the greatest common divisor of the grid's blocks): :math:`b + q \lceil (g - X)^+ / q \rceil + \beta M`.
+
+A fixed contract (:math:`M = X = b = q`) calls one block per period, each one block's period after the one before, so the third case alone holds and is exact under either host: :math:`\lceil g/b \rceil b + \beta b`. A session of hop and block 4096 at 48 kHz, worker execution and one block of latency forms a chunk due one block's period later, 85.3 ms; a session of hop and block 64 forms one due 1.33 ms later, which the inference threads take first. Where the calls vary in length each window is placed by its own :math:`A`, so the windows of a call's accumulation and split follow the same rule. Where the grid's blocks are fractional elements, a position may hold up to :math:`1 - 1/d` of an element beyond the whole elements the rings show (:math:`d` the denominator of :math:`q`): the rule then takes the earliest, the window that much further behind and the call's block that much smaller. A hybrid call's offered chunks carry the call's own deadline, :math:`\beta b`; an inline call runs its chunks itself and stamps none.
+
+The rule is checked against the time-based simulation of the latency's sequences: under both hosts, random and worst-pattern sequences, whole and fractional blocks and windows that vary per call, no window's deadline lies after the collection of the first call that needs it; it equals it for every window of a fixed contract and wherever the forming call needs its window itself; and for a range, the host that needs a window earliest (its needing call right behind the forming one, or the first period that can reach the window's lead) collects it exactly at the deadline.
+
 Internal model latency
 ----------------------
 
