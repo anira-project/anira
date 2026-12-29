@@ -532,9 +532,10 @@ ANIRA_API anira_status ANIRA_CALL anira_processor_input_tensor(const anira_proce
  * is fed), and in ANIRA_PHASE_POST_PROCESS for a Streamed and a Static output (a State
  * output was captured ahead of post_process and has no host end). Asking in pre_process
  * or before_inference, or for a State output in post_process, is the processor's bug. A
- * chunk that completed without an inference (dropped, failed) reads as zeros. The
- * descriptor is built by this call and is not kept across calls, as for
- * anira_processor_input_tensor.
+ * chunk that completed without an inference (dropped, failed, or passed over because its
+ * block was already missed, which only a session whose processor fills no phase after
+ * pre_process sees) reads as zeros. The descriptor is built by this call and is not kept
+ * across calls, as for anira_processor_input_tensor.
  * @param ctx The context the phase callback received.
  * @param slot The tensor's position in the model config's output list, below num_outputs.
  * @param out The caller's record, filled with a borrowed descriptor (release NULL); an all-zero

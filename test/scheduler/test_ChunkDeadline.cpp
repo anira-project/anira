@@ -433,7 +433,10 @@ TEST(ChunkDeadline, EveryChunkOfAWorkerCallCarriesItsDeadline) {
     constexpr int64_t k_hop = 128;
     Rig rig(1, k_hop);
     const anira_test::DestroyFirst guard(rig.m_handler, &rig.m_engine);
-    ASSERT_EQ(rig.m_handler.prepare(contract_of(1, 512)), ANIRA_OK) << rig.m_handler.m_err.message;
+    // A latency above everything the calls below push: they deliver its zeros and miss no block,
+    // so every chunk stays in flight (a missed block's chunk would be passed over, #338).
+    ASSERT_EQ(rig.m_handler.prepare(contract_of(1, 512).hard_latency("out", 2048)), ANIRA_OK)
+        << rig.m_handler.m_err.message;
     anira_handler* handler = rig.m_handler.m_handler;
     const std::shared_ptr<anira::SessionElement> session = anira_test::session_of(handler);
     ASSERT_NE(session, nullptr);
@@ -608,7 +611,10 @@ TEST(ChunkDeadline, ASlotFedAtItsOwnRateMovesNoDeadline) {
     model.output(anira_test::stream_tensor("out", 1, k_hop, k_hop));
     Rig rig(1, std::move(model));
     const anira_test::DestroyFirst guard(rig.m_handler, &rig.m_engine);
-    ASSERT_EQ(rig.m_handler.prepare(contract_of(1, 512)), ANIRA_OK) << rig.m_handler.m_err.message;
+    // A latency above everything the calls below push: they deliver its zeros and miss no block,
+    // so every chunk stays in flight (a missed block's chunk would be passed over, #338).
+    ASSERT_EQ(rig.m_handler.prepare(contract_of(1, 512).hard_latency("out", 2048)), ANIRA_OK)
+        << rig.m_handler.m_err.message;
     anira_handler* handler = rig.m_handler.m_handler;
     const std::shared_ptr<anira::SessionElement> session = anira_test::session_of(handler);
     ASSERT_NE(session, nullptr);
@@ -667,7 +673,10 @@ TEST(ChunkDeadline, EveryWindowOfAFlexibleSessionIsPlacedByItsOwnWaitingElements
     model.output(flexible_tensor("out", 64, 256));
     Rig rig(1, std::move(model), ANIRA_ENGINE_FLAG_DYNAMIC_TIME);
     const anira_test::DestroyFirst guard(rig.m_handler, &rig.m_engine);
-    ASSERT_EQ(rig.m_handler.prepare(contract_of(1, 512)), ANIRA_OK) << rig.m_handler.m_err.message;
+    // A latency above everything the calls below push: they deliver its zeros and miss no block,
+    // so every chunk stays in flight (a missed block's chunk would be passed over, #338).
+    ASSERT_EQ(rig.m_handler.prepare(contract_of(1, 512).hard_latency("out", 2048)), ANIRA_OK)
+        << rig.m_handler.m_err.message;
     anira_handler* handler = rig.m_handler.m_handler;
     const std::shared_ptr<anira::SessionElement> session = anira_test::session_of(handler);
     ASSERT_NE(session, nullptr);

@@ -485,7 +485,8 @@ public:
 /// mono stream on a gate (another engine object, so another loaded model: the hybrid handlers'
 /// shared slots stay free), whose k_pool calls wait on the closed gate. No inference thread then
 /// takes an offer of a hybrid call until release() or the end of the object, and a test steps the
-/// run list with a thread of its own (HostThread).
+/// run list with a thread of its own (HostThread). Its latency covers the k_pool calls, so none of
+/// them misses a block: a missed block's chunk would be passed over, not run into the gate.
 class BusyPool {
 public:
     explicit BusyPool(const Context& context)
@@ -494,16 +495,17 @@ public:
                     custom_only(),
                     {},
                     m_gate.engine()) {
-        EXPECT_EQ(m_handler.prepare(contract_of(ANIRA_EXECUTION_WORKER, k_slow_rate, 5.0, k_block)),
-                  ANIRA_OK)
-            << m_handler.m_err.message;
+        anira::ContractHandle contract =
+            contract_of(ANIRA_EXECUTION_WORKER, k_slow_rate, 5.0, k_block);
+        contract.hard_latency("out", static_cast<uint32_t>(k_pool * k_block));
+        EXPECT_EQ(m_handler.prepare(contract), ANIRA_OK) << m_handler.m_err.message;
     }
 
     /// Closes the gate and makes every inference thread run into it; whether they all did.
     bool occupy() {
         m_gate.m_open.store(false);
         for (size_t block = 0; block < k_pool; ++block) {
-            // A miss is a success: the worker's blocks wait for nothing (its ratio resolves to 0).
+            // The latency's zeros: the worker's blocks wait for nothing (its ratio resolves to 0).
             if (ANIRA_FAILED(
                     process(m_handler.m_handler, ramp_from(block * k_block, k_block)).m_status)) {
                 return false;
@@ -1051,7 +1053,10 @@ TEST(AbiHybrid, ABusyPoolDegradesToInlinesWork) {
     Handler worker(context, hybrid_model(), custom_only(), {}, engine.engine());
     Handler hybrid(context, hybrid_model(), custom_only(), {}, engine.engine());
     const anira_test::DestroyFirst destroy_worker{worker};
-    ASSERT_EQ(worker.prepare(contract_of(ANIRA_EXECUTION_WORKER, k_slow_rate, 5.0, k_block)),
+    // The worker's latency covers its k_pool calls below, so none misses a block: a missed
+    // block's chunk would be passed over (#338), not run into the held engine.
+    ASSERT_EQ(worker.prepare(contract_of(ANIRA_EXECUTION_WORKER, k_slow_rate, 5.0, k_block)
+                                 .hard_latency("out", static_cast<uint32_t>(k_pool * k_block))),
               ANIRA_OK)
         << worker.m_err.message;
     ASSERT_EQ(hybrid.prepare(contract_of(ANIRA_EXECUTION_HYBRID, k_slow_rate, 5.0)), ANIRA_OK)
@@ -1060,7 +1065,7 @@ TEST(AbiHybrid, ABusyPoolDegradesToInlinesWork) {
     engine.m_shared_open.store(false);
     engine.m_hold_shared.store(true);
     for (size_t block = 0; block < k_pool; ++block) {
-        // A miss is a success: the worker's blocks wait for nothing (its ratio resolves to 0).
+        // The latency's zeros: the worker's blocks wait for nothing (its ratio resolves to 0).
         ASSERT_FALSE(
             ANIRA_FAILED(process(worker.m_handler, ramp_from(block * k_block, k_block)).m_status));
     }

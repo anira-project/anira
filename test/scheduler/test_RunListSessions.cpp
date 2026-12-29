@@ -31,6 +31,7 @@
 #include "scheduler/RunList.h"
 #include "scheduler/SessionElement.h"
 #include "scheduler/ThreadGroup.h"
+#include "utils/RtLatch.h"
 
 #if defined(_WIN32)
 #ifndef NOMINMAX
@@ -303,7 +304,9 @@ TEST(RunListSessions, SixtyFourSessionsTakeLittleVirtualMemory) {
 
 // A stateless session with a struct pool in the hundreds fills every struct with nobody taking
 // its chunks (the context has no threads of its own): every chunk is on its ring at once and none
-// is dropped; the host's thread then runs every one of them.
+// is dropped; the host's thread then takes every one of them. It runs each chunk whose block no
+// call missed, and passes over the others (#338): every call after the first missed blocks, since
+// nothing ran.
 TEST(RunListSessions, AStatelessSessionFillsItsWholePoolWithoutADrop) {
     anira_test::RecordCollector collector;
     InsideGate engine;
@@ -327,10 +330,17 @@ TEST(RunListSessions, AStatelessSessionFillsItsWholePoolWithoutADrop) {
             static_cast<void>(process_block(handler.m_handler, k_host_block));
         }
         EXPECT_EQ(engine.m_calls.load(), 0) << "nothing consumes before the host's thread runs";
+        const anira::RtLatch& passed_over = anira::detail::rt_site(anira::RtSite::ChunkPassedOver);
         const HostThread host(context);
-        EXPECT_EQ(host.run_all(), static_cast<size_t>(calls) * hops_per_call);
-        EXPECT_EQ(engine.m_calls.load(), static_cast<int>(calls * hops_per_call))
+        EXPECT_EQ(host.run_all(), static_cast<size_t>(calls) * hops_per_call)
             << "a chunk was dropped instead of pushed (pool " << pool << ")";
+        const auto skipped = static_cast<int>(passed_over.m_latched.load() != 0) +
+                             static_cast<int>(passed_over.m_suppressed.load());
+        EXPECT_GT(skipped, 0) << "no chunk of a missed block was passed over";
+        EXPECT_GE(engine.m_calls.load(), static_cast<int>(hops_per_call))
+            << "the last call's own chunks, whose blocks no call missed, did not all run";
+        EXPECT_EQ(engine.m_calls.load() + skipped, static_cast<int>(calls * hops_per_call))
+            << "a chunk was neither run nor passed over";
     }
     anira_drain_log();
 #ifdef ENABLE_LOGGING
@@ -451,7 +461,10 @@ TEST(RunListSessions, TheChunkDueFirstGoesFirstWhateverItsHop) {
     const anira_test::DestroyFirst destroy_busy(busy, &blocker);
     ASSERT_EQ(busy.prepare(contract_at(64, 0.5)), ANIRA_OK) << busy.m_err.message;
     ASSERT_EQ(long_hop.prepare(contract_at(4096, 5.0)), ANIRA_OK) << long_hop.m_err.message;
-    ASSERT_EQ(short_hop.prepare(contract_at(64, 0.5)), ANIRA_OK) << short_hop.m_err.message;
+    // Four blocks of latency: the short hop's calls below deliver its zeros and miss no block,
+    // so every chunk runs (a missed block's chunk would be passed over, #338).
+    ASSERT_EQ(short_hop.prepare(contract_at(64, 0.5).hard_latency("out", 4 * 64)), ANIRA_OK)
+        << short_hop.m_err.message;
     ASSERT_EQ(anira_num_realtime_threads(), 1U);
 
     blocker.m_open.store(false);
@@ -531,10 +544,16 @@ TEST(RunListSessions, AHigherPriorityHardHandlerGoesFirstUnderOverload) {
     const anira_test::DestroyFirst destroy_low(low);
     const anira_test::DestroyFirst destroy_busy(busy, &blocker);
     ASSERT_EQ(busy.prepare(contract_at(256, 2.0)), ANIRA_OK) << busy.m_err.message;
-    ASSERT_EQ(low.prepare(contract_at(256, 2.0, 30)), ANIRA_OK) << low.m_err.message;
-    ASSERT_EQ(high.prepare(contract_at(256, 2.0, 90)), ANIRA_OK) << high.m_err.message;
+    // Three blocks of latency where a handler calls three times below: its calls deliver the
+    // latency's zeros and miss no block, so every chunk runs (a missed block's chunk would be
+    // passed over, #338).
+    ASSERT_EQ(low.prepare(contract_at(256, 2.0, 30).hard_latency("out", 3 * 256)), ANIRA_OK)
+        << low.m_err.message;
+    ASSERT_EQ(high.prepare(contract_at(256, 2.0, 90).hard_latency("out", 3 * 256)), ANIRA_OK)
+        << high.m_err.message;
     ASSERT_EQ(high_long.prepare(contract_at(4096, 5.0, 90)), ANIRA_OK) << high_long.m_err.message;
-    ASSERT_EQ(low_short.prepare(contract_at(64, 0.5, 30)), ANIRA_OK) << low_short.m_err.message;
+    ASSERT_EQ(low_short.prepare(contract_at(64, 0.5, 30).hard_latency("out", 3 * 64)), ANIRA_OK)
+        << low_short.m_err.message;
     ASSERT_EQ(anira_num_realtime_threads(), 1U);
     anira_scheduling policy = ANIRA_SCHEDULING_AUTO;
     int32_t value = 0;
@@ -574,6 +593,48 @@ TEST(RunListSessions, AHigherPriorityHardHandlerGoesFirstUnderOverload) {
     EXPECT_EQ(anira_handler_rt_error(low_short.m_handler), ANIRA_OK);
     EXPECT_EQ(anira_handler_rt_error(low.m_handler), ANIRA_OK);
     EXPECT_EQ(anira_handler_rt_error(high.m_handler), ANIRA_OK);
+}
+
+// ---- overload ----------------------------------------------------------------------------------
+
+// Under a sustained overload, equal sessions keep some blocks on time (#338): four sessions at one
+// priority, a call of one hop each per period, and a host thread that runs three inferences a
+// period, a quarter short of the demand. The run list takes the chunk due first, so once behind,
+// every chunk it ran would be late and every block of every session would miss. It passes over a
+// chunk whose block its call already missed instead, so the three inferences go to chunks still in
+// time: from the second period on, three of the four sessions deliver each period.
+TEST(RunListSessions, AnOverloadedSetOfEqualSessionsKeepsSomeOnTime) {
+    if (!fresh_core()) { GTEST_SKIP() << "the core is held by another test's objects"; }
+    constexpr int k_capacity = 3;
+    constexpr size_t k_periods = 40;
+    anira_test::GateEngine engine;
+    const anira_test::Context context(0);
+    anira_test::Handler first(context, hop_model(64, 4), {}, {}, engine.engine());
+    anira_test::Handler second(context, hop_model(64, 4), {}, {}, engine.engine());
+    anira_test::Handler third(context, hop_model(64, 4), {}, {}, engine.engine());
+    anira_test::Handler fourth(context, hop_model(64, 4), {}, {}, engine.engine());
+    const anira_test::DestroyFirst destroy_fourth(fourth);
+    const anira_test::DestroyFirst destroy_third(third);
+    const anira_test::DestroyFirst destroy_second(second);
+    const anira_test::DestroyFirst destroy_first(first, &engine);
+    const std::array<anira_test::Handler*, 4> sessions{&first, &second, &third, &fourth};
+    for (anira_test::Handler* handler : sessions) {
+        ASSERT_EQ(handler->prepare(contract_at(64, 0.5)), ANIRA_OK) << handler->m_err.message;
+    }
+    const HostThread host(context);
+    std::array<int, k_periods> on_time{};
+    for (size_t period = 0; period < k_periods; ++period) {
+        for (anira_test::Handler* handler : sessions) {
+            if (process_block(handler->m_handler, 64) == ANIRA_OK) { ++on_time.at(period); }
+        }
+        // The host thread's capacity: three inferences a period (a pass-over runs none).
+        const int target = engine.m_calls.load() + k_capacity;
+        while (engine.m_calls.load() < target &&
+               anira_inference_thread_execute(host.m_thread) != 0U) {}
+    }
+    for (size_t period = 1; period < k_periods; ++period) {
+        EXPECT_EQ(on_time.at(period), k_capacity) << "period " << period;
+    }
 }
 
 #if !defined(__EMSCRIPTEN__)

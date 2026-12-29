@@ -181,6 +181,14 @@ public:
         return m_session != nullptr ? static_cast<uint32_t>(m_session->m_struct_pool.size()) : 0U;
     }
 
+    /// Whether the processor fills a phase that sees a chunk after its pre_process
+    /// (before_inference, after_inference, post_process): what such a phase keeps of one chunk
+    /// (an overlap buffer, a filter's history) reaches the next, so every chunk of its session
+    /// runs (InferenceManager::pass_over_undeliverable).
+    bool fills_a_phase_after_pre_process() const noexcept {
+        return m_fills_before || m_fills_after || m_fills_post;
+    }
+
     /// The handler's ports, indexed by slot; the session reads the rings of its Streamed slots
     /// through them (HardStream::send_ring / receive_ring).
     Ports& input_ports() noexcept { return m_input_ports; }

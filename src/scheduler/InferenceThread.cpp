@@ -622,7 +622,22 @@ void InferenceThread::run_taken(const Taken& taken, bool looping) noexcept {
         // would publish it, so the driver thread's reclaim frees the struct.
         const bool stale =
             chunk.m_dispatch_generation != session.m_generation.load(std::memory_order::seq_cst);
-        if (stale || session.m_initialized.load(std::memory_order::seq_cst)) {
+        // A chunk no call can deliver any more (ThreadSafeStruct::m_undeliverable: a call
+        // missed its block, and the catch-up discards its samples) is passed over, not run: its
+        // inference is time no other chunk then waits behind. Zeros at its stream position, which
+        // the catch-up discards as it would the late result. The host saw the miss already, as
+        // ANIRA_MISSED and the miss policy's fill; the handler's rt_error stays as a missed block
+        // leaves it, and the site logs one Warning per prepare and counts the rest. Only a
+        // stateless worker session's chunk is ever marked, never an offer
+        // (InferenceManager::pass_over_undeliverable).
+        if (!stale && chunk.m_undeliverable.load(std::memory_order::acquire)) {
+            ANIRA_LOG_RT_WARNING_ONCE(RtSite::ChunkPassedOver,
+                                      log_group::k_scheduler,
+                                      "An inference of session %d was passed over: its block "
+                                      "was missed, so no call can deliver its output",
+                                      session.m_session_id);
+            session.complete_with_zeros(chunk_ptr);
+        } else if (stale || session.m_initialized.load(std::memory_order::seq_cst)) {
             if (!stale) {
                 // The executor the pick chose: the instance it claimed, the session's own
                 // (its chunks run one at a time, or a session without a Hard stream's one

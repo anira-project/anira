@@ -459,6 +459,15 @@ public:
         const char* m_engine_id = nullptr;
         const char* m_provider_id = nullptr;
         bool m_state_alias = false;
+        // Whether no call can deliver the chunk's samples any more: a call missed the block they
+        // stand for, and the stream's catch-up discards each of them as it arrives
+        // (InferenceManager::pass_over_undeliverable, on the driver thread, for a stateless
+        // session under worker execution alone). An inference thread that takes the chunk after
+        // the store passes it over: zeros, unrun, its hop dropped (InferenceThread::run_taken);
+        // one that took it before runs it, and the catch-up discards its result as before.
+        // Core::pre_process clears it ahead of the chunk's push, which carries the clear to the
+        // thread that pops the chunk.
+        std::atomic<bool> m_undeliverable{false};
         // Whether the chunk completed as zeros: dropped (SessionElement::complete_with_zeros:
         // a full ring, a failed pre_process, a stale or wrapped chunk) or failed on the
         // inference thread (a throw, a failed before_inference or after_inference), its output

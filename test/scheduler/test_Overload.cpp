@@ -2,8 +2,10 @@
 #include <anira/abi/enums.h>
 #include <anira/abi/export.h>
 #include <anira/abi/handler.h>
+#include <anira/abi/processor.h>
 #include <anira/abi/status.h>
 #include <anira/abi/tensor.h>
+#include <anira/abi/thread.h>
 
 #include <algorithm>
 #include <anira/anira.hpp>
@@ -15,6 +17,7 @@
 #include <memory>
 #include <mutex>
 #include <set>
+#include <span>
 #include <string>
 #include <thread>
 #include <utility>
@@ -24,19 +27,23 @@
 #include "../abi/handler_support.h"
 #include "gtest/gtest.h"
 #include "scheduler/SessionElement.h"
+#include "utils/RtLatch.h"
 
 // An overload, made deterministic: an engine behind a gate that holds every inference for a
 // span of calls (a spike: every slot of the session ends up busy), a sample-index ramp in, and
 // the output checked sample by sample. Outside the spike every call waits until every claimed
 // slot has completed, and the spike ends between two calls, so no inference completes while a
-// call runs and the run does not depend on timing. The engine doubles its input, so an
-// inferred sample, the dry input and a fill tell apart. What the scheduler promises:
+// call runs. The engine doubles its input, so an inferred sample, the dry input and a fill tell
+// apart. Which hops the spike drops, and which chunks it passes over, depends on when the
+// inference threads took the spike's first chunks; what the output holds to does not. What the
+// scheduler promises:
 //  - a hop that finds no free slot is dropped and costs exactly one hop of the miss policy's
 //    fill at its own stream position: zeros, the dropped input hop itself (BYPASS), the head of
 //    the last delivered block (HOLD_LAST), or what the host's function made of the hop
 //    (CALLBACK); rt_error records ANIRA_ERROR_CAPACITY;
 //  - a block whose inference is late is a miss (ANIRA_MISSED, count 0, the policy's block
-//    fill), and the late result is discarded;
+//    fill), and the late result is discarded; a stateless model's chunk that no thread took
+//    before its block was missed is passed over (#338): zeros, never delivered, unrun;
 //  - every other sample is the model's output at exactly the reported latency, the window
 //    starts stay on the hop grid, and the output is back at its latency once the late chunks
 //    are collected; a late sample is never delivered.
@@ -47,6 +54,14 @@ namespace {
 // position of the hop (the host writes every sample's own index).
 class DoublingGate : public anira_test::GateEngine {
 public:
+    /// One inference: counted inside while it waits at the gate and runs.
+    anira_status process(const anira_engine_ctx& ctx) noexcept override {
+        m_inside.fetch_add(1);
+        const anira_status status = GateEngine::process(ctx);
+        m_inside.fetch_sub(1);
+        return status;
+    }
+
     anira_status run(const anira_engine_ctx& ctx) noexcept override {
         const float* in = anira_tensor_data_f32(&ctx.inputs[0]);
         float* out = anira_tensor_data_f32(&ctx.outputs[0]);
@@ -62,6 +77,8 @@ public:
         const std::lock_guard<std::mutex> lock(m_mutex);
         return m_positions;
     }
+
+    std::atomic<int> m_inside{0};  ///< inferences inside process (at the gate or running)
 
 private:
     std::mutex m_mutex;
@@ -124,6 +141,7 @@ struct Recording {
     std::vector<Call> m_calls;
     std::vector<int64_t> m_positions;  ///< the window starts the engine ran, in run order
     anira_status m_rt_error = ANIRA_OK;
+    size_t m_drop_events = 0;  ///< the calls that dropped hops (the site's count)
 };
 
 // Every slot of the session completed (free, or done and waiting for its collection).
@@ -166,6 +184,19 @@ Recording record(const Case& c) {
             call.m_out.assign(buffer.begin(), buffer.begin() + block);
             result.m_calls.push_back(std::move(call));
             pushed += block;
+            // In the spike, the threads take the chunks they can before the next call: every
+            // one is inside the gate, or no chunk waits for them. The next call's miss then
+            // marks chunks no thread can pass over before the spike ends, so the spike fills the
+            // pool and drops hops whenever the threads took the spike's first chunks.
+            if (!engine.m_open.load()) {
+                // Two threads take chunks, one at a time for a stateful model.
+                const int takers = c.m_stateful ? 1 : 2;
+                const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+                while (engine.m_inside.load() < takers && !session->m_actor.empty() &&
+                       std::chrono::steady_clock::now() < until) {
+                    std::this_thread::sleep_for(std::chrono::microseconds(100));
+                }
+            }
             // The spike ends between two calls: no inference completes while a call runs.
             if (k + 1 == c.m_spike_start + c.m_spike_calls) { engine.m_open.store(true); }
             if (engine.m_open.load()) {
@@ -177,12 +208,16 @@ Recording record(const Case& c) {
             }
         }
         result.m_rt_error = anira_handler_rt_error(h);
+        const anira::RtLatch& drops = anira::detail::rt_site(anira::RtSite::NoFreeSlot);
+        result.m_drop_events = static_cast<size_t>(drops.m_latched.load() != 0) +
+                               static_cast<size_t>(drops.m_suppressed.load());
     }
     result.m_positions = engine.positions();
     return result;
 }
 
-// What the run delivered against the promise above. Returns the dropped hops.
+// What the run delivered against the promise above. Returns the hops no inference ran: dropped,
+// or passed over.
 size_t expect_the_overload_contract(const Case& c, const Recording& r) {
     SCOPED_TRACE(c.m_name);
     // The window starts: on the hop grid, each at most once, in stream order on a stateful
@@ -201,12 +236,13 @@ size_t expect_the_overload_contract(const Case& c, const Recording& r) {
     }
     EXPECT_EQ(off_grid, 0U) << "windows off the hop grid";
     const int64_t pushed = r.m_calls.back().m_first + r.m_calls.back().m_block;
-    size_t dropped = 0;
+    size_t not_run = 0;
     for (int64_t start = 0; start + c.m_hop <= pushed; start += c.m_hop) {
-        dropped += inferred.contains(start) ? 0 : 1;
+        not_run += inferred.contains(start) ? 0 : 1;
     }
-    EXPECT_EQ(r.m_rt_error, dropped > 0 ? ANIRA_ERROR_CAPACITY : ANIRA_OK)
-        << "a dropped hop records ANIRA_ERROR_CAPACITY";
+    EXPECT_EQ(r.m_rt_error, r.m_drop_events > 0 ? ANIRA_ERROR_CAPACITY : ANIRA_OK)
+        << "a dropped hop records ANIRA_ERROR_CAPACITY, a pass-over nothing";
+    EXPECT_GE(not_run, r.m_drop_events) << "a call dropped hops that ran";
 
     // The call during which a hop was dropped: the one whose push completed it.
     const auto dropping_call = [&r](int64_t hop_end) {
@@ -278,7 +314,7 @@ size_t expect_the_overload_contract(const Case& c, const Recording& r) {
         EXPECT_TRUE(inferred.contains((input / c.m_hop) * c.m_hop))
             << "call " << k << " after the recovery plays a dropped hop";
     }
-    return dropped;
+    return not_run;
 }
 
 std::vector<Case> host_block_cases() {
@@ -315,8 +351,9 @@ void expect_every_host_block_case(anira_miss_policy policy, const char* word) {
         c.m_name += std::string(", ") + word;
         const Recording r = record(c);
         ASSERT_FALSE(r.m_calls.empty()) << c.m_name;
-        const size_t dropped = expect_the_overload_contract(c, r);
-        EXPECT_GT(dropped, 0U) << c.m_name << ": the spike dropped no hop";
+        EXPECT_GT(expect_the_overload_contract(c, r), 0U)
+            << c.m_name << ": every window of the spike ran";
+        EXPECT_GT(r.m_drop_events, 0U) << c.m_name << ": the spike dropped no hop";
         EXPECT_TRUE(
             std::ranges::any_of(r.m_calls,
                                 [](const Call& call) { return call.m_status == ANIRA_MISSED; }))
@@ -363,4 +400,241 @@ TEST(Overload, AStatefulModelRunsItsWindowsInOrderAcrossADrop) {
     const Recording r = record(c);
     ASSERT_FALSE(r.m_calls.empty());
     EXPECT_GT(expect_the_overload_contract(c, r), 0U);
+}
+
+// ---- the pass-over (#338) -----------------------------------------------------------------------
+// A chunk no call can deliver any more is passed over: its block was missed, and the catch-up
+// discards each of its samples, so it completes as zeros without running. The cases run on a
+// context without threads of its own, stepped by a host thread, so nothing runs before the test
+// says so.
+
+namespace {
+
+/// A thread of the host's own on a context without threads: runs what the run list lets it start.
+struct PumpThread {
+    explicit PumpThread(const anira_test::Context& context) {
+        anira_error err = ANIRA_ERROR_INIT;
+        EXPECT_EQ(anira_inference_thread_create(context.m_context,
+                                                ANIRA_THREAD_REALTIME,
+                                                &m_thread,
+                                                &err),
+                  ANIRA_OK)
+            << err.message;
+    }
+    ~PumpThread() { anira_inference_thread_destroy(m_thread); }
+    PumpThread(const PumpThread&) = delete;
+    PumpThread& operator=(const PumpThread&) = delete;
+    PumpThread(PumpThread&&) = delete;
+    PumpThread& operator=(PumpThread&&) = delete;
+
+    /// Takes every chunk the run list lets it start (runs it, or passes it over).
+    void run_all() const {
+        while (anira_inference_thread_execute(m_thread) != 0U) {}
+    }
+
+    anira_inference_thread* m_thread = nullptr;
+};
+
+/// The model of the pass-over cases: one mono stream of `hop` on either side, stateful when asked,
+/// with a Static output beside it when asked.
+anira::ModelConfig pass_over_model(int64_t hop, bool stateful, bool static_output) {
+    anira::ModelConfig model = anira_test::custom_model(2);
+    model.input(anira_test::stream_tensor("in", 1, hop, hop));
+    model.output(anira_test::stream_tensor("out", 1, hop, hop));
+    if (static_output) { model.output(anira_test::static_tensor("peak", {1})); }
+    if (stateful) { model.state(ANIRA_MODEL_STATEFUL); }
+    return model;
+}
+
+/// The undeliverable marks of the chunks in flight with the time stamps 0 to `count` - 1, oldest
+/// first (the k-th formed carries the time stamp k).
+std::vector<bool> marks(const anira::SessionElement& session, size_t count) {
+    std::vector<bool> marked(count, false);
+    for (const auto& chunk : session.m_struct_pool) {
+        if (chunk->m_free.load() || chunk->m_time_stamp >= count) { continue; }
+        marked[chunk->m_time_stamp] = chunk->m_undeliverable.load();
+    }
+    return marked;
+}
+
+/// One call of `block` samples of the input ramp from `first` on: its output and status.
+Call call_block(anira_handler* handler, uint32_t block, int64_t first) {
+    std::vector<float> buffer(block);
+    for (uint32_t i = 0; i < block; ++i) { buffer[i] = static_cast<float>(first + i); }
+    const std::array<float*, 1> channels{buffer.data()};
+    const anira_tensor io = anira_test::planar_f32(channels.data(), 1, block);
+    Call call{.m_block = block, .m_first = first};
+    call.m_status = anira_handler_process(handler, &io, 0, &io, 0, &call.m_delivered);
+    call.m_out = std::move(buffer);
+    return call;
+}
+
+/// A pass-over case: a model of `hop`, calls of `block`, the first `held` of them with nothing run
+/// (so that they miss; few enough that the pool keeps a struct for the next call, which would
+/// otherwise drop its hop), then 12 calls each followed by the host thread's pass, which catch up.
+struct PassOverCase {
+    int64_t m_hop = 64;
+    uint32_t m_block = 64;
+    size_t m_held = 3;
+    bool m_stateful = false;
+    bool m_static_output = false;
+    bool m_post_processor = false;  ///< a processor that fills post_process (the default body)
+};
+
+/// A post_process of the processor's own: the default body (one hop per Streamed output), the
+/// shape of a processor that keeps something of each chunk (an overlap buffer, a filter's history).
+anira_status ANIRA_CALL own_post_process(const anira_processor_ctx* ctx,
+                                         void* /*prepared*/,
+                                         void* /*user_data*/) {
+    return anira_processor_default_post_process(ctx);
+}
+
+/// What the host and the test saw of a case.
+struct PassOverRun {
+    int64_t m_latency = 0;
+    std::vector<Call> m_calls;
+    std::vector<int64_t> m_positions;  ///< the window starts the engine ran
+    anira_status m_rt_error = ANIRA_OK;
+    std::vector<bool> m_marks_after_first_miss;  ///< the marks of the first four chunks then
+    size_t m_misses_until_first_mark = 0;        ///< 0: no chunk was marked while held
+};
+
+PassOverRun run_pass_over(const PassOverCase& c) {
+    PassOverRun run;
+    DoublingGate engine;
+    const anira_test::Context context(0);
+    anira_processor_desc processor = ANIRA_PROCESSOR_DESC_INIT;
+    processor.post_process = &own_post_process;
+    processor.realtime_phases = ANIRA_PHASE_BIT(ANIRA_PHASE_POST_PROCESS);
+    const std::span<const anira_processor_desc> processors =
+        c.m_post_processor ? std::span<const anira_processor_desc>(&processor, 1)
+                           : std::span<const anira_processor_desc>{};
+    anira_test::Handler handler(context,
+                                pass_over_model(c.m_hop, c.m_stateful, c.m_static_output),
+                                {},
+                                processors,
+                                engine.engine());
+    const anira_test::DestroyFirst guard(handler, &engine);
+    EXPECT_EQ(handler.prepare(anira_test::explicit_contract(c.m_block,
+                                                            48000.0,
+                                                            ANIRA_MISS_ZEROS,
+                                                            0.0,
+                                                            /*budget_ms=*/0.5)),
+              ANIRA_OK)
+        << handler.m_err.message;
+    anira_handler* h = handler.m_handler;
+    run.m_latency = static_cast<int64_t>(anira_handler_get_latency(h, 0));
+    const std::shared_ptr<anira::SessionElement> session = anira_test::session_of(h);
+    if (session == nullptr) { return run; }
+    const PumpThread pump(context);
+    int64_t pushed = 0;
+    size_t misses = 0;
+    for (size_t k = 0; k < c.m_held; ++k) {
+        run.m_calls.push_back(call_block(h, c.m_block, pushed));
+        pushed += c.m_block;
+        if (run.m_calls.back().m_status != ANIRA_MISSED) { continue; }
+        ++misses;
+        const std::vector<bool> marked = marks(*session, 4);
+        if (misses == 1) { run.m_marks_after_first_miss = marked; }
+        if (run.m_misses_until_first_mark == 0 &&
+            (std::ranges::find(marked, true) != marked.end())) {
+            run.m_misses_until_first_mark = misses;
+        }
+    }
+    pump.run_all();
+    for (size_t k = 0; k < 12; ++k) {
+        run.m_calls.push_back(call_block(h, c.m_block, pushed));
+        pushed += c.m_block;
+        pump.run_all();
+    }
+    run.m_rt_error = anira_handler_rt_error(h);
+    run.m_positions = engine.positions();
+    return run;
+}
+
+/// What a host sees of a missed block, pass-over or not: ANIRA_MISSED, no sample delivered, the
+/// policy's zeros; every block delivered is the model's output (twice the input) at the latency,
+/// never a sample of a passed-over chunk; the last calls deliver again; rt_error untouched.
+void expect_the_misses_as_before(const PassOverRun& run) {
+    size_t missed = 0;
+    for (size_t k = 0; k < run.m_calls.size(); ++k) {
+        const Call& call = run.m_calls[k];
+        if (call.m_status == ANIRA_MISSED) {
+            ++missed;
+            EXPECT_EQ(call.m_delivered, 0U) << "call " << k;
+            EXPECT_TRUE(std::ranges::all_of(call.m_out, [](float s) { return s == 0.0F; }))
+                << "call " << k << ": the policy's zeros";
+            continue;
+        }
+        EXPECT_EQ(call.m_status, ANIRA_OK) << "call " << k;
+        for (uint32_t i = 0; i < call.m_block; ++i) {
+            const int64_t input = call.m_first + i - run.m_latency;
+            const float expected = input < 0 ? 0.0F : 2.0F * static_cast<float>(input);
+            ASSERT_EQ(call.m_out[i], expected) << "call " << k << ", sample " << i;
+        }
+    }
+    EXPECT_GT(missed, 0U) << "no call missed";
+    EXPECT_EQ(run.m_calls.back().m_status, ANIRA_OK) << "not caught up";
+    EXPECT_EQ(run.m_rt_error, ANIRA_OK) << "a pass-over records nothing beyond the miss";
+}
+
+}  // namespace
+
+// A stateless session: the chunk whose block its call missed is marked at the miss, the oldest in
+// flight and no other, and the host thread passes it over (the engine never runs its window). A
+// stateful session marks nothing and runs every window, in order. The host sees a missed block as
+// it did before the pass-over: ANIRA_MISSED, the policy's zeros, then the stream at its latency.
+TEST(Overload, AChunkWhoseBlockWasMissedIsPassedOverUnlessTheSessionIsStateful) {
+    const PassOverRun stateless = run_pass_over(PassOverCase{});
+    ASSERT_EQ(stateless.m_misses_until_first_mark, 1U) << "the first miss marked no chunk";
+    ASSERT_EQ(stateless.m_marks_after_first_miss.size(), 4U);
+    EXPECT_TRUE(stateless.m_marks_after_first_miss[0]) << "the missed block's chunk";
+    EXPECT_FALSE(stateless.m_marks_after_first_miss[1]) << "a chunk whose block no call missed";
+    EXPECT_FALSE((std::ranges::find(stateless.m_positions, 0) != stateless.m_positions.end()))
+        << "the missed block's window ran";
+    expect_the_misses_as_before(stateless);
+
+    const PassOverRun stateful = run_pass_over(PassOverCase{.m_stateful = true});
+    EXPECT_EQ(stateful.m_misses_until_first_mark, 0U) << "a stateful session's chunk was marked";
+    EXPECT_TRUE((std::ranges::find(stateful.m_positions, 0) != stateful.m_positions.end()))
+        << "a window was passed over";
+    EXPECT_TRUE(std::ranges::is_sorted(stateful.m_positions)) << "a stateful session's order";
+    expect_the_misses_as_before(stateful);
+}
+
+// A chunk is passed over only once every one of its samples was missed: at blocks of half the
+// hop the first miss stands for half a chunk's samples and marks nothing; a later miss covers the
+// oldest chunk's whole hop, and marks it.
+TEST(Overload, AChunkIsPassedOverOnlyOnceEveryOneOfItsSamplesWasMissed) {
+    const PassOverRun run = run_pass_over(PassOverCase{.m_block = 32, .m_held = 4});
+    ASSERT_EQ(run.m_marks_after_first_miss.size(), 4U) << "no call missed";
+    EXPECT_EQ(std::ranges::count(run.m_marks_after_first_miss, true), 0)
+        << "half a chunk's samples missed marked it";
+    EXPECT_GE(run.m_misses_until_first_mark, 2U) << "no chunk was marked, or at the first miss";
+    EXPECT_FALSE((std::ranges::find(run.m_positions, 0) != run.m_positions.end()))
+        << "the missed hop's window ran";
+    expect_the_misses_as_before(run);
+}
+
+// A session with a Static output delivers part of every chunk it collects, late or not (the
+// handler's store keeps the latest): none of its chunks is ever passed over.
+TEST(Overload, ASessionWithAStaticOutputPassesNothingOver) {
+    const PassOverRun run = run_pass_over(PassOverCase{.m_static_output = true});
+    ASSERT_FALSE(run.m_marks_after_first_miss.empty()) << "no call missed";
+    EXPECT_EQ(run.m_misses_until_first_mark, 0U) << "a chunk was marked";
+    expect_the_misses_as_before(run);
+    EXPECT_TRUE((std::ranges::find(run.m_positions, 0) != run.m_positions.end()))
+        << "the missed block's window ran";
+}
+
+// A session whose processor fills post_process (or before_inference, after_inference) may carry
+// what it saw of a chunk into the next one: none of its chunks is ever passed over, and the host
+// sees its misses as before.
+TEST(Overload, ASessionWhoseProcessorSeesItsChunksPassesNothingOver) {
+    const PassOverRun run = run_pass_over(PassOverCase{.m_post_processor = true});
+    ASSERT_FALSE(run.m_marks_after_first_miss.empty()) << "no call missed";
+    EXPECT_EQ(run.m_misses_until_first_mark, 0U) << "a chunk was marked";
+    EXPECT_TRUE(std::ranges::find(run.m_positions, 0) != run.m_positions.end())
+        << "the missed block's window ran";
+    expect_the_misses_as_before(run);
 }
