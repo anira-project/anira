@@ -335,22 +335,31 @@ The real-time harness
 ``anira_realtime_harness`` (``test/scheduler/realtime_harness.cpp``) counts the blocks a host
 paced at its device period misses on the machine it runs on, through the public API alone. Each of
 its ``--hosts`` threads is an audio callback woken at its block's period by an absolute sleep, as a
-device's callback comes, and processes ``--sessions`` Hard handlers in turn, one
-``InferenceHandler::process()`` of ``--block`` samples each. The model's window is the block, on an
-engine of the harness's that needs no model file and spins its inference for ``--load`` times the
-block's period (with ``--spike-every N`` every Nth inference of the run spins ``--spike-factor``
-times as long: a transient overload of a known size, the same on both sides of a comparison); the
-handlers run under worker execution on ``--threads`` realtime threads, idle under ``--wait``, at
-the latency their prepare computes. Per run it appends one CSV row: the
-process calls counted (after ``--warmup`` seconds), those that returned ``ANIRA_MISSED``, any
-other status, the callbacks that ran past their period, and p50, p99 and max of a call, of a
-callback and of a callback's wake past its period's start. The host threads ask for ``SCHED_FIFO``
-(``--host-fifo``, 70 by default, 0 for none) and a timer slack of 1 ns; without rtprio rights they
-and the inference threads run in the normal class, which the stderr line says.
+device's callback comes (every host on the same phase, the worst case), and processes
+``--sessions`` Hard handlers in turn, one ``InferenceHandler::process()`` of ``--block`` samples
+each. The model's window is the block, on an engine of the harness's that needs no model file and
+spins its inference for ``--load`` times the block's period of the thread's CPU time, so that a
+preemption delays it as it would a model. With ``--spike-every N`` one inference of every Nth block
+spins ``--spike-factor`` times as long: a transient overload of a known size, on the same blocks on
+both sides of a comparison. The handlers run under worker execution on ``--threads`` realtime
+threads, idle under ``--wait`` (and at ``SCHED_FIFO`` ``--thread-fifo`` where the release lets a
+host set it), at the latency their prepare computes.
 
-It builds against 3.0.0-alpha.5 as well (that release's thread-count setter), so that one source
-measures both sides of a scheduler change: #338 ran it against ``main``'s job queue and the run
-list. Like the probe it is no test and has no ctest entry, and it is built with every desktop test
+Each block's samples are its call's index, so a block that comes back carrying anything but the
+index its latency names (the zeros of a miss or of a dropped hop, a stale result) counts as wrong,
+whatever the call's status said. Per run the harness appends one CSV row: the process calls
+counted (after ``--warmup`` seconds), those that returned ``ANIRA_MISSED``, the blocks delivered
+wrong, any other status, the callbacks, those that ran past their period, the periods the host
+skipped behind one, and p50, p99 and max (nearest rank, as the probe's) of a call, of a callback
+and of a callback's wake past its period's start. The paced threads allocate nothing: the vectors
+are reserved before the loop. The host threads ask for ``SCHED_FIFO`` (``--host-fifo``, 70 by
+default, 0 for none) and, on Linux, a timer slack of 1 ns; the stderr line says whether they got it,
+and the library's log what the inference threads got.
+
+It builds against 3.0.0-alpha.5 as well (that release's thread-count setter; it sets its threads'
+``SCHED_FIFO`` 50 itself, so give the later side ``--thread-fifo 50`` to compare at one priority),
+so that one source measures both sides of a scheduler change: #338 ran it against ``main``'s job
+queue and the run list. Nothing builds it against that release automatically. Like the probe it is no test and has no ctest entry, and it is built with every desktop test
 tree:
 
 .. code-block:: bash

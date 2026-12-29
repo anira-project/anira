@@ -575,7 +575,8 @@ unset(_anira_target)
 
 # tanh-lib and the JSON library: the objects' build-time requirements (include directories,
 # TANH_STATIC and the THL_* definitions), which reach the white-box binaries that link the
-# objects and nothing else; libanira carries tanh's objects (above) and links neither. The one system library anira_tanh_core links, repeated for the absorbed objects.
+# objects and nothing else; libanira carries tanh's objects (above) and links neither. The one
+# system library anira_tanh_core links, repeated for the absorbed objects.
 target_link_libraries(anira_objects PUBLIC nlohmann_json::nlohmann_json anira_tanh_core)
 if(TANH_OPERATING_SYSTEM STREQUAL "Android")
     target_link_libraries(${PROJECT_NAME} PRIVATE log)

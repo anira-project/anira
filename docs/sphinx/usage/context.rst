@@ -725,7 +725,7 @@ list (#337) left them where they were: measured side by side with the job queue 
 build server (#338, Linux x86_64, the threads in the normal class), an idle thread's p99 pickup
 under ``BLOCKING`` is 3.0 µs after 0.1 ms idle and 5.1 µs after 1 ms (the job queue: 3.8 and 4.9),
 under ``SPIN_BACKOFF`` 80.7 and 100.1 µs (the same), and 255 idle sessions on the list beside the
-one picked add about a microsecond. The idle wait is the group's: the first context's, whatever a
+one picked add 0.3 to 1.0 µs (p50). The idle wait is the group's: the first context's, whatever a
 later one asks for (one core, many contexts, below). An inline session has none: its call runs its
 inferences itself.
 
