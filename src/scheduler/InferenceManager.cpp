@@ -20,6 +20,7 @@
 #include "../engines/Adapters.h"
 #include "../utils/Logger.h"
 #include "../utils/RtLatch.h"
+#include "ChunkDeadline.h"
 #include "Core.h"
 #include "HardStream.h"
 #include "InferenceThread.h"
@@ -381,18 +382,15 @@ void InferenceManager::submit(const SessionElement::PlanTable* plans, bool share
 }
 
 double InferenceManager::reference_block_of_call() const noexcept {
-    // The fraction of an element a position on the grid may hold either way of a whole count of
-    // the reference stream itself.
-    const double fraction = m_stream.m_deadline_rule.floor_shortfall(1, 1);
+    const ChunkDeadline& rule = m_stream.m_deadline_rule;
     if (m_session->reference_is_input()) {
-        return ElementRange::around(
-                   static_cast<double>(m_input_counts[m_session->reference_slot()]),
-                   fraction)
+        return rule
+            .reference_range(static_cast<double>(m_input_counts[m_session->reference_slot()]))
             .m_least;
     }
     // A generator's request, or the request on an output reference of a call that carries one.
     if (!m_stream.m_input_driven || m_reference_request > 0) {
-        return ElementRange::around(static_cast<double>(m_reference_request), fraction).m_least;
+        return rule.reference_range(static_cast<double>(m_reference_request)).m_least;
     }
     // An input-driven call that carries none (a push): the least its inputs' counts allow.
     return m_stream.inputs_anchor_range([this](size_t slot) { return m_input_counts[slot]; })

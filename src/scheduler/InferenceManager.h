@@ -1016,7 +1016,7 @@ private:
      * From the call's loaded counts: an input reference's count, a generator's request on its
      * reference output (m_reference_request), an output reference's request where the call
      * carries one, each less the fraction of an element a position on a fractional grid may hold
-     * (ChunkDeadline::floor_shortfall); a call of an input-driven session that carries no request
+     * (ChunkDeadline::reference_range); a call of an input-driven session that carries no request
      * on its output reference (a push) takes the least its Streamed inputs' counts allow
      * (HardStream::inputs_anchor_range). The least gives the earliest deadline. 0 or less where
      * the call carries none. A plain read, the driver thread's.

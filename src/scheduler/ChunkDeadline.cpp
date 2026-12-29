@@ -33,7 +33,13 @@ ChunkDeadline ChunkDeadline::of(const capi::Derived& derived,
     const int64_t common_hop = std::gcd(grid.m_hop, hop);
     const int64_t over_hop = grid.m_hop / common_hop;
     const int64_t common_lattice = std::gcd(over_hop, lattice);
-    const int64_t lattice_numerator = (lattice / common_lattice) * (hop / common_hop);
+    // A numerator past int64 (no contract anira validates reaches it) leaves no lattice, which
+    // every reading takes at its widest.
+    const int64_t lattice_factor = lattice / common_lattice;
+    const int64_t hop_factor = hop / common_hop;
+    const int64_t lattice_numerator = hop_factor > 0 && lattice_factor <= INT64_MAX / hop_factor
+                                          ? lattice_factor * hop_factor
+                                          : 0;
     const int64_t denominator = over_hop / common_lattice;
     return ChunkDeadline(Facts{
         .m_lead = lead,
@@ -107,7 +113,7 @@ std::chrono::nanoseconds ChunkDeadline::after_call_of_elements(const ElementRang
                                                                double call_block) const noexcept
     ANIRA_NONBLOCKING {
     const double block = block_of(call_block);
-    // The gaps the range allows: the least at its most elements (and the fraction beyond).
+    // The gaps the range allows: the least at its most elements.
     const double least_gap = m_facts.m_lead - waiting.m_most;
     const double most_gap = m_facts.m_lead - waiting.m_least;
     double seconds = after_gap(least_gap, block);

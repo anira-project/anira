@@ -216,6 +216,16 @@ TEST(ChunkDeadline, WhatAFlooredCountFallsShort) {
         ChunkDeadline::Facts{.m_lattice_numerator = int64_t{1} << 62, .m_lattice_denominator = 3});
     EXPECT_DOUBLE_EQ(huge.floor_shortfall(4, 2), 0.5);
     EXPECT_DOUBLE_EQ(ChunkDeadline{}.floor_shortfall(2, 128), 64.0);
+    // A denominator past what a double's reciprocal gives back exactly: the lattice is an exact
+    // fraction, so the shortfall is too.
+    const ChunkDeadline fine(
+        ChunkDeadline::Facts{.m_lattice_numerator = 1, .m_lattice_denominator = 100000007});
+    EXPECT_DOUBLE_EQ(fine.floor_shortfall(1, 1), 1.0 - (1.0 / 100000007.0));
+    EXPECT_DOUBLE_EQ(fine.floor_shortfall(100000007, 1), 0.0) << "q r whole";
+    // The denominator's product past int64: one element of the stream.
+    const ChunkDeadline deep(
+        ChunkDeadline::Facts{.m_lattice_numerator = 1, .m_lattice_denominator = int64_t{1} << 62});
+    EXPECT_DOUBLE_EQ(deep.floor_shortfall(1, 4), 4.0);
     // A reading within a shortfall: either way of the count, widened by the rounding of the
     // conversion; one figure where there is none.
     const ElementRange around = ElementRange::around(256.0, 63.0);
@@ -674,22 +684,26 @@ TEST(ChunkDeadline, ACallThatSkipsItsSubmissionLeavesTheNextCallItsOwnBlock) {
 // the rule at its true position and block, by process and by a push and a pop, through calls of
 // 255 and 512 among others (where reading the ring as it stands is late); exactly the rule at it
 // where an input moves with the anchor (audio, hop 128) and where the lattice's positions are
-// whole values of the control (a fixed block of 512).
+// whole values of the control (a fixed block of 512). A host whose control count keeps its phase
+// (40 of 64 passed before the stream, as across a reset) is read no later either.
 TEST(ChunkDeadline, AnOutputReferenceIsNeverLaterThanItsTruePosition) {
     constexpr int64_t k_hop = 128;
     constexpr int64_t k_per_control = 64;
     struct Case {
         bool m_with_audio;
         bool m_fixed;
+        int64_t m_phase = 0;  ///< what the host's control count had passed before the stream
     };
     for (const Case shape : {Case{.m_with_audio = false, .m_fixed = false},
                              Case{.m_with_audio = true, .m_fixed = false},
-                             Case{.m_with_audio = false, .m_fixed = true}}) {
+                             Case{.m_with_audio = false, .m_fixed = true},
+                             Case{.m_with_audio = false, .m_fixed = false, .m_phase = 40}}) {
         const bool with_audio = shape.m_with_audio;
         const bool exact_reading = shape.m_with_audio || shape.m_fixed;
         for (const bool pushes : {false, true}) {
             SCOPED_TRACE(std::string(with_audio ? "audio and control" : "control only") +
                          (shape.m_fixed ? ", fixed 512" : ", 32 to 512") +
+                         (shape.m_phase != 0 ? ", the control's phase kept at 40" : "") +
                          (pushes ? ", push and pop" : ", process"));
             anira::ModelConfig model = anira_test::custom_model(2);
             if (with_audio) { model.input(anira_test::stream_tensor("audio", 1, k_hop, k_hop)); }
@@ -722,8 +736,9 @@ TEST(ChunkDeadline, AnOutputReferenceIsNeverLaterThanItsTruePosition) {
                 shape.m_fixed ? std::vector<int64_t>(8, 512)
                               : std::vector<int64_t>{255, 512, 100, 100, 37, 512, 64, 300};
             for (const int64_t block : blocks) {
-                const int64_t controls =
-                    ((position + block) / k_per_control) - (position / k_per_control);
+                const int64_t phase = shape.m_phase;
+                const int64_t controls = ((position + block + phase) / k_per_control) -
+                                         ((position + phase) / k_per_control);
                 std::vector<std::chrono::nanoseconds> formed;
                 int64_t control_left = control_waiting + controls;
                 int64_t start = covered;
@@ -786,7 +801,9 @@ TEST(ChunkDeadline, AnOutputReferenceIsNeverLaterThanItsTruePosition) {
                     EXPECT_LE(stamped[chunk], exact[chunk]) << "chunk " << chunk;
                 }
             }
-            if (!exact_reading) {
+            // A floored count shows less than the position, so the ring as it stands reads it late;
+            // a count whose phase runs ahead shows more.
+            if (!exact_reading && shape.m_phase == 0) {
                 EXPECT_GT(ring_late, 0U) << "the ring as it stands would stamp some chunk late";
             }
         }

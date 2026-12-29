@@ -474,18 +474,14 @@ double HardStream::deadline_lead(const LatencyCalculator& calculator) const {
 }
 
 ElementRange HardStream::waiting_anchor_elements() const {
-    // The fraction of an element a position on the grid may hold either way of a whole count of
-    // the reference stream itself.
-    const double fraction = m_deadline_rule.floor_shortfall(1, 1);
     if (!m_input_driven) {
-        return ElementRange::around(static_cast<double>(m_pending_pull_samples), fraction);
+        return m_deadline_rule.reference_range(static_cast<double>(m_pending_pull_samples));
     }
     const SessionElement& session = m_session;
     // The reference stream is the anchor: its elements are anchor elements.
     if (session.reference_is_input()) {
-        return ElementRange::around(
-            static_cast<double>(send_ring(session.reference_slot()).available(0)),
-            fraction);
+        return m_deadline_rule.reference_range(
+            static_cast<double>(send_ring(session.reference_slot()).available(0)));
     }
     // An output reference: what the Streamed inputs' rings allow.
     return inputs_anchor_range([this](size_t slot) { return send_ring(slot).available(0); });

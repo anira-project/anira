@@ -88,11 +88,12 @@ struct ElementRange {
  * request on it, or, for a call that carries none (a push), the least the inputs' counts allow. A
  * count the host floors shows the position within floor_shortfall() either way (0 where the
  * lattice's positions are whole elements of the stream counted; either way, whatever phase the
- * host's rounding keeps across a reset), the reference stream's own on a fractional grid as well;
- * where the reading is a range the rule takes the earliest over it (after_call_of_elements()). It
- * assumes every Streamed input at the call's position, as the latency's model does: a host that
- * feeds a slot ahead of it, like one that passes a block outside its contract's range, moves the
- * deadline as it moves the latency.
+ * host's rounding of an input keeps across a reset), the reference stream's own on a fractional
+ * grid as well (reference_range()); where the reading is a range the rule takes the earliest over
+ * it (after_call_of_elements()). It assumes every Streamed input at the call's position and every
+ * output counted from the stream's start, as the latency's model does: a host that feeds a slot
+ * ahead of it or keeps an output's phase across a reset, like one that passes a block outside its
+ * contract's range, moves the deadline as it moves the latency.
  */
 class ChunkDeadline {
 public:
@@ -111,8 +112,9 @@ public:
         double m_host_rate = 0.0;     ///< @f$f_s@f$, anchor elements per second
     };
 
-    ChunkDeadline() = default;
-    explicit ChunkDeadline(const Facts& facts) noexcept : m_facts(facts) {}
+    ChunkDeadline() noexcept : ChunkDeadline(Facts{}) {}
+    explicit ChunkDeadline(const Facts& facts) noexcept
+        : m_facts(facts), m_reference_shortfall(floor_shortfall(1, 1)) {}
 
     /**
      * @brief The rule over the contract's grid and a session's lead
@@ -177,6 +179,13 @@ public:
     double floor_shortfall(int64_t elements,
                            int64_t anchor_elements) const noexcept ANIRA_NONBLOCKING;
 
+    /// A whole count of the reference stream itself as the positions it allows: within the
+    /// fraction of an element a position on the grid may hold either way (floor_shortfall(1, 1),
+    /// fixed with the facts), one figure on a grid of whole elements.
+    ElementRange reference_range(double count) const noexcept {
+        return ElementRange::around(count, m_reference_shortfall);
+    }
+
     /// The figures of the rule (what prepare derived).
     const Facts& facts() const noexcept { return m_facts; }
 
@@ -188,6 +197,7 @@ private:
     double block_of(double call_block) const noexcept ANIRA_NONBLOCKING;
 
     Facts m_facts;
+    double m_reference_shortfall = 0.0;  ///< floor_shortfall(1, 1), fixed with m_facts
 };
 
 }  // namespace anira

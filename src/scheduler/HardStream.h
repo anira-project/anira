@@ -174,7 +174,7 @@ public:
      * another call moves nothing: an input reference's send ring (its first channel; every channel
      * of a slot moves by the same count), a generator's demand no chunk covers yet
      * (m_pending_pull_samples), each within the fraction of an element a position on a fractional
-     * grid may hold either way (ChunkDeadline::floor_shortfall). An input-driven stream whose
+     * grid may hold either way (ChunkDeadline::reference_range). An input-driven stream whose
      * reference is an output has no ring of its own: the range its Streamed inputs' send rings
      * allow (inputs_anchor_range(), their first channels). No allocation, no lock: the driver
      * thread's, as ready_anchor_elements().
