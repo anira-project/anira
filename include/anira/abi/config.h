@@ -783,7 +783,8 @@ ANIRA_API anira_status ANIRA_CALL anira_contract_hard_set_miss_fn(anira_contract
  * @brief The share of each host block's period the driver thread may spend on inference,
  * running it or waiting for it: under worker execution the ordinary Hard entries that
  * request a Streamed output (anira_handler_process, anira_handler_pop_data and their
- * multi forms) wait for their block up to that share of the call's own block (one that
+ * multi forms) wait for their block (over a range whose calls collect what they submit,
+ * for the inferences in flight too) up to that share of the call's own block (one that
  * does not carry the anchored slot, a pop of an input-driven model among them: the block
  * the last call that carried it moved, at most host_block_max), and the latency is sized
  * for that wait; a call that requests no Streamed output never waits in an ordinary
@@ -792,8 +793,9 @@ ANIRA_API anira_status ANIRA_CALL anira_contract_hard_set_miss_fn(anira_contract
  * inferences take stays below the ratio (anira_rt_verdict), and ANIRA_EXECUTION_AUTO
  * chooses inline only while every plan's share does. Under hybrid execution a call whose
  * block is not deliverable after its own share waits for the chunks the inference
- * threads took up to that share of its own block, and the latency is sized with it as a
- * worker's wait (at 0 it never waits, and a batch is collected a call later or more).
+ * threads took (over a range whose calls collect what they submit, also once its block
+ * is) up to that share of its own block, and the latency is sized with it as a worker's
+ * wait (at 0 it never waits, and a batch is collected a call later or more).
  * ANIRA_DRIVER_RATIO_AUTO (the default) resolves when the handler is prepared: 0, no
  * wait, under worker execution, 0.5 under inline and hybrid execution; an explicit value
  * from 0 to 1 applies to either as it is; anira_handler_get_driver_ratio answers the

@@ -461,7 +461,8 @@ ANIRA_API const char* ANIRA_CALL anira_em_inference_thread_boot_failure(void)
  * @param wait_ms 0: every quantum calls anira_handler_process_multi (a live context); above 0:
  *        anira_handler_process_multi_wait with this bound, which waits for each
  *        quantum's own block (an offline render that never misses a block the bound
- *        allows; only ANIRA_WAIT_FOREVER waits for every inference in flight).
+ *        allows; only ANIRA_WAIT_FOREVER waits for every inference in flight, and a
+ *        bounded one over a range whose calls collect what they submit).
  * @param out_status Written later: ANIRA_INCOMPLETE now, the creation's status once it
  *        completed (written last, with release ordering); the caller keeps the word
  *        alive until then.

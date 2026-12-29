@@ -975,6 +975,8 @@ LatencyCalculator::LatencyCalculator(const capi::Derived& derived,
     // Over a range, every sequence of its blocks as well (#228): a block of the grid may follow
     // any other, and a burst host calls the blocks of one device period at once.
     if (m_is_range) { size_for_block_sequences(calls, grid, periods, derived, pickup); }
+    // A fixed contract's calls that return before the windows they do not need are done.
+    if (!m_is_range && !m_calls_vary && m_feasible) { size_for_early_returns(); }
 
     // Send rings: one host block plus the largest leftover the adaptation can leave: fewer than
     // one hop of the smallest anchor hop where the calls vary, whatever the block.
@@ -1031,6 +1033,37 @@ void LatencyCalculator::size_for_varying_windows(const capi::CallAnchorHops& cal
     m_varying_numerator = (m_nothing_waits ? 0 : m_varying_units - 1) + (worst.m_delay * factor);
     m_num_structs = static_cast<size_t>(std::max<int64_t>(worst.m_structs, 1));
     m_feasible = worst.m_feasible;
+}
+
+void LatencyCalculator::size_for_early_returns() {
+    std::vector<unsigned int> latencies;
+    try {
+        latencies = get_synced_output_latencies();
+    } catch (const std::invalid_argument&) {
+        // A latency no ring counts: the stream refuses it where it sizes its rings
+        // (HardStream::prepare), with this error; nothing to size before that.
+        return;
+    }
+    // ceil(p / q + (s + 1) / P) - 1 in whole numbers: the whole hops of each term, then the two
+    // remainders, r / q + t / P, which add 0 (both 0), 1 (at most one hop) or 2 (more). The most
+    // over the Streamed outputs: a call that pops one of them alone (a multi form) waits for its
+    // block alone.
+    const int64_t p = m_rho.m_numerator;
+    const int64_t q = m_rho.m_denominator;
+    int64_t most = 0;
+    for (size_t i = 0; i < m_output_sizes.size(); ++i) {
+        const auto size = static_cast<int64_t>(m_output_sizes[i]);
+        // A size whose remainders' sum may not fit (twice its product with q) is left out: no hop
+        // holds that many samples.
+        if (size <= 0 || size > std::numeric_limits<int64_t>::max() / (2 * q)) { continue; }
+        const int64_t past = static_cast<int64_t>(latencies[i]) + 1;
+        const int64_t r = p % q;
+        const int64_t t = past % size;
+        int64_t remainders = 0;
+        if (r != 0 || t != 0) { remainders = (r * size) + (t * q) > q * size ? 2 : 1; }
+        most = std::max(most, (p / q) + (past / size) + remainders - 1);
+    }
+    m_early_return_structs = static_cast<size_t>(most);
 }
 
 void LatencyCalculator::size_for_one_hop(const BlockGrid& grid, double pickup) {
@@ -1096,16 +1129,22 @@ void LatencyCalculator::size_for_block_sequences(const capi::CallAnchorHops& cal
                                                  const capi::Derived& derived,
                                                  double pickup) {
     // Every call's windows from an idle pool end within the call's own wait, at every block of the
-    // grid: each call then collects what it formed before it returns, so the next call (of the same
-    // device period or a later one) finds the pool idle again, and the chunking's latency holds
-    // every sequence (inline execution, sized for no inference time, always). The windows of a call
-    // run in ceil(c / n) batches of the slowest it holds, or one after the other at their own
-    // estimates on one executor, the share hybrid's driver share forms (largest_windows_share(),
-    // largest_hybrid_share()).
+    // grid: where each call collects what it formed before it returns, the next call (of the same
+    // device period or a later one) finds the pool idle again, and the chunking's latency and slots
+    // hold every sequence (inline execution, sized for no inference time, always). A call of such a
+    // session waits for that (calls_collect_what_they_form(), InferenceManager::wait_for_block),
+    // also where its block is deliverable sooner: one that returned then would leave windows in
+    // flight that the next call of a burst host's period may need within its own, shorter wait. The
+    // windows of a call run in ceil(c / n) batches of the slowest it holds, or one after the other
+    // at their own estimates on one executor, the share hybrid's driver share forms
+    // (largest_windows_share(), largest_hybrid_share()).
     const double own_share =
         m_calls_vary ? largest_windows_share(calls, grid, m_n, periods, derived, pickup).m_share
                      : largest_hybrid_share(grid, m_n, m_kappa, pickup);
-    if (batch_delay(own_share, m_beta) == 0) { return; }
+    if (batch_delay(own_share, m_beta) == 0) {
+        m_calls_collect_what_they_form = true;
+        return;
+    }
 
     // Else a burst host's sequences decide, in units of 1/U hops (U = G, or lcm(G, R) where the
     // calls vary: the units of size_for_varying_windows()), every time in the same units of the
@@ -1325,7 +1364,7 @@ std::vector<unsigned int> LatencyCalculator::get_synced_output_latencies() const
 }
 
 size_t LatencyCalculator::get_num_structs() const {
-    return std::max(m_num_structs, m_sequence_structs);
+    return std::max({m_num_structs, m_sequence_structs, m_early_return_structs});
 }
 
 size_t LatencyCalculator::get_num_structs_over_grid() const {

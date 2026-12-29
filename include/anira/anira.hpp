@@ -1017,9 +1017,10 @@ struct Hard {
     /// "driver_ratio"): ANIRA_DRIVER_RATIO_AUTO, the default, resolved when the handler is
     /// prepared (0 under worker execution, 0.5 under inline execution;
     /// InferenceHandler::get_driver_ratio answers it), or a share from 0 to 1. Under worker
-    /// execution above 0 the process and pop entries wait for a requested Streamed block up to
-    /// that share of the call's own block's period (a call that does not carry the anchored
-    /// slot: of the block the last one that did moved), and the latency is sized for that wait;
+    /// execution above 0 the process and pop entries wait for a requested Streamed block (over a
+    /// range whose calls collect what they submit, for the inferences in flight too) up to that
+    /// share of the call's own block's period (a call that does not carry the anchored slot: of
+    /// the block the last one that did moved), and the latency is sized for that wait;
     /// under inline execution a plan is comfortable while its inferences take less than that
     /// share of a block's period. The 2.x blocking_ratio.
     double driver_ratio = ANIRA_DRIVER_RATIO_AUTO;
@@ -4368,10 +4369,12 @@ private:
  * needs, up to timeout_ms (0 or more, or ANIRA_WAIT_FOREVER; any other negative value or NaN is
  * ANIRA_ERROR_INVALID_ARGUMENT); they are not nonblocking. A finite timeout counts from the start
  * of the call and ends once the call's block is deliverable (a call without a Streamed output: once
- * the inferences it submitted are collected); ANIRA_WAIT_FOREVER collects every inference in
- * flight. Every such wait follows the contract's Hard::driver_wait: the backoff schedule's
- * immediate and paused looks, then asleep on the inference's semaphore (BLOCKING, the native
- * default), or polling with the backoff (SPIN_BACKOFF, WebAssembly's).
+ * the inferences it submitted are collected; over a range whose every call's inferences, run from
+ * idle inference threads, end inside the call's own wait, also once those are collected, which
+ * the latency and the inference slots count on, the timeout then no miss); ANIRA_WAIT_FOREVER
+ * collects every inference in flight. Every such wait follows the contract's Hard::driver_wait: the
+ * backoff schedule's immediate and paused looks, then asleep on the inference's semaphore
+ * (BLOCKING, the native default), or polling with the backoff (SPIN_BACKOFF, WebAssembly's).
  *
  * Every member is [main-thread] except: the Hard entries, the Static pair, reset and
  * get_available_samples, which are the driver thread's ([driver-thread], nonblocking); rt_error,
