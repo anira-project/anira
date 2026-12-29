@@ -135,7 +135,7 @@ struct JobSlot {
     std::optional<size_t> m_data_dependent_axis;
     /// The chunk's buffer of the slot: the extents (the Time axis at the effective maximum), or
     /// empty for a slot without storage (an unbounded Time axis, a data-dependent output, a State
-    /// slot).
+    /// slot, a Buffer input under the edge cost ANIRA_EDGE_ZERO_COPY, which no job can stage).
     std::vector<int64_t> m_storage_dims;
 
     /// Whether the slot has storage in the chunk.

@@ -49,9 +49,9 @@ inline size_t dtype_size(anira_dtype dtype) noexcept {
 }
 
 /// The bytes of a packed tensor of these extents (a negative one counts 0) and dtype; nothing when
-/// the count does not fit in size_t (an extent of the address space's order: a window_max of 2^52
-/// on 64 bits, 2^32 on 32 bits, truncated by no cast). The one sizing of a chunk's buffers and of
-/// anira's own tensors.
+/// the count does not fit in size_t (a [1024, T] float32 tensor at a window_max of 2^52 on 64
+/// bits; an extent of 2^32 or more on 32 bits, never truncated by a cast). The one sizing of a
+/// chunk's buffers, of the warm-up's scratch and of anira's own tensors.
 inline std::optional<size_t> bytes_of(std::span<const int64_t> extents,
                                       anira_dtype dtype) noexcept {
     size_t bytes = dtype_size(dtype);

@@ -303,7 +303,15 @@ void warm_up_scratch(const TensorInfo& record,
     if (const std::optional<size_t> data_dependent = record.data_dependent_axis()) {
         dims[*data_dependent] = 1;  // a capacity of 1: the warm-up discards what lands there
     }
-    bytes.assign(checked_product(dims) * tensor_run::dtype_size(record.m_dtype), std::byte{0});
+    // The size checked: a template past the address space is refused, never a scratch smaller
+    // than the descriptor below says.
+    const std::optional<size_t> size = tensor_run::bytes_of(dims, record.m_dtype);
+    if (!size.has_value()) {
+        throw StatusError(ANIRA_ERROR_CONFIG,
+                          "the warm-up's scratch of a tensor at its template does not fit this "
+                          "address space");
+    }
+    bytes.assign(*size, std::byte{0});
     if (at_smallest && record.m_time.has_value() && record.time_varies()) {
         dims[record.m_time->m_index] = std::max<int64_t>(record.m_time->m_min, 1);
     }

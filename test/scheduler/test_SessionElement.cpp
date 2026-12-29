@@ -22,6 +22,7 @@
 #include "scheduler/JobTable.h"
 #include "scheduler/RunList.h"
 #include "scheduler/SessionElement.h"
+#include "utils/StatusError.h"
 
 #if defined(ANIRA_WITH_ASAN) || defined(ANIRA_WITH_LSAN)
 #include <sanitizer/lsan_interface.h>
@@ -1043,6 +1044,30 @@ TEST(SessionWithoutHardStream, IsBuiltAndPreparedWithoutAHardContract) {
 
     Core::release_session(session);
     EXPECT_EQ(Core::get_num_sessions(), 1);
+}
+
+// A chunk's block is sized with every product and sum checked (#341): two buffers that fit the
+// address space one by one but not together are refused (StatusError ANIRA_ERROR_CONFIG naming the
+// slot), never wrapped into a smaller block, for any session.
+TEST(SessionElementChunk, ABlockPastTheAddressSpaceIsRefused) {
+    capi::DerivedSpec half;
+    half.m_dtype = ANIRA_DTYPE_U8;
+    half.m_dims = {static_cast<int64_t>(SIZE_MAX / 2 > INT64_MAX ? INT64_MAX : SIZE_MAX / 2)};
+    const std::vector<capi::DerivedSpec> inputs{half};
+    const std::vector<capi::DerivedSpec> outputs{half, half};
+    try {
+        const SessionElement::ThreadSafeStruct chunk(inputs,
+                                                     outputs,
+                                                     std::vector<bool>{false},
+                                                     std::vector<bool>{false, false},
+                                                     host_chunk_storage(),
+                                                     64);
+        ADD_FAILURE() << "a block past the address space was built";
+    } catch (const StatusError& error) {
+        EXPECT_EQ(error.status(), ANIRA_ERROR_CONFIG);
+        EXPECT_NE(std::string(error.what()).find("address space"), std::string::npos)
+            << error.what();
+    }
 }
 
 // An Async session (#341): install_jobs gives it its job table and prepare() builds the table's

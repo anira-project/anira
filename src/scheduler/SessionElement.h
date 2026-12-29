@@ -207,6 +207,9 @@ public:
      * @throws std::invalid_argument if the contract's host blocks cannot size the session (see
      *         LatencyCalculator), or if a ring dtype is not one of the scalar dtypes the rings
      *         store
+     * @throws StatusError ANIRA_ERROR_CONFIG for a chunk whose storage does not fit the address
+     *         space (ThreadSafeStruct), and std::bad_alloc. A throw leaves the pool half built:
+     *         the session is fit only to be released (every caller releases it)
      */
     void prepare(const CustomLatencies& custom_latencies, const RingDtypes& ring_dtypes);
     /// prepare() with every computed latency and float32 rings.
@@ -397,6 +400,9 @@ public:
          * @param storage Where the block lives (host_chunk_storage() in this pre-release)
          * @param alignment The boundary every slot's buffer starts on, in bytes, a power of two
          * (the largest any of the session's plans' engines needs, buffer_alignment)
+         * @throws StatusError ANIRA_ERROR_CONFIG when the block (each buffer's bytes and their
+         * padded sum, every product and sum checked) does not fit the address space, naming the
+         * slot; std::bad_alloc when it fits and cannot be allocated
          */
         ThreadSafeStruct(const std::vector<capi::DerivedSpec>& inputs,
                          const std::vector<capi::DerivedSpec>& outputs,

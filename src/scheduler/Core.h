@@ -580,6 +580,10 @@ public:
      * @param ring_dtypes The element type of every send and receive ring, per slot (see
      * RingDtypes; float32 for every slot not named)
      *
+     * @throws What SessionElement::prepare throws (StatusError ANIRA_ERROR_CONFIG for a chunk past
+     * the address space, std::invalid_argument, std::bad_alloc): the session is then off the run
+     * list, not initialised and only fit to be released (release_session), which every caller does
+     *
      * @note Thread-safe with respect to other sessions' lifecycle calls. Not
      *       safe against concurrent processing calls on the *same* session —
      *       the host must not process a session it is currently preparing.

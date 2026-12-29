@@ -996,8 +996,8 @@ TEST(AbiJobs, UnderTheEdgeCostZeroCopyAStagedTensorIsRefused) {
     async.edge_cost = ANIRA_EDGE_ZERO_COPY;
     const IdentityHandler handler(context, ContractHandle(async));
     ASSERT_EQ(handler.m_status, ANIRA_OK) << handler.m_handler.m_err.message;
-    // A Buffer input every plan binds in place can never be staged under the cost: its chunks keep
-    // no storage of it (an output keeps its: a discarded one lands there).
+    // A Buffer input can never be staged under the cost (submit binds it in place or refuses it):
+    // its chunks keep no storage of it (an output keeps its: a discarded one lands there).
     const anira::scheduler::JobForm& form = handler.get()->m_jobs->session().jobs().form();
     EXPECT_FALSE(form.m_inputs[0].has_storage());
     EXPECT_TRUE(form.m_outputs[0].has_storage());
@@ -2026,11 +2026,56 @@ TEST(AbiJobs, ThePrepareRefusesWhatNoJobCouldRun) {
         EXPECT_NE(std::string(handler.m_handler.m_err.message).find("before_inference"),
                   std::string::npos)
             << handler.m_handler.m_err.message;
+        EXPECT_NE(std::string(handler.m_handler.m_err.message).find("'in'"), std::string::npos)
+            << "names the Buffer input";
+        // A Static input may be left empty (the handler's store, no tensor of the host's): a
+        // model whose job inputs are Static alone prepares.
+        IdentityRig rig;
+        Handler statics(context, static_model(), candidates, processors, rig.m_engine.engine());
+        anira_error err = ANIRA_ERROR_INIT;
+        EXPECT_EQ(statics.prepare(ContractHandle(async), &err), ANIRA_OK) << err.message;
     }
     {
-        // Each slot 2^63 bytes on 64 bits (2^29 on 32), the two together past the address space.
+        // A slot without storage (a Buffer input under ZERO_COPY) is still a template the plans
+        // load at: past the address space it is refused before any load, naming it.
+        ModelConfig model = custom_model();
+        TensorSpec in("in", ANIRA_DTYPE_F32, ANIRA_ROLE_BUFFER);
+        in.axis(0, ANIRA_AXIS_ANY, 1024).axis(1, ANIRA_AXIS_TIME, ANIRA_DYNAMIC);
+        in.window(1, int64_t{1} << 52, 0);
+        model.input(in);
+        model.output(anira_test::static_tensor("out", {4}));
+        anira::Async async;
+        async.edge_cost = ANIRA_EDGE_ZERO_COPY;
+        const IdentityHandler handler(context, ContractHandle(async), std::move(model));
+        EXPECT_EQ(handler.m_status, ANIRA_ERROR_CONFIG);
+        EXPECT_NE(std::string(handler.m_handler.m_err.message).find("'in'"), std::string::npos)
+            << handler.m_handler.m_err.message;
+        EXPECT_NE(std::string(handler.m_handler.m_err.message).find("address space"),
+                  std::string::npos)
+            << handler.m_handler.m_err.message;
+    }
+    {
+        // An independent input (no time ratio) is capped by its spec's window, not the contract's:
+        // a window past the address space is refused, naming the spec's window.
+        ModelConfig model = custom_model();
+        model.input(buffer_tensor("in", 1024));
+        TensorSpec source("source", ANIRA_DTYPE_F32, ANIRA_ROLE_BUFFER);
+        source.axis(0, ANIRA_AXIS_ANY, 1024).axis(1, ANIRA_AXIS_TIME, ANIRA_DYNAMIC);
+        source.window(1, int64_t{1} << 52, 0);
+        model.input(source);
+        model.output(buffer_tensor("out", 1024, /*window=*/false));
+        const IdentityHandler handler(context, async_contract(0, 0, 50, 1024), std::move(model));
+        EXPECT_EQ(handler.m_status, ANIRA_ERROR_CONFIG);
+        EXPECT_NE(std::string(handler.m_handler.m_err.message).find("'source'"), std::string::npos)
+            << handler.m_handler.m_err.message;
+        EXPECT_NE(std::string(handler.m_handler.m_err.message).find("the spec's"),
+                  std::string::npos)
+            << handler.m_handler.m_err.message;
+    }
+    {
+        // Each slot 2^63 bytes on 64 bits (2^31 on 32), the two together past the address space.
         constexpr int64_t k_rows = 512;
-        const int64_t window = sizeof(size_t) == 8 ? int64_t{1} << 52 : int64_t{1} << 18;
+        const int64_t window = sizeof(size_t) == 8 ? int64_t{1} << 52 : int64_t{1} << 20;
         ModelConfig model = custom_model();
         TensorSpec in("in", ANIRA_DTYPE_F32, ANIRA_ROLE_BUFFER);
         in.axis(0, ANIRA_AXIS_ANY, k_rows).axis(1, ANIRA_AXIS_TIME, ANIRA_DYNAMIC);

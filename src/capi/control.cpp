@@ -57,6 +57,7 @@
 #include "../scheduler/JobTable.h"
 #include "../scheduler/LatencyCalculator.h"
 #include "../scheduler/SessionElement.h"
+#include "../scheduler/TensorRun.h"
 #include "../scheduler/ThreadGroup.h"
 #include "../scheduler/TimeEstimate.h"
 #include "../scheduler/Warmup.h"
@@ -3709,9 +3710,14 @@ std::string job_slot_text(bool is_input, size_t slot, const anira_tensor_spec& s
 // without a ratio is a window of its own (an encoder's source beside a decoder's target), which
 // the contract's window_max, counted in the anchor's elements, does not cap. A slot's storage
 // is its extents with the Time axis at its effective maximum; none for an unbounded one, a
-// data-dependent output and a State slot. Throws ANIRA_ERROR_CONFIG for a window_max below the
-// anchor's window_min, a range without a legal window and an output that follows an anchor the
-// model does not have.
+// data-dependent output, a State slot, and a Buffer input under the edge cost
+// ANIRA_EDGE_ZERO_COPY (submit binds it in place or refuses it). `stage_inputs`: the processor
+// fills before_inference, so every input of a job is staged (JobForm::m_stage_inputs). Throws
+// ANIRA_ERROR_CONFIG, ahead of any load, for a window_max below the anchor's window_min, a range
+// without a legal window, an output that follows an anchor the model does not have, an
+// unbounded input that before_inference would stage, and a slot or a chunk whose bytes at the
+// largest window do not fit the address space (the template every plan loads at, and the
+// chunk's storage).
 anira::scheduler::JobForm job_form(const anira_model_config& model,
                                    const anira::capi::Derived& derived,
                                    const anira_contract& snapshot,
@@ -3837,11 +3843,56 @@ anira::scheduler::JobForm job_form(const anira_model_config& model,
                     slot.m_storage_dims[*slot.m_time_axis] = slot.m_window_max;
                 }
             }
+            if (is_input && stage_inputs && slot.unbounded()) {
+                throw StatusError(ANIRA_ERROR_CONFIG,
+                                  "contract: window_max is unbounded (ANIRA_UNBOUNDED), and the "
+                                  "processor fills before_inference, which stages every input of "
+                                  "a job; " +
+                                      job_slot_text(true, i, spec) +
+                                      " is unbounded, and anira stages nothing of a job's size; "
+                                      "set a window_max");
+            }
+            // The slot at its largest window fits the address space: the template every plan
+            // loads and warms up at, and, stored, its buffer in the chunk (whose sum is below).
+            if (slot.m_time_axis.has_value() && !slot.unbounded()) {
+                std::vector<int64_t> largest = slot.m_dims;
+                largest[*slot.m_time_axis] = slot.m_window_max;
+                if (!anira::tensor_run::bytes_of(largest, slot.m_dtype).has_value()) {
+                    throw StatusError(
+                        ANIRA_ERROR_CONFIG,
+                        job_slot_text(is_input, i, spec) +
+                            " holds more bytes than this address space at its largest window, " +
+                            std::to_string(slot.m_window_max) + " elements: set a smaller " +
+                            (slot.m_follows_anchor
+                                 ? std::string("window_max (the contract's, or the spec's window)")
+                                 : std::string("window (the spec's: the contract's window_max "
+                                               "does not cap a tensor that does not follow the "
+                                               "anchor)")));
+                }
+            }
         }
         return slots;
     };
     form.m_inputs = side(true);
     form.m_outputs = side(false);
+    // The chunk's storage, every stored slot on the default boundary (the session's chunk checks
+    // the exact alignment again: ThreadSafeStruct).
+    constexpr size_t k_boundary = anira::engine::Loaded::k_default_buffer_alignment;
+    size_t chunk = 0;
+    for (const std::vector<anira::scheduler::JobSlot>* slots : {&form.m_inputs, &form.m_outputs}) {
+        for (const anira::scheduler::JobSlot& slot : *slots) {
+            if (!slot.has_storage()) { continue; }
+            const size_t bytes =
+                anira::tensor_run::bytes_of(slot.m_storage_dims, slot.m_dtype).value_or(SIZE_MAX);
+            if (bytes > SIZE_MAX - k_boundary || bytes + k_boundary > SIZE_MAX - chunk) {
+                throw StatusError(ANIRA_ERROR_CONFIG,
+                                  "contract: the chunk's storage of a job's tensors at their "
+                                  "largest windows holds more bytes than this address space: set "
+                                  "a smaller window_max");
+            }
+            chunk += bytes + k_boundary;
+        }
+    }
     return form;
 }
 
@@ -3849,23 +3900,29 @@ anira::scheduler::JobForm job_form(const anira_model_config& model,
 // tensor (a job of one inference has none; jobs cut into windows come with the ViewChunker), a
 // processor that fills pre_process or post_process (a job's tensor is the host's memory, which
 // such a phase would read through the views anira_processor_input_view and _output_view that
-// come with it), a parallel above 1 for a stateful model (D7: one own executor) and a
-// max_tickets above the slots a ticket's 16 bits number.
+// come with it), a parallel above 1 for a stateful model (D7: one own executor), a max_tickets
+// above the slots a ticket's 16 bits number, and a processor that fills before_inference
+// (`stage_inputs`: every input staged) under the edge cost ANIRA_EDGE_ZERO_COPY (which refuses a
+// staged tensor) when the model has a Buffer input, which no job leaves empty.
 void check_async_contract(const anira_model_config& model,
                           const anira::capi::ProcessorCarrier* processor,
                           bool stateful,
+                          bool stage_inputs,
                           const anira_contract& snapshot) {
     const anira::capi::AsyncContract& contract = *snapshot.asynchronous();
-    // A processor's before_inference stages every input of a job, and the edge cost
-    // ANIRA_EDGE_ZERO_COPY refuses a staged tensor: no job with an input of the host's could run.
-    if (processor != nullptr && processor->desc().before_inference != nullptr &&
-        snapshot.m_edge_cost == ANIRA_EDGE_ZERO_COPY) {
-        for (const anira_tensor_spec& spec : model.m_inputs) {
-            if (spec.m_role != ANIRA_ROLE_BUFFER && spec.m_role != ANIRA_ROLE_STATIC) { continue; }
-            throw StatusError(ANIRA_ERROR_CONFIG,
-                              "contract: the edge cost is ANIRA_EDGE_ZERO_COPY, and the processor "
-                              "fills before_inference, which stages every input of a job (it may "
-                              "write the inputs it sees): no job with an input could run");
+    if (stage_inputs && snapshot.m_edge_cost == ANIRA_EDGE_ZERO_COPY) {
+        const auto buffer = std::ranges::find_if(model.m_inputs, [](const anira_tensor_spec& spec) {
+            return spec.m_role == ANIRA_ROLE_BUFFER;
+        });
+        if (buffer != model.m_inputs.end()) {
+            throw StatusError(
+                ANIRA_ERROR_CONFIG,
+                "contract: the edge cost is ANIRA_EDGE_ZERO_COPY, and the processor fills "
+                "before_inference, which stages every input of a job (it may write the inputs it "
+                "sees): no job could run, every one carrying " +
+                    job_slot_text(true,
+                                  static_cast<size_t>(buffer - model.m_inputs.begin()),
+                                  *buffer));
         }
     }
     for (const bool is_input : {true, false}) {
@@ -3927,15 +3984,6 @@ void bind_job_plans(const anira_handler& handler,
                     loaded.slot_edge(is_input, static_cast<uint32_t>(i));
                 in_place[i] = edge.m_class == ANIRA_EDGE_ZERO_COPY && edge.m_moved_by == 0U ? 1 : 0;
                 const anira_tensor_spec& spec = is_input ? model.m_inputs[i] : model.m_outputs[i];
-                if (is_input && form.m_stage_inputs && slots[i].unbounded()) {
-                    throw StatusError(
-                        ANIRA_ERROR_CONFIG,
-                        "contract: window_max is unbounded (ANIRA_UNBOUNDED), and the processor "
-                        "fills before_inference, which stages every input of a job; " +
-                            job_slot_text(true, i, spec) +
-                            " is unbounded, and anira stages nothing of a job's size; set a "
-                            "window_max");
-                }
                 if (slots[i].unbounded() && in_place[i] == 0) {
                     throw StatusError(
                         ANIRA_ERROR_CONFIG,
@@ -3999,7 +4047,10 @@ void prepare_async_handler(anira_handler& handler, const anira_contract& contrac
     std::vector<anira::capi::Derived> variants =
         validate_variants(handler.m_pipeline, &snapshot, processors, engines);
     const anira::capi::Derived& derived = variants[first_variant];
-    check_async_contract(model, processor, derived.m_stateful, snapshot);
+    // A processor's before_inference sees the model inputs and may write them: every input of a
+    // job is staged (D10's count says so), never the host's memory.
+    const bool stage_inputs = processor != nullptr && processor->desc().before_inference != nullptr;
+    check_async_contract(model, processor, derived.m_stateful, stage_inputs, snapshot);
     // The scheduling class and value (D15), from the contract alone: AUTO is REALTIME 50 with a
     // contract deadline, NORMAL 0 without.
     const anira::capi::Scheduling asked_scheduling = snapshot.m_scheduling;
@@ -4021,13 +4072,7 @@ void prepare_async_handler(anira_handler& handler, const anira_contract& contrac
                                variants[variant],
                                ANIRA_EXECUTION_WORKER);
     }
-    // A processor's before_inference sees the model inputs and may write them: every input of a
-    // job is staged (D10's count says so), never the host's memory.
-    anira::scheduler::JobForm form =
-        job_form(model,
-                 derived,
-                 snapshot,
-                 processor != nullptr && processor->desc().before_inference != nullptr);
+    anira::scheduler::JobForm form = job_form(model, derived, snapshot, stage_inputs);
     const anira::VariantBounds bounds = variant_bounds(handler.m_pipeline);
     // The processor's init, as a Hard prepare runs it.
     if (processor != nullptr) { init_processor(handler, *processor); }

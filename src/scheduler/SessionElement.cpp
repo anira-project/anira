@@ -265,10 +265,11 @@ SessionElement::ThreadSafeStruct::ThreadSafeStruct(const std::vector<capi::Deriv
                                                    const std::vector<bool>& output_state,
                                                    ChunkStorage& storage,
                                                    size_t alignment) {
-    // The bytes of one slot's buffer, elements of the spec's dtype, rounded up to the alignment
-    // so that the next one starts on a boundary too; a State slot has none. Every product and sum
-    // is checked: a size past the address space (an Async slot at a window_max of its order) is
-    // refused here, before anything is allocated, rather than wrapped into a smaller block.
+    // The bytes of each slot's buffer, elements of the spec's dtype (none for a State slot), and
+    // where it starts: rounded up to the alignment, so that the next one starts on a boundary
+    // too. Every product and sum is checked: a block past the address space (an Async slot at a
+    // window_max of its order) is refused before anything is allocated, never wrapped into a
+    // smaller one.
     const auto refuse = [](bool is_input, size_t slot, const capi::DerivedSpec& spec) {
         std::string extents;
         for (const int64_t extent : spec.m_dims) {
@@ -279,30 +280,33 @@ SessionElement::ThreadSafeStruct::ThreadSafeStruct(const std::vector<capi::Deriv
                                (is_input ? "input" : "output") + " slot " + std::to_string(slot) +
                                " holds [" + extents + "] elements of " +
                                std::to_string(tensor_run::dtype_size(spec.m_dtype)) +
-                               " bytes beside the chunk's other slots; a smaller window (the "
-                               "contract's window_max, or the spec's window) bounds it");
+                               " bytes beside the chunk's other slots; smaller extents (an Async "
+                               "contract's window_max, or the spec's window) bound it");
     };
     const auto stored = [](const std::vector<bool>& state, size_t slot) {
         return slot >= state.size() || !state[slot];
     };
     size_t total = 0;
-    const auto add = [&](bool is_input,
-                         const std::vector<capi::DerivedSpec>& specs,
-                         const std::vector<bool>& state) {
+    const auto sizes_of = [&](bool is_input,
+                              const std::vector<capi::DerivedSpec>& specs,
+                              const std::vector<bool>& state) {
+        std::vector<size_t> bytes(specs.size(), 0);
         for (size_t slot = 0; slot < specs.size(); ++slot) {
             if (!stored(state, slot)) { continue; }
-            const std::optional<size_t> bytes =
+            const std::optional<size_t> count =
                 tensor_run::bytes_of(specs[slot].m_dims, specs[slot].m_dtype);
-            if (!bytes.has_value() || *bytes > SIZE_MAX - (alignment - 1)) {
+            if (!count.has_value() || *count > SIZE_MAX - (alignment - 1)) {
                 throw refuse(is_input, slot, specs[slot]);
             }
-            const size_t padded = (*bytes + alignment - 1) / alignment * alignment;
+            const size_t padded = (*count + alignment - 1) / alignment * alignment;
             if (padded > SIZE_MAX - total) { throw refuse(is_input, slot, specs[slot]); }
             total += padded;
+            bytes[slot] = *count;
         }
+        return bytes;
     };
-    add(true, inputs, input_state);
-    add(false, outputs, output_state);
+    const std::vector<size_t> input_sizes = sizes_of(true, inputs, input_state);
+    const std::vector<size_t> output_sizes = sizes_of(false, outputs, output_state);
     // The storage zeroes the block and starts it on the boundary: every buffer starts at zeros,
     // on the chunk's alignment.
     m_block = ChunkBlock(storage, total, alignment);
@@ -312,6 +316,7 @@ SessionElement::ThreadSafeStruct::ThreadSafeStruct(const std::vector<capi::Deriv
     // binds it over its pair.
     const auto side = [&](const std::vector<capi::DerivedSpec>& specs,
                           const std::vector<bool>& state,
+                          const std::vector<size_t>& sizes,
                           std::vector<anira_tensor>& tensors,
                           std::vector<std::span<std::byte>>& buffers) {
         tensors.assign(specs.size(), anira_tensor{});
@@ -320,12 +325,9 @@ SessionElement::ThreadSafeStruct::ThreadSafeStruct(const std::vector<capi::Deriv
             const std::vector<int64_t>& dims = specs[slot].m_dims;
             std::byte* data = nullptr;
             if (stored(state, slot)) {
-                // Checked above: the count fits, and so does its padding.
-                const size_t bytes =
-                    tensor_run::bytes_of(specs[slot].m_dims, specs[slot].m_dtype).value_or(0);
                 data = m_block.data() + offset;
-                buffers[slot] = std::span<std::byte>(data, bytes);
-                offset += (bytes + alignment - 1) / alignment * alignment;
+                buffers[slot] = std::span<std::byte>(data, sizes[slot]);
+                offset += (sizes[slot] + alignment - 1) / alignment * alignment;
             }
             anira_tensor_init_host(&tensors[slot],
                                    data,
@@ -334,8 +336,8 @@ SessionElement::ThreadSafeStruct::ThreadSafeStruct(const std::vector<capi::Deriv
                                    dims.data());
         }
     };
-    side(inputs, input_state, m_input_tensors, m_input_bytes);
-    side(outputs, output_state, m_output_tensors, m_output_bytes);
+    side(inputs, input_state, input_sizes, m_input_tensors, m_input_bytes);
+    side(outputs, output_state, output_sizes, m_output_tensors, m_output_bytes);
 }
 
 void SessionElement::ThreadSafeStruct::zero_inputs() noexcept {
@@ -616,7 +618,8 @@ void SessionElement::prepare(const CustomLatencies& custom_latencies,
     }
     // An Async session's chunk holds every slot at its effective maximum (a Time axis the job
     // sets), and nothing of a slot without storage (an unbounded Time axis, a data-dependent
-    // output): one axis of extent 0. Every job shapes the descriptors it runs with.
+    // output, a Buffer input under the edge cost ANIRA_EDGE_ZERO_COPY: scheduler::JobSlot): one
+    // axis of extent 0. Every job shapes the descriptors it runs with.
     if (m_jobs != nullptr) {
         const auto storage_of = [](const std::vector<scheduler::JobSlot>& slots,
                                    std::vector<capi::DerivedSpec>& specs) {
