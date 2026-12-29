@@ -3880,7 +3880,7 @@ BuildOutcome build_handler(anira_handler& handler,
         // another thread waits for the figure instead of measuring twice, and one that stored it
         // meanwhile is reused. A failed inference or one that never completes fails the prepare
         // (Core::warm_up_plan), and the claim goes back unpublished.
-        anira::TimeEstimate slowest;
+        anira::TimeEstimate covering;
         for (uint32_t plan = 0; plan < num_plans; ++plan) {
             PlanMeasurement& measurement = figures.m_measurements[plan];
             if (measurement.m_source == PlanMeasurement::Source::None) {
@@ -3889,10 +3889,10 @@ BuildOutcome build_handler(anira_handler& handler,
             }
             // The estimate covering every plan's at each window (D34): the slowest plan's figure
             // where the calls run one window.
-            slowest =
-                anira::TimeEstimate::covering(slowest, estimate_of(measurement.m_figure.m_figure));
+            covering =
+                anira::TimeEstimate::covering(covering, estimate_of(measurement.m_figure.m_figure));
             // A MEASURED plan's budget is its figure (where the calls vary in length its largest
-            // window's); the session runs the slowest plan's slowest window. The row takes the
+            // window's); the session runs the estimate covering every plan's. The row takes the
             // figure, its real-time factor and its verdict.
             anira_plan_info& row = handler.m_plans[plan].m_info;
             set_measurement(row,
@@ -3909,7 +3909,7 @@ BuildOutcome build_handler(anira_handler& handler,
         // nothing of the pass survives in it; the processor binds again.
         const uint32_t pass_entries = handler.m_num_entries.load(std::memory_order_relaxed);
         size_session(!session.uses_inference_threads() ? anira::TimeEstimate::flat(0.0)
-                     : measured                        ? slowest
+                     : measured                        ? covering
                                 : anira::TimeEstimate::flat(prepared_hard.m_budget_ms));
         // The user code saw the record of the pass's sizing: when the entry count moved, it is
         // unprepared and prepared again with the final one (the documented re-prepare sequence,
