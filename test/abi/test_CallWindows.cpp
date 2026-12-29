@@ -1087,6 +1087,103 @@ TEST(AbiCallWindows, EveryCallReturnsAfterAResetInsidePreProcess) {
 }
 
 #if defined(USE_ONNXRUNTIME) || defined(USE_LIBTORCH)
+namespace {
+
+/// The slow engine: the pass-through after a sleep of 7.5 ms and 0.15 ms per element of the window
+/// (D34's line), worker only.
+anira_status ANIRA_CALL slow_process(const anira_engine_ctx* ctx,
+                                     void* /*prepared*/,
+                                     void* /*user_data*/) noexcept {
+    const auto elements = static_cast<double>(anira_test::elements_of(ctx->inputs[0]));
+    std::this_thread::sleep_for(std::chrono::duration<double, std::milli>(7.5 + (0.15 * elements)));
+    return anira_test::passthrough(*ctx);
+}
+
+/// Streams `blocks` of the input stream through the ordinary push and pop, a pop of the same block
+/// after each push. The output stream.
+std::vector<float> push_pop_stream(anira_handler* handler, const std::vector<size_t>& blocks) {
+    std::vector<float> output;
+    size_t position = 0;
+    for (const size_t block : blocks) {
+        std::vector<float> in(block);
+        for (size_t i = 0; i < block; ++i) { in[i] = input_sample(position + i); }
+        std::vector<float> out(block, -1.0F);
+        const std::array<int64_t, 2> extents{1, static_cast<int64_t>(block)};
+        const Tensor source = Tensor::from_host(in.data(), ANIRA_DTYPE_F32, extents);
+        const Tensor sink = Tensor::from_host(out.data(), ANIRA_DTYPE_F32, extents);
+        EXPECT_EQ(anira_handler_push_data(handler, &source, 0), ANIRA_OK)
+            << "the push at " << position;
+        size_t delivered = 0;
+        EXPECT_EQ(anira_handler_pop_data(handler, &sink, 0, &delivered), ANIRA_OK)
+            << "the pop at " << position;
+        EXPECT_EQ(delivered, block) << "the pop at " << position;
+        output.insert(output.end(), out.begin(), out.end());
+        position += block;
+    }
+    return output;
+}
+
+/// A burst host's period through a real worker handler (#330): windows of 32 to 256 on the quantum
+/// 32 and host blocks of 128 to 384 on the quantum 32 at 1000 Hz, an inference of 7.5 ms and 0.15
+/// ms per element (measured by the warm-up), one inference thread and a driver ratio of 1/4. Every
+/// call's windows, run from an idle pool, end inside the call's own wait, so the figures count on
+/// each call collecting what it formed, and the reported latency (above 256 samples) lets the
+/// stream's first block of 256 samples need nothing. The period's 256 and then 128 samples, by
+/// process() or by a push and a pop each (`push_pop`), come at once: the second needs the first's
+/// window of 256 (about 46 ms) within its own wait of 32 ms. Had the first returned at once, the
+/// second would miss; the first waits for the window instead, and the second delivers the input
+/// behind the latency.
+void expect_burst_delivered(bool push_pop) {
+    anira_engine_desc desc = anira_test::passthrough_desc(ANIRA_ENGINE_FLAG_DYNAMIC_TIME);
+    desc.process = &slow_process;
+    anira_custom_engine* engine = nullptr;
+    anira_error err = ANIRA_ERROR_INIT;
+    ASSERT_EQ(anira_custom_engine_create(anira_test::k_custom, &desc, &engine, &err), ANIRA_OK)
+        << err.message;
+    {
+        Rig rig(custom_flexible_model(Legal{.m_first = 32, .m_step = 1, .m_last = 256}, 256, 32),
+                custom_row(),
+                engine);
+        anira::Hard hard{.host_block_min = 128.0,
+                         .host_block_max = 384.0,
+                         .host_block_quantum = 32.0,
+                         .host_rate = 1000.0,
+                         .budget = anira::Budget::measured()};
+        hard.warmup = ANIRA_WARMUP_FIXED;
+        hard.warmup_iterations = 2;
+        hard.on_miss = ANIRA_MISS_ZEROS;
+        hard.execution = ANIRA_EXECUTION_WORKER;
+        hard.driver_ratio = 0.25;
+        ASSERT_NO_FATAL_FAILURE(rig.prepare(ContractHandle(hard)));
+        anira_handler* handler = rig.m_handler.m_handler;
+        const size_t latency = anira_handler_get_latency(handler, 0);
+        ASSERT_GE(latency, 256U) << "the first call needs nothing";
+        ASSERT_LT(latency, 384U) << "the second call needs the first call's window";
+        const std::vector<size_t> period{256, 128};
+        const std::vector<float> output =
+            push_pop ? push_pop_stream(handler, period) : stream(handler, period, false);
+        expect_delayed(output, latency, input_sample);
+        EXPECT_EQ(anira_handler_rt_error(handler), ANIRA_OK);
+    }
+    anira_custom_engine_destroy(engine);
+}
+
+}  // namespace
+
+// A burst host's period of 256 and 128 samples at a stream's start through a real worker handler
+// (#330, expect_burst_delivered()): the first call needs nothing at the reported latency and waits
+// for its window, which the second needs within its shorter wait; the second delivers.
+TEST(AbiCallWindows, AFirstCallCollectsItsWindowBeforeTheNextCallOfItsPeriod) {
+    expect_burst_delivered(false);
+}
+
+// The same period through the ordinary push and pop: the pop after the first push forms nothing
+// and needs nothing, and waits for the window the push formed (a push never waits), so the pop
+// after the second push finds it collected.
+TEST(AbiCallWindows, APopCollectsWhatThePushBeforeItFormed) {
+    expect_burst_delivered(true);
+}
+
 // Through the built-in engines that run each call at its own extents (M3-B), over the bundled gain
 // model's "double" variant, whose Time axis is dynamic in every format: under a flexible window
 // [64, 256] the inferences are the rule's windows, each at its own Time extent, and the output is

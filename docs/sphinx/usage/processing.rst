@@ -285,8 +285,9 @@ requests a Streamed output:
   that carried it moved, capped at ``host_block_max``. A host of 64-sample callbacks under a range up
   to 1024 waits a share of 64 samples, as the latency counts it;
 - the wait ends as soon as the block is deliverable, by the rule of a ``_wait`` twin with a finite
-  timeout (:ref:`usage-wait`); a block not done at the deadline is ``ANIRA_MISSED``, not recorded,
-  and the next call discards its late samples;
+  timeout (:ref:`usage-wait`), and over a range whose calls collect what they submit (below) once
+  the call's own inferences are collected too; a block not done at the deadline is
+  ``ANIRA_MISSED``, not recorded, and the next call discards its late samples;
 - the latency is sized for that wait (:doc:`../latency`), so a block the inference completes within
   it is delivered, where at 0 the latency holds a block more;
 - a call that requests no Streamed output (a push, a sink's ``process``, a ``_multi`` form that pops
@@ -337,6 +338,16 @@ What a twin waits for depends on its timeout:
   for later inferences in flight: one done by the time the block is ready is collected by this
   call, one not done yet by a later call, and a Static output it captures arrives with the call
   that collects it.
+- **A range whose calls collect what they submit**: where every call's inferences, run from idle
+  inference threads, end inside the call's own wait at every block of the range, the latency and
+  the inference slots count on each call collecting the inferences it submitted
+  (:ref:`latency-sequences`). There a call with a finite timeout, and the ordinary entries under a
+  driver ratio, also wait until those are collected, at most to the same deadline; a block
+  deliverable when it passes is no miss; a pop after a push waits for what the push submitted. One
+  that returned with its block would leave them to the next call, which under a burst host can
+  start at once and need them within its own, shorter wait. Such a call spends some of its share on
+  every call, not only on a late block. A call that requests no Streamed output still never waits
+  in the ordinary entries.
 - **A call that requests no Streamed output** (a sink's ``process``, a ``_multi`` form that pops
   nothing) has no block: with a finite timeout its twin waits until the inferences the call itself
   submitted are collected, so their Static outputs arrive with it. The ordinary entries never wait

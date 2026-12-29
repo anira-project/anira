@@ -648,26 +648,39 @@ Core::WaitOutcome InferenceManager::wait_for_block(const anira_tensor* outputs,
                                                    Core::Deadline deadline,
                                                    size_t formed,
                                                    Core::Waiter waiter) {
-    // One collection step after another: each waits until the deadline while the call's block
-    // is not deliverable, and only collects what is done once it is. The step that collects
+    // One collection step after another: each waits until the deadline while the call waits on
+    // (waits_on()), and only collects what is done once it does not. The step that collects
     // nothing ends the loop: the block is deliverable then, or it is a miss (a chunk it needs
     // not done at the deadline, no inference thread for an Explicit wait, nothing left in
-    // flight, a full ring).
+    // flight, a full ring). A deadline that ends the wait for the chunks a call formed, its block
+    // deliverable, is no miss.
     const Core::Collect last = Core::collect_while(
         m_session,
-        [&] { return block_deliverable(outputs, formed) ? Core::k_no_wait : deadline; },
+        [&] { return waits_on(outputs, formed) ? deadline : Core::k_no_wait; },
         waiter);
     return block_deliverable(outputs, formed) ? Core::WaitOutcome::Done : Core::outcome_of(last);
 }
 
+bool InferenceManager::waits_on(const anira_tensor* outputs, size_t formed) const {
+    // Until the block is deliverable, and in a session whose figures count on every call
+    // collecting what it formed (LatencyCalculator::calls_collect_what_they_form) until nothing is
+    // in flight: the chunks the call formed, and those of a push before a pop, which forms nothing
+    // and never waits (formed_collected() of the push's count). Earlier calls collected theirs.
+    if (!block_deliverable(outputs, formed)) { return true; }
+    return m_stream.m_calls_collect_what_they_form && !m_stream.m_time_stamps.empty();
+}
+
 bool InferenceManager::block_deliverable(const anira_tensor* outputs, size_t formed) const {
     // A call that requests no Streamed output (a sink, a push, a multi form that pops nothing)
-    // has no block: its wait ends once the chunks it formed are collected. Samples come out in
-    // order and nothing is formed while it waits, so that is when nothing is in flight any more.
-    if (!requests_stream(outputs, m_output_counts.data())) {
-        return formed == 0 || m_stream.m_time_stamps.empty();
-    }
+    // has no block: its wait ends once the chunks it formed are collected.
+    if (!requests_stream(outputs, m_output_counts.data())) { return formed_collected(formed); }
     return rings_hold_block(outputs, m_output_counts.data());
+}
+
+bool InferenceManager::formed_collected(size_t formed) const noexcept {
+    // Samples come out in order and nothing is formed while a call waits, so the chunks it
+    // formed are collected when nothing is in flight any more.
+    return formed == 0 || m_stream.m_time_stamps.empty();
 }
 
 bool InferenceManager::delivers(const anira_tensor* outputs,

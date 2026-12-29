@@ -1096,16 +1096,22 @@ void LatencyCalculator::size_for_block_sequences(const capi::CallAnchorHops& cal
                                                  const capi::Derived& derived,
                                                  double pickup) {
     // Every call's windows from an idle pool end within the call's own wait, at every block of the
-    // grid: each call then collects what it formed before it returns, so the next call (of the same
-    // device period or a later one) finds the pool idle again, and the chunking's latency holds
-    // every sequence (inline execution, sized for no inference time, always). The windows of a call
-    // run in ceil(c / n) batches of the slowest it holds, or one after the other at their own
-    // estimates on one executor, the share hybrid's driver share forms (largest_windows_share(),
-    // largest_hybrid_share()).
+    // grid: where each call collects what it formed before it returns, the next call (of the same
+    // device period or a later one) finds the pool idle again, and the chunking's latency and slots
+    // hold every sequence (inline execution, sized for no inference time, always). A call of such a
+    // session waits for that (calls_collect_what_they_form(), InferenceManager::wait_for_block),
+    // also where its block is deliverable sooner: one that returned then would leave windows in
+    // flight that the next call of a burst host's period may need within its own, shorter wait. The
+    // windows of a call run in ceil(c / n) batches of the slowest it holds, or one after the other
+    // at their own estimates on one executor, the share hybrid's driver share forms
+    // (largest_windows_share(), largest_hybrid_share()).
     const double own_share =
         m_calls_vary ? largest_windows_share(calls, grid, m_n, periods, derived, pickup).m_share
                      : largest_hybrid_share(grid, m_n, m_kappa, pickup);
-    if (batch_delay(own_share, m_beta) == 0) { return; }
+    if (batch_delay(own_share, m_beta) == 0) {
+        m_calls_collect_what_they_form = true;
+        return;
+    }
 
     // Else a burst host's sequences decide, in units of 1/U hops (U = G, or lcm(G, R) where the
     // calls vary: the units of size_for_varying_windows()), every time in the same units of the

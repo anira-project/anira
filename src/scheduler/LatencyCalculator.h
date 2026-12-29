@@ -128,7 +128,8 @@ struct CallAnchorHops;
  * @f$X@f$ blocks back, waiting @f$\beta b@f$ of its own block. When every call's windows, run from
  * an idle pool, end inside the call's own wait at every block of the grid (the share
  * largest_windows_share() or hybrid's driver share forms, at most @f$\beta@f$), every call collects
- * what it formed and the chunking's latency holds every sequence. Otherwise the latency is at
+ * what it formed, for it waits for that (calls_collect_what_they_form()), and the chunking's
+ * latency and slots hold every sequence. Otherwise the latency is at
  * least @f$W + X@f$ where a later call of the window's own period may need it, and
  * @f[
  *   \Lambda U = W - 1 + \Omega + Q, \qquad \Omega = X - \beta M \;(2M \le X),\; (1 - \beta) X
@@ -352,6 +353,27 @@ public:
      * @return True if no call of the session's grid leaves an element waiting
      */
     bool nothing_waits() const noexcept { return m_nothing_waits; }
+
+    /**
+     * @brief Whether the figures count on every call collecting the windows it formed before it
+     * returns
+     *
+     * True over a range where every call's windows, run from an idle pool, end inside the call's
+     * own wait at every block of the grid: the sequences then add nothing to the grid's latency and
+     * slots, because each call collects what it formed and the next call finds the pool idle. That
+     * holds only where a call waits for them: a call of such a session waits until the windows it
+     * formed are collected, at most to its deadline, even where its block is deliverable sooner
+     * (InferenceManager::wait_for_block). A call that waited only for its block would leave the
+     * rest in flight: the next call of a burst host's period could need them within its own,
+     * shorter wait (a miss at the reported latency), and more windows than the slots could be in
+     * flight. A pop waits for what the push before it formed; a call that requests no Streamed
+     * output still never waits in the ordinary entries (later calls collect its windows). False for
+     * a fixed contract and wherever the sequences' bound sizes the range
+     * (size_for_block_sequences()), whose calls wait for their block alone.
+     *
+     * @return True if a call of the session waits until the windows it formed are collected
+     */
+    bool calls_collect_what_they_form() const noexcept { return m_calls_collect_what_they_form; }
 
     /**
      * @brief An inference time in hop periods of the reference stream, @f$\kappa = T \cdot f_s /
@@ -1017,8 +1039,11 @@ private:
     /// no sequence needs more than a block held from call to call
     int64_t m_sequence_units = 0;
     int64_t m_sequence_numerator = 0;
-    size_t m_num_structs = 0;                 ///< Slots, max over fixed block and grid
-    size_t m_sequence_structs = 0;            ///< Slots over the sequences of a range's blocks
+    size_t m_num_structs = 0;       ///< Slots, max over fixed block and grid
+    size_t m_sequence_structs = 0;  ///< Slots over the sequences of a range's blocks
+    /// Whether the figures count on every call collecting the windows it formed
+    /// (calls_collect_what_they_form()): size_for_block_sequences() found nothing to add
+    bool m_calls_collect_what_they_form = false;
     std::vector<size_t> m_send_buffer_sizes;  ///< Send ring sizes per input tensor
 };
 

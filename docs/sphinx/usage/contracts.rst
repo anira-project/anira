@@ -497,7 +497,9 @@ thread and the inference threads:
 - **The wait.** After its own share, a call whose block is not deliverable waits for the oldest
   chunk in flight by the contract's ``driver_wait``, until its start plus ``driver_ratio`` times its
   block's period, and only until the block is deliverable; chunks it does not need are collected by
-  later calls. A chunk not done by then is a miss (``on_miss``, ``ANIRA_MISSED``, not recorded in
+  later calls, except over a range whose calls collect what they submit, where it waits for its own
+  chunks too, to the same deadline (:ref:`usage-wait`). A chunk not done by then is a miss
+  (``on_miss``, ``ANIRA_MISSED``, not recorded in
   ``rt_error``), which with the latency sized as above only contention makes: an inference thread
   preempted, every slot busy. A hybrid call may read the clock (an inline one never does): at its
   start when a wait can come (it requests a Streamed output, and a chunk of an earlier call is in
