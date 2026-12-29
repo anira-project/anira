@@ -276,26 +276,72 @@ anira::TimeEstimate estimate_of(const anira_plan_info& row) {
          .m_high = {.m_window = row.measured_high_window, .m_ms = row.measured_high_ms}});
 }
 
+/// How far below the engine's time `time` a row's estimate may lie at `window` for what its
+/// measured points carry beside the engine call. Each point is measured at or above the engine's
+/// time there (what a call costs beside it, and whatever the machine adds: a shared arm64 runner's
+/// high point once 0.28 ms, 15 %, above). The line weighs its two ends by shares from 0 to 1, but
+/// the curve through three points weighs each by its Lagrange basis, negative between the other two
+/// (down to -1/8 at these windows), so a point's excess there lowers the curve by that share. Every
+/// engine here is a polynomial of degree two at most, which the curve through exact points
+/// reproduces: the estimate is the engine's time plus each point's excess times its weight,
+/// exactly, and the allowance is the excesses times the negative weights.
+double curve_allowance(const anira_plan_info& row, const EngineTime& time, int64_t window) {
+    if (!estimate_of(row).is_curve()) { return 0.0; }
+    const std::array<int64_t, 3> windows{row.measured_low_window,
+                                         row.measured_mid_window,
+                                         row.measured_high_window};
+    const std::array<double, 3> measured{row.measured_low_ms,
+                                         row.measured_mid_ms,
+                                         row.measured_high_ms};
+    double allowance = 0.0;
+    for (size_t i = 0; i < windows.size(); ++i) {
+        double weight = 1.0;
+        for (size_t j = 0; j < windows.size(); ++j) {
+            if (j == i) { continue; }
+            weight *= static_cast<double>(window - windows[j]) /
+                      static_cast<double>(windows[i] - windows[j]);
+        }
+        const double excess = std::max(0.0, measured[i] - time.at(windows[i]));
+        allowance += excess * std::max(0.0, -weight);
+    }
+    return allowance;
+}
+
 /// Expects a row's estimate never below the engine's time at every legal window (64 to 4128 in
-/// steps of 32), but for what a call costs beside the engine call, which the measured points carry
-/// and a curve through three points may spread unevenly: 2 % and 0.01 ms.
+/// steps of 32) but for what its measured points carry (curve_allowance()) and 1e-9 ms of
+/// arithmetic.
 void expect_never_below(const anira_plan_info& row, const EngineTime& time) {
     const anira::TimeEstimate estimate = estimate_of(row);
     for (int64_t window = k_low; window <= k_high; window += k_quantum) {
-        EXPECT_GE(estimate.at(window), (time.at(window) * 0.98) - 0.01) << "window " << window;
+        const double allowance = curve_allowance(row, time, window);
+        EXPECT_GE(estimate.at(window), time.at(window) - allowance - 1e-9)
+            << "window " << window << ", allowance " << allowance;
     }
 }
 
 constexpr std::array<const char*, 3> k_shapes{k_linear_id, k_sublinear_id, k_convex_id};
 constexpr std::array<const EngineTime*, 3> k_shape_times{&k_linear, &k_sublinear, &k_convex};
 
+/// Whether a row's points lie within a tenth and 0.05 ms of the engine's times there: a machine
+/// quiet enough that the estimate's shape is the engine's. The warm-up takes the curve where the
+/// middle lies above the line by more than a fifth of its time; within this, a line engine's middle
+/// rises at most 0.15 ms of the 0.21 ms that takes, the convex one's stays 0.2 ms below its line,
+/// and the sublinear one's 0.78 ms above it loses at most 0.15 ms.
+bool measured_quietly(const anira_plan_info& row, const EngineTime& time) {
+    return row.measured_low_ms <= (time.at(row.measured_low_window) * 1.1) + 0.05 &&
+           row.measured_mid_ms <= (time.at(row.measured_mid_window) * 1.1) + 0.05 &&
+           row.measured_high_ms <= (time.at(row.measured_high_window) * 1.1) + 0.05;
+}
+
 }  // namespace
 
 // A flexible window's warm-up measures three lengths per plan, and the row reports them: the
 // smallest legal window 64, the legal one nearest the middle 2080 and the largest a call runs
-// 4128, each at least the engine's time there. A linear engine gets the line, a sublinear,
-// parabola-shaped one the curve (its estimate never below its time at the legal windows), a
-// convex one keeps the line; the prepare's log names each estimate. budget_ms and measured_ms are
+// 4128, each at least the engine's time there, and every estimate stays above its engine's time at
+// the legal windows but for what the points carry (expect_never_below()). Where the machine
+// measured quietly (measured_quietly(); else the test skips that part) a linear engine gets the
+// line, a sublinear, parabola-shaped one the curve, a convex one keeps the line, and the prepare's
+// log names each estimate. budget_ms and measured_ms are
 // the largest window's figure, the warm-up's inferences those of all three passes, and rt_factor
 // the worst window's time per hop period.
 TEST(AbiEstimate, EachShapeGetsItsEstimateAndTheRowReportsItsPoints) {
@@ -307,6 +353,9 @@ TEST(AbiEstimate, EachShapeGetsItsEstimateAndTheRowReportsItsPoints) {
         << rig.m_err.message;
     const std::vector<anira_plan_info> rows = rig.rows();
     ASSERT_EQ(rows.size(), 3U);
+    const bool quiet = std::ranges::all_of(std::array<size_t, 3>{0, 1, 2}, [&](size_t plan) {
+        return measured_quietly(rows[plan], *k_shape_times[plan]);
+    });
     for (size_t plan = 0; plan < rows.size(); ++plan) {
         const anira_plan_info& row = rows[plan];
         const EngineTime& time = *k_shape_times[plan];
@@ -327,7 +376,10 @@ TEST(AbiEstimate, EachShapeGetsItsEstimateAndTheRowReportsItsPoints) {
                              0) *
                              k_rate / 1000.0)
             << "the worst window's time per hop period";
-        expect_never_below(row, time);
+        // A concave engine measured noisily enough to get the line (its largest window's pass
+        // twice the engine's time, under a machine fully loaded): that estimate is the noise's,
+        // below the engine's curve between the ends, and the test skips it (below).
+        if (quiet || estimate.is_curve() || time.m_c >= 0.0) { expect_never_below(row, time); }
     }
     // The session is sized for every plan at each window (#330): its estimate covers each row's,
     // and its peak is at least the slowest plan's slowest window.
@@ -339,33 +391,78 @@ TEST(AbiEstimate, EachShapeGetsItsEstimateAndTheRowReportsItsPoints) {
         EXPECT_TRUE(session_budget.covers(estimate_of(rows[plan]))) << k_shapes[plan];
     }
     EXPECT_GE(session_budget.peak(), slowest_ms);
-    EXPECT_FALSE(estimate_of(rows[0]).is_curve()) << "linear: the line";
-    EXPECT_TRUE(estimate_of(rows[1]).is_curve()) << "sublinear: the curve";
-    EXPECT_FALSE(estimate_of(rows[2]).is_curve()) << "convex: the line";
-    EXPECT_LT(estimate_of(rows[2]).middle_above_line(), 0.0) << "the convex middle lies below";
-    // The line's worst window is the smallest, where the overhead weighs most.
-    EXPECT_DOUBLE_EQ(rows[0].rt_factor, rows[0].measured_low_ms * k_rate / (1000.0 * k_low));
+    // Each estimate's shape, where the machine measured quietly enough to fix it.
 #ifdef ENABLE_LOGGING
     const auto records = [&collector](const std::string& text) {
         return anira_test::count_records(collector, text.c_str(), "native");
     };
-    const std::string line = ", cpu): estimate: line through the windows 64 and 4128";
-    EXPECT_EQ(records("plan 0 (" + std::string(k_linear_id) + line), 1U);
-    EXPECT_EQ(records("plan 1 (" + std::string(k_sublinear_id) +
-                      ", cpu): estimate: curve, the middle point lay"),
-              1U);
-    EXPECT_EQ(records("plan 2 (" + std::string(k_convex_id) + line), 1U);
-    EXPECT_EQ(records("(window 2080, "), 2U) << "both lines name the middle point";
-    const anira_test::RecordCollector::Record convex = anira_test::find_record(
-        collector,
-        ("plan 2 (" + std::string(k_convex_id) + ", cpu): estimate:").c_str(),
-        "native");
-    EXPECT_NE(convex.m_message.find("on or below it"), std::string::npos) << convex.m_message;
+#endif
+    if (quiet) {
+        EXPECT_FALSE(estimate_of(rows[0]).is_curve()) << "linear: the line";
+        EXPECT_TRUE(estimate_of(rows[1]).is_curve()) << "sublinear: the curve";
+        EXPECT_FALSE(estimate_of(rows[2]).is_curve()) << "convex: the line";
+        EXPECT_LT(estimate_of(rows[2]).middle_above_line(), 0.0) << "the convex middle lies below";
+        // The line's worst window is the smallest, where the overhead weighs most.
+        EXPECT_DOUBLE_EQ(rows[0].rt_factor, rows[0].measured_low_ms * k_rate / (1000.0 * k_low));
+#ifdef ENABLE_LOGGING
+        const std::string line = ", cpu): estimate: line through the windows 64 and 4128";
+        EXPECT_EQ(records("plan 0 (" + std::string(k_linear_id) + line), 1U);
+        EXPECT_EQ(records("plan 1 (" + std::string(k_sublinear_id) +
+                          ", cpu): estimate: curve, the middle point lay"),
+                  1U);
+        EXPECT_EQ(records("plan 2 (" + std::string(k_convex_id) + line), 1U);
+        EXPECT_EQ(records("(window 2080, "), 2U) << "both lines name the middle point";
+        const anira_test::RecordCollector::Record convex = anira_test::find_record(
+            collector,
+            ("plan 2 (" + std::string(k_convex_id) + ", cpu): estimate:").c_str(),
+            "native");
+        EXPECT_NE(convex.m_message.find("on or below it"), std::string::npos) << convex.m_message;
+#endif
+    }
+#ifdef ENABLE_LOGGING
     // The session's record names the estimate it is sized for, whose peak may lie above every
     // plan's own figure, not the slowest plan's.
     EXPECT_EQ(records("measured (the peak of an estimate covering 3 plans at each window)"), 1U);
     EXPECT_EQ(records("measured (the slowest of"), 0U);
 #endif
+    if (!quiet) {
+        GTEST_SKIP() << "the warm-up measured a point more than a tenth and 0.05 ms above its "
+                        "engine's time: the shapes, and a concave engine given the line, go "
+                        "unchecked";
+    }
+}
+
+// expect_never_below()'s allowance is the curve's own arithmetic, not a margin (#329). The arm64
+// runner's points of the sublinear engine (its high point 0.28 ms above the engine, the others on
+// it) give a curve below the engine's time between the smallest window and the middle by exactly
+// the high point's excess times its negative weight: 0.022 ms at a window of 480, more than the 2 %
+// and 0.01 ms the check allowed before. A middle point measured below the engine's time, which no
+// excess explains, leaves the curve below the engine's time less its allowance.
+TEST(AbiEstimate, TheCurveLowersAPointsExcessBetweenTheOtherTwo) {
+    anira_plan_info row = ANIRA_PLAN_INFO_INIT;
+    row.measured_low_window = k_low;
+    row.measured_mid_window = k_mid;
+    row.measured_high_window = k_high;
+    row.measured_low_ms = k_sublinear.at(k_low);
+    row.measured_mid_ms = k_sublinear.at(k_mid);
+    row.measured_high_ms = k_sublinear.at(k_high) + 0.28;
+    const anira::TimeEstimate estimate = estimate_of(row);
+    ASSERT_TRUE(estimate.is_curve());
+    for (int64_t window = k_low; window <= k_mid; window += k_quantum) {
+        EXPECT_NEAR(estimate.at(window),
+                    k_sublinear.at(window) - curve_allowance(row, k_sublinear, window),
+                    1e-9)
+            << "window " << window;
+    }
+    EXPECT_LT(estimate.at(480), (k_sublinear.at(480) * 0.98) - 0.01) << "the old margin";
+    expect_never_below(row, k_sublinear);
+
+    row.measured_mid_ms = k_sublinear.at(k_mid) - 0.1;
+    const anira::TimeEstimate low_middle = estimate_of(row);
+    ASSERT_TRUE(low_middle.is_curve());
+    EXPECT_LT(low_middle.at(1072),
+              k_sublinear.at(1072) - curve_allowance(row, k_sublinear, 1072) - 1e-9)
+        << "no excess explains a point below the engine's time";
 }
 
 // The row's points round-trip: anira.hpp's PlanReport reads the C rows' six fields as they are; a
