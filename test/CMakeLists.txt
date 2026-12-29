@@ -150,6 +150,7 @@ endif()
 # the private headers.
 
 anira_add_test_binary(test_scheduler WHITE_BOX
+	scheduler/test_ChunkDeadline.cpp
 	scheduler/test_PlanSwitch.cpp
 	scheduler/test_PlanSlot.cpp
 	scheduler/test_ConcurrentLifecycle.cpp

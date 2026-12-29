@@ -1358,6 +1358,8 @@ private:
      * @param plans The published plan table the chunk is stamped from (new_data_submitted's)
      * @param anchor_hop The anchor hop the chunk runs (HardStream::next_anchor_hop()), which shapes
      * it (SessionElement::shape_chunk) ahead of its stamps and its pre_process
+     * @param deadline_after_call The chunk's deadline after its call's start (ChunkDeadline),
+     * stamped on it ahead of its dispatch (ThreadSafeStruct::m_deadline_after_call)
      * @param unwoken The jobs the call enqueued without a wake so far, which the chunk's job adds
      * to when it goes into the inference queue (enqueue_inference_or_drop): the call wakes the
      * threads asleep there once, for all of them, after its formation loop
@@ -1368,6 +1370,7 @@ private:
         const std::shared_ptr<SessionElement>& session,
         const SessionElement::PlanTable& plans,
         int64_t anchor_hop,
+        std::chrono::nanoseconds deadline_after_call,
         size_t& unwoken);
 
     /**

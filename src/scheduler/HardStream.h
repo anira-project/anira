@@ -13,6 +13,7 @@
 #include "../capi/validate.h"
 #include "../utils/RealtimeSanitizer.h"
 #include "../utils/RingBuffer.h"
+#include "ChunkDeadline.h"
 #include "LatencyCalculator.h"
 #include "SessionElement.h"
 #include "TimeEstimate.h"
@@ -163,6 +164,21 @@ public:
     /// (m_dropped_hops; without one, the fill is silence). Driver thread only.
     void drop_hop();
 
+    /**
+     * @brief The anchor elements waiting for the next chunks, the next window's first among them:
+     * ChunkDeadline's @f$A@f$
+     *
+     * An input-driven stream's in its send rings: of each Streamed input slot the elements of its
+     * emptiest channel over the slot's elements per anchor element at the smallest legal anchor hop
+     * (SessionElement::input_hop_at), the fewest over the slots; a generator's the demand no chunk
+     * covers yet (m_pending_pull_samples). Whole elements of each slot, so a fraction of an anchor
+     * element where a slot's hop is not a multiple of the anchor's. No allocation, no lock: the
+     * driver thread's.
+     *
+     * @return The anchor elements, 0 without a Streamed input
+     */
+    double waiting_anchor_elements() const noexcept;
+
     /// Whether every Streamed send ring holds one hop of its slot (SessionElement::input_hop) in
     /// every channel: the per-hop rule where the calls run one anchor hop, and what a drop
     /// consumes (drop_hop). Driver thread only.
@@ -269,6 +285,17 @@ public:
     /// late and one that is busy starts its next at once, and it moves no real-time verdict of the
     /// stream and no feasibility. Control thread only, as m_budget.
     double m_pickup_margin_ms = 0.0;
+
+    /// When the driver thread will collect each chunk of the stream, counted from the start of the
+    /// call that forms it (ChunkDeadline, D15): derived by prepare() from the latency the receive
+    /// rings are primed with and the contract's grid, read on the driver thread when a call forms a
+    /// chunk for the inference threads (Core::new_data_submitted), which stamps it on the chunk
+    /// (ThreadSafeStruct::m_deadline_after_call).
+    ChunkDeadline m_deadline;
+    /// The anchor elements waiting when the last call that submitted had formed its chunks
+    /// (waiting_anchor_elements()): what the next one's count less it says that call brought, its
+    /// block. Driver thread only; prepare() and clear() start it at 0.
+    double m_waiting_after_call = 0.0;
 
     unsigned long m_current_queue = 0;         ///< The time stamp of the next submitted chunk
     std::vector<unsigned long> m_time_stamps;  ///< Vector of timestamps for performance monitoring
@@ -439,6 +466,20 @@ private:
      * @return True if at least one input has a non-zero preprocess_input_size
      */
     bool has_streamable_input() const;
+
+    /**
+     * @brief ChunkDeadline's lead @f$\Lambda^+@f$, from what prepare() primed the receive rings
+     * with
+     *
+     * Of each Streamed output, the zeros its ring is primed with (its latency less the model's
+     * own) plus one sample, over its samples per anchor element at the smallest legal anchor hop:
+     * the anchor elements past a window's first one at which a call pops that window's first
+     * sample; the least over the outputs. A session without a Streamed output (a sink) has no ring
+     * to pop: its latency in anchor elements plus one, as the slots are sized.
+     *
+     * @param calculator The latency of this prepare
+     */
+    double deadline_lead(const LatencyCalculator& calculator) const;
 };
 
 }  // namespace anira

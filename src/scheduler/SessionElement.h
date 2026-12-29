@@ -10,6 +10,7 @@
 
 #include <atomic>
 #include <cassert>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -432,6 +433,13 @@ public:
         // it makes no chunk stale: what is in flight across a variant switch is delivered.
         // Plain field, synced by the queue handoffs like the stamps above.
         uint64_t m_state_epoch{0};
+        // When the driver thread will collect this chunk, counted from the start of the call
+        // that formed it (ChunkDeadline, D15): stamped in Core::pre_process ahead of the chunk's
+        // dispatch for a chunk the inference threads may run, under worker execution by the
+        // rule of HardStream::m_deadline, under hybrid execution the call's own share, which its
+        // offered chunks carry; 0 for an inline chunk, which its call runs. The run list (#337)
+        // adds the call's start. Plain field, synced by the queue handoffs like the stamps above.
+        std::chrono::nanoseconds m_deadline_after_call{0};
         // The plan this chunk runs on: the dense index into SessionElement::m_plans,
         // stamped in Core::pre_process from SessionElement::m_current_plan with one load
         // (SessionElement::stamp_plan, which stamps the plan's slot and its copies below with

@@ -1887,12 +1887,29 @@ void Core::new_data_submitted(const std::shared_ptr<SessionElement>& session,
     // The smallest legal anchor hop: what a call leaves waiting is less, and a dropped hop is
     // one (drop_hop).
     const auto smallest = static_cast<size_t>(stream.m_call_hops.m_smallest);
+    // The deadline of every chunk the inference threads may run (D15, ChunkDeadline): from the
+    // call's block, what came in since the last call that submitted left its leftover, and per
+    // chunk from the elements waiting as it forms; under hybrid execution the call's own share,
+    // which its offered chunks carry. An inline session's chunks are its call's to run: nothing is
+    // read or stamped for them.
+    const bool stamps_deadlines = session->uses_inference_threads();
+    const bool offers = session->on_driver_thread();
+    const double brought =
+        stamps_deadlines ? stream.waiting_anchor_elements() - stream.m_waiting_after_call : 0.0;
     while (true) {
         // The call's next window (D22): the largest legal one its anchor elements allow, an
         // input-driven session's in its send rings, a generator's in its demand; none once fewer
         // than the smallest legal anchor hop are left.
         const int64_t anchor_hop = stream.next_anchor_hop();
         if (anchor_hop == 0) { break; }
+        // Read before the window is taken: its own first element is among those waiting.
+        std::chrono::nanoseconds deadline_after_call{0};
+        if (stamps_deadlines) {
+            deadline_after_call =
+                offers ? stream.m_deadline.call_share_of_elements(brought)
+                       : stream.m_deadline.after_call_of_elements(stream.waiting_anchor_elements(),
+                                                                  brought);
+        }
         // A generator's chunk covers that much of the demand, taken before the attempt: the
         // chunk's pre_process may reset the stream (a processor that calls anira_handler_reset),
         // which empties the demand, and a decrement behind it would wrap. A chunk whose
@@ -1901,7 +1918,7 @@ void Core::new_data_submitted(const std::shared_ptr<SessionElement>& session,
             stream.m_pending_pull_samples -= static_cast<size_t>(anchor_hop);
         }
         SessionElement::ThreadSafeStruct* const chunk =
-            pre_process(session, plans, anchor_hop, unwoken);
+            pre_process(session, plans, anchor_hop, deadline_after_call, unwoken);
 
         if (chunk == nullptr) {
             // No chunk was formed, and no pre_process ran: a generator's window goes back to the
@@ -1953,6 +1970,9 @@ void Core::new_data_submitted(const std::shared_ptr<SessionElement>& session,
         }
         ++formed;
     }
+    // What the call leaves waiting, after its windows and its drops: the next call's block is what
+    // it finds beyond it.
+    if (stamps_deadlines) { stream.m_waiting_after_call = stream.waiting_anchor_elements(); }
     if (unwoken > 0) { existing_state().m_next_inference.wake(unwoken); }
     // Inline execution: every pre_process of the call ran above, and now its inferences run, in
     // the order the chunks were formed, on this thread, before the call collects anything.
@@ -2246,6 +2266,7 @@ size_t Core::get_num_loaded_models() {
 SessionElement::ThreadSafeStruct* Core::pre_process(const std::shared_ptr<SessionElement>& session,
                                                     const SessionElement::PlanTable& plans,
                                                     int64_t anchor_hop,
+                                                    std::chrono::nanoseconds deadline_after_call,
                                                     size_t& unwoken) {
     HardStream& stream = session->hard_stream();
     for (size_t i = 0; i < session->m_struct_pool.size(); ++i) {
@@ -2265,6 +2286,8 @@ SessionElement::ThreadSafeStruct* Core::pre_process(const std::shared_ptr<Sessio
             // A stream's chunk is never timed (a warm-up pass may have used the struct): its
             // inference reads no clock (run_inference).
             session->m_struct_pool[i]->m_timed = false;
+            // Its deadline after the call's start, ahead of its dispatch (D15).
+            session->m_struct_pool[i]->m_deadline_after_call = deadline_after_call;
             // Stamp the generation this dispatch belongs to, so a wait-free reset that
             // bumps the generation afterwards can identify and discard it (see
             // reset_session / collect_next generation guard). Stamped ahead of the
