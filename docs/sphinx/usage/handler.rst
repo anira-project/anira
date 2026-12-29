@@ -449,7 +449,8 @@ The plan table over variants
   ``ANIRA_ERROR_CONFIG`` at ``anira_handler_create``, naming the variant.
 - **Prepare** loads the model of every plan of every variant, and the contract's warm-up pass
   covers every plan (:ref:`usage-budget-warmup`). Every row carries its own figure and verdict,
-  and under a measured budget the session runs the slowest plan's, so a switch to any plan stays
+  and under a measured budget the session runs the slowest plan's (where the calls vary in
+  length, an estimate at or above every plan's at each window), so a switch to any plan stays
   within the latency the handler reports. The handler starts on the first variant's default plan
   (:ref:`usage-default-plan`); the defaults of the other variants are not read.
 

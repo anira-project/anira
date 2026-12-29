@@ -955,7 +955,8 @@ public:
     Budget(std::chrono::duration<Rep, Period> value) noexcept
         : m_kind(ANIRA_BUDGET_EXPLICIT)
         , m_value(std::chrono::duration_cast<std::chrono::nanoseconds>(value)) {}
-    /// The budget the warm-up pass measures at prepare: the slowest plan's figure.
+    /// The budget the warm-up pass measures at prepare: the slowest plan's figure (where the calls
+    /// vary in length, an estimate at or above every plan's at each window).
     static Budget measured() noexcept {
         return {ANIRA_BUDGET_MEASURED, std::chrono::nanoseconds{}};
     }

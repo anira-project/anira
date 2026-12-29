@@ -2746,7 +2746,8 @@ void log_plan_estimate(const std::string& subject, const anira_plan_info& info) 
 // and before the report's records. One per plan (log_plan_measurement), `measurements` holding
 // one entry per plan of the report; a pass that did not settle and an explicit budget below the
 // plan's measurement are a Warning each. Then one record for the session: its budget (the
-// slowest plan's under MEASURED), its pickup margin (HardStream::m_pickup_margin_ms, counted
+// slowest plan's under MEASURED, where the calls vary in length the estimate covering every
+// plan's), its pickup margin (HardStream::m_pickup_margin_ms, counted
 // once per call), the worst verdict, the latency of every Streamed output and the entries;
 // Warning when the pool cannot keep up with the budget the session is sized for (one host
 // block's burst, so the stream misses blocks). An inline session is sized for no inference time
