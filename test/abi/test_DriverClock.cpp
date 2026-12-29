@@ -3,9 +3,10 @@
 // RealtimeSanitizer intercepts no clock function, so this is the proof where it is blind:
 // inline's success path reads no clock across the run of realtime_run.h (every block shape, the
 // six Hard entries and the four twins, resets, a variant switch and Static stores beside it);
-// worker's reads none at a driver ratio of 0; and under a ratio above 0 a call that requests no
-// Streamed output reads none, where one that requests a block reads the clock for its wait; a
-// hybrid call (#260) that shares nothing and has nothing in flight reads none either. Only
+// a worker call reads it once at most, to date the chunks it hands to the inference threads on
+// the run list (#337, D15), at a driver ratio of 0 and under a ratio above 0 for a call that
+// requests no Streamed output alike, where one that requests a block reads it for its wait (the
+// same read); a hybrid call (#260) that shares nothing and has nothing in flight reads none. Only
 // what the entries read counts: a meter around each call, which sees nothing of the test's own
 // code. Each case first counts what a measuring prepare reads on the same thread, the control,
 // and skips where the probe saw nothing (an interposition that did not take), never passing on
@@ -62,6 +63,14 @@ void expect_a_run_without_a_clock(RunHandler& handler, const RunExecution& run) 
     EXPECT_EQ(meter.m_count, 0U) << "clock reads inside the entries";
 }
 
+/// The run of realtime_run.h under `run`: the entries read the clock, once per call at most.
+void expect_a_run_with_one_read_per_call_at_most(RunHandler& handler, const RunExecution& run) {
+    CountingMeter meter = clock_meter();
+    anira_test::drive_every_shape(handler, run, meter);
+    EXPECT_GT(meter.m_count, 0U) << "the chunks handed to the inference threads are dated";
+    EXPECT_LE(meter.m_count, meter.m_calls) << "a call read the clock more than once";
+}
+
 }  // namespace
 
 // Inline's success path reads no clock: realtime_run.h's run on a context without a pool.
@@ -81,10 +90,10 @@ TEST(DriverClock, AnInlineRunReadsNoClock) {
     EXPECT_GT(engine.m_calls.load(), 0);
 }
 
-// Worker's entries at a driver ratio of 0 never wait, so they read no clock either: the same run
-// on a context with a pool, at an explicit 0 and with the ratio left unset (it resolves to 0
-// under worker execution).
-TEST(DriverClock, AWorkerRunAtARatioOfZeroReadsNoClock) {
+// Worker's entries at a driver ratio of 0 never wait; they read the clock once at most, to date
+// the chunks they hand to the inference threads (#337): the same run on a context with a pool, at
+// an explicit 0 and with the ratio left unset (it resolves to 0 under worker execution).
+TEST(DriverClock, AWorkerRunAtARatioOfZeroReadsTheClockOncePerCallAtMost) {
     ASSERT_TRUE(anira_test::fresh_core());
     const anira_test::Context context(2);
     const anira_test::RealtimeEngine engine;
@@ -98,7 +107,7 @@ TEST(DriverClock, AWorkerRunAtARatioOfZeroReadsNoClock) {
     }
     for (const double ratio : {0.0, ANIRA_DRIVER_RATIO_AUTO}) {
         SCOPED_TRACE(ratio == 0.0 ? "driver_ratio 0" : "driver_ratio unset");
-        expect_a_run_without_a_clock(
+        expect_a_run_with_one_read_per_call_at_most(
             handler,
             {.m_execution = ANIRA_EXECUTION_WORKER, .m_driver_ratio = ratio});
         EXPECT_EQ(anira_handler_get_driver_ratio(handler.m_handler), 0.0);
@@ -106,11 +115,12 @@ TEST(DriverClock, AWorkerRunAtARatioOfZeroReadsNoClock) {
 }
 
 // Under a driver ratio above 0 a worker's ordinary call that requests no Streamed output never
-// waits (#263), so it reads no clock: a push, a multi push, and a multi form that carries the
-// stream in and pops nothing, each followed by an ordinary pop of the block it pushed, which
-// requests the stream and reads the clock for its wait (so the probe sees the entries); and the
-// multi process of a sink model (a Streamed input, a Static output, nothing Streamed out).
-TEST(DriverClock, AnOrdinaryCallWithoutAStreamedOutputReadsNoClock) {
+// waits (#263), so it reads the clock only to date the chunk it hands to the inference threads,
+// once (#337): a push, a multi push, and a multi form that carries the stream in and pops nothing,
+// each followed by an ordinary pop of the block it pushed, which requests the stream and reads the
+// clock for its wait; and the multi process of a sink model (a Streamed input, a Static output,
+// nothing Streamed out).
+TEST(DriverClock, AnOrdinaryCallWithoutAStreamedOutputReadsTheClockOnceAtMost) {
     ASSERT_TRUE(anira_test::fresh_core());
     const anira_test::Context context(2);
     const anira_test::RealtimeEngine engine;
@@ -164,7 +174,7 @@ TEST(DriverClock, AnOrdinaryCallWithoutAStreamedOutputReadsNoClock) {
         }
     }
     EXPECT_EQ(failed, 0U);
-    EXPECT_EQ(pushes.m_count, 0U) << "a call without a Streamed output read the clock";
+    EXPECT_LE(pushes.m_count, 48U) << "a call without a Streamed output read the clock twice";
     EXPECT_GT(pops.m_count, 0U) << "a pop under the ratio reads the clock for its wait";
 
     anira::ModelConfig sink;
@@ -193,7 +203,7 @@ TEST(DriverClock, AnOrdinaryCallWithoutAStreamedOutputReadsNoClock) {
         sinks.leave();
         EXPECT_FALSE(ANIRA_FAILED(status)) << "call " << call;
     }
-    EXPECT_EQ(sinks.m_count, 0U) << "a sink's process read the clock";
+    EXPECT_LE(sinks.m_count, 16U) << "a sink's process read the clock twice";
     anira_handler_destroy(sink_handler);
 }
 

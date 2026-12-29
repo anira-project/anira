@@ -190,7 +190,7 @@ public:
 
     /// The four phases of a chunk, each returning its status (ANIRA_OK, or the status of the
     /// callback or the default body that failed, recorded): pre_process on the driver thread,
-    /// whose failure completes the chunk as zeros without enqueueing it (Core::pre_process);
+    /// whose failure completes the chunk as zeros without pushing it (Core::pre_process);
     /// before_inference and after_inference on the thread that runs the chunk's inference,
     /// whose failure skips the rest and zeroes the outputs (Core::run_inference); post_process
     /// on the driver thread, which every chunk reaches (the rings stay aligned whatever it

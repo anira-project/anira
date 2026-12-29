@@ -317,7 +317,7 @@ export class InferenceHandler {
    * (their chunks are delivered; a node that is not rendering holds nothing back), and releases
    * the models: a model no other plan of any handler runs is unloaded. It returns when the
    * module's memory is released; what a JavaScript engine loaded for the model in the Workers
-   * (its `Engine.Loaded` objects) is destroyed by each Worker at its next look at the queue, at
+   * (its `Engine.Loaded` objects) is destroyed by each Worker at its next look at the run list, at
    * once for a parked one, which this call does not wait for.
    *
    * The variant's index is never given out again (`addVariant` continues behind the highest

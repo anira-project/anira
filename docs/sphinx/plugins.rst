@@ -94,9 +94,8 @@ Nothing to do: the two copies never meet, with a shared or a static anira, on ev
   ``_ZN3thl4v0_5…``), templates and inline functions included. So your logger, level, callback and
   threads stay yours, your tanh-lib may come at any version, before or after anira, and the link
   order does not matter.
-- anira's concurrentqueue is renamed the same way (``anira_moodycamel``).
-- CTest proves both: ``anira_abi_namespaces`` fails on any ``thl`` symbol outside ``thl::anira``
-  and any ``moodycamel`` one. ``consumer_tanh_first`` links a host's own shared tanh-lib before
+- CTest proves both: ``anira_abi_namespaces`` fails on any ``thl`` symbol outside
+  ``thl::anira``. ``consumer_tanh_first`` links a host's own shared tanh-lib before
   ``anira::anira`` and checks that the loggers stay apart.
 
 .. _plugin-library-unload:

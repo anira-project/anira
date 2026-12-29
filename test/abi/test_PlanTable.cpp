@@ -227,7 +227,6 @@ public:
         const PlanSlot& from = *m_session->m_plans.at(donor);
         auto slot = std::make_shared<PlanSlot>();
         slot->m_loaded = from.m_loaded;
-        slot->m_waiting = from.m_waiting;
         slot->m_registered = from.m_registered;
         slot->m_variant = marker;
         slot->m_engine = from.m_engine;
@@ -262,7 +261,7 @@ public:
     /// handle goes back, the pool forgets its model when nothing else holds it, and the slot
     /// dies here.
     void free_slot(std::shared_ptr<PlanSlot>& slot) const {
-        Core::wait_until_unused(m_session, *slot);
+        Core::wait_until_unused(*slot);
         EXPECT_EQ(slot->active_chunks(), 0U);
         slot->m_prepared.reset();
         const std::shared_ptr<anira::engine::Loaded> loaded = slot->m_loaded;
@@ -1009,7 +1008,7 @@ TEST(PlanTable, AStoppedDrivingThreadDoesNotPinAPlanOfAnExclusiveSession) {
     EXPECT_EQ(taken->active_chunks(), 3U) << "the gate is closed: the chunks still count";
     std::atomic<bool> unused{false};
     std::thread waiter([&] {
-        Core::wait_until_unused(session, *taken);
+        Core::wait_until_unused(*taken);
         unused.store(true, std::memory_order_release);
     });
     // The gate is closed: no chunk of the plan has finished, so the wait cannot have returned.
@@ -1044,9 +1043,8 @@ TEST(PlanTable, AStoppedDrivingThreadDoesNotPinAPlanOfAnExclusiveSession) {
 }
 
 // An inference thread places a chunk by its session, never by the prepared handle: a stateless
-// session's chunk that takes the thread's fallback (a plan slot without a wait list, which
-// claims no instance before the job) runs through the claim loop on a shared slot, also when
-// the handle has an executor of its own beside the slots, as an inline session's will (whose
+// session's chunk runs on the shared instance its pick claimed (scheduler::RunList::take), also
+// when the handle has an executor of its own beside the slots, as an inline session's will (whose
 // own executor is the driver thread's, which may be running on it at that moment). The engine
 // counts every call that carried ANIRA_ENGINE_CALL_OWN_EXECUTOR: none.
 TEST(PlanTable, AStatelessChunkNeverRunsOnTheOwnExecutorOfItsHandle) {
@@ -1056,7 +1054,6 @@ TEST(PlanTable, AStatelessChunkNeverRunsOnTheOwnExecutorOfItsHandle) {
     ASSERT_NE(session, nullptr);
     ASSERT_FALSE(session->stateful());
     const std::shared_ptr<PlanSlot> slot = rig.make_slot(0, k_first_marker, /*own_executor=*/true);
-    slot->m_waiting = nullptr;  // the fallback: no wait list to claim an instance through
     ASSERT_TRUE(slot->m_prepared->own_executor());
     ASSERT_TRUE(slot->m_prepared->claims_instance()) << "the shared slots beside it";
     const uint32_t index = rig.append(slot);
@@ -1091,19 +1088,19 @@ TEST(PlanTable, TheBodyRunsACallWhereItsCallerNames) {
     SessionElement::ThreadSafeStruct& chunk = *session->m_struct_pool.at(0);
     const anira::engine::StopSignal never{};
 
-    Core::run_inference(session, chunk, own.get(), Core::k_unclaimed, never);
+    Core::run_inference(*session, chunk, own.get(), Core::k_unclaimed, never);
     EXPECT_EQ(rig.m_a.m_calls.load(), 1);
     EXPECT_EQ(rig.m_a.m_own_executor_calls.load(), 0) << "k_unclaimed ran on the own executor";
     EXPECT_FALSE(chunk.m_completed_as_zeros);
 
-    Core::run_inference(session, chunk, own.get(), Core::k_own, never);
+    Core::run_inference(*session, chunk, own.get(), Core::k_own, never);
     EXPECT_EQ(rig.m_a.m_calls.load(), 2);
     EXPECT_EQ(rig.m_a.m_own_executor_calls.load(), 1) << "k_own ran on a shared slot";
     EXPECT_FALSE(chunk.m_completed_as_zeros);
 
     const std::shared_ptr<PlanSlot> plain = rig.make_slot(0, k_first_marker + 1);
     ASSERT_FALSE(plain->m_prepared->own_executor());
-    Core::run_inference(session, chunk, plain.get(), Core::k_own, never);
+    Core::run_inference(*session, chunk, plain.get(), Core::k_own, never);
     EXPECT_EQ(rig.m_a.m_calls.load(), 2) << "an engine call on an own executor nobody built";
     EXPECT_TRUE(chunk.m_completed_as_zeros);
     EXPECT_EQ(anira_handler_rt_error(rig.handler()), ANIRA_ERROR_ENGINE);

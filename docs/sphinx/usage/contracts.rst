@@ -414,15 +414,18 @@ calls vary in length a call runs its windows, :ref:`usage-flexible-windows`) bet
 thread and the inference threads:
 
 - **The call.** Every ``pre_process`` of the call runs first, as under inline. Then every chunk but
-  the first is offered to the inference threads, in the queue's order behind other handlers' jobs
-  (no precedence), and the driver thread claims the call's chunks in order and runs each one no
-  inference thread has taken on the handler's own executor. An inference thread takes an offered
-  chunk only if it can start at once: a shared slot of the plan's model is free and no job waits for
-  one; otherwise it leaves the chunk to the driver thread. With every inference thread busy, a call
-  is inline's work, and the driver thread runs all of it without a look at the clock: a model that
-  fits the host's callback only with the inference threads' help then overruns it, as a forced
-  inline handler of that model would (the price of busy inference threads; nothing caps the call at
-  the driver ratio's share).
+  the first is offered to the inference threads on the session's ring of the run list, where they
+  take it in the run list's order of priority and deadline among other handlers' chunks
+  (:ref:`usage-contract-options`, ``scheduling``; an offer is due at the call's start plus the
+  call's own share of the driver ratio, :ref:`latency-deadline`), and the driver thread claims the
+  call's chunks in order and runs each one no inference thread has taken on the handler's own
+  executor. An inference thread takes an offered chunk only if it can start at once, having
+  claimed a free shared slot of the plan's model; otherwise it leaves the chunk to the driver
+  thread. At the end of the call the driver thread takes back the offers no inference thread
+  claimed, so no offer outlives its call. With every inference thread busy, a call is inline's
+  work, and the driver thread runs all of it: a model that fits the host's callback only with the
+  inference threads' help then overruns it, as a forced inline handler of that model would (the
+  price of busy inference threads; nothing caps the call at the driver ratio's share).
 - **The pooled model.** The plan runs on the model's ordinary load, a worker handler's, with its
   shared slots, and the engine builds one executor of its own beside them for the driver thread
   (``ANIRA_PREPARE_OWN_EXECUTOR``): a worker and a hybrid handler of one stateless model load
@@ -434,7 +437,7 @@ thread and the inference threads:
   inference counts the figure, and a call once an idle inference thread's worst pickup, as a
   worker's does (:ref:`usage-pickup-margin`): the backoff schedule's longest sleep (0.1 ms; on
   Windows 0.5 ms, most of its timer's lateness counted) under the context's
-  ``ANIRA_WAIT_SPIN_BACKOFF``, one wake from the queue's semaphore (0.1 ms) under
+  ``ANIRA_WAIT_SPIN_BACKOFF``, one wake from the thread group's semaphore (0.1 ms) under
   ``ANIRA_WAIT_BLOCKING``; the rest of a platform's lateness of a sleep (macOS's) is not in it.
   Where a call's batch fits the ratio's
   share of the call, the latency is inline's and every chunk is collected in its own call;
@@ -448,15 +451,16 @@ thread and the inference threads:
   block's period, and only until the block is deliverable; chunks it does not need are collected by
   later calls. A chunk not done by then is a miss (``on_miss``, ``ANIRA_MISSED``, not recorded in
   ``rt_error``), which with the latency sized as above only contention makes: an inference thread
-  preempted, every slot busy. A hybrid call may read the clock (an inline one never does): at its
-  start when a wait can come (it requests a Streamed output, and a chunk of an earlier call is in
-  flight or the call shares its chunks), and in its wait, which runs outside RealtimeSanitizer's
-  scope. At a driver ratio of 0 it never waits. A call that requests no Streamed output never waits
-  in an ordinary entry; the chunks the inference threads took are collected by later calls, with
-  the Static outputs they capture. The ``_wait`` twins wait by the host's timeout instead of the
-  ratio's deadline (a finite one by the block rule, ``ANIRA_WAIT_FOREVER`` for every chunk in
-  flight).
-- **The threads.** Offering chunks wakes an inference thread asleep on the queue's semaphore under
+  preempted, every slot busy. A hybrid call may read the clock (an inline one never does): once to
+  date its offers and start its wait, at its start when a wait can come (it requests a Streamed
+  output, and a chunk of an earlier call is in flight or the call shares its chunks), else when it
+  offers its first chunk, and then in its wait, which runs outside RealtimeSanitizer's scope; a
+  call that offers nothing and waits for nothing reads none. At a driver ratio of 0 it never
+  waits. A call that requests no Streamed output never waits in an ordinary entry; the chunks the
+  inference threads took are collected by later calls, with the Static outputs they capture. The
+  ``_wait`` twins wait by the host's timeout instead of the ratio's deadline (a finite one by the
+  block rule, ``ANIRA_WAIT_FOREVER`` for every chunk in flight).
+- **The threads.** Offering chunks wakes an inference thread asleep on its group's semaphore under
   ``ANIRA_WAIT_BLOCKING``, the context's default natively: the call then posts that semaphore, a
   system call on the host's thread, as every worker submission does (``ANIRA_WAIT_SPIN_BACKOFF``
   posts nothing, :doc:`context`). The inference threads run at real-time priority (Linux: FIFO
@@ -481,9 +485,9 @@ thread and the inference threads:
   the calls vary in length one window: a flexible window from 1 runs every block of a range up to
   its largest as one), and a context that starts no inference threads of its own resolve a forced
   hybrid to inline, with an Info record naming why. On WebAssembly ``prepare`` refuses it (``ANIRA_ERROR_NOT_SUPPORTED``).
-- **A removal** (``anira_handler_remove_variant``) waits, as for the variant's chunks in flight,
-  for every chunk of the variant still offered in the inference queue: with every inference thread
-  busy it returns once they take the offers, which they let go at once.
+- **A removal** (``anira_handler_remove_variant``) waits for the variant's chunks in flight and for
+  the call that runs; no offer of the variant is left behind that call, which took back every
+  offer no inference thread claimed.
 
 **What auto chooses.** ``ANIRA_EXECUTION_AUTO`` takes inline where it is safe on the host's thread
 and fits its callback, worker everywhere else; it never refuses, and one Info record says what it
@@ -685,9 +689,11 @@ Driver ratio, ring dtypes, latencies, variant state, host domains, edge cost, sc
   reaches the kernel, and the inference threads' OS priority is the context's thread policy
   (:doc:`context`). A priority outside 1 to 99, a nice value outside -20 to 19 or a value other
   than 0 under AUTO is ``ANIRA_ERROR_INVALID_ARGUMENT`` (``ANIRA_ERROR_JSON`` in a file), and a
-  refusal leaves the pair as it was. In this pre-release the pair is resolved, logged and answered,
-  and every chunk carries its deadline, but nothing orders by them yet: the inference threads take
-  Hard chunks in the inference queue's order.
+  refusal leaves the pair as it was. The run list orders by them (:doc:`../architecture`): of the
+  handlers whose next chunk may start now, an inference thread takes the highest priority's first,
+  within one priority the chunk due first, and handlers equal in both in turn. Under overload a
+  higher-priority handler goes first, and a hop-64 handler's chunks that are due first are taken
+  before a hop-4096 handler's pushed earlier; a running chunk is never interrupted.
 
 .. _usage-async:
 

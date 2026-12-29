@@ -16,7 +16,7 @@
  *             the shared call slots (instances) and their busy flags: a shared call runs on
  *             a slot claimed for it (the first whose busy flag was clear), and the claimed
  *             slot's index travels in the context. The inference thread claims before it
- *             takes a job and never waits for a slot (try_claim, release, run_claimed); the
+ *             takes a chunk and never waits for a slot (try_claim, release, run_claimed); the
  *             claim loop the five 2.x processors each carried (claim_and_run, under
  *             run_shared) is here once more for a caller that runs a shared call directly.
  *   Prepared  one session's handle over a loaded model (the C prepared pointer): what
@@ -24,7 +24,7 @@
  *             the loaded model, and what the inference thread runs. For a session with an
  *             executor of its own (ANIRA_PREPARE_OWN_EXECUTOR at its prepare: an exclusive
  *             session's, a model declared stateful or with a declared State pair, whose
- *             inferences run one at a time under the dispatch gate) it owns that executor. The
+ *             inferences run one at a time under the run list's hold) it owns that executor. The
  *             caller chooses where a call runs, never the handle: run_own puts it on the own
  *             executor (ANIRA_ENGINE_CALL_OWN_EXECUTOR, no claim), run_shared and run_claimed
  *             on a claimed shared slot of the loaded model.
@@ -382,7 +382,7 @@ struct Bindings {
 
 /// What a session asks of a loaded model at its prepare (Loaded::prepare): whether the session
 /// is exclusive (ANIRA_PREPARE_EXCLUSIVE: its inferences run one at a time and in order under
-/// the dispatch gate, with a reset at every stream start), whether it runs on an executor of
+/// the run list's hold, with a reset at every stream start), whether it runs on an executor of
 /// its own beside the loaded model's shared slots (ANIRA_PREPARE_OWN_EXECUTOR: the calls that
 /// carry ANIRA_ENGINE_CALL_OWN_EXECUTOR run on it and claim no shared slot; an exclusive
 /// session always has one), and the C record of the prepare for a registered engine (NULL for
@@ -687,13 +687,18 @@ public:
     /// index into `instance`; false, and nothing claimed, when every slot is busy or the model
     /// has none. Never waits. A slot whose flag reads set is skipped without a write; every
     /// read and write is sequentially consistent, so a claim that failed and a release() that
-    /// follows it are ordered for the dispatch of InferenceThread (a job that waits for a slot
-    /// is seen by the thread that releases one). The caller runs the call on the slot
-    /// (Prepared::run_claimed) and gives it back with release().
+    /// follows it are ordered for the run list (a chunk that waits on its ring for a slot is
+    /// seen by the thread that releases one, scheduler::RunList::any_startable). The caller runs
+    /// the call on the slot (Prepared::run_claimed) and gives it back with release().
     bool try_claim(uint32_t& instance) noexcept;
 
     /// Gives back a slot try_claim() claimed (sequentially consistent, after the call on it).
     void release(uint32_t instance) noexcept;
+
+    /// How many shared slots read free now (sequentially consistent loads, the order of
+    /// try_claim() and release()): what the run list counts as instances a chunk may claim
+    /// (scheduler::RunList). Claims nothing; never waits.
+    uint32_t free_instances() const noexcept;
 
     /// How load bound every slot: ANIRA_BINDING_POSITION for every slot of the record unless
     /// do_load said otherwise (set_bindings). Sized to the record after load, empty before.
@@ -724,7 +729,7 @@ private:
     /// A shared call run directly (Prepared::run_shared): claims a free slot of the model
     /// (try_claim; the flag is released on every path out), writes its index into the call and
     /// runs the prepared's process on it. The inference thread never gets here for a pooled
-    /// model: it claims before it takes a job (InferenceThread) and runs the call with
+    /// model: it claims before it takes a chunk (scheduler::RunList::take) and runs the call with
     /// Prepared::run_claimed; this loop serves the callers that run a shared call themselves
     /// (the engine room's tests drive it from several threads). While every slot is busy it waits
     /// with the backoff of the inference thread's loop (src/utils/Backoff.h: spins, pause
@@ -762,8 +767,8 @@ public:
     /// (run_own) or a shared slot of the loaded model (run_shared, run_claimed). A handle with an
     /// executor of its own may be driven both ways at once (its own executor by one thread, its
     /// shared slots by others), so a thread that may not run on the own executor never reaches
-    /// it: an inference thread takes it for a stateful session alone, whose dispatch gate makes
-    /// it the one caller.
+    /// it: an inference thread takes it for a stateful session alone, whose hold on the run list
+    /// makes it the one caller.
     ///
     /// One inference on the session's own executor: copies the context (the caller's stays as it
     /// is; its tensors are the caller's, a data-dependent output's descriptor in/out as

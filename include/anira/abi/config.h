@@ -1094,9 +1094,12 @@ ANIRA_API anira_status ANIRA_CALL anira_contract_set_edge_cost(anira_contract* c
  * Info record and anira_handler_get_scheduling name the pair it runs with. In a contract
  * file the key is a top-level "scheduling": {"policy": "realtime", "priority": 80},
  * {"policy": "normal", "nice": 0} or {"policy": "auto"}; without the key, AUTO. A
- * refusal leaves the pair as it was. In this pre-release the pair is resolved, logged
- * and answered, and every chunk carries its deadline, but nothing orders by them yet:
- * the inference threads take Hard chunks in the inference queue's order.
+ * refusal leaves the pair as it was. The run list orders by them: of the handlers whose
+ * next chunk may start now, an inference thread takes the highest priority's first,
+ * within one priority the chunk due first, and handlers equal in both in turn, so under
+ * overload a higher-priority handler goes first and a hop-64 handler's chunks that are
+ * due first are taken before a hop-4096 handler's pushed earlier; a running chunk is
+ * never interrupted.
  * @param contract Either contract kind.
  * @param policy ANIRA_SCHEDULING_AUTO (the default), ANIRA_SCHEDULING_REALTIME or
  *        ANIRA_SCHEDULING_NORMAL (an Async contract's only).
@@ -1317,9 +1320,10 @@ ANIRA_API anira_status ANIRA_CALL anira_context_config_set_realtime_threads(anir
  * anira_context_create refuses it on a realtime group set to ANIRA_THREADS_SHARED
  * (ANIRA_ERROR_CONFIG): no thread of its own waits.
  * @param config The config.
- * @param wait BLOCKING (the default natively; a call that submits inferences wakes the threads
- *        asleep on the job queue once, a system call on the driver thread) or SPIN_BACKOFF
- *        (the default on WebAssembly; a submit signals nothing).
+ * @param wait BLOCKING (the default natively; a call that pushes chunks to the run list wakes
+ *        the threads asleep on the group's semaphore once, a system call on the driver
+ *        thread while a thread sleeps there) or SPIN_BACKOFF (the default on WebAssembly;
+ *        a push signals nothing).
  * @return ANIRA_OK, or ANIRA_ERROR_INVALID_ARGUMENT for a NULL config or an unknown wait
  *         strategy.
  * @par Thread contract

@@ -7,8 +7,9 @@
 // model, one instance, fed one block at a time). The measurement is B's completion delay, the
 // time from the push of its block to the end of its inference inside its engine, with A
 // loaded against B alone, and A's throughput; printed for both wait strategies. With the
-// instance-aware dispatch (a job whose model is busy waits on the model's wait list, not on a
-// thread) B's delay with A loaded stays within twice its delay alone; on the dispatch before it
+// run list's instance-aware pick (a chunk whose model is busy stays on its session's ring, not in
+// a thread's hand) B's delay with A loaded stays within twice its delay alone; on the dispatch
+// before the instance-aware one
 // every thread waited for A's instance with a job of A in hand and B's job sat behind them
 // (5 ms alone, 25 ms loaded under spin-backoff, 35 ms under blocking).
 #include <anira/abi/context.h>
@@ -37,8 +38,8 @@
 #include "engines/Adapter.h"  // IWYU pragma: keep (the complete engine::Loaded)
 #include "float_face.h"
 #include "handler_support.h"
+#include "scheduler/Actor.h"
 #include "scheduler/InferenceThread.h"
-#include "scheduler/InstanceWaitList.h"
 #include "scheduler/SessionElement.h"
 
 namespace {
@@ -256,8 +257,9 @@ uint32_t loaded_instances(const anira_handler* handler) {
 
 /// The bound, counted rather than timed (a timed bound, B's delay within twice its delay alone,
 /// failed on loaded macOS runners where a 5 ms sleep took 8 to 17 ms): how many of the round's
-/// nine A inferences had completed when B's inference started. Not held up, the threads park A's
-/// jobs on its wait list and one takes B's while A's first inference still runs: none. Held up,
+/// nine A inferences had completed when B's inference started. Not held up, A's chunks stay on
+/// its ring while A's instance is busy and a thread takes B's while A's first inference still
+/// runs: none. Held up,
 /// every thread waits for A's one instance with an A job in hand, and B's job is taken only by a
 /// thread that got rid of its A job, after at least one of A's inferences completed (measured on
 /// the old dispatch: a median of 1 under ANIRA_WAIT_SPIN_BACKOFF, where moodycamel's queue hands
@@ -278,16 +280,15 @@ TEST(AbiInstanceDispatch, AnotherModelsJobIsNotHeldUpBehindASlowModelSpinBackoff
     expect_not_held_up(measure(ANIRA_WAIT_SPIN_BACKOFF));
 }
 
-// The same under ANIRA_WAIT_BLOCKING: an instance given back wakes nobody (the thread that
-// gives it back runs the waiting job itself), and B's job is still not held up.
+// The same under ANIRA_WAIT_BLOCKING: an instance given back posts a unit for the chunk that may
+// start behind it, and B's chunk is still not held up.
 TEST(AbiInstanceDispatch, AnotherModelsJobIsNotHeldUpBehindASlowModelBlocking) {
     expect_not_held_up(measure(ANIRA_WAIT_BLOCKING));
 }
 
-// The jobs on a wait list are counted like queued ones: a handler destroyed while its jobs
-// wait for the instance another of its jobs holds inside the engine returns once that
-// inference is done, and the waiting jobs are skipped (their session is uninitialised by the
-// release) by the thread that holds the instance, never run on the engine and never stranded.
+// A handler destroyed while its chunks wait on its ring for the instance another of its chunks
+// holds inside the engine returns once that inference is done, and the waiting chunks are
+// completed as zeros by the release (its quiesce), never run on the engine and never stranded.
 TEST(AbiInstanceDispatch, AReleasedSessionsWaitingJobsAreSkippedNotStranded) {
     const Context context(k_threads);
     SleepingEngine engine;
@@ -315,10 +316,11 @@ TEST(AbiInstanceDispatch, AReleasedSessionsWaitingJobsAreSkippedNotStranded) {
     EXPECT_EQ(engine.m_calls.load(), 1) << "the two waiting jobs never reached the engine";
 }
 
-// A job that waits for an instance counts as in flight for the library-unload hook
-// (InferenceThread::get_num_in_flight) until a thread takes it: one instance held behind the
-// closed gate and two jobs waiting are three in flight, though one thread alone is busy.
-TEST(AbiInstanceDispatch, WaitingJobsCountAsInFlight) {
+// A chunk that waits for an instance stays on its session's ring (a thread takes a chunk only
+// with an instance claimed) and is not in flight for the library-unload hook
+// (InferenceThread::get_num_in_flight): one instance held behind the closed gate and two chunks
+// waiting are one in flight, the inference inside the engine.
+TEST(AbiInstanceDispatch, WaitingChunksStayOnTheirRingOutOfFlight) {
     const Context context(k_threads);
     SleepingEngine engine;
     engine.m_sleep_us = 0;
@@ -330,22 +332,15 @@ TEST(AbiInstanceDispatch, WaitingJobsCountAsInFlight) {
 
     engine.m_open.store(false);
     for (int block = 0; block < 3; ++block) { push_block(handler.m_handler); }
-    // A thread that parks a job counts itself and the job until it returns to the queue, so
-    // the count runs one high per parking thread for a moment, and an early read of 3 can be
-    // the holder, a parking thread and one parked job. Settled means both jobs on the model's
-    // wait list: then no job is left in the queue and the holder is inside the engine, so the
-    // count only falls, to 3, and stays.
-    const anira::InstanceWaitList& waiting =
-        *anira_test::session_of(handler.m_handler)->m_plans[0]->m_waiting;
+    const anira::scheduler::Actor& ring = anira_test::session_of(handler.m_handler)->m_actor;
     const auto deadline = Clock::now() + std::chrono::seconds(anira_test::k_wait_s);
-    while ((waiting.num_waiting() != 2U ||
-            anira::scheduler::InferenceThread::get_num_in_flight() != 3U) &&
+    while ((ring.size() != 2U || anira::scheduler::InferenceThread::get_num_in_flight() != 1U) &&
            Clock::now() < deadline) {
         std::this_thread::sleep_for(std::chrono::microseconds(100));
     }
-    EXPECT_EQ(waiting.num_waiting(), 2U) << "the two jobs behind the held instance";
-    EXPECT_EQ(anira::scheduler::InferenceThread::get_num_in_flight(), 3U)
-        << "the held inference and the two waiting jobs";
+    EXPECT_EQ(ring.size(), 2U) << "the two chunks behind the held instance";
+    EXPECT_EQ(anira::scheduler::InferenceThread::get_num_in_flight(), 1U)
+        << "the held inference alone";
     EXPECT_EQ(engine.m_calls.load(), 0);
 
     engine.m_open.store(true);
@@ -447,12 +442,12 @@ TEST(AbiInstanceDispatch, AContextWithFewerThreadsShrinksNothingAndGivesUpNoWait
         push_block(first.m_handler);
         push_block(second.m_handler);
     }
-    const anira::InstanceWaitList& waiting = *a->m_plans[a->m_current_plan.load()]->m_waiting;
+    const auto waiting = [&a, &b] { return a->m_actor.size() + b->m_actor.size(); };
     const auto deadline = Clock::now() + std::chrono::seconds(anira_test::k_wait_s);
-    while (waiting.num_waiting() != 3U && Clock::now() < deadline) {
+    while (waiting() != 3U && Clock::now() < deadline) {
         std::this_thread::sleep_for(std::chrono::microseconds(100));
     }
-    ASSERT_EQ(waiting.num_waiting(), 3U) << "one job holds the instance, three wait for it";
+    ASSERT_EQ(waiting(), 3U) << "one chunk holds the instance, three wait on their rings";
     {
         const Context smaller(2);
         Handler later(smaller, gain_with_custom(), k_custom_only);

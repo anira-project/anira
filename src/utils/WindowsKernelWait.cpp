@@ -62,7 +62,7 @@ KernelWaitEnd KernelWait::wait(std::atomic<uint32_t>& /*word*/,
         if (left.count() <= 0) { return KernelWaitEnd::Returned; }
         if (accuracy == DeadlineAccuracy::Loose) {
             // A loose deadline: the wait's own timeout, which ends on the system timer's tick,
-            // and the timer left alone (the job queue's many waiters would arm it in turn).
+            // and the timer left alone (the run list's many waiters would arm it in turn).
             result = WaitForSingleObject(m_semaphore, timeout_ms(left));
         } else if (m_timer.arm(left)) {
             // Asleep on both at once: a signal ends the sleep at once, the deadline within the

@@ -161,30 +161,7 @@ if(ANIRA_WITH_EXECUTORCH)
     list(APPEND BACKEND_SOURCES src/engines/ExecuTorchAdapter.cpp)
 endif()
 
-## ==============================================================================
-# Fetch threadsafe queue
-# ==============================================================================
-
 include(FetchContent)
-
-# Private and header-only (docs/anira-v3-architecture.md, section 6b): fetched without running its
-# own CMake, whose install rules would put it into anira's package, and wrapped in a build-only
-# interface target that the objects link.
-FetchContent_Declare(
-    concurrentqueue
-    GIT_REPOSITORY https://github.com/cameron314/concurrentqueue.git
-    GIT_TAG v1.0.5
-    SOURCE_SUBDIR anira-uses-the-headers-only
-)
-
-FetchContent_MakeAvailable(concurrentqueue)
-add_library(anira_concurrentqueue INTERFACE)
-target_include_directories(anira_concurrentqueue SYSTEM INTERFACE "${concurrentqueue_SOURCE_DIR}")
-# The queue's namespace is anira's own in every TU that includes it (the objects and the white-box
-# suites that link them): moodycamel's templates carry no ABI namespace, so in a static libanira
-# their instantiations would merge by name with a host's own concurrentqueue. The preprocessor
-# renames the token; nothing is patched on disk, and no public header names the queue (gate 4).
-target_compile_definitions(anira_concurrentqueue INTERFACE moodycamel=anira_moodycamel)
 
 # ==============================================================================
 # Fetch tanh-lib (Apache-2.0 core component only)
@@ -414,6 +391,7 @@ target_sources(anira_objects
         ${BACKEND_SOURCES}
 
         # Scheduler
+        src/scheduler/Actor.cpp
         src/scheduler/InferenceManager.cpp
         src/scheduler/InferenceThread.cpp
         src/scheduler/ChunkDeadline.cpp
@@ -423,6 +401,7 @@ target_sources(anira_objects
         src/scheduler/SessionElement.cpp
         src/scheduler/HardStream.cpp
         src/scheduler/LatencyCalculator.cpp
+        src/scheduler/RunList.cpp
         src/scheduler/TimeEstimate.cpp
         src/scheduler/Warmup.cpp
 
@@ -598,7 +577,7 @@ unset(_anira_target)
 # directories, TANH_STATIC and the THL_* definitions), which reach the white-box binaries that
 # link the objects and nothing else; libanira carries tanh's objects (above) and links none of
 # the three. The one system library anira_tanh_core links, repeated for the absorbed objects.
-target_link_libraries(anira_objects PUBLIC anira_concurrentqueue nlohmann_json::nlohmann_json anira_tanh_core)
+target_link_libraries(anira_objects PUBLIC nlohmann_json::nlohmann_json anira_tanh_core)
 if(TANH_OPERATING_SYSTEM STREQUAL "Android")
     target_link_libraries(${PROJECT_NAME} PRIVATE log)
 endif()

@@ -11,12 +11,14 @@
 #include "engines/Adapter.h"
 #include "engines/Adapters.h"
 #include "engines/DescriptorAdapter.h"
+#include "scheduler/Actor.h"
 #include "scheduler/ChunkMark.h"
 #include "scheduler/ChunkStorage.h"
 #include "scheduler/CompletionWord.h"
 #include "scheduler/Core.h"
 #include "scheduler/HardStream.h"
 #include "scheduler/InferenceThread.h"
+#include "scheduler/RunList.h"
 #include "scheduler/SessionElement.h"
 
 #if defined(ANIRA_WITH_ASAN) || defined(ANIRA_WITH_LSAN)
@@ -582,7 +584,7 @@ TEST(SessionElementClearTest, ClearWithBlockingRatioDoesNotFreeze) {
     // Mixed signal state: one struct carries a completion and a count a withdrawn waiter left
     // on its semaphore, the others neither. clear() reads and clears the completion words
     // alone and never touches a semaphore — a blind acquire() on a count-0 semaphore blocks
-    // forever, since the callers' drain_inference_queue() guarantees no inference thread will
+    // forever, since the callers' quiesce_session() guarantees no inference thread will
     // signal this session again.
     CompletionWord& word = session->m_struct_pool[0]->m_completion;
     word.complete();
@@ -980,7 +982,7 @@ TEST(SessionWithoutHardStream, IsBuiltAndPreparedWithoutAHardContract) {
     EXPECT_EQ(session->execution(), ANIRA_EXECUTION_WORKER);
     EXPECT_TRUE(session->uses_inference_threads());
     EXPECT_FALSE(session->on_driver_thread());
-    EXPECT_FALSE(session->has_dispatch_gate());
+    EXPECT_FALSE(session->one_chunk_at_a_time());
     EXPECT_FALSE(session->own_executor());
     EXPECT_EQ(session->m_num_instances, 2U);
     ASSERT_EQ(session->m_plans.size(), 1U);
@@ -1041,12 +1043,13 @@ TEST(SessionWithoutHardStream, IsBuiltAndPreparedWithoutAHardContract) {
 }
 
 // The executors of a session without a Hard half (#315): the inference threads run a stateful
-// one's chunks on its own executor, as they run a gated Hard session's, though it has no dispatch
-// gate. Built and prepared through the core over a prepared stateful handler's form, processor
-// runner and plan record; its plan's handle is prepared with an own executor as the handler
-// prepares a registered engine's, and one chunk runs there.
+// one's chunks on its own executor, as they run a held Hard session's, though the run list does
+// not hold it (one chunk in its pool keeps it at one). Built and prepared through the core over a
+// prepared stateful handler's form, processor runner and plan record; its plan's handle is
+// prepared with an own executor as the handler prepares a registered engine's, and one chunk runs
+// there. The context starts no threads: a thread of the test's own takes the chunk.
 TEST(SessionWithoutHardStream, AStatefulOneRunsItsChunkOnItsOwnExecutor) {
-    const anira_test::Context context(2);
+    const anira_test::Context context(0);
     anira::ModelConfig model = anira_test::mono_stream_model();
     model.state(ANIRA_MODEL_STATEFUL);
     anira_test::Handler handler(context, model);
@@ -1054,7 +1057,8 @@ TEST(SessionWithoutHardStream, AStatefulOneRunsItsChunkOnItsOwnExecutor) {
     anira_handler& prepared = *handler.m_handler;
     const std::shared_ptr<SessionElement> hard_session = anira_test::session_of(&prepared);
     ASSERT_NE(hard_session, nullptr);
-    ASSERT_TRUE(hard_session->has_dispatch_gate()) << "a stateful worker Hard session is gated";
+    ASSERT_TRUE(hard_session->one_chunk_at_a_time())
+        << "a stateful worker Hard session's chunks run one at a time";
     const SessionElement::PlanSlot& hard_plan = *hard_session->m_plans.front();
 
     engine::PlanRequest request;
@@ -1086,7 +1090,7 @@ TEST(SessionWithoutHardStream, AStatefulOneRunsItsChunkOnItsOwnExecutor) {
     EXPECT_TRUE(session->stateful());
     EXPECT_TRUE(session->own_executor());
     EXPECT_TRUE(session->inference_threads_run_own_executor());
-    EXPECT_FALSE(session->has_dispatch_gate()) << "the gate is the Hard stream's";
+    EXPECT_FALSE(session->one_chunk_at_a_time()) << "the run list's hold is the Hard stream's";
     EXPECT_EQ(session->m_num_instances, 1U);
 
     // The registered plan's handle, with the session's own executor (the C handler's step).
@@ -1096,10 +1100,10 @@ TEST(SessionWithoutHardStream, AStatefulOneRunsItsChunkOnItsOwnExecutor) {
     Core::prepare_session(session);
     ASSERT_EQ(session->m_struct_pool.size(), 1U) << "one chunk: one inference at a time";
 
-    // One chunk of the session, stamped from the published table and handed to an inference thread
-    // as a dispatch hands a job (counted on the session ahead of its enqueue): the thread names
-    // the session's own executor and the engine runs (a stateful plan has no shared slot, so the
-    // claim loop on the shared slots would complete the chunk as zeros).
+    // One chunk of the session, stamped from the published table and pushed on its ring as the
+    // driver thread pushes one, on a run list of the test's own with a unit posted for it: the
+    // thread names the session's own executor and the engine runs (a stateful plan has no shared
+    // slot, so the claim loop on the shared slots would complete the chunk as zeros).
     SessionElement::ThreadSafeStruct& chunk = *session->m_struct_pool.front();
     chunk.m_free.store(false);
     {
@@ -1115,13 +1119,15 @@ TEST(SessionWithoutHardStream, AStatefulOneRunsItsChunkOnItsOwnExecutor) {
     chunk.m_state_epoch = session->stamp_state_epoch(chunk.m_variant);
     chunk.m_completed_as_zeros = false;
     ASSERT_EQ(chunk.m_slot, &plan);
-    InferenceQueue queue(0);
-    session->m_active_inferences->fetch_add(1, std::memory_order::seq_cst);
-    ASSERT_TRUE(queue.enqueue(InferenceData{.m_session = session,
-                                            .m_thread_safe_struct = session->m_struct_pool.front(),
-                                            .m_kind = InferenceData::Kind::Job}));
-    scheduler::InferenceThread thread(queue, ANIRA_WAIT_SPIN_BACKOFF);
-    EXPECT_TRUE(thread.execute());
+    ASSERT_TRUE(session->m_actor.push(scheduler::ChunkRef{.m_entry = chunk.m_entry}));
+    scheduler::RunList list;
+    list.add(*session);
+    list.post(1);
+    {
+        scheduler::InferenceThread thread(list, ANIRA_WAIT_SPIN_BACKOFF);
+        EXPECT_TRUE(thread.execute());
+    }
+    list.remove(*session);
     EXPECT_TRUE(chunk.m_completion.done());
     EXPECT_FALSE(chunk.m_completed_as_zeros) << "the own executor ran the engine";
     EXPECT_EQ(session->m_active_inferences->load(), 0);

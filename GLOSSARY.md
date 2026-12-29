@@ -48,8 +48,20 @@ _Avoid_: hybrid mode, parallel inline
 **Offered chunk**:
 A chunk of a hybrid call that the driver thread offers to the inference threads: an inference thread
 takes it only if it can start at once, and the driver thread runs every offered chunk no inference
-thread took. The offer is what an inference thread finds in the queue: it names one offered chunk.
+thread took. The offer is what an inference thread finds on the session's ring of the run list: it
+names one offered chunk, and the call takes back every offer nobody claimed before it returns.
 _Avoid_: ticket (the Async contract's handle of a submitted job), shared chunk
+
+**Run list**:
+The core's list of the sessions whose inferences run on the inference threads, each with a ring of
+the chunks it handed them; an inference thread takes the chunk of the highest priority first, then
+the one due first, then the sessions in turn.
+_Avoid_: job queue, inference queue, dispatch gate
+
+**Actor**:
+A session on the run list: its ring of the chunks it handed the inference threads, which its
+driver thread alone pushes, and its hold while its chunks run one at a time (`scheduler::Actor`).
+_Avoid_: queue, producer
 
 ## Latency
 

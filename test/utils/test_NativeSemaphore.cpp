@@ -237,10 +237,10 @@ TEST(NativeSemaphoreTest, TwoWaitersTakeTwoReleases) {
 }
 
 // A release of several units adds them at once and wakes one sleeper per unit, no more than are
-// registered, in one call into the kernel (#302: the job queue's bulk enqueue releases its count
-// once): three waiters asleep without a deadline, a release of 2 wakes two of them with one
-// system call, a release of 5 the third with one more, and four units stay for later acquires.
-// A release of 0 does nothing.
+// registered, in one call into the kernel (#302: a call that pushes several chunks on the run list
+// releases its count once): three waiters asleep without a deadline, a release of 2 wakes two of
+// them with one system call, a release of 5 the third with one more, and four units stay for later
+// acquires. A release of 0 does nothing.
 TEST(NativeSemaphoreTest, AReleaseOfSeveralUnitsWakesOneSleeperPerUnit) {
     CountingSemaphore sem{0};
     std::atomic<int> acquired{0};

@@ -42,6 +42,7 @@
 #include "scheduler/HardStream.h"
 #include "scheduler/InferenceManager.h"
 #include "scheduler/InferenceThread.h"
+#include "scheduler/RunList.h"
 #include "scheduler/SessionElement.h"
 #include "utils/Logger.h"
 
@@ -586,7 +587,7 @@ TEST_P(DriverWaitCombination, TheWarmUpPassCompletes) {
 }
 
 // The inference threads wait for work by the context's strategy, whatever the driver's: under
-// the context's BLOCKING every wait of an idle inference thread is on the job queue's semaphore and
+// the context's BLOCKING every wait of an idle inference thread is on the run list's semaphore and
 // none a backoff, under SPIN_BACKOFF the reverse (InferenceThread::num_blocking_waits,
 // num_spin_waits). A pool that ignored the context would fail one of the two.
 TEST_P(DriverWaitCombination, TheInferenceThreadsWaitForWorkByTheContextsStrategy) {
@@ -595,6 +596,7 @@ TEST_P(DriverWaitCombination, TheInferenceThreadsWaitForWorkByTheContextsStrateg
     ASSERT_TRUE(rig.m_fresh);
     ASSERT_NE(rig.m_session, nullptr);
     using anira::scheduler::InferenceThread;
+    using anira::scheduler::RunList;
     const uint64_t blocking = InferenceThread::num_blocking_waits();
     const uint64_t spinning = InferenceThread::num_spin_waits();
     for (size_t block = 1; block <= 16; ++block) {
@@ -937,7 +939,7 @@ TEST_P(HybridDriverWaitCombination, TheNonWaitingPathCallsNoSemaphore) {
 }
 
 // The inference threads pick a hybrid call's offers up by the context's strategy: under the
-// context's BLOCKING every wait of an idle inference thread is on the job queue's semaphore,
+// context's BLOCKING every wait of an idle inference thread is on the run list's semaphore,
 // under SPIN_BACKOFF a backoff, and offers are served either way.
 TEST_P(HybridDriverWaitCombination, TheInferenceThreadsTakeOffersByTheContextsStrategy) {
     const Combination combination = GetParam();
@@ -945,9 +947,10 @@ TEST_P(HybridDriverWaitCombination, TheInferenceThreadsTakeOffersByTheContextsSt
     ASSERT_TRUE(rig.m_fresh);
     ASSERT_NE(rig.m_session, nullptr);
     using anira::scheduler::InferenceThread;
+    using anira::scheduler::RunList;
     const uint64_t blocking = InferenceThread::num_blocking_waits();
     const uint64_t spinning = InferenceThread::num_spin_waits();
-    const uint64_t served = InferenceThread::num_offers_served();
+    const uint64_t served = RunList::num_offers_served();
     for (size_t index = 1; index <= 16; ++index) {
         if (index == 1) {
             rig.m_gate.arm();
@@ -958,7 +961,7 @@ TEST_P(HybridDriverWaitCombination, TheInferenceThreadsTakeOffersByTheContextsSt
         ASSERT_EQ(result.m_out, hybrid_block(index)) << index;
     }
     EXPECT_EQ(rig.m_gate.m_calls.load(), 64) << "every chunk ran once";
-    EXPECT_GT(InferenceThread::num_offers_served(), served) << "a helper took a chunk";
+    EXPECT_GT(RunList::num_offers_served(), served) << "a helper took a chunk";
     if (combination.m_context == ANIRA_WAIT_BLOCKING) {
         EXPECT_GT(InferenceThread::num_blocking_waits(), blocking);
         EXPECT_EQ(InferenceThread::num_spin_waits(), spinning) << "no backoff in a BLOCKING pool";

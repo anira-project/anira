@@ -738,7 +738,8 @@ bool drop_hook(void* ctx,
 // table handed to the stem), the stem, the counts the stem returns, the status. The process and
 // pop stems wait for the call's block under a resolved driver_ratio above 0 when the call
 // requests a Streamed output (InferenceManager::waits_by_ratio), the wait outside
-// RealtimeSanitizer's scope; at 0 they read no clock and never wait. A push never waits.
+// RealtimeSanitizer's scope; at 0 they never wait, and read the clock once only to date the
+// chunks a call hands to the inference threads (none under inline execution). A push never waits.
 
 anira_status ANIRA_CALL anira_handler_process(anira_handler* handler,
                                               const anira_tensor* in,

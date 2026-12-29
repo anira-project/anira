@@ -30,8 +30,8 @@ namespace anira {
 
 /// The status kinds anira_handler_rt_error latches: one bit each. ANIRA_ERROR_CAPACITY as an
 /// entry's return is back-pressure and never latches; a hop the scheduler dropped for want of a
-/// free inference slot, or of room in a queue of the core, latches it under its own kind
-/// (RtLatch::record_drop). ANIRA_ERROR_CONCURRENT_CALL has a kind, and who records it decides:
+/// free inference slot, or of room on its session's ring of the run list, latches it under its own
+/// kind (RtLatch::record_drop). ANIRA_ERROR_CONCURRENT_CALL has a kind, and who records it decides:
 /// a driver-thread entry that overlapped another one does (two threads drive one handler, a
 /// contract violation), a selection entry that overlapped another one does not, and neither does
 /// a store of a Static input that met another store of the slot (legal overlaps: the caller
@@ -112,7 +112,7 @@ struct RtLatch {
     /**
      * @brief Records a hop the scheduler dropped because no inference slot was free
      * (Core::new_data_submitted): ANIRA_ERROR_CAPACITY under RtKind::Dropped. The operational
-     * site RtSite::NoFreeInferenceQueue logs it.
+     * site RtSite::NoFreeSlot logs it.
      * @return True on the first drop since the last re-arm.
      */
     bool record_drop() noexcept ANIRA_NONBLOCKING {
@@ -162,15 +162,12 @@ private:
 
 /// The operational real-time sites of the scheduler, one process-wide latch each.
 enum class RtSite : uint8_t {
-    NoFreeInferenceQueue,      // S1  Core: no free inference queue in the session
-    EnqueueDropped,            // S2  Core: the global job queue refused the inference
-    RequeueDropped,            // S3  Core: the requeue of the inference data failed
+    NoFreeSlot,                // S1  Core: no free struct (inference slot) in the session's pool
+    RingFull,                  // S2  Core: the session's ring of the run list refused the chunk
     OutputNotConsumed,         // S4  InferenceManager: a receive buffer is full
     DeadlinePopWithoutRatio,   // S5  InferenceManager: a 2.x deadline pop without a ratio
     CatchUpMissingSamples,     // S6  InferenceManager: missing samples caught up
     MissingSamples,            // S7  InferenceManager: a block missed
-    PendingDispatchDropped,    // S8  SessionElement: the pending stateful dispatch queue is full
-    NextDispatchDropped,       // S9  InferenceThread: the next dispatch could not be enqueued
     TensorDtypeMismatch,       // S10 InferenceManager: a host tensor's dtype is not its slot's
     InferenceThreadBodyThrew,  // the catch-all of the inference thread's loop body
     Count
@@ -178,15 +175,12 @@ enum class RtSite : uint8_t {
 
 /// One short phrase per site, for the summary and the tests (index = the enum value).
 inline constexpr std::array<const char*, static_cast<size_t>(RtSite::Count)> k_rt_site_names = {
-    "no free inference queue",
-    "inference dropped (core queue full)",
-    "inference dropped (requeue failed)",
+    "no free inference slot",
+    "inference dropped (session ring full)",
     "output stream not consumed",
     "deadline pop without a driver ratio",
     "catch-up of missing samples",
     "missing samples",
-    "stateful dispatch dropped (pending queue full)",
-    "next dispatch dropped (core queue full)",
     "host tensor dtype mismatch",
     "inference thread body threw",
 };

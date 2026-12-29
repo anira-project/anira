@@ -287,7 +287,7 @@ inline bool runs_on_driver_thread(anira_execution execution) noexcept {
 /// Whether a resolved execution runs its handler's inferences on the inference threads: worker
 /// execution, all of them, and hybrid execution, the chunks of a call they take (GLOSSARY.md).
 /// What the session's uses_inference_threads() and the handler's prepare read: such a session
-/// has room in the inference queue and starts the pool (Core::prepare_session), its latency is
+/// is on the run list and starts the pool (Core::prepare_session), its latency is
 /// sized for an inference time (a queue term), and a stateless one's plans' loaded models have
 /// shared slots. An inline session has none of it: its call collects every chunk it forms. A
 /// plain read, safe on the driver thread.

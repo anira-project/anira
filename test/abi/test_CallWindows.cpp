@@ -43,6 +43,7 @@
 #include "scheduler/Core.h"
 #include "scheduler/InferenceManager.h"
 #include "scheduler/InferenceThread.h"
+#include "scheduler/RunList.h"
 #include "scheduler/ThreadGroup.h"
 
 namespace {
@@ -859,7 +860,8 @@ std::vector<size_t> windows_per_call(const std::vector<size_t>& blocks, const Le
 /// The offers the inference threads took off the queue so far, served or dropped.
 uint64_t offers_taken() {
     using anira::scheduler::InferenceThread;
-    return InferenceThread::num_offers_served() + InferenceThread::num_offers_dropped();
+    using anira::scheduler::RunList;
+    return RunList::num_offers_served() + RunList::num_offers_dropped();
 }
 
 }  // namespace

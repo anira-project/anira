@@ -268,16 +268,19 @@ The driver ratio's wait
 
 The contract's ``driver_ratio`` (:ref:`usage-contract-options`) is the share of each host block's
 period the driver thread may spend waiting for inference. At 0, what ``ANIRA_DRIVER_RATIO_AUTO``
-resolves to under worker execution, the block entries never wait and read no clock: a block whose
-inference is not done is a miss. An inline handler (``ANIRA_EXECUTION_INLINE``,
-:ref:`usage-execution`) never waits whatever its ratio: its call runs the inferences it completes
-itself, before it collects, so its block is never late, and its ``_wait`` twins wait for nothing
-either. A hybrid handler (``ANIRA_EXECUTION_HYBRID``, :ref:`usage-hybrid`) waits by the same rule
-for the chunks the inference threads took, and only when a wait can come (a chunk of an earlier
-call is in flight, or the call shared its chunks): a call that runs everything itself reads no
+resolves to under worker execution, the block entries never wait: a block whose inference is not
+done is a miss. A call reads the monotonic clock once, when it pushes its first chunk to the
+inference threads, to date the chunks' deadlines (:ref:`latency-deadline`); a call that hands them
+none reads none. An inline handler (``ANIRA_EXECUTION_INLINE``, :ref:`usage-execution`) never
+waits whatever its ratio: its call runs the inferences it completes itself, before it collects, so
+its block is never late, and its ``_wait`` twins wait for nothing either. A hybrid handler
+(``ANIRA_EXECUTION_HYBRID``, :ref:`usage-hybrid`) waits by the same rule for the chunks the
+inference threads took, and only when a wait can come (a chunk of an earlier call is in flight, or
+the call shared its chunks): a call that runs everything itself and has nothing in flight reads no
 clock; its ``_wait`` twins wait by their timeout instead of the ratio. Above 0, a worker handler's
 ``process`` and ``pop_data`` (both forms) wait for the call's block when the call requests a
-Streamed output:
+Streamed output, and the one clock read of the call is at its start, which the deadlines of its
+chunks count from too:
 
 - the deadline counts from the call's start: the ratio times the period of the call's own block, the
   ``shape[1]`` of the anchored tensor at ``host_rate``; a call that does not carry the anchored slot
@@ -302,11 +305,11 @@ wait of that share of every block on its thread. The wait follows the contract's
 (:ref:`usage-driver-wait`; on WebAssembly it polls the completion word in a busy loop, without a
 CPU pause hint: the audio worklet and the main thread may not block), and the wait itself runs
 outside RealtimeSanitizer's scope. So does one more step, at any ratio: under the context's
-``ANIRA_WAIT_BLOCKING`` (the default natively, :ref:`usage-context`) a call that submits
-inferences to the inference threads wakes the threads asleep on the job queue once, a system call
-on the driver thread (on Apple platforms one ``semaphore_signal`` per thread woken), outside the
-scope (the wake alone); under ``ANIRA_WAIT_SPIN_BACKOFF`` the
-submit makes no system call. Everything else of the call stays checked. The non-real-time
+``ANIRA_WAIT_BLOCKING`` (the default natively, :ref:`usage-context`) a call that pushes chunks to
+the run list wakes the inference threads asleep on their group's semaphore once, a system call on
+the driver thread made only while one sleeps there (on Apple platforms one ``semaphore_signal``
+per thread woken), outside the scope (the wake alone); under ``ANIRA_WAIT_SPIN_BACKOFF`` the
+push makes no system call. Everything else of the call stays checked. The non-real-time
 mode (``set_non_realtime``) is not this wait: there every collection waits for every inference,
 and RealtimeSanitizer reports it inside a nonblocking entry. Each handler's ratio is its own:
 several handlers on one driver thread may each spend their share of every block, and together
@@ -426,7 +429,9 @@ Resetting the stream
 
 ``reset()`` (``anira_handler_reset``) re-anchors the stream on a transport jump or a restart: it
 clears the rings, re-seeds the latency's zeros, and invalidates every inference dispatched so far
-(their results are discarded and their structures reclaimed when they complete). It is wait-free,
+(their results are discarded and their structures reclaimed when they complete; a chunk still on
+the session's ring of the run list is skipped by the thread that takes it, and a stateful
+handler's go back to the pool at once while no thread holds the session). It is wait-free,
 ``ANIRA_NONBLOCKING`` for every configuration, a stateful one included, and clears ``rt_error()``.
 Call it from the thread that drives the handler, never concurrently with ``prepare`` or destruction.
 At the first chunk of the new stream, keyed on its generation:

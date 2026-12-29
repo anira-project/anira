@@ -5,8 +5,8 @@
  * schedule asks for one (BackoffSchedule; the library's is k_backoff_schedule). The inference
  * thread's wait for work (InferenceThread::exponential_backoff, ANIRA_WAIT_SPIN_BACKOFF), the
  * engine room's wait for a free instance of a loaded model (engine::Loaded::claim_and_run, for
- * a caller that runs a shared call directly) and the spin locks of the scheduler's wait lists
- * (InstanceWaitList) and of the JavaScript engines' list of loaded models (em_hooks.cpp) poll
+ * a caller that runs a shared call directly) and the spin lock of the JavaScript engines' list
+ * of loaded models (em_hooks.cpp) poll
  * with it, and so does the driver thread's wait for a chunk under the handler's driver_wait
  * ANIRA_WAIT_SPIN_BACKOFF (Core::wait_for_chunk: the ordinary entries under a driver ratio above
  * 0, a _wait twin, the non-real-time mode, a warm-up pass), every sleep clamped to the time its
@@ -242,14 +242,14 @@ enum class WaitEnd : uint8_t {
  * is stopped
  *
  * Both of anira's blocking waits run it: an idle inference thread's wait for work
- * (InferenceThread::wait_for_job, `look` a dequeue, `sleep` asleep on the job queue's semaphore,
+ * (InferenceThread::wait_for_unit, `look` a unit of the run list's semaphore, `sleep` asleep on it,
  * `stopped` its pool's stop) and the driver thread's wait for a chunk under driver_wait
  * ANIRA_WAIT_BLOCKING (Core::wait_for_chunk, `look` the chunk's completion word, `sleep` asleep on
  * its semaphore, `stopped` no inference thread in its loop for an explicit wait). The spin is the
  * schedule's immediate and paused looks, a look before each and one after the last, and nothing
  * else: hot spinning, no sleep (the schedule's last phase never runs here), so its length is the
  * schedule's alone (16 looks at once and 128 behind a CPU pause hint, a few microseconds, for the
- * library's). A job or a completion that comes within it is taken without a system call on
+ * library's). A unit or a completion that comes within it is taken without a system call on
  * either side; one that comes later wakes the sleeper at once, where a thread asleep in a
  * backoff's sleep would see it only when that sleep ended. The semaphore never spins itself
  * (NativeSemaphore.h, #281): its spin is this one, in front of it.

@@ -28,12 +28,13 @@ The context's inference Workers
    module Worker on the same memory with a stack and a thread-local block of its own. Its first
    JavaScript imports the context's worker module (``anira_em_context_config_set_worker_module``,
    :js:class:`Context`'s ``workerModule``) and awaits the boot of the Worker's registry (the
-   JavaScript engines' ``init``), then it enters ``run_loop``. While the queue is empty the loop
-   parks on the wake word (``memory.atomic.wait32``, at most 5 ms at a time); every enqueue and
-   every stop notifies it. The realtime threads' count and ``ANIRA_THREADS_AUTO`` size the group as
-   natively (the normal threads' ``ANIRA_THREADS_AUTO`` is ``ANIRA_THREADS_SHARED`` on the web: a
-   Worker has no OS class to tell the groups apart, so the realtime threads run both groups' work),
-   and ``anira_inference_thread_start`` starts a Worker for a user-driven thread. A Worker starts
+   JavaScript engines' ``init``), then it enters ``run_loop``. While the run list holds no chunk it
+   may start the loop parks on the wake word (``memory.atomic.wait32``, at most 5 ms at a time);
+   every push and every stop notifies it, and it looks at the list on every wake. The realtime
+   threads' count and ``ANIRA_THREADS_AUTO`` size the group as natively (the normal threads'
+   ``ANIRA_THREADS_AUTO`` is ``ANIRA_THREADS_SHARED`` on the web: a Worker has no OS class to tell
+   the groups apart, so the realtime threads run both groups' work), and
+   ``anira_inference_thread_start`` starts a Worker for a user-driven thread. A Worker starts
    only once the main thread yields to its event loop: :js:meth:`Context.ready` waits for every
    Worker to be inside its loop (``anira_em_inference_threads_in_loop``), with no time limit of its
    own, since the wait includes the engines' ``init`` and the model downloads in it. A Worker whose
@@ -179,11 +180,11 @@ instances of each engine: up to *N* loads of each model, one in every Worker tha
 
 A Worker runs the engines' ``init`` (which may be asynchronous: a fetch, a runtime to
 instantiate) and then enters the C loop, which blocks: it parks on ``memory.atomic.wait32`` while
-the queue is empty and calls ``process`` synchronously when work arrives. From then until the stop
-the Worker's event loop never runs again: no promise continuation, no ``onmessage``, no
-``setTimeout`` and no ``fetch`` completion. ``process`` is therefore synchronous; ``init`` may be
-``async``. A ``process``, or a processor's phase that answers with a status, that returns a
-Promise fails its call (:ref:`the scope registry <web-registry>`).
+the run list holds nothing for it and calls ``process`` synchronously when work arrives. From then
+until the stop the Worker's event loop never runs again: no promise continuation, no
+``onmessage``, no ``setTimeout`` and no ``fetch`` completion. ``process`` is therefore
+synchronous; ``init`` may be ``async``. A ``process``, or a processor's phase that answers with a
+status, that returns a Promise fails its call (:ref:`the scope registry <web-registry>`).
 
 Once the Workers run, what reaches a processor or an engine is what the shared memory carries:
 

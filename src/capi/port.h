@@ -55,8 +55,9 @@
  *   the driving thread from running. On the driving thread (the Hard entries and the chain
  *   run there) nothing retries.
  *
- * The State value has no latch: only the inference thread touches its two buffers, under the
- * session's dispatch gate (a pair makes the session exclusive), except at prepare, which zeroes
+ * The State value has no latch: only the inference thread touches its two buffers, one chunk at
+ * a time under the run list's hold of the session (a pair makes the session exclusive), except
+ * at prepare, which zeroes
  * them while no chunk exists, and a white-box reader at quiescence. An engine binds them as
  * plain memory: the read buffer is the model's State input of an inference and the write
  * buffer its State output, and a successful inference flips the two, so the state moves by
@@ -650,8 +651,8 @@ private:
 /// over at zeros). The OUTPUT half holds no value: its `m_partner`
 /// names the input slot whose write buffer it is bound to. On both halves `m_partner` is the
 /// slot of the other half, on the other side. Constructed in place (the ports name the
-/// buffers). The value and the generation are the inference thread's, under the session's
-/// dispatch gate (a pair makes the session exclusive), except at prepare, which zeroes them
+/// buffers). The value and the generation are the inference thread's, under the run list's hold
+/// of the session (a pair makes the session exclusive), except at prepare, which zeroes them
 /// while no chunk exists, and a white-box reader at quiescence.
 struct StatePort {
     /// The input half: the two buffers, all-zero bits, in `shape` and `dtype` (the spec's).
@@ -666,7 +667,7 @@ struct StatePort {
     std::optional<StateSlot> m_value;  ///< engaged on the input half only
     uint32_t m_partner = 0;            ///< the slot of the other half, on the other side
     /// The generation the value was last bound under; k_no_generation after prepare. Plain
-    /// field: the inference thread's, under the dispatch gate, like the value.
+    /// field: the inference thread's, under the run list's hold, like the value.
     uint64_t m_generation = k_no_generation;
     /// The state epoch the value was last bound under (SessionElement::m_state_epoch as the
     /// chunk carried it), adopted with the generation. The inference thread's, like it.

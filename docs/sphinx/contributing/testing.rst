@@ -48,23 +48,24 @@ directory decides the binary (``test/CMakeLists.txt``).
   objects with ``src/`` on the include path and ``ANIRA_STATIC``; every other binary links
   ``anira::anira`` and sees only what a consumer sees.
 - ``test_allocation`` (``test/abi/test_VariantSetAllocation.cpp``,
-  ``test/abi/test_HardEntryAllocation.cpp``, ``test/scheduler/test_DrainAllocation.cpp``) is a
-  binary of its own because it replaces the global ``operator new`` and ``operator delete``
-  (``test/support/allocation_probe.h``): it counts what a thread allocates and makes the n-th
-  request fail, so that a suite fails each allocation of a control entry in turn, or the one a
-  drain grows its stack with, and checks that the Hard entries of an inline handler, of a
+  ``test/abi/test_HardEntryAllocation.cpp``, ``test/scheduler/test_RunListAllocation.cpp``) is a
+  binary of its own because it replaces the global
+  ``operator new`` and ``operator delete`` (``test/support/allocation_probe.h``): it counts what a
+  thread allocates and makes the n-th request fail, so that a suite fails each allocation of a
+  control entry in turn, and checks that the Hard entries of an inline handler, of a
   worker handler under a driver ratio above 0 and of a hybrid handler, ask for nothing on the
-  driver thread. It is built
+  driver thread, and that the run list's removal of a session allocates nothing. It is built
   on Linux and macOS, and not under ThreadSanitizer or LeakSanitizer, whose runtimes define these
   operators themselves (``test/CMakeLists.txt`` has the reasons).
 - ``test_clock`` (``test/abi/test_DriverClock.cpp``) is a binary of its own because it defines
   ``clock_gettime`` and ``gettimeofday`` (``test/support/clock_probe.h``): ELF symbol interposition
   binds every clock read of the process to them, the C++ runtime's included, and they count the
   reads per thread before they forward to the C library. It checks that the driver thread reads no
-  clock inside the Hard entries of an inline handler, of a worker handler at a driver ratio of 0,
-  of a call that requests no Streamed output under a ratio above 0, and of a hybrid call that
-  shares nothing and has nothing in flight (one that shares its chunks reads it at its start, as a
-  wait can come). Each case first counts
+  clock inside the Hard entries of an inline handler and of a hybrid call that shares nothing and
+  has nothing in flight (one that shares its chunks reads it at its start, as a wait can come),
+  and at most once per call inside those of a worker handler at a driver ratio of 0 and of a
+  call that requests no Streamed output under a ratio above 0 (the read that dates the chunks it
+  hands to the inference threads, #337). Each case first counts
   what a measuring prepare reads on the same thread and skips, never passes, where the probe saw
   nothing. It is built on Linux alone, and not under AddressSanitizer or ThreadSanitizer, whose
   runtimes define ``clock_gettime`` themselves, nor under LeakSanitizer; elsewhere the inline
@@ -159,9 +160,10 @@ Three sanitizer presets gate the merge queue; each reproduces locally:
    library exempts four things on purpose (``detail::RtsanExempt`` in
    ``src/utils/RealtimeSanitizer.h``): the wait of an ordinary Hard entry under a driver ratio above
    0 (opened in ``Core::wait_for_chunk`` around the wait alone; the non-real-time mode's wait stays
-   checked); the wake of the inference threads asleep on the job queue, once per call that submits
-   jobs to inference threads of ``ANIRA_WAIT_BLOCKING`` (opened in ``detail::JobQueue::wake`` around
-   the kernel's wake alone, which only a sleeping thread calls for; the count's adds stay checked;
+   checked); the wake of the inference threads asleep on their group's semaphore, once per call
+   that pushes chunks to the run list for inference threads of ``ANIRA_WAIT_BLOCKING`` (opened in
+   ``scheduler::RunList::wake`` around the kernel's wake alone, which only a sleeping thread calls
+   for; the count's adds stay checked;
    ``AbiExecution.ASubmitWakesASleepingInferenceThreadOutsideTheScope`` proves it, and without the
    exemption it fails); the ``reset`` and ``process`` of an engine without
    ``ANIRA_ENGINE_FLAG_REALTIME_SAFE`` that a forced inline handler runs on the driver thread
@@ -241,18 +243,20 @@ probe is no test and has no ctest entry; it is built with every desktop test tre
 spelled ``immediate:paused:yield:first_sleep_us:factor:cap_us``; ``library`` is the schedule the
 build ships and ``blocking`` the library's ``ANIRA_WAIT_BLOCKING`` (an inference thread waiting
 for work, a driver-thread wait under ``driver_wait`` ``ANIRA_WAIT_BLOCKING``: the one wait of
-#302, the library schedule's immediate and paused looks and then a sleep on the job queue's
-semaphore or the chunk's, ``anira::Semaphore``). ``blocking:immediate:paused`` is that wait with
-another spin, ``blocking:0:0`` the semaphore alone. ``std`` is the driver-thread wait on
+#302, the library schedule's immediate and paused looks and then a sleep on the run list's
+semaphore, ``scheduler::RunList``, or the chunk's, ``anira::Semaphore``).
+``blocking:immediate:paused`` is that wait with another spin, ``blocking:0:0`` the semaphore
+alone. ``std`` is the driver-thread wait on
 ``std::binary_semaphore`` instead,
 the backend ``anira::Semaphore`` had on Linux and Apple platforms before #281
 (``src/utils/NativeSemaphore.h`` says what its timed wait does): it runs the ``completion``,
 ``driver_cpu`` and ``deadline`` metrics alone, and with libstdc++ ``std_spin``. Per shape it
 writes CSV rows of p50, p99 and max:
 
-- ``pickup``: an idle inference thread's latency from an enqueue to the job's dequeue, after idle
-  gaps of 0 to 1000 ms (the library's ``scheduler::InferenceThread`` on the shape, over a queue of
-  the probe's own and a stand-in session's placeholder jobs);
+- ``pickup``: an idle inference thread's latency from a chunk's push to its done signal, after
+  idle gaps of 0 to 1000 ms (the library's ``scheduler::InferenceThread`` on the shape, over a run
+  list of the probe's own, taking the one chunk of a stand-in session that was never initialised,
+  so that it runs no model and completes the chunk as zeros);
 - ``gap_cpu``: the inference thread's CPU over each of those idle gaps;
 - ``completion`` and ``driver_cpu``: a driver-thread wait's overshoot past a completion 0.002 to
   10 ms after its start (2 µs: within a blocking wait's spin; 10 µs: just past it), and the
