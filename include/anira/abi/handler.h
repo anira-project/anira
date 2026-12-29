@@ -1004,13 +1004,14 @@ ANIRA_API void ANIRA_CALL anira_handler_destroy(anira_handler* handler) ANIRA_NO
  * smallest legal window, the legal window nearest their middle), from which every
  * window's time is estimated (anira_plan_info.measured_low_window and the five fields
  * beside it); under a MEASURED budget each plan's row takes its figure and the session
- * the slowest (of a flexible window the largest its estimate gives any window a call
- * runs), so a switch to any variant runs within the latency the handler reports. The
- * core keeps what every pass measured as the model's figure (the pooled model, a model
- * given as bytes by a content hash of its bytes whoever owns them, a registered engine's
- * id, anira.v2.custom's engine object, and the processor's inference hooks:
- * anira_processor_desc.id), under either budget kind, for as long as its state lives: a
- * plan whose model has a figure at least as thorough as the contract's warm-up
+ * the slowest (where the calls vary in length, an estimate at or above every plan's at
+ * each window, each band of the grid's blocks sized for the largest it gives a window
+ * the band's calls hold), so a switch to any variant runs within the latency the handler
+ * reports. The core keeps what every pass measured as the model's figure (the pooled
+ * model, a model given as bytes by a content hash of its bytes whoever owns them, a
+ * registered engine's id, anira.v2.custom's engine object, and the processor's inference
+ * hooks: anira_processor_desc.id), under either budget kind, for as long as its state
+ * lives: a plan whose model has a figure at least as thorough as the contract's warm-up
  * (UNTIL_STABLE answers every warm-up, FIXED n a FIXED m <= n) runs no pass and reports
  * ANIRA_WARMUP_OUTCOME_REUSED with that measurement's counts and times, so identical
  * handlers report identical latency, and a prepare whose every plan reuses its figure

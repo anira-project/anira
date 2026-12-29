@@ -87,18 +87,20 @@ depend on the model alone:
   follow, and a Hard contract refuses it (``ANIRA_ERROR_CONFIG``, naming the tensor): declare its
   time ratio, or a fixed window on the anchor.
 
-**Each call runs the largest legal windows its elements allow.** The anchor elements a call brings
-join those waiting; while at least the smallest anchor hop waits, the call runs the largest legal
-anchor hop at or below what waits, one window after the other, and fewer than the smallest wait for
-the next call. A small block accumulates: under a window ``[64, 256]`` two blocks of 32 run as one
-window of 64. A large block splits: a block of 512 runs as two windows of 256. A block between runs
-at once as one window of its own length. Every inference runs at its own Time extent, on the window
-quantum's multiples, the overlap read from the stream's history whatever the window before it. This
-holds under worker, inline and hybrid execution, and a generator's windows follow the samples its
-pops ask for. The largest window a call can hold is the largest legal one at or below the smallest
-anchor hop less one, the most that waits, plus one block of ``host_block_max``. The engine's load
-record spans the windows from the smallest to that one, and every chunk's buffers are built for it.
-The plan report's ``window`` of a flexible slot is the smallest a call runs.
+**Each call runs the largest legal windows its elements allow.** This is the rule of every Hard
+session, with no setting to choose another; a fixed window is its case of one legal window, one
+inference per hop. The anchor elements a call brings join those waiting; while at least the smallest
+anchor hop waits, the call runs the largest legal anchor hop at or below what waits, one window
+after the other, and fewer than the smallest wait for the next call. A small block accumulates:
+under a window ``[64, 256]`` two blocks of 32 run as one window of 64. A large block splits: a block
+of 512 runs as two windows of 256. A block between runs at once as one window of its own length.
+Every inference runs at its own Time extent, on the window quantum's multiples, the overlap read
+from the stream's history whatever the window before it. This holds under worker, inline and hybrid
+execution, and a generator's windows follow the samples its pops ask for. The largest window a call
+can hold is the largest legal one at or below the smallest anchor hop less one, the most that waits,
+plus one block of ``host_block_max``. The engine's load record spans the windows from the smallest
+to that one, and every chunk's buffers are built for it. The plan report's ``window`` of a flexible
+slot is the smallest a call runs.
 
 **Each window's inference time.** The warm-up measures a plan at three lengths, each a pass of the
 contract's warm-up rule: the largest window a call runs first, which primes the engine's memory for
@@ -111,22 +113,46 @@ is concave then, and lies on or above the line over the whole range, closer to a
 sublinearly. One formula covers both, :math:`T_{est}(L) = \max(\text{line}(L),
 \text{parabola}(L))`, evaluated only between the smallest and the largest window, never
 extrapolated. A time that bends more sharply than a parabola between the points (a cliff, such as a
-cache size crossed) is underestimated, which shows as misses under the overload contract; a prepare
-never refuses a model for being slow. The plan row reports the three points, not the curve
-(``measured_low_window``, ``measured_mid_window``, ``measured_high_window`` and their
-``measured_low_ms``, ``measured_mid_ms``, ``measured_high_ms``; :ref:`usage-plan-report`),
+cache size crossed) is underestimated, which shows as misses under the overload contract, and under
+inline execution as a call that can overrun the host's period; a prepare never refuses a model for
+being slow, a forced inline execution whose calls cannot fit their period excepted (below). The
+plan row reports the three points, not the curve (``measured_low_window``,
+``measured_mid_window``, ``measured_high_window`` and their ``measured_low_ms``,
+``measured_mid_ms``, ``measured_high_ms``; :ref:`usage-plan-report`),
 ``budget_ms`` the largest window's figure under a measured budget and ``rt_factor`` the worst
 window's time per hop period, and the prepare's log names each plan's estimate and why
 (:doc:`../logging`). A fixed window measures its one window, as before.
 
-**The latency.** Hard reports one latency per session. Where the declared blocks hold sizes below
-the smallest legal window, what waits for the next call counts in every call's latency: fewer than
-the smallest anchor hop. A model whose smallest window is 1 waits for nothing, so an inline session
-whose every block is a legal window adds no latency, the classic plugin mode. Under worker and
-hybrid execution the latency adds the calls a window's inference may take, every window's time
-taken as the largest the session's estimate gives a window the calls of a block hold (an explicit
-budget's figure without a measured one), over every block of the contract's grid and every sequence
-of them (:ref:`latency-sequences`).
+**The latency, in plain words.** Hard reports one latency per session (``get_latency``), the delay
+a host compensates once: every call is delivered at it, so it is the worst call's. Per-call windows
+add to it in two ways:
+
+- **What waits.** Elements a call cannot run as a legal window wait for the next call: a block
+  below the smallest legal window, or what a split leaves below it (a block of 300 under
+  ``[64, 256]`` runs 256 and leaves 44). The host may pass such a block at any time, so the latency
+  counts the most that may wait, one less than the smallest anchor hop, in every call; nothing
+  where no block of the contract's grid leaves an element waiting (below).
+- **The inference.** Under worker and hybrid execution a window's result may come one or more calls
+  after the call that formed it, and the latency adds those calls, every window's time taken as
+  the largest the session's estimate gives a window the calls of a block hold (an explicit budget's
+  figure without a measured one), over every block of the contract's grid and every sequence of
+  them (:ref:`latency-sequences`). Inline execution runs every window inside its call and adds
+  nothing here.
+
+**No added latency**, the classic plugin mode, holds where both are nothing: inline execution, and
+every host block a legal window (a block above the largest splitting into legal windows with
+nothing left over). anira checks every block of the contract's grid: each must bring whole anchor
+elements that its call's windows consume exactly from nothing waiting. Then no call of any
+sequence of the blocks leaves an element waiting, each window is formed by the call that brings
+its first element, and the latency counts nothing for what waits (an inline session reports 0).
+This holds for any whole-element blocks over a smallest anchor hop of one element (a window from 1,
+with no window quantum above 1 and no time ratio that makes the anchor hops coarser). Where one
+block of the grid leaves elements waiting, the latency holds what may wait, one less than the
+smallest anchor hop, in every call. Inline at 48 kHz, ``[64, 4096]`` reports 0 samples under blocks
+of 64 to 512 on the quantum 64, every block a legal window, and 63 under blocks of 1 to 512 (a block
+of 37 waits for the next call); ``[1, 4096]`` reports 0 under both. The example
+``examples/minimal-inference/per-call-windows/`` runs the first (:ref:`examples-benchmarks`). A grid
+of more than 2^20 blocks is not checked and counts what may wait.
 
 **What prepare asks of the engines.** Every plan of a model with a flexible window runs on an engine
 that takes each call at its own Time extent (``ANIRA_ENGINE_FLAG_DYNAMIC_TIME``: every built-in
@@ -134,17 +160,40 @@ engine on the CPU path of a native build, a registered engine that declares it).
 candidate set a plan whose engine lacks it leaves the plan table; a named candidate without it, or a
 table left empty, fails the prepare with ``ANIRA_ERROR_NOT_SUPPORTED``, naming the engine and the
 tensor. A forced inline or hybrid execution runs the lengths on the driver thread and also needs the
-engine's real-time promise (``ANIRA_ENGINE_FLAG_REALTIME_SAFE``: no allocation for any legal length
-after the warm-up); auto runs such a plan on the inference threads. Under a forced inline execution
-(a forced hybrid that resolves to inline included) every call's inferences, each at its window's
-estimate, must fit that call's period at every block of the contract's grid, or the prepare fails with
-``ANIRA_ERROR_NOT_SUPPORTED`` naming the block: worker execution counts what the calls wait in its
-latency. ``anira_handler_add_variant`` asks the same of the plans it adds, under the execution
-the prepare resolved: a slow one beside an inline stream, forced or chosen by auto, is refused,
-since an add never builds the handler again as worker. A model whose export runs one length only
-fails its load with ``ANIRA_ERROR_CONFIG``, naming the Time axes. **A model of one length declares a
-fixed window**
-(``window_min = window_max``), which behaves as it always did on every engine.
+engine's real-time promise (``ANIRA_ENGINE_FLAG_REALTIME_SAFE`` beside it: no allocation, lock or
+system call at any legal length after prepare, :ref:`engines-flags`); auto runs such a plan on the
+inference threads. Under a forced inline execution (a forced hybrid that resolves to inline
+included) every call's inferences, each at its window's estimate, must fit that call's period at
+every block of the contract's grid, or the prepare fails with ``ANIRA_ERROR_NOT_SUPPORTED`` naming
+the block: worker execution counts what the calls wait in its latency.
+``anira_handler_add_variant`` asks the same of the plans it adds, under the execution the prepare
+resolved: a slow one beside an inline stream, forced or chosen by auto, is refused, since an add
+never builds the handler again as worker. A model whose export runs one length only
+fails its load with ``ANIRA_ERROR_CONFIG``, naming the Time axes.
+
+**When a model declares a fixed window.** A fixed window (``window_min = window_max``) is the one
+legal length, which behaves as it always did on every engine: one inference per hop, whatever the
+blocks (:doc:`../latency`). Declare one:
+
+- for an engine without per-call lengths: a registered engine without
+  ``ANIRA_ENGINE_FLAG_DYNAMIC_TIME``, a built-in engine on another provider than the CPU or under
+  WebAssembly, an export of one length;
+- for inline or hybrid execution on an engine without the real-time promise (every built-in
+  engine), where a fixed window runs with a Warning; or keep the flexible window under worker
+  execution;
+- for a model that should run one length whatever the host's blocks.
+
+A dynamic Time axis without a declared window derives the flexible window ``[1, unbounded]``
+(:ref:`usage-windows`), so it needs per-call lengths too. Up to 3.0.0-alpha.5 prepare pinned a
+flexible window to one length on any engine: the largest legal anchor hop at or below
+``host_block_max``, else the smallest above it, plus the window's overlap (the ``window`` that
+release's plan report showed). A model that relied on that declares that window as its fixed one:
+
+.. code-block:: cpp
+
+    // a model exported for 512 samples per inference
+    spec.window(512, 512, 0);   // anira_tensor_spec_set_window(spec, 512, 512, 0)
+                                // in the model file: "window": {"min": 512, "max": 512}
 
 A model whose audio input is flexible and whose latent output runs at ``time_ratio(1, 2048)`` has
 the anchor hops 2048, 4096, ...: it runs 2048 per inference under every block, and a call of a block
@@ -258,9 +307,11 @@ four inferences; under an explicit budget the timings are only reported.
   ``NONE`` or ``FIXED`` 0 is ``ANIRA_ERROR_CONFIG``.
 - **Per plan, the worst case:** under a measured budget every plan row takes its own figure
   (``anira_plan_info.budget_ms``, unrounded, without a margin) and the session runs the slowest
-  plan's. The session is then sized again for it, which starts the stream over, so nothing of the
-  pass reaches the stream or the declared state; when that changes the entry count, the registered
-  engines and the processor are unprepared and prepared again with the final record.
+  plan's; where the calls vary in length, an estimate at or above every plan's at each window
+  (:ref:`usage-flexible-windows`). The session is then sized again for it, which starts the
+  stream over, so nothing of the pass reaches the stream or the declared state; when that changes
+  the entry count, the registered engines and the processor are unprepared and prepared again with
+  the final record.
 - A measured latency depends on the machine and its load at the prepare; an explicit budget gives a
   reproducible one. A model too slow for the stream is not refused: the session is sized for one
   host block's burst, the stream misses blocks under the miss policy, and the plan's real-time
@@ -614,7 +665,7 @@ Driver ratio, ring dtypes, latencies, variant state, host domains, edge cost
   no key), is resolved by the prepare: to 0 under worker execution, to 0.5 under inline execution
   (:ref:`usage-execution`), where nothing waits and the ratio is the share of a block's period the
   inferences may take, and to 0.5 under hybrid execution, where it is the driver thread's wait and
-  the latency's wait share (:ref:`usage-hybrid`). ``get_driver_ratio()``
+  the latency's wait share (:ref:`hybrid execution <usage-hybrid>`). ``get_driver_ratio()``
   (``anira_handler_get_driver_ratio``) answers what the prepare resolved, the contract's getter what
   was set. Above 0 a worker handler's ordinary ``process`` and ``pop_data`` wait for a requested Streamed block up
   to that share of the call's own block's period, and the latency counts on that wait

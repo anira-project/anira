@@ -90,6 +90,27 @@ session is sized for one host block's burst and the stream misses blocks under t
 Hold the plan and ask the user ("Try nonetheless", :ref:`usage-plan-report`), or pick another
 engine or provider, a smaller model, a larger block. An offline render is never held.
 
+Prepare refuses a flexible window with ``ANIRA_ERROR_NOT_SUPPORTED``
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+A flexible window (``window_min < window_max`` on a dynamic Time axis, or no window on one, which
+derives ``[1, unbounded]``) promises that the model runs any legal length per call, and the message
+names the tensor and what each plan's engine lacks (:ref:`usage-flexible-windows`):
+
+- "an engine without per-call lengths (``ANIRA_ENGINE_FLAG_DYNAMIC_TIME``)": a registered engine
+  without the flag, or a built-in engine on another provider than the CPU or under WebAssembly.
+  Declare a fixed window, ``window_min = window_max``, at the length the model runs.
+- "does not promise to run a new length without allocating (``ANIRA_ENGINE_FLAG_REALTIME_SAFE``)":
+  a forced inline or hybrid execution runs the lengths on the driver thread. Run worker execution
+  (or leave ``auto``, which does), or declare a fixed window.
+- "a call of the host block of N samples of the anchor runs up to ... beyond its period": under a
+  forced inline execution a call's windows cannot fit the call's period at that block. Run worker
+  execution, whose latency counts the calls an inference takes, or, where the host's blocks never
+  get that small, declare its true ``host_block_min``.
+
+Up to 3.0.0-alpha.5 a flexible window ran one pinned length on any engine; such a model now needs
+one of the above.
+
 Prepare fails with ``ANIRA_ERROR_INVALID_STATE`` about the warm-up
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 

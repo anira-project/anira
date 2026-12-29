@@ -255,6 +255,47 @@ void for_each_band(const LatencyCalculator::BlockGrid& grid, Visit&& visit) {
     }
 }
 
+/// The most blocks of a grid grid_leaves_nothing_waiting() walks; a grid of more is taken as one
+/// whose calls may leave elements waiting (the adaptation stays, which is safe).
+constexpr int64_t k_most_blocks_walked = int64_t{1} << 20;
+
+/// Whether no call of any sequence of the grid's blocks leaves an anchor element waiting, where the
+/// calls vary in length (D22's plugin case, every host block a legal window or a whole number of
+/// them): every block of the grid brings whole anchor elements (block * R / G, R the smallest
+/// anchor hop), and from nothing waiting the windows a call forms of them one after the other
+/// (CallAnchorHops::next_hop: the largest window a call holds while that many remain, then the
+/// largest legal one at or below the rest, then windows of the smallest over what that leaves)
+/// consume them exactly. Then every call starts with nothing waiting, by induction over the calls,
+/// whatever the order of the blocks, and each window is formed by the call that brings its first
+/// element. Each of the grid's blocks is checked: its two ends and its multiples, at most
+/// k_most_blocks_walked of them (false beyond).
+bool grid_leaves_nothing_waiting(const capi::CallAnchorHops& calls,
+                                 const LatencyCalculator::BlockGrid& grid) {
+    const int64_t hop = calls.m_smallest;
+    if (hop <= 0 || calls.m_largest < hop) { return false; }
+    // A block of `block` units brings whole elements where block * R is a multiple of G: the part
+    // below a hop, (block mod G) * (R mod G), both below 2^31, within int64.
+    const int64_t hop_mod = hop % grid.m_hop;
+    const auto consumed_exactly = [&](int64_t block) {
+        if ((block % grid.m_hop) * hop_mod % grid.m_hop != 0) { return false; }
+        // The windows over the block's elements, in closed form: the largest a call holds (a legal
+        // one) while that many remain, then the largest legal one at or below the rest, which
+        // leaves less than the step, where only windows of the smallest fit (the next legal one
+        // is the smallest plus the step): exact where that remainder is a multiple of R.
+        const int64_t left = elements_brought(block, grid.m_hop, hop) % calls.m_largest;
+        return (left - calls.next_hop(left)) % hop == 0;
+    };
+    if (!consumed_exactly(grid.m_first) || !consumed_exactly(grid.m_last)) { return false; }
+    if (!grid.has_multiples()) { return true; }
+    const int64_t first = grid.first_multiple() / grid.m_quantum;
+    const int64_t last = grid.last_multiple() / grid.m_quantum;
+    if (last - first >= k_most_blocks_walked) { return false; }
+    for (int64_t k = first; k <= last; ++k) {
+        if (!consumed_exactly(k * grid.m_quantum)) { return false; }
+    }
+    return true;
+}
+
 /// What the windows of one call take on one executor, at most, and how many they are.
 struct CallWindows {
     double m_time = 0.0;
@@ -919,6 +960,9 @@ LatencyCalculator::LatencyCalculator(const capi::Derived& derived,
     // contract's one block.
     const BlockGrid grid = block_grid(derived, hard);
     m_is_range = grid.m_first < grid.m_last;
+    // Where the calls vary in length and every block of the grid is consumed exactly by its call's
+    // windows, nothing ever waits: no adaptation (D22's plugin case).
+    m_nothing_waits = m_calls_vary && grid_leaves_nothing_waiting(calls, grid);
 
     // Calls that vary in length (D22): each runs the largest legal windows its elements allow,
     // sized by the bound of size_for_varying_windows() instead of the closed forms below, which
@@ -982,8 +1026,9 @@ void LatencyCalculator::size_for_varying_windows(const capi::CallAnchorHops& cal
             "contract: the latency of the host blocks under this inference time is too large to "
             "represent.");
     }
-    // Lambda = (U - 1) / U + D j / G hops at the worst block.
-    m_varying_numerator = (m_varying_units - 1) + (worst.m_delay * factor);
+    // Lambda = (U - 1) / U + D j / G hops at the worst block, without the adaptation where nothing
+    // ever waits: each window is then formed by the call that brings its first element.
+    m_varying_numerator = (m_nothing_waits ? 0 : m_varying_units - 1) + (worst.m_delay * factor);
     m_num_structs = static_cast<size_t>(std::max<int64_t>(worst.m_structs, 1));
     m_feasible = worst.m_feasible;
 }
@@ -1065,20 +1110,24 @@ void LatencyCalculator::size_for_block_sequences(const capi::CallAnchorHops& cal
     // Else a burst host's sequences decide, in units of 1/U hops (U = G, or lcm(G, R) where the
     // calls vary: the units of size_for_varying_windows()), every time in the same units of the
     // hop's period. A window j is formed by a call that starts at most when the elements before it
-    // arrived (fewer than R had waited), a_j <= O_j + U - 1, at the start of its device period or
-    // after the calls before it in the period returned, and must be done when the first call that
-    // needs it, A > Lambda U + O_j, has waited its own block's share b beta. That call is one of
-    // the window's own period, which holds at most X: the latency must then hold the period, Lambda
-    // U >= U - 1 + X (or, where a period holds one block, 2 M > X, the largest block whose wait the
-    // window outlasts); or one of a later period, which starts at least the smallest block M after
-    // the window's call and no earlier than X before the samples it brings: the time between the
-    // two is at least Lambda U + 2 - U - Omega, Omega the most a period's blocks s up to the call
-    // less its wait b beta can be, X - beta M where two blocks fit in a period (2 M <= X), else (1
-    // - beta) X. The window must be done by then: its own time and the pickup after its start, or a
-    // queue of windows formed before it (a QueueBound, against beta M for its own period and M +
-    // beta M for a later one).
+    // arrived (fewer than R had waited), a_j <= O_j + W, W = U - 1, at the start of its device
+    // period or after the calls before it in the period returned, and must be done when the first
+    // call that needs it, A > Lambda U + O_j, has waited its own block's share b beta. Where
+    // nothing ever waits (m_nothing_waits) W = 0: each window is formed by the call that brings its
+    // first element, which starts at or before that element. The first call that needs the window
+    // is one of the window's own period, which holds at most X: the latency must then hold the
+    // period, Lambda U >= W + X (or, where a period holds one block, 2 M > X, the largest block
+    // whose wait the window outlasts); or one of a later period, which starts at least the smallest
+    // block M after the window's call and no earlier than X before the samples it brings: the time
+    // between the two is at least Lambda U + 1 - W - Omega, Omega the most a period's blocks s up
+    // to the call less its wait b beta can be, X - beta M where two blocks fit in a period (2 M <=
+    // X), else (1 - beta) X. The window must be done by then: its own time and the pickup after its
+    // start, or a queue of windows formed before it (a QueueBound, against beta M for its own
+    // period and M + beta M for a later one).
     const int64_t units = m_calls_vary ? m_varying_units : grid.m_hop;
     const auto unit = static_cast<double>(units);
+    const int64_t waiting_units = m_nothing_waits ? 0 : units - 1;
+    const auto waiting = static_cast<double>(waiting_units);
     // U is a multiple of G: each unit of the grid is a whole number of these units.
     const int64_t units_per_grid_unit = units / grid.m_hop;
     const auto per_grid_unit = static_cast<double>(units_per_grid_unit);
@@ -1106,20 +1155,19 @@ void LatencyCalculator::size_for_block_sequences(const capi::CallAnchorHops& cal
     const auto bound_by = [&](const auto& model) {
         const QueueBound own = model(own_wait);
         if (!own.m_keeps_up) { return; }
-        double needed = unit - 1.0;
+        double needed = waiting;
         // A queue that outlasts the smallest block's wait: a call of the window's own period may
         // need it, which the latency then holds (where a period holds one block, the largest whose
         // wait the window's delay outlasts).
         if (own.m_passes) {
             needed = std::max(needed,
-                              unit - 1.0 +
-                                  (two_blocks_fit || !(m_beta > 0.0)
-                                       ? host.m_largest
-                                       : std::min(host.m_largest, own.m_delay / m_beta)));
+                              waiting + (two_blocks_fit || !(m_beta > 0.0)
+                                             ? host.m_largest
+                                             : std::min(host.m_largest, own.m_delay / m_beta)));
         }
         // One that outlasts a smallest block and its wait: a call of a later period may.
         if (const QueueBound later = model(later_wait); later.m_passes) {
-            needed = std::max(needed, unit - 2.0 + burst + later.m_queue);
+            needed = std::max(needed, waiting - 1.0 + burst + later.m_queue);
         }
         latency = std::min(latency, needed);
         delay = std::min(delay, own.m_delay);
@@ -1156,9 +1204,11 @@ void LatencyCalculator::size_for_block_sequences(const capi::CallAnchorHops& cal
         bound_by([&](double wait) { return calls_in_order(host, wait, peak, share); });
     }
     // No model keeps up: the pool falls behind the blocks themselves, which the closed forms flag
-    // (a call's windows at their sum keep up wherever their batches on n lanes do, calls_in_order),
-    // and the burst they sized stands. The flag is set again for a session that reaches this
-    // alone; an unbounded latency must not reach the refusal below.
+    // first (one window per hop keeps up on the lanes exactly where they do; where the calls vary,
+    // a call's windows at their sum keep up wherever their batches on n lanes do, calls_in_order),
+    // so no session is known to reach this return alone. The flag is set again all the same, the
+    // burst the closed forms sized stands, and an unbounded latency must not reach the refusal
+    // below.
     if (std::isinf(latency)) {
         m_feasible = false;
         return;
@@ -1168,15 +1218,17 @@ void LatencyCalculator::size_for_block_sequences(const capi::CallAnchorHops& cal
             "contract: the latency of the host blocks under this inference time is too large to "
             "represent.");
     }
-    if (latency > unit - 1.0) {
+    if (latency > waiting) {
         m_sequence_units = units;
-        m_sequence_numerator = std::max(units - 1, ceil_with_epsilon(latency));
+        m_sequence_numerator = std::max(waiting_units, ceil_with_epsilon(latency));
     }
     // The windows formed and not yet collected: those formed after the first not done when the
     // last call collected, which started at most its delay before, a period and fewer than R
     // elements before that call's block: fewer than (2 X + delay + U - 1) / U windows of R. A
     // delay of at most the smallest block ends before the next period starts, so that only the
-    // last call's period and the call's own block hold them: at most (2 X + U - 1) / U.
+    // last call's period and the call's own block hold them: at most (2 X + U - 1) / U. Where
+    // nothing ever waits the count keeps the U - 1 all the same: at most one slot more, memory
+    // only.
     if (delay > 0.0) {
         const int64_t slots =
             delay <= smallest

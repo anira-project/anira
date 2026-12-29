@@ -26,6 +26,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <memory>
 #include <ratio>
 #include <span>
 #include <string>
@@ -35,6 +36,7 @@
 #include "capi/validate.h"  // IWYU pragma: keep (capi::CallAnchorHops, which largest_per_hop takes)
 #include "handler_support.h"
 #include "scheduler/HardStream.h"
+#include "scheduler/LatencyCalculator.h"
 #include "scheduler/SessionElement.h"
 #include "scheduler/TimeEstimate.h"
 
@@ -93,9 +95,12 @@ constexpr EngineTime k_erratic{.m_a = 0.2, .m_b = 0.0004, .m_erratic_window = 64
 /// Level: a large overhead and little per element (0.51 ms at the smallest window, 0.91 ms at the
 /// largest), above the convex engine at the small windows and far below it at the large ones.
 constexpr EngineTime k_level{.m_a = 0.5, .m_b = 0.0001};
-/// Its overhead heavier (0.91 ms at the smallest window, 0.95 ms at a window of 512): above the
-/// plugin engine at the small windows, below it at 512.
-constexpr EngineTime k_heavy_level{.m_a = 0.9, .m_b = 0.0001};
+/// Its overhead heavier (0.76 ms at the smallest window, 0.80 ms at a window of 512): above the
+/// plugin engine at the small windows, below it at 512 by a quarter, more than the 20 % spread a
+/// stable warm-up accepts.
+constexpr EngineTime k_heavy_level{.m_a = 0.75, .m_b = 0.0001};
+/// Half the linear engine's time at every window (0.11 ms at the smallest, 0.93 ms at the largest).
+constexpr EngineTime k_light{.m_a = 0.1, .m_b = 0.0002};
 
 constexpr const char* k_linear_id = "test.estimate_linear";
 constexpr const char* k_sublinear_id = "test.estimate_sublinear";
@@ -106,6 +111,7 @@ constexpr const char* k_humped_id = "test.estimate_humped";
 constexpr const char* k_erratic_id = "test.estimate_erratic";
 constexpr const char* k_level_id = "test.estimate_level";
 constexpr const char* k_heavy_level_id = "test.estimate_heavy_level";
+constexpr const char* k_light_id = "test.estimate_light";
 
 /// The calls of the erratic engine at its erratic window.
 std::atomic<uint64_t> g_erratic_calls{0};
@@ -355,6 +361,10 @@ TEST(AbiEstimate, EachShapeGetsItsEstimateAndTheRowReportsItsPoints) {
         ("plan 2 (" + std::string(k_convex_id) + ", cpu): estimate:").c_str(),
         "native");
     EXPECT_NE(convex.m_message.find("on or below it"), std::string::npos) << convex.m_message;
+    // The session's record names the estimate it is sized for, whose peak may lie above every
+    // plan's own figure, not the slowest plan's.
+    EXPECT_EQ(records("measured (the peak of an estimate covering 3 plans at each window)"), 1U);
+    EXPECT_EQ(records("measured (the slowest of"), 0U);
 #endif
 }
 
@@ -715,10 +725,42 @@ TEST(AbiEstimate, AnAddedVariantSlowerAtSomeWindowsWarnsThoughItsPeakIsLower) {
 #endif
 }
 
+// The comparison's other side: beside a worker stream measured on the linear engine, a variant on
+// the light engine, below the stream's estimate at every window, is covered, and the add is silent.
+TEST(AbiEstimate, AnAddedVariantBelowTheStreamAtEveryWindowDoesNotWarn) {
+    ASSERT_TRUE(anira_test::fresh_core());
+    const anira_test::Context context(2, anira_test::k_default_wait, ANIRA_LOG_INFO);
+    anira_test::RecordCollector collector;
+    constexpr std::array<const char*, 2> k_ids{k_linear_id, k_light_id};
+    constexpr std::array<const EngineTime*, 2> k_times{&k_linear, &k_light};
+    constexpr std::array<const char*, 1> k_stream_ids{k_linear_id};
+    constexpr std::array<const char*, 1> k_added_ids{k_light_id};
+    Rig rig(context, k_ids, k_times, model_of(k_stream_ids, k_low, k_quantum));
+    ASSERT_EQ(rig.prepare(measured_contract(32.0, 4096.0, 0.0, ANIRA_EXECUTION_WORKER)), ANIRA_OK)
+        << rig.m_err.message;
+    const anira::TimeEstimate stream =
+        anira_test::session_of(rig.m_handler)->hard_stream().m_budget;
+    const ModelConfig added_model = model_of(k_added_ids, k_low, k_quantum);
+    uint32_t index = 99;
+    anira_error err = ANIRA_ERROR_INIT;
+    ASSERT_EQ(anira_handler_add_variant(rig.m_handler, added_model.native(), &index, &err),
+              ANIRA_OK)
+        << err.message;
+    const std::vector<anira_plan_info> rows = rig.rows();
+    ASSERT_EQ(rows.size(), 2U);
+    EXPECT_TRUE(stream.covers(estimate_of(rows[1])));
+#ifdef ENABLE_LOGGING
+    EXPECT_EQ(anira_test::count_records(collector,
+                                        "needs more per inference than the stream is sized for",
+                                        "native"),
+              0U);
+#endif
+}
+
 // A hybrid stream's batches read the estimates window by window too. On windows of 64 to 512 (a
 // call of 4096 runs eight) and host blocks from 64, a stream measured on the plugin engine (0.18 ms
 // at the smallest window, 1.07 ms at the largest) collects every batch in its own call. A variant
-// added on the heavy level engine (0.91 ms and 0.95 ms), whose peak is the lower, takes more than
+// added on the heavy level engine (0.76 ms and 0.80 ms), whose peak is the lower, takes more than
 // the driver's share of a block of 64 at the smallest window: its batches need a call more than
 // the stream's delay, and the add warns.
 TEST(AbiEstimate, AHybridAddReadsTheStreamsEstimateAtEachWindow) {
@@ -747,6 +789,21 @@ TEST(AbiEstimate, AHybridAddReadsTheStreamsEstimateAtEachWindow) {
     const anira::TimeEstimate added = estimate_of(rows[1]);
     EXPECT_LT(added.peak(), stream.peak()) << "the added plan's peak is the lower";
     EXPECT_GT(added.at(k_low), stream.at(k_low) * 2.0) << "its smallest window takes longer";
+    // The two delays the add compares, each window at its estimate: the stream collects every
+    // batch in its own call, the added plan a call later at a block of 64. Compared by their peaks
+    // alone (one time for every window) the stream's delay would be a call too, and no add warns.
+    const std::shared_ptr<anira::SessionElement> session = anira_test::session_of(rig.m_handler);
+    ASSERT_NE(session, nullptr);
+    const auto delay = [&](const anira::TimeEstimate& times) {
+        return anira::LatencyCalculator::hybrid_delay(session->m_derived,
+                                                      session->hard_stream().m_contract,
+                                                      session->m_num_instances,
+                                                      times,
+                                                      session->hard_stream().m_pickup_margin_ms);
+    };
+    EXPECT_EQ(delay(stream), 0) << "the stream's batches";
+    EXPECT_EQ(delay(added), 1) << "the added plan's batches";
+    EXPECT_EQ(delay(anira::TimeEstimate::flat(stream.peak())), 1) << "the stream's peak alone";
 #ifdef ENABLE_LOGGING
     EXPECT_EQ(anira_test::count_records(collector, "the hybrid stream is sized for", "native"), 1U);
 #endif

@@ -286,7 +286,7 @@ A debug preset is also available via `cmake --preset wasm-debug` / `cmake --buil
 - [Simple JUCE Audio Plugin](https://github.com/anira-project/anira/tree/main/examples/juce-audio-plugin/): Demonstrates how to use anira in a real-time JUCE / VST3 plugin, with a "Try nonetheless" button for a backend too slow for the machine.
 - [CLAP Plugin Example](https://github.com/anira-project/anira/tree/main/examples/clap-audio-plugin/): Demonstrates how to use anira in a real-time CLAP plugin, with a "Try nonetheless" parameter.
 - [Benchmark](https://github.com/anira-project/anira/tree/main/examples/benchmark/): Demonstrates how to use anira for benchmarking of different neural network models, backends and audio configurations, with the Google Benchmark fixture of `examples/benchmark/fixture/` to copy into a project of your own.
-- [Minimal Inference](https://github.com/anira-project/anira/tree/main/examples/minimal-inference/): Demonstrates how minimal inference applications can be implemented in every engine.
+- [Minimal Inference](https://github.com/anira-project/anira/tree/main/examples/minimal-inference/): Demonstrates how minimal inference applications can be implemented in every engine, and per-call windows through the anira runtime, run inline with no added latency.
 - [Web examples](https://github.com/anira-project/anira/tree/main/web/examples/): A model file in the browser, and a processor and an engine written in TypeScript.
 
 ### Other examples

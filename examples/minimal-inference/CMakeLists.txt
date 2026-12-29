@@ -13,3 +13,6 @@ endif()
 if(ANIRA_WITH_ONNXRUNTIME)
     add_subdirectory(onnxruntime)
 endif()
+# The anira runtime with an engine of the example's own: per-call windows under a Hard contract,
+# inline, with no added latency. Every build has it.
+add_subdirectory(per-call-windows)

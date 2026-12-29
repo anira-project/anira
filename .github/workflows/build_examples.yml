@@ -1,8 +1,8 @@
 name: build_examples
 
 # Builds every enabled example (JUCE/CLAP plugins, minimal-inference) per
-# platform and linkage in the merge queue; pull requests report only the
-# result stub.
+# platform and linkage in the merge queue, and runs the per-call windows
+# example; pull requests report only the result stub.
 
 on:
   # PR runs are stubs: only the result job reports (queue entry requires it);
@@ -84,6 +84,12 @@ jobs:
           # builds), so build everything. In the matrix file, so that the warm rows of
           # warm_caches.yml build with the same args (the ccache key).
           CMAKE_BUILD_ARGS: ${{ matrix.args }}
+      # The one example that needs no host, no device and no model file: it streams a block
+      # sequence through an inline handler and fails unless every block comes back at once.
+      - name: run the per-call windows example
+        shell: bash
+        run: |
+          "${{ matrix.tree }}/examples/minimal-inference/per-call-windows/minimal-per-call-windows"
 
   # The queue's required status for this workflow. Every needed job must succeed,
   # except, in the merge queue, a macOS leg that GitHub never gave a runner ("not
