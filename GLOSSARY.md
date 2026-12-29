@@ -28,6 +28,13 @@ fields that refine it, which every thread of the group applies at its start. The
 level stays above the normal threads'.
 _Avoid_: scheduling class (the class of work is REALTIME or NORMAL)
 
+**Scheduling class**:
+A handler's class of work and its value, set on its contract: REALTIME with a priority from 1 to 99
+(every Hard handler; AUTO resolves to 80) or NORMAL with a nice value (an Async contract's). It picks
+the thread group and orders the run list, and never reaches the kernel: the threads' OS priority is
+their group's thread policy.
+_Avoid_: thread priority, OS priority (the thread policy's)
+
 ## Execution
 
 **Worker execution**:
@@ -66,6 +73,12 @@ driver thread alone pushes, and its hold while its chunks run one at a time (`sc
 _Avoid_: queue, producer
 
 ## Latency
+
+**Deadline**:
+When a Hard chunk is due: the start of the first call that pops one of its samples, plus that call's
+wait share under its driver ratio, for the earliest any host of its contract's grid of blocks may
+need it. Within one priority the run list takes the chunk due first.
+_Avoid_: due time, expiry
 
 **Pickup margin**:
 The time a handler's latency allows, once per call, from handing an inference to an idle inference

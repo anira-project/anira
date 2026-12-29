@@ -127,7 +127,9 @@ How the inference threads are scheduled
 ---------------------------------------
 
 Each thread group has an OS policy, ``anira_thread_policy``: a portable level and the Linux and
-Apple fields that refine it, every field AUTO by default. ``realtime_thread_policy(policy)`` and
+Apple fields that refine it, every field AUTO by default. The policy alone sets the OS priority of
+the group's threads; a handler's scheduling priority orders the run list and never reaches the
+kernel (:ref:`scheduling-os-priority`). ``realtime_thread_policy(policy)`` and
 ``normal_thread_policy(policy)`` set it (in C ``anira_context_config_set_realtime_thread_policy``
 and ``_set_normal_thread_policy``, a getter each; in a context file the objects
 ``"realtime_thread_policy"`` and ``"normal_thread_policy"``, :ref:`usage-json`):
