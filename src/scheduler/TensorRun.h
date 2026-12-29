@@ -68,6 +68,13 @@ inline std::optional<size_t> bytes_of(std::span<const int64_t> extents,
     return bytes;
 }
 
+/// `bytes` rounded up to `alignment` (a power of two, 1 or more): where the next buffer of a chunk
+/// starts; nothing when the round-up passes size_t. The one rounding of every chunk sum.
+inline std::optional<size_t> padded(size_t bytes, size_t alignment) noexcept {
+    if (bytes > SIZE_MAX - (alignment - 1)) { return std::nullopt; }
+    return (bytes + alignment - 1) / alignment * alignment;
+}
+
 /// Whether the tensor names one pointer per channel (ANIRA_TENSOR_PLANAR).
 inline bool is_planar(const anira_tensor& tensor) noexcept {
     return (tensor.flags & static_cast<uint32_t>(ANIRA_TENSOR_PLANAR)) != 0U;

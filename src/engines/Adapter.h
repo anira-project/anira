@@ -190,6 +190,8 @@ private:
 /// smallest Time extent a call carries on it (the template's for a tensor whose Time axis does
 /// not vary, TensorInfo::time_varies): what warm_up_over_scratch runs over. A data-dependent
 /// axis is described at a capacity of 1: an adapter discards what its warm-up produces there.
+/// Throws StatusError ANIRA_ERROR_CONFIG when the template's bytes do not fit the address space
+/// (tensor_run::bytes_of): the scratch is never smaller than its descriptor.
 void warm_up_scratch(const TensorInfo& record,
                      bool at_smallest,
                      std::vector<std::byte>& bytes,

@@ -295,12 +295,12 @@ SessionElement::ThreadSafeStruct::ThreadSafeStruct(const std::vector<capi::Deriv
             if (!stored(state, slot)) { continue; }
             const std::optional<size_t> count =
                 tensor_run::bytes_of(specs[slot].m_dims, specs[slot].m_dtype);
-            if (!count.has_value() || *count > SIZE_MAX - (alignment - 1)) {
+            const std::optional<size_t> padded =
+                count.has_value() ? tensor_run::padded(*count, alignment) : std::nullopt;
+            if (!padded.has_value() || *padded > SIZE_MAX - total) {
                 throw refuse(is_input, slot, specs[slot]);
             }
-            const size_t padded = (*count + alignment - 1) / alignment * alignment;
-            if (padded > SIZE_MAX - total) { throw refuse(is_input, slot, specs[slot]); }
-            total += padded;
+            total += *padded;
             bytes[slot] = *count;
         }
         return bytes;
@@ -327,7 +327,8 @@ SessionElement::ThreadSafeStruct::ThreadSafeStruct(const std::vector<capi::Deriv
             if (stored(state, slot)) {
                 data = m_block.data() + offset;
                 buffers[slot] = std::span<std::byte>(data, sizes[slot]);
-                offset += (sizes[slot] + alignment - 1) / alignment * alignment;
+                // Checked in sizes_of: the round-up fits, and so does the running sum.
+                offset += tensor_run::padded(sizes[slot], alignment).value_or(0);
             }
             anira_tensor_init_host(&tensors[slot],
                                    data,

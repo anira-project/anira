@@ -202,13 +202,19 @@ int64_t padded_window(const JobSlot& slot, int64_t extent) noexcept ANIRA_NONBLO
     return window;
 }
 
-// a * num / den when it is a count; -1 otherwise.
+// a * num / den when it is a count; -1 otherwise, a negative anchor and a product past int64
+// included (the anchor's extent is the host's, read before its own check).
 int64_t follow(int64_t anchor, const JobSlot& slot) noexcept ANIRA_NONBLOCKING {
     if (slot.m_ratio_num == slot.m_ratio_den) { return anchor; }
+    if (anchor < 0 || slot.m_ratio_num <= 0 || slot.m_ratio_den <= 0) { return -1; }
+    const int64_t num = slot.m_ratio_num;
     const int64_t whole = anchor / slot.m_ratio_den;
     const int64_t rest = anchor % slot.m_ratio_den;
-    if ((rest * slot.m_ratio_num) % slot.m_ratio_den != 0) { return -1; }
-    return (whole * slot.m_ratio_num) + (rest * slot.m_ratio_num / slot.m_ratio_den);
+    if (whole > INT64_MAX / num || rest > INT64_MAX / num) { return -1; }
+    if ((rest * num) % slot.m_ratio_den != 0) { return -1; }
+    const int64_t head = whole * num;
+    const int64_t tail = rest * num / slot.m_ratio_den;
+    return head > INT64_MAX - tail ? -1 : head + tail;
 }
 
 // The extents of a job on its Time axes: the anchor's (the job's and the one its inference runs

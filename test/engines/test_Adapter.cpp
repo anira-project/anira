@@ -2708,3 +2708,25 @@ TEST(AdapterLiteRt, AnAcceleratorBindsTheSlotsInPlace) {
 }
 
 #endif  // USE_LITERT
+
+// The warm-up's scratch is sized with every product checked: a template whose bytes pass the
+// address space is refused (StatusError ANIRA_ERROR_CONFIG), never a scratch smaller than the
+// descriptor over it (#341).
+TEST(Adapter, AWarmUpScratchPastTheAddressSpaceIsRefused) {
+    anira::engine::TensorInfo record;
+    record.m_dims = {int64_t{1} << 62};
+    record.m_dtype = ANIRA_DTYPE_F32;
+    std::vector<std::byte> bytes;
+    anira_tensor tensor{};
+    try {
+        anira::engine::warm_up_scratch(record, false, bytes, tensor);
+        ADD_FAILURE() << "a scratch past the address space was described";
+    } catch (const anira::StatusError& error) {
+        EXPECT_EQ(error.status(), ANIRA_ERROR_CONFIG);
+        EXPECT_TRUE(bytes.empty());
+    }
+    record.m_dims = {2, 3};
+    anira::engine::warm_up_scratch(record, false, bytes, tensor);
+    EXPECT_EQ(bytes.size(), size_t{2} * 3 * 4);
+    EXPECT_EQ(tensor.shape[1], 3);
+}
