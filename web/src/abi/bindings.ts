@@ -8242,8 +8242,9 @@ export class AniraBindings {
 
   /**
    * Why a ticket's job ended CANCELLED or FAILED. CANCELLED: ANIRA_OK with "cancelled"
-   * for the host's anira_handler_ticket_cancel, ANIRA_ERROR_INVALID_STATE for a job a
-   * prepare or destroy of the handler cancelled. FAILED: the status of what failed with a
+   * for the host's anira_handler_ticket_cancel (a job a prepare or a destroy of the
+   * handler cancelled goes with the handler's ticket table in this pre-release: its
+   * ticket answers ANIRA_ERROR_TICKET_STALE). FAILED: the status of what failed with a
    * message naming it: an engine's status (ANIRA_ERROR_ENGINE and the like, naming the
    * plan), a processor's inference hook's, ANIRA_ERROR_CAPACITY for a data-dependent
    * output the model made past its destination's capacity (the message names the slot,
