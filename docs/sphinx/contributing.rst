@@ -123,4 +123,7 @@ Building the documentation
 The pages land in ``build/docs/docs/sphinx/html/``. On any other tree, ``-DANIRA_WITH_DOCS=ON`` and
 the ``sphinx-docs`` target build them into that tree's ``docs/sphinx/html/``. The build runs
 Doxygen, Breathe and TypeDoc (through sphinx-js), with the Python packages in a virtual
-environment it creates in the build tree.
+environment it creates in the build tree. Its warnings also go to ``docs/sphinx/warnings.log`` in
+the tree. The docs workflow (``build_docs_and_deploy``) fails on any warning there but one: the
+duplicate ``buffer`` member of ``anira_memory_handle``, whose anonymous arms Doxygen flattens into
+the union, which stays until the arms are named.
