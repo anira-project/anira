@@ -490,6 +490,13 @@ TEST(LatencyCalculatorClosedForm, EqualsTheEventSimulationForSeveralStreamedOutp
             }
             if (synced != oracle.m_latency) { ++raised; }
             if (!whole_hops) { ++off_whole_hops; }
+            // Where the synchronization raised no latency and every output has at least q samples
+            // per hop, a call returning early leaves no more than S counts.
+            const auto q = static_cast<size_t>(calculator.get_block_hops().m_denominator);
+            if (synced == oracle.m_latency &&
+                std::ranges::all_of(outputs, [q](size_t size) { return size == 0 || size >= q; })) {
+                EXPECT_EQ(calculator.get_num_structs(), oracle.m_num_structs) << describe(c);
+            }
             ++checked;
         }
     }
@@ -3802,6 +3809,26 @@ TEST(LatencyCalculatorSequences, AHalfSampleBlockHoldsTheWindowTheCallBetweenLef
     EXPECT_EQ(
         simulate_timed(c, constant, calculator.get_synced_output_latencies()[0], false).m_in_flight,
         2U);
+}
+
+// The windows a call returning early leaves are counted per Streamed output, and a call may pop one
+// output alone (a multi form), so the slots are the most over them. Half a sample per block, an
+// inference of one sample at 1000 Hz, two at a time and a driver ratio of 1: an output of one
+// sample per hop needs two slots, one of four samples per hop one (the closed form's S), and both
+// outputs together two.
+TEST(LatencyCalculatorSequences, TheEarlyReturnSlotsAreTheMostOverTheOutputs) {
+    const auto slots = [](const std::vector<int64_t>& outputs) {
+        const LatencyCalculator calculator(streams({1}, outputs),
+                                           hard_contract(0.5, 1000.0, 1.0, 1.0),
+                                           2,
+                                           1.0,
+                                           0.0);
+        EXPECT_EQ(calculator.get_num_structs_over_grid(), 1U) << "the closed form's S";
+        return calculator.get_num_structs();
+    };
+    EXPECT_EQ(slots({1}), 2U);
+    EXPECT_EQ(slots({4}), 1U);
+    EXPECT_EQ(slots({1, 4}), 2U);
 }
 
 // Inline execution, sized for no inference time: with every host block a legal window (a flexible
