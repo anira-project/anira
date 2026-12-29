@@ -97,6 +97,8 @@ constexpr EngineTime k_level{.m_a = 0.5, .m_b = 0.0001};
 /// plugin engine at the small windows, below it at 512 by a quarter, more than the 20 % spread a
 /// stable warm-up accepts.
 constexpr EngineTime k_heavy_level{.m_a = 0.75, .m_b = 0.0001};
+/// Half the linear engine's time at every window (0.11 ms at the smallest, 0.93 ms at the largest).
+constexpr EngineTime k_light{.m_a = 0.1, .m_b = 0.0002};
 
 constexpr const char* k_linear_id = "test.estimate_linear";
 constexpr const char* k_sublinear_id = "test.estimate_sublinear";
@@ -107,6 +109,7 @@ constexpr const char* k_humped_id = "test.estimate_humped";
 constexpr const char* k_erratic_id = "test.estimate_erratic";
 constexpr const char* k_level_id = "test.estimate_level";
 constexpr const char* k_heavy_level_id = "test.estimate_heavy_level";
+constexpr const char* k_light_id = "test.estimate_light";
 
 /// The calls of the erratic engine at its erratic window.
 std::atomic<uint64_t> g_erratic_calls{0};
@@ -713,6 +716,38 @@ TEST(AbiEstimate, AnAddedVariantSlowerAtSomeWindowsWarnsThoughItsPeakIsLower) {
                                         "at some window",
                                         "native"),
               1U);
+#endif
+}
+
+// The comparison's other side: beside a worker stream measured on the linear engine, a variant on
+// the light engine, below the stream's estimate at every window, is covered, and the add is silent.
+TEST(AbiEstimate, AnAddedVariantBelowTheStreamAtEveryWindowDoesNotWarn) {
+    ASSERT_TRUE(anira_test::fresh_core());
+    const anira_test::Context context(2, anira_test::k_default_wait, ANIRA_LOG_INFO);
+    anira_test::RecordCollector collector;
+    constexpr std::array<const char*, 2> k_ids{k_linear_id, k_light_id};
+    constexpr std::array<const EngineTime*, 2> k_times{&k_linear, &k_light};
+    constexpr std::array<const char*, 1> k_stream_ids{k_linear_id};
+    constexpr std::array<const char*, 1> k_added_ids{k_light_id};
+    Rig rig(context, k_ids, k_times, model_of(k_stream_ids, k_low, k_quantum));
+    ASSERT_EQ(rig.prepare(measured_contract(32.0, 4096.0, 0.0, ANIRA_EXECUTION_WORKER)), ANIRA_OK)
+        << rig.m_err.message;
+    const anira::TimeEstimate stream =
+        anira_test::session_of(rig.m_handler)->hard_stream().m_budget;
+    const ModelConfig added_model = model_of(k_added_ids, k_low, k_quantum);
+    uint32_t index = 99;
+    anira_error err = ANIRA_ERROR_INIT;
+    ASSERT_EQ(anira_handler_add_variant(rig.m_handler, added_model.native(), &index, &err),
+              ANIRA_OK)
+        << err.message;
+    const std::vector<anira_plan_info> rows = rig.rows();
+    ASSERT_EQ(rows.size(), 2U);
+    EXPECT_TRUE(stream.covers(estimate_of(rows[1])));
+#ifdef ENABLE_LOGGING
+    EXPECT_EQ(anira_test::count_records(collector,
+                                        "needs more per inference than the stream is sized for",
+                                        "native"),
+              0U);
 #endif
 }
 
