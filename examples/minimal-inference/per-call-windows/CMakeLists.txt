@@ -4,7 +4,7 @@ project(minimal-per-call-windows C CXX)
 set(CMAKE_CXX_STANDARD 20)
 
 add_executable(minimal-per-call-windows
-  per-call-windows.cpp
+  minimal-per-call-windows.cpp
 )
 
 # This example runs the anira runtime alone: its engine is a custom one of its own, so it needs

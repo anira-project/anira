@@ -137,19 +137,19 @@ int main() {
                          .axis(2, ANIRA_AXIS_TIME, ANIRA_DYNAMIC)
                          .window(1, 4096, 0));
 
-        anira::Pipeline pipeline;
-        pipeline.add_engine(std::make_shared<GainEngine>(log));
-        pipeline.add_inference(model);
-        anira::InferenceHandler handler(context, pipeline);
-
         // The contract: a host whose blocks vary from 1 to 512 samples at 48 kHz, as a plugin's do,
         // the inferences run inline (inside the process call); the budget is measured.
         anira::Hard hard{.host_block_min = 1, .host_block_max = 512, .host_rate = 48000.0};
         hard.execution = ANIRA_EXECUTION_INLINE;
+
+        anira::Pipeline pipeline;
+        pipeline.add_engine(std::make_shared<GainEngine>(log));
+        pipeline.add_inference(model);
+        anira::InferenceHandler handler(context, pipeline);
         const anira::PlanReport report = handler.prepare(hard);
 
-        // What the prepare measured: one inference at the smallest legal window, the largest a call
-        // runs and one in the middle; every window's time is estimated from those three points.
+        // What the prepare measured: a warm-up pass at the smallest legal window, at the largest a
+        // call runs and at one in the middle; every window's time is estimated from the three.
         const anira_plan_info plan = report.plans().at(0);
         std::cout << "warm-up: window " << plan.measured_low_window << " " << plan.measured_low_ms
                   << " ms, window " << plan.measured_mid_window << " " << plan.measured_mid_ms
