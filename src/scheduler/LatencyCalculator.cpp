@@ -1156,9 +1156,11 @@ void LatencyCalculator::size_for_block_sequences(const capi::CallAnchorHops& cal
         bound_by([&](double wait) { return calls_in_order(host, wait, peak, share); });
     }
     // No model keeps up: the pool falls behind the blocks themselves, which the closed forms flag
-    // (a call's windows at their sum keep up wherever their batches on n lanes do, calls_in_order),
-    // and the burst they sized stands. The flag is set again for a session that reaches this
-    // alone; an unbounded latency must not reach the refusal below.
+    // first (one window per hop keeps up on the lanes exactly where they do; where the calls vary,
+    // a call's windows at their sum keep up wherever their batches on n lanes do, calls_in_order),
+    // so no session is known to reach this return alone. The flag is set again all the same, the
+    // burst the closed forms sized stands, and an unbounded latency must not reach the refusal
+    // below.
     if (std::isinf(latency)) {
         m_feasible = false;
         return;
