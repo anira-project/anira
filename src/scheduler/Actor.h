@@ -63,7 +63,8 @@ struct ChunkRef {
 };
 
 /**
- * @brief A session on the run list (D15, #337): its single-producer ring of chunk references
+ * @brief A session on the run list (D15, #337): its ring of chunk references, single-producer
+ * (a Hard session's) or multi-producer (an Async session's)
  *
  * The session's driver thread (or, at quiescence, its control thread: a warm-up pass) pushes;
  * any inference thread pops. The ring's own indices are the session's runnable flag: a push
@@ -209,7 +210,8 @@ private:
     std::atomic<uint32_t> m_held{0};
     bool m_one_at_a_time = false;
     bool m_multi_producer = false;
-    /// The next entry to push: the producer's alone.
+    /// The next entry to push: the single producer's alone, or claimed by a compare-and-swap of
+    /// the producers of a multi-producer ring.
     alignas(k_false_sharing_span) std::atomic<uint64_t> m_tail{0};
 };
 

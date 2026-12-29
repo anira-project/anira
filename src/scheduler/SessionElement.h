@@ -792,6 +792,13 @@ public:
 
     /// A read lease on the published plan table: the version of the claim, for the lease's
     /// life (RcuReaderSlot::Lease).
+    /// The stamp of a chunk whose count on `slot` its caller already holds (an Async job's,
+    /// taken at its submit): the plan's index and what the slot reports, as stamp_slot() copies
+    /// them, no count. The caller holds the chunk.
+    static void stamp_counted_slot(ThreadSafeStruct& chunk,
+                                   uint32_t plan,
+                                   PlanSlot* slot) noexcept ANIRA_NONBLOCKING;
+
     using PlanLease = RcuReaderSlot<PlanTable>::Lease;
 
     /**

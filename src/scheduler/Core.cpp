@@ -1842,12 +1842,16 @@ void Core::prepare_session(const std::shared_ptr<SessionElement>& session,
         // whether its chunks run one at a time. Then on the list: its ring is empty, and nothing
         // of it is pushed before the session is initialised below.
         // An Async session's ring holds a job reference per open ticket, pushed by every thread
-        // that submits (scheduler::Actor::push_shared).
-        session->m_actor.prepare(
-            session->has_jobs() ? session->jobs().max_tickets() : session->m_struct_pool.size(),
-            session->m_priority,
-            session->one_chunk_at_a_time(),
-            /*multi_producer=*/session->has_jobs());
+        // that submits (scheduler::Actor::push_shared): twice the table, since a multi-producer
+        // ring's position is free again only once the pop that passed it stored its sequence,
+        // and a popper preempted between the two holds a position back meanwhile (a push that
+        // meets it all the same answers its submit ANIRA_ERROR_CAPACITY).
+        session->m_actor.prepare(session->has_jobs()
+                                     ? 2 * static_cast<size_t>(session->jobs().max_tickets())
+                                     : session->m_struct_pool.size(),
+                                 session->m_priority,
+                                 session->one_chunk_at_a_time(),
+                                 /*multi_producer=*/session->has_jobs());
         state.m_realtime.add(*session);
 
         // Only the groups' start touches the core's shared state under its lock; the quiesce

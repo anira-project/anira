@@ -602,25 +602,41 @@ void InferenceThread::run_job(const Taken& taken, bool looping) noexcept {
     } else if (session.inference_threads_run_own_executor()) {
         executor = Core::k_own;
     }
+    SessionElement::PlanSlot* counted = nullptr;
     {
         // This thread runs a chunk of the session from here: a control entry of the session's
         // handler called inside it (a processor's hook, an engine's process) is refused instead
         // of waiting for the job (ChunkMark).
         const ChunkMark mark(session);
-        session.jobs()
-            .run(session, taken.m_ticket_slot, taken.m_job_generation, chunk, executor, stop);
+        counted = session.jobs().run(session,
+                                     taken.m_ticket_slot,
+                                     taken.m_job_generation,
+                                     chunk,
+                                     executor,
+                                     stop);
     }
-    // Behind the job's end, what the pick took goes back, then one look (RunList.h: the posts):
-    // the chunk first, so that the next holder of a session whose jobs run one at a time finds
-    // one free.
+    // Behind the job's end, what the pick took goes back, each release followed by its look
+    // (RunList.h: the posts). The chunk of the pool first, so that the next holder of a session
+    // whose jobs run one at a time finds one free; it and the let-go concern this session's next
+    // job alone, one unit between them. The instance may let another handler's chunk start (Async
+    // handlers of one model share a load): a unit of its own.
     session.release_job_chunk(taken.m_entry);
-    if (taken.m_model != nullptr) { taken.m_model->release(taken.m_instance); }
     bool posts = m_run_list.any_startable(m_reader);
     if (taken.m_held) {
         session.m_actor.let_go();
         posts = posts || !session.m_actor.empty();
     }
-    if (posts) { owe_unit(looping); }
+    bool posts_for_instance = false;
+    if (taken.m_model != nullptr) {
+        taken.m_model->release(taken.m_instance);
+        posts_for_instance = m_run_list.any_startable(m_reader);
+    }
+    // The first unit as any taker owes it (this thread takes it itself at its next look when it
+    // is in its loop); a second one wakes a sleeper (a spurious unit at worst).
+    if (posts || posts_for_instance) { owe_unit(looping); }
+    if (posts && posts_for_instance) { owe_unit(false); }
+    // The count on the plan slot last, behind the instance (the slot keeps the model loaded).
+    if (counted != nullptr) { counted->release_chunk(); }
     // Last: behind it the session may be released and freed.
     active.fetch_sub(1, std::memory_order::release);
 }

@@ -3,10 +3,12 @@
 // job counts, anira's own tensors, and the Async sessions on the run list.
 #include <anira/abi/config.h>
 #include <anira/abi/context.h>
+#include <anira/abi/core.h>
 #include <anira/abi/engine.h>
 #include <anira/abi/enums.h>
 #include <anira/abi/export.h>
 #include <anira/abi/handler.h>
+#include <anira/abi/processor.h>
 #include <anira/abi/status.h>
 #include <anira/abi/tensor.h>
 #include <anira/abi/ticket.h>
@@ -20,6 +22,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -36,8 +39,10 @@
 #include <vector>
 
 #include "../../extras/models/model_files.h"
+#include "../engines/data_dependent_models.h"
 #include "capi/handler.h"
 #include "handler_support.h"
+#include "scheduler/Actor.h"
 #include "scheduler/Core.h"
 #include "scheduler/JobTable.h"
 #include "scheduler/SessionElement.h"
@@ -81,6 +86,14 @@ ModelConfig static_model(uint32_t max_instances = 2) {
     model.input(anira_test::static_tensor("value", {4}));
     model.output(anira_test::static_tensor("copy", {4}));
     return model;
+}
+
+/// An Async contract under NORMAL (nice 0) with the given parallel.
+ContractHandle normal_contract(uint32_t parallel) {
+    anira::Async async;
+    async.parallel = parallel;
+    async.scheduling = anira::Scheduling{.policy = ANIRA_SCHEDULING_NORMAL, .value = 0};
+    return ContractHandle(async);
 }
 
 /// An Async contract with the given policy, REALTIME at `priority`.
@@ -183,7 +196,11 @@ anira_job_counts counts_of(const anira_handler* handler) {
 class EnteringGate : public GateEngine {
 public:
     anira_status process(const anira_engine_ctx& ctx) noexcept override {
-        m_entered.fetch_add(1);
+        const int index = m_entered.fetch_add(1);
+        if (index >= 0 && static_cast<size_t>(index) < m_order.size()) {
+            m_order.at(static_cast<size_t>(index)).store(ctx.ticket);
+            m_stamps.at(static_cast<size_t>(index)).store(s_clock.fetch_add(1));
+        }
         m_last_ticket.store(ctx.ticket);
         m_last_entry.store(ctx.entry);
         return GateEngine::process(ctx);
@@ -202,6 +219,11 @@ public:
     std::atomic<int> m_entered{0};
     std::atomic<uint32_t> m_last_ticket{ANIRA_TICKET_INVALID};
     std::atomic<uint32_t> m_last_entry{0};
+    /// The tickets of the first inferences in the order they entered, and each one's stamp of a
+    /// clock every gate shares (the order across handlers).
+    std::array<std::atomic<uint32_t>, 32> m_order{};
+    std::array<std::atomic<uint32_t>, 32> m_stamps{};
+    inline static std::atomic<uint32_t> s_clock{1};
 };
 
 /// A pass-through engine with per-call lengths, behind a gate.
@@ -217,8 +239,9 @@ struct IdentityRig {
 struct IdentityHandler {
     IdentityHandler(const Context& context,
                     const ContractHandle& contract,
-                    ModelConfig model = identity_model())
-        : m_handler(context, model, m_candidates, {}, m_rig.m_engine.engine()) {
+                    ModelConfig model = identity_model(),
+                    std::span<const anira_processor_desc> processors = {})
+        : m_handler(context, model, m_candidates, processors, m_rig.m_engine.engine()) {
         m_status = m_handler.prepare(contract);
     }
     // The gate opens before the handler's destroy waits for the running jobs.
@@ -538,6 +561,20 @@ TEST(AbiJobs, TheEntriesOfTheOtherContractAreRefused) {
     // The variants of a prepared Async handler change while it is unprepared alone.
     anira_error err = ANIRA_ERROR_INIT;
     EXPECT_EQ(anira_handler_remove_variant(handler.get(), 0, &err), ANIRA_ERROR_NOT_SUPPORTED);
+    const ModelConfig other = identity_model();
+    uint32_t variant = 0;
+    EXPECT_EQ(anira_handler_add_variant(handler.get(), other.native(), &variant, &err),
+              ANIRA_ERROR_NOT_SUPPORTED);
+    EXPECT_NE(std::string(err.message).find("Async"), std::string::npos) << err.message;
+    // An Async handler has no stream: its latencies read 0.
+    EXPECT_EQ(anira_handler_get_latency(handler.get(), 0), 0U);
+    std::array<uint32_t, 1> latencies{7};
+    uint32_t count = 1;
+    EXPECT_EQ(anira_handler_get_latencies(handler.get(), &count, latencies.data()), ANIRA_OK);
+    EXPECT_EQ(latencies[0], 0U);
+    size_t available = 1;
+    EXPECT_EQ(anira_handler_get_available_samples(handler.get(), 0, 0, &available),
+              ANIRA_ERROR_WRONG_CONTRACT);
 }
 
 // ============================================================================================
@@ -1066,7 +1103,24 @@ TEST(AbiJobs, SubmitRefusesATensorThatDoesNotFitItsSlot) {
     anira_tensor fenced = good;
     fenced.acquire.kind = ANIRA_SYNC_QUEUE_ORDERED;
     refused(fenced, good, ANIRA_ERROR_NOT_SUPPORTED, "an acquire token");
+    anira_tensor negative = good;
+    negative.shape[0] = -1;
+    refused(negative, good, ANIRA_ERROR_INVALID_ARGUMENT, "a negative extent");
     anira_ticket ticket = 1;
+    for (const double deadline : {std::nan(""), HUGE_VAL, -HUGE_VAL}) {
+        EXPECT_EQ(anira_handler_submit(handler.get(),
+                                       &good,
+                                       1,
+                                       &good,
+                                       1,
+                                       nullptr,
+                                       deadline,
+                                       nullptr,
+                                       &ticket),
+                  ANIRA_ERROR_INVALID_ARGUMENT)
+            << deadline;
+        EXPECT_EQ(ticket, ANIRA_TICKET_INVALID);
+    }
     EXPECT_EQ(
         anira_handler_submit(handler.get(), &good, 0, &good, 1, nullptr, -1.0, nullptr, &ticket),
         ANIRA_ERROR_INVALID_ARGUMENT);
@@ -1301,24 +1355,435 @@ TEST(AbiJobs, ConcurrentSubmittersPollersCancelsAndClosesAgreeOnTheTable) {
 // for, nothing touches the host's memory behind the destroy.
 TEST(AbiJobs, ADestroyEndsTheQueuedJobsAndWaitsForTheRunningOne) {
     const Context context;
+    IdentityRig rig;
+    const std::vector<anira_backend_id> candidates = custom_candidates();
     AlignedFloats in(8);
+    for (size_t i = 0; i < 8; ++i) { in[i] = static_cast<float>(i + 1); }
     std::vector<std::unique_ptr<AlignedFloats>> outs;
+    std::atomic<bool> destroyed{false};
+    std::atomic<bool> opened_before_destroyed{false};
     {
-        IdentityHandler handler(context, async_contract(1, 8));
-        ASSERT_EQ(handler.m_status, ANIRA_OK);
-        EnteringGate& engine = handler.m_rig.m_engine;
-        engine.m_open.store(false);
+        // Declared ahead of the handler, so it joins after the handler's destroy returned.
+        std::jthread opener;
+        Handler handler(context, identity_model(), candidates, {}, rig.m_engine.engine());
+        ASSERT_EQ(handler.prepare(async_contract(1, 8)), ANIRA_OK) << handler.m_err.message;
+        rig.m_engine.m_open.store(false);
         for (int i = 0; i < 5; ++i) {
             outs.push_back(std::make_unique<AlignedFloats>(8));
             anira_status status = ANIRA_OK;
-            submit_row(handler.get(), row(in.data(), 8), row(outs.back()->data(), 8), &status);
+            submit_row(handler.m_handler, row(in.data(), 8), row(outs.back()->data(), 8), &status);
             ASSERT_EQ(status, ANIRA_OK);
         }
-        ASSERT_TRUE(engine.wait_entered(1));
-        // The handler's destructor opens the gate and destroys: the running job finishes, the
-        // four queued ones end CANCELLED unrun.
+        ASSERT_TRUE(rig.m_engine.wait_entered(1));
+        // The gate opens a while into the destroy: the destroy waits for the running job.
+        opener = std::jthread([&] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            opened_before_destroyed.store(!destroyed.load());
+            rig.m_engine.m_open.store(true);
+        });
     }
-    SUCCEED();
+    destroyed.store(true);
+    EXPECT_TRUE(opened_before_destroyed.load()) << "the destroy returned before the job ended";
+    EXPECT_EQ(rig.m_engine.m_calls.load(), 1) << "the four queued jobs ran no inference";
+    for (size_t i = 0; i < 8; ++i) {
+        EXPECT_EQ((*outs[0])[i], in[i]) << "the running job ended with its output written";
+        for (size_t job = 1; job < outs.size(); ++job) { EXPECT_EQ((*outs[job])[i], 0.0F); }
+    }
+}
+
+// ============================================================================================
+// The reviews' round 1: what a job's end says, the order of jobs, the windows of followers
+// ============================================================================================
+
+namespace {
+
+/// A processor hook that fails (ANIRA_ERROR_UNKNOWN).
+anira_status ANIRA_CALL failing_hook(const anira_processor_ctx* /*ctx*/,
+                                     void* /*prepared*/,
+                                     void* /*user_data*/) noexcept {
+    return ANIRA_ERROR_UNKNOWN;
+}
+
+/// A processor hook that does nothing.
+anira_status ANIRA_CALL quiet_hook(const anira_processor_ctx* /*ctx*/,
+                                   void* /*prepared*/,
+                                   void* /*user_data*/) noexcept {
+    return ANIRA_OK;
+}
+
+/// A processor reset that counts its calls in the atomic user_data points at.
+void ANIRA_CALL counting_reset(const anira_processor_ctx* /*ctx*/,
+                               void* /*prepared*/,
+                               void* user_data) noexcept {
+    static_cast<std::atomic<int>*>(user_data)->fetch_add(1);
+}
+
+/// The ticket's error message.
+std::string error_of(const anira_handler* handler, anira_ticket ticket, anira_status& status) {
+    anira_error error = ANIRA_ERROR_INIT;
+    EXPECT_EQ(anira_handler_ticket_error(handler, ticket, &error), ANIRA_OK);
+    status = static_cast<anira_status>(error.status);
+    return error.message;
+}
+
+}  // namespace
+
+// A job whose inference fails ends FAILED and says what failed: the engine, a processor's hook, an
+// extension of its options nothing consumes; the counts say failed.
+TEST(AbiJobs, AFailedJobSaysWhatFailed) {
+    const Context context;
+    AlignedFloats in(16);
+    AlignedFloats out(16);
+    anira_status status = ANIRA_OK;
+    {
+        IdentityHandler handler(context, async_contract());
+        ASSERT_EQ(handler.m_status, ANIRA_OK);
+        handler.m_rig.m_engine.m_fail_next.store(ANIRA_ERROR_ENGINE);
+        const anira_ticket ticket =
+            submit_row(handler.get(), row(in.data(), 16), row(out.data(), 16));
+        ASSERT_EQ(wait_ended(handler.get(), ticket), ANIRA_TICKET_FAILED);
+        const std::string message = error_of(handler.get(), ticket, status);
+        EXPECT_EQ(status, ANIRA_ERROR_ENGINE);
+        EXPECT_NE(message.find("the engine of plan 0 returned"), std::string::npos) << message;
+        anira_sync_token token{};
+        EXPECT_EQ(anira_handler_ticket_output_ready(handler.get(), ticket, 0, &token),
+                  ANIRA_PENDING)
+            << "a failed job's output is not written";
+        EXPECT_EQ(counts_of(handler.get()).failed, 1U);
+    }
+    {
+        anira_processor_desc processor = ANIRA_PROCESSOR_DESC_INIT;
+        processor.before_inference = failing_hook;
+        const std::array<anira_processor_desc, 1> processors{processor};
+        const IdentityHandler handler(context, async_contract(), identity_model(), processors);
+        ASSERT_EQ(handler.m_status, ANIRA_OK) << handler.m_handler.m_err.message;
+        const anira_ticket ticket =
+            submit_row(handler.get(), row(in.data(), 16), row(out.data(), 16));
+        ASSERT_EQ(wait_ended(handler.get(), ticket), ANIRA_TICKET_FAILED);
+        const std::string message = error_of(handler.get(), ticket, status);
+        EXPECT_EQ(status, ANIRA_ERROR_UNKNOWN);
+        EXPECT_NE(message.find("the processor's before_inference"), std::string::npos) << message;
+    }
+    {
+        const IdentityHandler handler(context, async_contract());
+        ASSERT_EQ(handler.m_status, ANIRA_OK);
+        anira_job_options* options = nullptr;
+        ASSERT_EQ(anira_job_options_create(&options, nullptr), ANIRA_OK);
+        const std::string ext = "{}";
+        ASSERT_EQ(
+            anira_job_options_set_ext_json(options, "test.unconsumed", ext.data(), ext.size()),
+            ANIRA_OK);
+        anira_status submitted = ANIRA_ERROR_UNKNOWN;
+        const anira_ticket ticket =
+            submit_row(handler.get(), row(in.data(), 16), row(out.data(), 16), &submitted, options);
+        anira_job_options_destroy(options);
+        ASSERT_EQ(submitted, ANIRA_OK) << "the job fails, never the submit";
+        ASSERT_EQ(wait_ended(handler.get(), ticket), ANIRA_TICKET_FAILED);
+        const std::string message = error_of(handler.get(), ticket, status);
+        EXPECT_EQ(status, ANIRA_ERROR_EXTENSION_UNCONSUMED);
+        EXPECT_NE(message.find("extension"), std::string::npos) << message;
+        EXPECT_EQ(handler.m_rig.m_engine.m_calls.load(), 0) << "no inference ran";
+    }
+}
+
+// A stateful handler runs its jobs one at a time (parallel resolves to 1, D12), each from a new
+// stream: the processor's reset runs ahead of every job.
+TEST(AbiJobs, AStatefulHandlersJobsRunOneAtATimeEachFromANewStream) {
+    const Context context(4);
+    std::atomic<int> resets{0};
+    anira_processor_desc processor = ANIRA_PROCESSOR_DESC_INIT;
+    processor.user_data = &resets;
+    processor.reset = counting_reset;
+    const std::array<anira_processor_desc, 1> processors{processor};
+    ModelConfig model = identity_model(4);
+    model.state(ANIRA_MODEL_STATEFUL);
+    IdentityHandler handler(context, async_contract(), std::move(model), processors);
+    ASSERT_EQ(handler.m_status, ANIRA_OK) << handler.m_handler.m_err.message;
+    EXPECT_EQ(anira_handler_num_entries(handler.get()), 1U);
+    EnteringGate& engine = handler.m_rig.m_engine;
+    engine.m_open.store(false);
+    AlignedFloats in(16);
+    std::array<AlignedFloats, 3> outs{AlignedFloats(16), AlignedFloats(16), AlignedFloats(16)};
+    std::vector<anira_ticket> tickets;
+    tickets.reserve(outs.size());
+    for (AlignedFloats& out : outs) {
+        tickets.push_back(submit_row(handler.get(), row(in.data(), 16), row(out.data(), 16)));
+    }
+    ASSERT_TRUE(engine.wait_entered(1));
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    EXPECT_EQ(engine.m_entered.load(), 1) << "one job at a time, four threads and instances";
+    engine.m_open.store(true);
+    for (const anira_ticket ticket : tickets) {
+        EXPECT_EQ(wait_ended(handler.get(), ticket), ANIRA_TICKET_DONE);
+    }
+    EXPECT_EQ(resets.load(), 3) << "every job is a stream of its own";
+    for (size_t i = 0; i < tickets.size(); ++i) {
+        EXPECT_EQ(engine.m_order.at(i).load(), tickets[i]) << "in submit order";
+    }
+}
+
+// Within one priority the run list takes the job due first, across REALTIME handlers (a job
+// without a deadline last); a handler's own jobs start in submit order (its ring). Under NORMAL a
+// deadline orders nothing: the job goes on the ring as one without, and the ticket keeps it.
+TEST(AbiJobs, TheRunListTakesTheJobDueFirstUnderRealtimeAndNoneUnderNormal) {
+    const Context context(1);
+    IdentityHandler blocker(context, async_contract(1));
+    IdentityHandler none(context, async_contract(1));
+    IdentityHandler late(context, async_contract(1));
+    IdentityHandler soon(context, async_contract(1));
+    for (const IdentityHandler* handler : {&blocker, &none, &late, &soon}) {
+        ASSERT_EQ(handler->m_status, ANIRA_OK) << handler->m_handler.m_err.message;
+    }
+    EnteringGate& gate = blocker.m_rig.m_engine;
+    gate.m_open.store(false);
+    AlignedFloats in(16);
+    std::array<AlignedFloats, 4> outs{AlignedFloats(16),
+                                      AlignedFloats(16),
+                                      AlignedFloats(16),
+                                      AlignedFloats(16)};
+    const anira_ticket first =
+        submit_row(blocker.get(), row(in.data(), 16), row(outs[0].data(), 16));
+    ASSERT_TRUE(gate.wait_entered(1)) << "the one realtime thread is busy";
+    const double now = anira_now_ms();
+    const anira_ticket a = submit_row(none.get(), row(in.data(), 16), row(outs[1].data(), 16));
+    const anira_ticket b = submit_row(late.get(),
+                                      row(in.data(), 16),
+                                      row(outs[2].data(), 16),
+                                      nullptr,
+                                      nullptr,
+                                      now + 1e6);
+    const anira_ticket c = submit_row(soon.get(),
+                                      row(in.data(), 16),
+                                      row(outs[3].data(), 16),
+                                      nullptr,
+                                      nullptr,
+                                      now + 1e3);
+    gate.m_open.store(true);
+    ASSERT_EQ(wait_ended(blocker.get(), first), ANIRA_TICKET_DONE);
+    ASSERT_EQ(wait_ended(none.get(), a), ANIRA_TICKET_DONE);
+    ASSERT_EQ(wait_ended(late.get(), b), ANIRA_TICKET_DONE);
+    ASSERT_EQ(wait_ended(soon.get(), c), ANIRA_TICKET_DONE);
+    const uint32_t stamp_a = none.m_rig.m_engine.m_stamps.at(0).load();
+    const uint32_t stamp_b = late.m_rig.m_engine.m_stamps.at(0).load();
+    const uint32_t stamp_c = soon.m_rig.m_engine.m_stamps.at(0).load();
+    EXPECT_LT(stamp_c, stamp_b) << "the earlier deadline first";
+    EXPECT_LT(stamp_b, stamp_a) << "a job without a deadline last";
+
+    // Under NORMAL the job's reference carries no deadline; its ticket keeps it.
+    IdentityHandler normal(context, normal_contract(1));
+    ASSERT_EQ(normal.m_status, ANIRA_OK) << normal.m_handler.m_err.message;
+    normal.m_rig.m_engine.m_open.store(false);
+    const anira_ticket running =
+        submit_row(normal.get(), row(in.data(), 16), row(outs[0].data(), 16));
+    ASSERT_TRUE(normal.m_rig.m_engine.wait_entered(1));
+    const anira_ticket queued = submit_row(normal.get(),
+                                           row(in.data(), 16),
+                                           row(outs[1].data(), 16),
+                                           nullptr,
+                                           nullptr,
+                                           now + 1e3);
+    uint64_t head = 0;
+    anira::scheduler::ChunkRef ref;
+    ASSERT_TRUE(normal.get()->m_jobs->session().m_actor.peek(head, ref));
+    EXPECT_EQ(ref.m_deadline_ns, INT64_MAX);
+    EXPECT_GE(info_of(normal.get(), queued).deadline_ms, now + 1e3 - 1.0);
+    normal.m_rig.m_engine.m_open.store(true);
+    EXPECT_EQ(wait_ended(normal.get(), running), ANIRA_TICKET_DONE);
+    EXPECT_EQ(wait_ended(normal.get(), queued), ANIRA_TICKET_DONE);
+}
+
+// On one realtime thread, a NORMAL Async handler's job waits behind a REALTIME one submitted after
+// it: NORMAL work runs behind every REALTIME priority until the normal threads take it (#342).
+TEST(AbiJobs, ANormalJobWaitsBehindARealtimeOne) {
+    const Context context(1);
+    IdentityHandler realtime(context, async_contract(1));
+    IdentityHandler normal(context, normal_contract(1));
+    ASSERT_EQ(realtime.m_status, ANIRA_OK);
+    ASSERT_EQ(normal.m_status, ANIRA_OK);
+    EnteringGate& gate = realtime.m_rig.m_engine;
+    gate.m_open.store(false);
+    AlignedFloats in(16);
+    std::array<AlignedFloats, 3> outs{AlignedFloats(16), AlignedFloats(16), AlignedFloats(16)};
+    const anira_ticket blocking =
+        submit_row(realtime.get(), row(in.data(), 16), row(outs[0].data(), 16));
+    ASSERT_TRUE(gate.wait_entered(1));
+    const anira_ticket background =
+        submit_row(normal.get(), row(in.data(), 16), row(outs[1].data(), 16));
+    const anira_ticket urgent =
+        submit_row(realtime.get(), row(in.data(), 16), row(outs[2].data(), 16));
+    gate.m_open.store(true);
+    ASSERT_EQ(wait_ended(realtime.get(), blocking), ANIRA_TICKET_DONE);
+    ASSERT_EQ(wait_ended(realtime.get(), urgent), ANIRA_TICKET_DONE);
+    ASSERT_EQ(wait_ended(normal.get(), background), ANIRA_TICKET_DONE);
+    EXPECT_EQ(gate.m_order.at(1).load(), urgent);
+    EXPECT_LT(gate.m_stamps.at(1).load(), normal.m_rig.m_engine.m_stamps.at(0).load())
+        << "the REALTIME job submitted later ran first";
+}
+
+// An input reads released once anira reads it no more: a staged one behind its copy (while the
+// inference runs), one bound in place behind the inference, an empty Static one at once.
+TEST(AbiJobs, AnInputReadsReleasedOnceAniraReadsItNoMore) {
+    const Context context;
+    IdentityHandler handler(context, async_contract(2));
+    ASSERT_EQ(handler.m_status, ANIRA_OK);
+    EnteringGate& engine = handler.m_rig.m_engine;
+    engine.m_open.store(false);
+    AlignedFloats in(16);
+    AlignedFloats strided_data(32);
+    AlignedFloats out_in_place(16);
+    AlignedFloats out_staged(16);
+    const anira_ticket in_place =
+        submit_row(handler.get(), row(in.data(), 16), row(out_in_place.data(), 16));
+    anira_tensor strided = row(strided_data.data(), 16);
+    strided.strides[0] = 32;
+    strided.strides[1] = 2;
+    const anira_ticket staged = submit_row(handler.get(), strided, row(out_staged.data(), 16));
+    ASSERT_TRUE(engine.wait_entered(2));
+    anira_sync_token token{};
+    EXPECT_EQ(anira_handler_ticket_input_released(handler.get(), in_place, 0, &token),
+              ANIRA_PENDING)
+        << "the engine reads the host's memory in place";
+    EXPECT_EQ(anira_handler_ticket_input_released(handler.get(), staged, 0, &token), ANIRA_OK)
+        << "the staged copy was taken ahead of the inference";
+    EXPECT_EQ(token.kind, static_cast<uint32_t>(ANIRA_SYNC_NONE));
+    engine.m_open.store(true);
+    ASSERT_EQ(wait_ended(handler.get(), in_place), ANIRA_TICKET_DONE);
+    ASSERT_EQ(wait_ended(handler.get(), staged), ANIRA_TICKET_DONE);
+    EXPECT_EQ(anira_handler_ticket_input_released(handler.get(), in_place, 0, &token), ANIRA_OK);
+
+    // A Static-only job whose input takes the handler's store borrows nothing of the host's on
+    // that side: released at once, while queued.
+    IdentityRig rig;
+    const std::vector<anira_backend_id> candidates = custom_candidates();
+    Handler stored(context, static_model(), candidates, {}, rig.m_engine.engine());
+    ASSERT_EQ(stored.prepare(async_contract(1)), ANIRA_OK) << stored.m_err.message;
+    rig.m_engine.m_open.store(false);
+    AlignedFloats copy(4);
+    AlignedFloats copy_queued(4);
+    const anira_tensor none = empty_tensor();
+    const anira_tensor out = of_shape(copy.data(), {4});
+    const anira_tensor out_queued = of_shape(copy_queued.data(), {4});
+    anira_ticket running = ANIRA_TICKET_INVALID;
+    anira_ticket queued = ANIRA_TICKET_INVALID;
+    ASSERT_EQ(
+        anira_handler_submit(stored.m_handler, &none, 1, &out, 1, nullptr, -1.0, nullptr, &running),
+        ANIRA_OK);
+    ASSERT_TRUE(rig.m_engine.wait_entered(1));
+    ASSERT_EQ(anira_handler_submit(stored.m_handler,
+                                   &none,
+                                   1,
+                                   &out_queued,
+                                   1,
+                                   nullptr,
+                                   -1.0,
+                                   nullptr,
+                                   &queued),
+              ANIRA_OK);
+    EXPECT_EQ(anira_handler_ticket_status(stored.m_handler, queued), ANIRA_TICKET_PENDING);
+    EXPECT_EQ(anira_handler_ticket_input_released(stored.m_handler, queued, 0, &token), ANIRA_OK);
+    rig.m_engine.m_open.store(true);
+    EXPECT_EQ(wait_ended(stored.m_handler, running), ANIRA_TICKET_DONE);
+    EXPECT_EQ(wait_ended(stored.m_handler, queued), ANIRA_TICKET_DONE);
+}
+
+// A follower's inference runs at the anchor's window by its ratio, which must be a legal window
+// of its own: a follower input whose own window is smaller than the anchor's is refused above it,
+// and so is a discarded output (both would overflow the chunk's storage, sized at their own).
+TEST(AbiJobs, AFollowerOutsideItsOwnWindowIsRefused) {
+    const Context context;
+    AlignedFloats a(1024);
+    AlignedFloats b(1024);
+    AlignedFloats c(1024);
+    // The follower is the input "side" (a ratio of 1/1, its own window [1, 512]) or the output
+    // "out" (no ratio: 1/1, its own window [1, 512]); the anchor "in" runs [1, 1024].
+    for (const bool follower_input : {true, false}) {
+        ModelConfig model = custom_model();
+        model.input(buffer_tensor("in", 1024));
+        if (follower_input) {
+            TensorSpec side = buffer_tensor("side", 512);
+            side.time_ratio(1, 1);
+            model.input(side);
+            model.output(buffer_tensor("out", 1024, /*window=*/false));
+        } else {
+            model.output(buffer_tensor("out", 512));
+        }
+        IdentityRig rig;
+        const std::vector<anira_backend_id> candidates = custom_candidates();
+        Handler handler(context, model, candidates, {}, rig.m_engine.engine());
+        ASSERT_EQ(handler.prepare(async_contract()), ANIRA_OK) << handler.m_err.message;
+        const auto submit = [&](int64_t n, bool discard) {
+            const std::array<anira_tensor, 2> inputs{row(a.data(), n), row(b.data(), n)};
+            const anira_tensor output = discard ? empty_tensor() : row(c.data(), n);
+            anira_ticket ticket = ANIRA_TICKET_INVALID;
+            const anira_status status = anira_handler_submit(handler.m_handler,
+                                                             inputs.data(),
+                                                             follower_input ? 2 : 1,
+                                                             &output,
+                                                             1,
+                                                             nullptr,
+                                                             -1.0,
+                                                             nullptr,
+                                                             &ticket);
+            if (ticket != ANIRA_TICKET_INVALID) {
+                EXPECT_EQ(wait_ended(handler.m_handler, ticket), ANIRA_TICKET_DONE);
+                EXPECT_EQ(anira_handler_ticket_close(handler.m_handler, ticket), ANIRA_OK);
+            }
+            return status;
+        };
+        const char* what = follower_input ? "the follower input" : "the output";
+        EXPECT_EQ(submit(512, false), ANIRA_OK) << what;
+        EXPECT_EQ(submit(512, true), ANIRA_OK) << what;
+        EXPECT_EQ(submit(1024, false), ANIRA_ERROR_CONFIG) << what << " past its own window";
+        EXPECT_EQ(submit(1024, true), ANIRA_ERROR_CONFIG) << what << ", the output discarded";
+        EXPECT_EQ(rig.m_engine.m_calls.load(), 2) << what;
+    }
+}
+
+// A processor that fills before_inference sees the model inputs and may write them: every input
+// of a job is staged (counted), never the host's memory, and the outputs still bind in place.
+TEST(AbiJobs, ABeforeInferenceProcessorStagesEveryInput) {
+    const Context context;
+    anira_processor_desc processor = ANIRA_PROCESSOR_DESC_INIT;
+    processor.before_inference = quiet_hook;
+    const std::array<anira_processor_desc, 1> processors{processor};
+    const IdentityHandler handler(context, async_contract(), identity_model(), processors);
+    ASSERT_EQ(handler.m_status, ANIRA_OK) << handler.m_handler.m_err.message;
+    AlignedFloats in(16);
+    AlignedFloats out(16);
+    for (size_t i = 0; i < 16; ++i) { in[i] = static_cast<float>(i); }
+    const anira_ticket ticket = submit_row(handler.get(), row(in.data(), 16), row(out.data(), 16));
+    ASSERT_EQ(wait_ended(handler.get(), ticket), ANIRA_TICKET_DONE);
+    const anira_ticket_info info = info_of(handler.get(), ticket);
+    EXPECT_EQ(info.input_copies, 1U) << "a conforming input staged all the same";
+    EXPECT_EQ(info.output_copies, 0U);
+    for (size_t i = 0; i < 16; ++i) { EXPECT_EQ(out[i], in[i]); }
+}
+
+// A ticket of an earlier prepare is stale on the next table, whatever its generation reached: the
+// next table starts past every generation the earlier one handed out.
+TEST(AbiJobs, ATicketOfAnEarlierPrepareIsStale) {
+    const Context context;
+    IdentityHandler handler(context, async_contract(1, 2));
+    ASSERT_EQ(handler.m_status, ANIRA_OK);
+    AlignedFloats in(16);
+    AlignedFloats out(16);
+    // The first slot moves on twice; its third ticket stays open across the prepare.
+    anira_ticket kept = ANIRA_TICKET_INVALID;
+    for (int i = 0; i < 3; ++i) {
+        kept = submit_row(handler.get(), row(in.data(), 16), row(out.data(), 16));
+        ASSERT_EQ(wait_ended(handler.get(), kept), ANIRA_TICKET_DONE);
+        if (i < 2) { ASSERT_EQ(anira_handler_ticket_close(handler.get(), kept), ANIRA_OK); }
+    }
+    ASSERT_EQ(handler.m_handler.prepare(async_contract(1, 2)), ANIRA_OK);
+    EXPECT_EQ(anira_handler_ticket_status(handler.get(), kept), ANIRA_TICKET_FAILED);
+    for (int i = 0; i < 4; ++i) {
+        const anira_ticket next =
+            submit_row(handler.get(), row(in.data(), 16), row(out.data(), 16));
+        EXPECT_NE(next, kept) << "a new job under an old ticket's value";
+        ASSERT_EQ(wait_ended(handler.get(), next), ANIRA_TICKET_DONE);
+        EXPECT_EQ(anira_handler_ticket_close(handler.get(), kept), ANIRA_ERROR_TICKET_STALE);
+        ASSERT_EQ(anira_handler_ticket_close(handler.get(), next), ANIRA_OK);
+    }
 }
 
 // ============================================================================================
@@ -1386,6 +1851,108 @@ TEST(AbiJobs, AHardAndAnAsyncHandlerOfOneModelHoldTwoLoads) {
               ANIRA_OK);
     ASSERT_EQ(wait_ended(async.m_handler, ticket), ANIRA_TICKET_DONE);
     for (size_t i = 0; i < 512; ++i) { EXPECT_NEAR(gained[i], audio[i] * 2.0F, 1e-6F) << i; }
+}
+
+// A job over an output whose extent the model decides (ANIRA_DATA_DEPENDENT, D4): the engine's
+// adapter writes the produced elements into the front of the destination, whose extent on that
+// axis is the capacity, and the ticket reports the produced extent; a result past the capacity
+// fails the job with ANIRA_ERROR_CAPACITY, the needed extent in its error, nothing written. An
+// empty or a strided destination is refused at submit.
+TEST(AbiJobs, AJobOverADataDependentOutputGetsWhatTheModelMade) {
+    const Context context;
+    ModelConfig model;
+    const std::span<const std::byte> bytes(
+        reinterpret_cast<const std::byte*>(anira_test::k_zero_positions_onnx.data()),  // NOLINT
+        anira_test::k_zero_positions_onnx.size());
+    model.add_model_bytes(ANIRA_ENGINE_ONNXRUNTIME, bytes);
+    TensorSpec data("data", ANIRA_DTYPE_F32, ANIRA_ROLE_BUFFER);
+    data.axis(0, ANIRA_AXIS_ANY, 16);
+    model.input(data);
+    TensorSpec indices("indices", ANIRA_DTYPE_I64, ANIRA_ROLE_BUFFER);
+    indices.axis(0, ANIRA_AXIS_ANY, 1).axis(1, ANIRA_AXIS_ANY, ANIRA_DATA_DEPENDENT);
+    model.output(indices);
+    Handler handler(context, model, onnxruntime_only());
+    ASSERT_EQ(handler.prepare(async_contract()), ANIRA_OK) << handler.m_err.message;
+
+    AlignedFloats in(16);
+    std::array<int64_t, 8> positions{};
+    const auto run = [&](std::initializer_list<size_t> zeros, anira_ticket_status expected) {
+        for (size_t i = 0; i < 16; ++i) { in[i] = 1.0F; }
+        for (const size_t zero : zeros) { in[zero] = 0.0F; }
+        positions.fill(-1);
+        anira_tensor input{};
+        const std::array<int64_t, 1> input_shape{16};
+        anira_tensor_init_host(&input, in.data(), ANIRA_DTYPE_F32, 1, input_shape.data());
+        anira_tensor output{};
+        const std::array<int64_t, 2> capacity{1, 8};
+        anira_tensor_init_host(&output, positions.data(), ANIRA_DTYPE_I64, 2, capacity.data());
+        anira_ticket ticket = ANIRA_TICKET_INVALID;
+        EXPECT_EQ(anira_handler_submit(handler.m_handler,
+                                       &input,
+                                       1,
+                                       &output,
+                                       1,
+                                       nullptr,
+                                       -1.0,
+                                       nullptr,
+                                       &ticket),
+                  ANIRA_OK);
+        EXPECT_EQ(wait_ended(handler.m_handler, ticket), expected);
+        return ticket;
+    };
+    const anira_ticket made = run({2, 5, 7}, ANIRA_TICKET_DONE);
+    size_t extent = 0;
+    ASSERT_EQ(anira_handler_ticket_output_extent(handler.m_handler, made, 0, &extent), ANIRA_OK);
+    EXPECT_EQ(extent, 3U);
+    EXPECT_EQ(positions, (std::array<int64_t, 8>{2, 5, 7, -1, -1, -1, -1, -1}))
+        << "the produced elements at the front, the rest untouched";
+
+    const anira_ticket past = run({0, 1, 2, 3, 4, 5, 6, 7, 8, 9}, ANIRA_TICKET_FAILED);
+    anira_error error = ANIRA_ERROR_INIT;
+    ASSERT_EQ(anira_handler_ticket_error(handler.m_handler, past, &error), ANIRA_OK);
+    EXPECT_EQ(error.status, ANIRA_ERROR_CAPACITY);
+    EXPECT_NE(std::string(error.message).find("it needs 10"), std::string::npos) << error.message;
+    EXPECT_NE(std::string(error.message).find("capacity of 8"), std::string::npos) << error.message;
+    EXPECT_EQ(anira_handler_ticket_output_extent(handler.m_handler, past, 0, &extent),
+              ANIRA_PENDING);
+    EXPECT_EQ(positions, (std::array<int64_t, 8>{-1, -1, -1, -1, -1, -1, -1, -1}))
+        << "nothing truncated into the destination";
+
+    anira_tensor input{};
+    const std::array<int64_t, 1> input_shape{16};
+    anira_tensor_init_host(&input, in.data(), ANIRA_DTYPE_F32, 1, input_shape.data());
+    anira_tensor empty{};
+    const std::array<int64_t, 2> none{1, 0};
+    anira_tensor_init_host(&empty, nullptr, ANIRA_DTYPE_I64, 2, none.data());
+    anira_ticket ticket = ANIRA_TICKET_INVALID;
+    EXPECT_EQ(anira_handler_submit(handler.m_handler,
+                                   &input,
+                                   1,
+                                   &empty,
+                                   1,
+                                   nullptr,
+                                   -1.0,
+                                   nullptr,
+                                   &ticket),
+              ANIRA_ERROR_CONFIG)
+        << "a data-dependent output needs its destination";
+    std::array<int64_t, 16> wide{};
+    anira_tensor strided{};
+    const std::array<int64_t, 2> capacity{1, 8};
+    anira_tensor_init_host(&strided, wide.data(), ANIRA_DTYPE_I64, 2, capacity.data());
+    strided.strides[0] = 16;
+    strided.strides[1] = 2;
+    EXPECT_EQ(anira_handler_submit(handler.m_handler,
+                                   &input,
+                                   1,
+                                   &strided,
+                                   1,
+                                   nullptr,
+                                   -1.0,
+                                   nullptr,
+                                   &ticket),
+              ANIRA_ERROR_CONFIG)
+        << "the engine writes the destination packed";
 }
 #endif
 

@@ -57,7 +57,10 @@
  *   (Core::push_job: the session not held, a free chunk of its pool, a free instance).
  * One release or let-go makes one chunk startable at most, so its thread posts one unit, which a
  * thread inside its loop takes itself at its next look: it adds the unit and wakes nobody; a
- * thread outside its loop (a host's execute()) wakes one. A pick owes a unit too where it gave
+ * thread outside its loop (a host's execute()) wakes one. A job's taker gives back two things:
+ * its session's chunk (with the let-go, one unit for that session's next job) and an instance
+ * (another handler's chunk may start on it), each followed by its look, so it may post two
+ * units, the second with a wake. A pick owes a unit too where it gave
  * one back or made a chunk startable that it did not take (Taken::m_owed); a chunk whose
  * ring holds an earlier one gets no unit from its push when its session's chunks run one at a
  * time (the holder of the earlier one looks behind its let-go).

@@ -52,7 +52,7 @@ inline bool is_hard(anira_handler& handler, const char* entry) noexcept ANIRA_NO
 
 // The session a prepared handler runs: its Hard stream's (m_manager) or its jobs'
 // (m_jobs). The caller asked is_prepared() first, whose acquire orders the prepare's pointers.
-inline anira::SessionElement& playing_session(anira_handler& handler) noexcept ANIRA_NONBLOCKING {
+inline anira::SessionElement& prepared_session(anira_handler& handler) noexcept ANIRA_NONBLOCKING {
     return handler.m_manager != nullptr ? handler.m_manager->session() : handler.m_jobs->session();
 }
 

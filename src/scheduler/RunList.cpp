@@ -413,12 +413,14 @@ bool RunList::take(Reader reader, Taken& out) noexcept {
             }
             continue;
         }
-        // The new head behind the pop, on another model with a free instance (a plan switched
-        // between the two pushes): its push's unit may have gone to a pick that found the old
-        // head blocked, so this pick owes one. An Async job behind it needs a free chunk too.
+        // The new head behind the pop, when it may start: on another model with a free instance
+        // (a plan switched between the two pushes), its push's unit may have gone to a pick that
+        // found the old head blocked; an Async job, whatever its model, since its ring has
+        // several producers and its push's unit may have gone to a pick that found this head
+        // claimed but not yet published (Actor::peek). Either way this pick owes one.
         uint64_t next_head = 0;
         ChunkRef next;
-        if (actor.peek(next_head, next) && next.m_model != chosen_ref.m_model &&
+        if (actor.peek(next_head, next) && (next.job() || next.m_model != chosen_ref.m_model) &&
             (next.m_model == nullptr || next.m_model->free_instances() > 0) &&
             (!next.job() || chosen->free_job_chunks() > 0)) {
             owes = true;

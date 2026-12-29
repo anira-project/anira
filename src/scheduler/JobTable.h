@@ -5,7 +5,7 @@
  * the record of every job, as HardStream is the Hard contract's part. A session built under an
  * Async contract has one (SessionElement::jobs()); the C entries of anira/abi/ticket.h
  * (src/capi/ticket.cpp) submit through it and read it, and an inference thread runs a job it took
- * from the session's ring of the run list (Core::run_job).
+ * from the session's ring of the run list (InferenceThread::run_job).
  *
  * The ticket table. max_tickets records, one per slot; a ticket is the slot in its low 16 bits
  * and the slot's generation in its high 16 (anira_ticket). Every record has one state word,
@@ -23,7 +23,9 @@
  * The free slots are a stack (a tagged head: a slot's index and a count that every change bumps,
  * so a slot popped and pushed back between a reader's two looks fails its compare-and-swap).
  * submit pops in O(1); none left is ANIRA_ERROR_CAPACITY. A slot's generation starts at the
- * table's first generation and skips 0, so no ticket equals ANIRA_TICKET_INVALID.
+ * table's first generation and skips 0, so no ticket equals ANIRA_TICKET_INVALID; the handler's
+ * next table starts past every generation this one handed out (first_generation_after()), so a
+ * ticket of this table answers stale there until the 16 bits wrap.
  *
  * Who writes what. The submitter owns a slot between its pop and its publication (a release
  * store of QUEUED): it writes the job's descriptors, its plan and every field below. The
@@ -156,6 +158,14 @@ struct JobForm {
     anira_edge_class m_edge_cost = ANIRA_EDGE_UNKNOWN;
     /// The contract's relative deadline in milliseconds; negative for none.
     double m_deadline_ms = -1.0;
+    /// Whether a job's deadline orders it on the run list (D15): under REALTIME, earliest first
+    /// within the handler's priority; under NORMAL the deadline orders nothing (the jobs run in
+    /// submit order), and is kept for the ticket's info.
+    bool m_deadline_orders = false;
+    /// The processor fills before_inference, which sees the model inputs and may write them: no
+    /// input of a job is bound in place (the host's memory is never handed to it), every one is
+    /// staged.
+    bool m_stage_inputs = false;
 };
 
 /// The state of a ticket slot (the low bits of its word).
@@ -206,17 +216,16 @@ struct JobRecord {
     /// the stamp until its run gives it back: SessionElement::PlanSlot::retain_chunk) and the
     /// model whose instance its inference claims (null: the session's own executor).
     uint32_t m_plan = 0;
-    void* m_plan_slot = nullptr;  ///< SessionElement::PlanSlot*, opaque here
+    SessionElement::PlanSlot* m_plan_slot = nullptr;
     engine::Loaded* m_model = nullptr;
     /// The stream stamp the job's inference runs under (its dispatch generation): a new one per
     /// job, so a stateful model starts from zeros (every job is a stream of its own).
     uint64_t m_stream = 0;
     /// Whether any tensor of the job is the host's (a non-empty one): such a pending ticket is
-    /// not closed (D29).
-    bool m_borrows = false;
-    /// The job's error at submit, for a job that fails there (an extension nothing consumes):
-    /// it ends at once, without an inference.
-    JobError m_failed_at_submit = JobError::None;
+    /// not closed (D29). Written by the submitter before its publication, read by a close, which
+    /// may race a later submit's claim of the slot: an atomic (relaxed; the close's compare-and-
+    /// swap of the word decides).
+    std::atomic<bool> m_borrows{false};
 
     // ---- what the accessors read: relaxed atomics ---------------------------------------------
     std::atomic<void*> m_user_data{nullptr};
@@ -231,10 +240,11 @@ struct JobRecord {
     std::atomic<double> m_deadline_ms{-1.0};
     std::atomic<int32_t> m_error_status{ANIRA_OK};
     std::atomic<uint32_t> m_error{static_cast<uint32_t>(JobError::None)};
-    std::atomic<uint32_t> m_error_phase{0};
-    std::atomic<uint32_t> m_error_slot{0};
-    std::atomic<int64_t> m_error_value{0};   ///< Capacity: the capacity
-    std::atomic<int64_t> m_error_needed{0};  ///< Capacity: the extent the model made
+    std::atomic<uint32_t> m_error_phase{0};    ///< Phase: the anira_phase that failed
+    std::atomic<uint32_t> m_error_slot{0};     ///< Capacity: the output slot
+    std::atomic<uint32_t> m_error_axis{0};     ///< Capacity: its data-dependent axis
+    std::atomic<int64_t> m_error_capacity{0};  ///< Capacity: the destination's extent there
+    std::atomic<int64_t> m_error_needed{0};    ///< Capacity: the extent the model made
     /// Per input slot: anira reads the input no more (1).
     std::unique_ptr<std::atomic<uint8_t>[]> m_input_released;  // NOLINT(modernize-avoid-c-arrays)
     /// Per output slot: the extent written (-1 while not written).
@@ -262,8 +272,9 @@ public:
      * @param form What the jobs are
      * @param parallel The resolved parallel: the chunks of the session's pool
      * @param max_tickets The resolved table size, 1 to k_max_tickets
-     * @param first_generation The generation every slot starts at (1 to 0xffff), so that a
-     * ticket of an earlier table of the same handler rarely names a job of this one
+     * @param first_generation The generation every slot starts at (1 to 0xffff; 0 reads 1): the
+     * handler's earlier table's first_generation_after(), so that no ticket of that table names
+     * a job of this one until the 16 bits wrap
      */
     JobTable(JobForm form, uint32_t parallel, uint32_t max_tickets, uint16_t first_generation);
     ~JobTable() = default;
@@ -288,6 +299,11 @@ public:
     static uint32_t next_generation(uint32_t generation) noexcept {
         return generation >= 0xffffU ? 1U : generation + 1U;
     }
+    /// The generation a next table of the handler starts at: past every generation a slot of
+    /// this one reached (the farthest from the first, on the cycle of 0xffff generations that
+    /// skips 0). Control thread, once the session is released (no job runs; a close may still
+    /// move a slot on, whose ticket is closed then).
+    uint16_t first_generation_after() const noexcept;
 
     JobRecord& record(uint32_t slot) noexcept { return m_records[slot]; }
     const JobRecord& record(uint32_t slot) const noexcept { return m_records[slot]; }
@@ -306,6 +322,11 @@ public:
     /// Gives a claimed slot back unpublished (a check behind the claim refused the job): FREE, the
     /// same generation (no ticket of it was handed out).
     void give_back(uint32_t slot) noexcept ANIRA_NONBLOCKING;
+    /// Takes a published job back that no thread can see: its push on the session's ring failed
+    /// (scheduler::Actor::push_shared), so no reference names it and no ticket of it was handed
+    /// out. FREE at the same generation, its count on its plan slot given back, the submit's
+    /// counts undone and the submit counted refused (the caller answers ANIRA_ERROR_CAPACITY).
+    void unpublish(uint32_t slot) noexcept ANIRA_NONBLOCKING;
     /// Counts a submit refused for want of a free slot.
     void refuse() noexcept ANIRA_NONBLOCKING { m_refused.fetch_add(1, std::memory_order::relaxed); }
 
@@ -341,14 +362,18 @@ public:
      * `executor`; behind it every input is released, a staged output is copied back (trimmed to
      * its destination under ANIRA_PAD_ZEROS) and every output's extent recorded, and the job
      * ends DONE, or FAILED with what failed. No allocation, no lock (the store of a Static input
-     * excepted: lock_store()).
+     * excepted: StoreClaim).
+     *
+     * @return The plan slot the job counts on (its submit's retain_chunk), null for none: the
+     * caller gives the count back (release_chunk) once it gave the model's instance back, as a
+     * Hard chunk's taker does, since the slot keeps the model loaded.
      */
-    void run(SessionElement& session,
-             uint32_t slot,
-             uint32_t generation,
-             SessionElement::ThreadSafeStruct& chunk,
-             uint32_t executor,
-             engine::StopSignal stop) noexcept;
+    [[nodiscard]] SessionElement::PlanSlot* run(SessionElement& session,
+                                                uint32_t slot,
+                                                uint32_t generation,
+                                                SessionElement::ThreadSafeStruct& chunk,
+                                                uint32_t executor,
+                                                engine::StopSignal stop) noexcept;
 
     /// Ends a queued job nobody started (its reference popped off the session's ring by a
     /// quiesce: a prepare or a destroy of the handler): CANCELLED with ANIRA_ERROR_INVALID_STATE,
@@ -427,23 +452,39 @@ public:
     /// table (SessionElement::install_jobs). The RCU outlives the table.
     void add_plan_readers(const thl::RCU<SessionElement::PlanTable>& table);
 
-    /// The claim of the handler's store of a Static input slot (anira_handler_set_static_input),
-    /// whose triple buffer has one reader at a time: an inference thread that materialises the
-    /// store for a job holds it for the copy. Spins while another job's thread copies (a copy of
-    /// the slot's bytes).
-    void lock_store(size_t slot) noexcept;
-    void unlock_store(size_t slot) noexcept;
+    /**
+     * @brief The claim of the handler's store of a Static input slot
+     * (anira_handler_set_static_input), for one copy, given back at the end of its scope
+     *
+     * The store's triple buffer has one reader at a time: an inference thread that materialises
+     * the store for a job holds the claim for the copy. A second one spins (yielding) while the
+     * first copies the slot's bytes.
+     */
+    class StoreClaim {
+    public:
+        StoreClaim(JobTable& table, size_t slot) noexcept;
+        ~StoreClaim();
+        StoreClaim(const StoreClaim&) = delete;
+        StoreClaim& operator=(const StoreClaim&) = delete;
+        StoreClaim(StoreClaim&&) = delete;
+        StoreClaim& operator=(StoreClaim&&) = delete;
+
+    private:
+        std::atomic<bool>& m_claim;
+    };
 
 private:
     /// Pushes `slot` on the free stack (release: its record is reset before).
     void push_free(uint32_t slot) noexcept ANIRA_NONBLOCKING;
-    /// Frees a slot whose job ended and whose ticket the host closed: the generation moves on,
-    /// the slot goes on the free stack, the open count drops.
-    void free_slot(uint32_t slot, uint32_t generation) noexcept ANIRA_NONBLOCKING;
+    /// Frees a slot whose job ended and whose ticket the host closed (its word already moved on
+    /// to the next generation): the slot goes on the free stack, the open count drops.
+    void free_slot(uint32_t slot) noexcept ANIRA_NONBLOCKING;
 
     JobForm m_form;
     uint32_t m_parallel;
     uint32_t m_max_tickets;
+    /// The generation every slot started at (first_generation_after()).
+    uint32_t m_first_generation;
     std::unique_ptr<JobRecord[]> m_records;  // NOLINT(modernize-avoid-c-arrays) sized once
     /// The free stack's head: the count of changes << 32 | the top slot (k_none: empty).
     std::atomic<uint64_t> m_free_head{0};

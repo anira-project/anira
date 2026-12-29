@@ -130,7 +130,7 @@ class JobSession {
 public:
     explicit JobSession(std::shared_ptr<anira::SessionElement> session) noexcept
         : m_session(std::move(session)) {}
-    ~JobSession();  // ticket.cpp: Core::release_session
+    ~JobSession();  // ticket.cpp: release()
     JobSession(const JobSession&) = delete;
     JobSession& operator=(const JobSession&) = delete;
     JobSession(JobSession&&) = delete;
@@ -141,8 +141,14 @@ public:
         return m_session;
     }
 
+    /// Releases the session once (Core::release_session: off the run list, the queued jobs
+    /// ended CANCELLED, the running ones waited for); the generation the handler's next table
+    /// starts at (scheduler::JobTable::first_generation_after). Control thread.
+    uint16_t release() noexcept;
+
 private:
     std::shared_ptr<anira::SessionElement> m_session;
+    bool m_released = false;
 };
 
 /// The parts of a control entry that the allocation test is told the start and the end of
@@ -449,8 +455,9 @@ struct anira_handler {
     /// multi form before its stem. Driver thread only.
     bool m_miss_fn_ran = false;
     /// The generation the next Async prepare's ticket table starts its slots at
-    /// (scheduler::JobTable): moved on by every Async prepare, so that a ticket of an earlier
-    /// table rarely names a job of the next one. Control thread.
+    /// (scheduler::JobTable): past every generation the handler's previous table handed out
+    /// (JobSession::release at its unprepare), so that no ticket of an earlier table names a job
+    /// of the next one until the 16 bits wrap. Control thread.
     uint16_t m_next_ticket_generation = 1;
 };
 

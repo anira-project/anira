@@ -1,14 +1,16 @@
 #include "JobTable.h"
 
+#include <anira/abi/core.h>
 #include <anira/abi/enums.h>
 #include <anira/abi/export.h>
 #include <anira/abi/status.h>
 #include <anira/abi/tensor.h>
 #include <tanh/core/threading/RCU.h>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
-#include <chrono>
+#include <cassert>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -152,14 +154,8 @@ void copy_box(const anira_tensor& from,
 
 namespace {
 
-/// anira_now_ms's clock: steady_clock in milliseconds since its epoch.
-double now_ms() noexcept ANIRA_NONBLOCKING {
-    constexpr double k_ns_per_ms = 1.0e6;
-    return static_cast<double>(std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                   std::chrono::steady_clock::now().time_since_epoch())
-                                   .count()) /
-           k_ns_per_ms;
-}
+/// The cycle of generations (1 to 0xffff: 0 is skipped).
+constexpr uint32_t k_generations = 0xffffU;
 
 constexpr uint32_t word_of(uint32_t generation, JobState state) noexcept {
     return (generation << JobTable::k_generation_shift) | static_cast<uint32_t>(state);
@@ -176,10 +172,13 @@ constexpr uint64_t head_of(uint64_t previous, uint32_t slot) noexcept {
 }  // namespace
 
 JobTable::JobTable(JobForm form, uint32_t parallel, uint32_t max_tickets, uint16_t first_generation)
-    : m_form(std::move(form)), m_parallel(parallel), m_max_tickets(max_tickets) {
+    : m_form(std::move(form))
+    , m_parallel(parallel)
+    , m_max_tickets(max_tickets)
+    , m_first_generation(first_generation == 0 ? 1U : first_generation) {
     const size_t num_inputs = m_form.m_inputs.size();
     const size_t num_outputs = m_form.m_outputs.size();
-    const uint32_t generation = first_generation == 0 ? 1U : first_generation;
+    const uint32_t generation = m_first_generation;
     // NOLINTBEGIN(modernize-avoid-c-arrays) every array is sized here, once
     m_records = std::make_unique<JobRecord[]>(m_max_tickets);
     for (uint32_t slot = 0; slot < m_max_tickets; ++slot) {
@@ -249,6 +248,16 @@ void JobTable::give_back(uint32_t slot) noexcept ANIRA_NONBLOCKING {
     push_free(slot);
 }
 
+void JobTable::unpublish(uint32_t slot) noexcept ANIRA_NONBLOCKING {
+    const JobRecord& record = m_records[slot];
+    if (SessionElement::PlanSlot* plan = record.m_plan_slot) { plan->release_chunk(); }
+    m_submitted.fetch_sub(1, std::memory_order::relaxed);
+    m_open.fetch_sub(1, std::memory_order::relaxed);
+    m_pending.fetch_sub(1, std::memory_order::relaxed);
+    m_refused.fetch_add(1, std::memory_order::relaxed);
+    give_back(slot);
+}
+
 void JobTable::push_free(uint32_t slot) noexcept ANIRA_NONBLOCKING {
     uint64_t head = m_free_head.load(std::memory_order::relaxed);
     for (;;) {
@@ -262,7 +271,20 @@ void JobTable::push_free(uint32_t slot) noexcept ANIRA_NONBLOCKING {
     }
 }
 
-void JobTable::free_slot(uint32_t slot, uint32_t /*generation*/) noexcept ANIRA_NONBLOCKING {
+uint16_t JobTable::first_generation_after() const noexcept {
+    // Each slot's distance from the first generation, on the cycle that skips 0; the next table
+    // starts one past the farthest.
+    uint32_t farthest = 0;
+    for (uint32_t slot = 0; slot < m_max_tickets; ++slot) {
+        const uint32_t generation =
+            generation_of_word(m_records[slot].m_word.load(std::memory_order::relaxed));
+        const uint32_t distance = (generation + k_generations - m_first_generation) % k_generations;
+        farthest = std::max(farthest, distance);
+    }
+    return static_cast<uint16_t>(((m_first_generation - 1U + farthest + 1U) % k_generations) + 1U);
+}
+
+void JobTable::free_slot(uint32_t slot) noexcept ANIRA_NONBLOCKING {
     m_open.fetch_sub(1, std::memory_order::relaxed);
     push_free(slot);
 }
@@ -281,7 +303,7 @@ JobTable::Start JobTable::start(uint32_t slot, uint32_t generation) noexcept ANI
                                                 running,
                                                 std::memory_order::acq_rel,
                                                 std::memory_order::acquire)) {
-            record.m_start_ms.store(now_ms(), std::memory_order::relaxed);
+            record.m_start_ms.store(anira_now_ms(), std::memory_order::relaxed);
             return Start::Run;
         }
     }
@@ -290,7 +312,7 @@ JobTable::Start JobTable::start(uint32_t slot, uint32_t generation) noexcept ANI
 void JobTable::end(uint32_t slot, anira_ticket_status status) noexcept ANIRA_NONBLOCKING {
     JobRecord& record = m_records[slot];
     record.m_status.store(static_cast<uint32_t>(status), std::memory_order::relaxed);
-    record.m_end_ms.store(now_ms(), std::memory_order::relaxed);
+    record.m_end_ms.store(anira_now_ms(), std::memory_order::relaxed);
     m_pending.fetch_sub(1, std::memory_order::relaxed);
     switch (status) {
         case ANIRA_TICKET_DONE: m_done.fetch_add(1, std::memory_order::relaxed); break;
@@ -310,7 +332,7 @@ void JobTable::end(uint32_t slot, anira_ticket_status status) noexcept ANIRA_NON
                     word_of(next_generation(generation), JobState::Free),
                     std::memory_order::acq_rel,
                     std::memory_order::relaxed)) {
-                free_slot(slot, generation);
+                free_slot(slot);
                 return;
             }
             continue;
@@ -376,13 +398,13 @@ anira_status JobTable::close(anira_ticket ticket) noexcept ANIRA_NONBLOCKING {
                     word_of(next_generation(generation), JobState::Free),
                     std::memory_order::acq_rel,
                     std::memory_order::acquire)) {
-                free_slot(slot, generation);
+                free_slot(slot);
                 return ANIRA_OK;
             }
             continue;
         }
         // Pending: the job may still read or write the host's memory (D29), unless it has none.
-        if (record.m_borrows) { return ANIRA_ERROR_INVALID_STATE; }
+        if (record.m_borrows.load(std::memory_order::relaxed)) { return ANIRA_ERROR_INVALID_STATE; }
         if (record.m_word.compare_exchange_weak(word,
                                                 word | k_closed,
                                                 std::memory_order::acq_rel,
@@ -410,28 +432,23 @@ void JobTable::add_plan_readers(const thl::RCU<SessionElement::PlanTable>& table
     }
 }
 
-void JobTable::lock_store(size_t slot) noexcept {
-    std::atomic<bool>& claim = m_store_claims[slot];
+JobTable::StoreClaim::StoreClaim(JobTable& table, size_t slot) noexcept
+    : m_claim(table.m_store_claims[slot]) {
     bool free = false;
-    while (!claim.compare_exchange_weak(free,
-                                        true,
-                                        std::memory_order::acquire,
-                                        std::memory_order::relaxed)) {
+    while (!m_claim.compare_exchange_weak(free,
+                                          true,
+                                          std::memory_order::acquire,
+                                          std::memory_order::relaxed)) {
         free = false;
         std::this_thread::yield();
     }
 }
 
-void JobTable::unlock_store(size_t slot) noexcept {
-    m_store_claims[slot].store(false, std::memory_order::release);
+JobTable::StoreClaim::~StoreClaim() {
+    m_claim.store(false, std::memory_order::release);
 }
 
 namespace {
-
-/// The plan slot a job counts on (JobRecord::m_plan_slot).
-SessionElement::PlanSlot* plan_slot_of(const JobRecord& record) noexcept {
-    return static_cast<SessionElement::PlanSlot*>(record.m_plan_slot);
-}
 
 /// The Time extent a recorded output reports (anira_handler_ticket_output_extent): its Time axis
 /// the job set, else its first axis; 1 for a rank-0 tensor.
@@ -450,7 +467,7 @@ void JobTable::end_unstarted(uint32_t slot, uint32_t generation) noexcept ANIRA_
         state_of(word) != static_cast<uint32_t>(JobState::Queued)) {
         return;
     }
-    if (SessionElement::PlanSlot* plan = plan_slot_of(record)) { plan->release_chunk(); }
+    if (SessionElement::PlanSlot* plan = record.m_plan_slot) { plan->release_chunk(); }
     record.m_error_status.store(ANIRA_ERROR_INVALID_STATE, std::memory_order::relaxed);
     record.m_error.store(static_cast<uint32_t>(JobError::Quiesced), std::memory_order::relaxed);
     end(slot, ANIRA_TICKET_CANCELLED);
@@ -460,44 +477,35 @@ void JobTable::fail_published(uint32_t slot,
                               JobError error,
                               anira_status status) noexcept ANIRA_NONBLOCKING {
     JobRecord& record = m_records[slot];
-    if (SessionElement::PlanSlot* plan = plan_slot_of(record)) { plan->release_chunk(); }
+    if (SessionElement::PlanSlot* plan = record.m_plan_slot) { plan->release_chunk(); }
     record.m_error_status.store(status, std::memory_order::relaxed);
     record.m_error.store(static_cast<uint32_t>(error), std::memory_order::relaxed);
     end(slot, ANIRA_TICKET_FAILED);
 }
 
-void JobTable::run(SessionElement& session,
-                   uint32_t slot,
-                   uint32_t generation,
-                   SessionElement::ThreadSafeStruct& chunk,
-                   uint32_t executor,
-                   engine::StopSignal stop) noexcept {
+SessionElement::PlanSlot* JobTable::run(SessionElement& session,
+                                        uint32_t slot,
+                                        uint32_t generation,
+                                        SessionElement::ThreadSafeStruct& chunk,
+                                        uint32_t executor,
+                                        engine::StopSignal stop) noexcept {
     JobRecord& record = m_records[slot];
     switch (start(slot, generation)) {
-        case Start::Gone: return;
+        case Start::Gone: return nullptr;
         case Start::Cancelled:
             // Cancelled before it started: its next chunk boundary is here, ahead of its one
-            // inference.
-            if (SessionElement::PlanSlot* plan = plan_slot_of(record)) { plan->release_chunk(); }
+            // inference. The count on its plan slot goes back with the caller's instance.
             record.m_error_status.store(ANIRA_OK, std::memory_order::relaxed);
             record.m_error.store(static_cast<uint32_t>(JobError::Cancelled),
                                  std::memory_order::relaxed);
             end(slot, ANIRA_TICKET_CANCELLED);
-            return;
+            return record.m_plan_slot;
         case Start::Run: break;
     }
     // The chunk takes the job's plan: the count the submit took on the plan slot is the chunk's
     // from here (ThreadSafeStruct::m_slot), and what the slot reports is copied as a stream's
     // stamp copies it.
-    SessionElement::PlanSlot* const plan = plan_slot_of(record);
-    chunk.m_plan = record.m_plan;
-    chunk.m_slot = plan;
-    chunk.m_variant = plan != nullptr ? plan->m_variant : 0;
-    chunk.m_engine = plan != nullptr ? plan->m_engine : ANIRA_ENGINE_NONE;
-    chunk.m_provider = plan != nullptr ? plan->m_provider : ANIRA_PROVIDER_NONE;
-    chunk.m_engine_id = plan != nullptr ? plan->m_engine_id : nullptr;
-    chunk.m_provider_id = plan != nullptr ? plan->m_provider_id : nullptr;
-    chunk.m_state_alias = plan != nullptr && plan->m_state_alias;
+    SessionElement::stamp_counted_slot(chunk, record.m_plan, record.m_plan_slot);
     chunk.m_ticket = (generation << k_generation_shift) | slot;
     // Every job is a stream of its own: a new stamp starts the declared state, a stateful
     // engine and the processor over at its inference.
@@ -507,7 +515,13 @@ void JobTable::run(SessionElement& session,
     chunk.m_completed_as_zeros = false;
     chunk.m_undeliverable.store(false, std::memory_order::relaxed);
 
-    // Every slot's descriptor: the job's memory, the chunk's storage or the destination.
+    // Every slot's descriptor: the job's memory, the chunk's storage or the destination. A staged
+    // tensor's run extents fit the slot's storage (submit's checks hold each run in its slot's
+    // legal windows, whose largest sized the storage).
+    const auto fits = [](const anira_tensor& model_end, std::span<std::byte> storage, size_t size) {
+        return static_cast<size_t>(anira_tensor_num_elements(&model_end)) * size <= storage.size();
+    };
+    static_cast<void>(fits);
     capi::Ports& input_ports = session.m_processor.input_ports();
     for (size_t i = 0; i < m_form.m_inputs.size(); ++i) {
         const JobSlot& form = m_form.m_inputs[i];
@@ -537,6 +551,7 @@ void JobTable::run(SessionElement& session,
                                        host.ndim,
                                        run.data());
                 const size_t element_size = tensor_run::dtype_size(form.m_dtype);
+                assert(fits(model_end, storage, element_size) && "a staged input past its storage");
                 if (form.m_time_axis.has_value() &&
                     record.m_input_run[i] != host.shape[*form.m_time_axis]) {
                     // ANIRA_PAD_ZEROS: the job's elements at the front, zeros behind them.
@@ -561,9 +576,8 @@ void JobTable::run(SessionElement& session,
                                        static_cast<uint32_t>(form.m_storage_dims.size()),
                                        form.m_storage_dims.data());
                 if (capi::StaticInputSlot* stored = capi::static_input_slot(input_ports, i)) {
-                    lock_store(i);
+                    const StoreClaim claim(*this, i);
                     stored->read_packed(storage.data(), storage.size());
-                    unlock_store(i);
                 }
                 record.m_input_released[i].store(1, std::memory_order::release);
                 break;
@@ -597,6 +611,8 @@ void JobTable::run(SessionElement& session,
             case JobBinding::Staged:
             case JobBinding::Empty:
                 anira_tensor_init_host(&model_end, storage.data(), form.m_dtype, ndim, run.data());
+                assert(fits(model_end, storage, tensor_run::dtype_size(form.m_dtype)) &&
+                       "a staged output past its storage");
                 break;
         }
     }
@@ -605,7 +621,6 @@ void JobTable::run(SessionElement& session,
     if (session.one_chunk_at_a_time()) { session.m_processor.begin_job(chunk); }
     SessionElement::PlanSlot* const taken = chunk.take_slot();
     const InferenceOutcome outcome = Core::run_inference(session, chunk, taken, executor, stop);
-    if (taken != nullptr) { taken->release_chunk(); }
     // anira reads no input of the job any more: the engine's reads of the host's memory happen
     // before the host's look that reads an input released (release).
     for (size_t i = 0; i < m_form.m_inputs.size(); ++i) {
@@ -626,9 +641,9 @@ void JobTable::run(SessionElement& session,
                 if (needed > capacity) {
                     error = JobError::Capacity;
                     record.m_error_slot.store(static_cast<uint32_t>(o), std::memory_order::relaxed);
-                    record.m_error_phase.store(static_cast<uint32_t>(*axis),
-                                               std::memory_order::relaxed);
-                    record.m_error_value.store(capacity, std::memory_order::relaxed);
+                    record.m_error_axis.store(static_cast<uint32_t>(*axis),
+                                              std::memory_order::relaxed);
+                    record.m_error_capacity.store(capacity, std::memory_order::relaxed);
                     record.m_error_needed.store(needed, std::memory_order::relaxed);
                     break;
                 }
@@ -642,7 +657,7 @@ void JobTable::run(SessionElement& session,
         record.m_error_status.store(outcome.m_status, std::memory_order::relaxed);
         record.m_error.store(static_cast<uint32_t>(error), std::memory_order::relaxed);
         end(slot, ANIRA_TICKET_FAILED);
-        return;
+        return taken;
     }
     // The outputs: a staged one copied back (to its destination's extents, which ANIRA_PAD_ZEROS
     // trims), every one's extent recorded.
@@ -673,6 +688,7 @@ void JobTable::run(SessionElement& session,
         record.m_output_extent[o].store(extent, std::memory_order::relaxed);
     }
     end(slot, ANIRA_TICKET_DONE);
+    return taken;
 }
 
 }  // namespace anira::scheduler

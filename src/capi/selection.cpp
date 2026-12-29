@@ -180,7 +180,7 @@ anira_status select_along_axis(anira_handler& handler,
         const auto lease = handler.m_plan_row_reader.claim();
         if (!lease.has_value()) { return ANIRA_ERROR_CONCURRENT_CALL; }
         const std::vector<anira_plan_info>& rows = lease->data().m_rows;
-        anira::SessionElement& session = anira::capi::playing_session(handler);
+        anira::SessionElement& session = anira::capi::prepared_session(handler);
         uint32_t selected = session.m_current_plan.load(std::memory_order_relaxed);
         while (selected < rows.size()) {
             const anira_plan_info& current = rows[selected];
@@ -236,7 +236,7 @@ anira_status ANIRA_CALL anira_handler_set_plan(anira_handler* handler,
     // get_plan loads the same atomic back. The session's table has the rows' indices, so the
     // range check above is the session's too. The chunk that is already submitted keeps the
     // plan it was stamped with.
-    static_cast<void>(anira::capi::playing_session(*handler).select_plan(plan));
+    static_cast<void>(anira::capi::prepared_session(*handler).select_plan(plan));
     return ANIRA_OK;
 }
 

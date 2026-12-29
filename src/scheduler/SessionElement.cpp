@@ -147,6 +147,17 @@ uint64_t SessionElement::stamp_state_epoch(uint32_t variant) noexcept ANIRA_NONB
 void SessionElement::stamp_slot(ThreadSafeStruct& chunk,
                                 uint32_t plan,
                                 PlanSlot* slot) noexcept ANIRA_NONBLOCKING {
+    // Counted before anything else can see the chunk: the slot is needed from here until
+    // whoever runs the chunk's inference is done with it, whatever path the chunk takes. On the
+    // driver thread this is inside the entry's read lease, so whoever takes the slot out of the
+    // table and waits for the leases (synchronize_plans) reads a count that has this chunk in it.
+    if (slot != nullptr) { slot->retain_chunk(); }
+    stamp_counted_slot(chunk, plan, slot);
+}
+
+void SessionElement::stamp_counted_slot(ThreadSafeStruct& chunk,
+                                        uint32_t plan,
+                                        PlanSlot* slot) noexcept ANIRA_NONBLOCKING {
     chunk.m_plan = plan;
     if (slot == nullptr) {
         chunk.m_slot = nullptr;
@@ -158,11 +169,6 @@ void SessionElement::stamp_slot(ThreadSafeStruct& chunk,
         chunk.m_state_alias = false;
         return;
     }
-    // Counted before anything else can see the chunk: the slot is needed from here until
-    // whoever runs the chunk's inference is done with it, whatever path the chunk takes. On the
-    // driver thread this is inside the entry's read lease, so whoever takes the slot out of the
-    // table and waits for the leases (synchronize_plans) reads a count that has this chunk in it.
-    slot->retain_chunk();
     chunk.m_slot = slot;
     chunk.m_variant = slot->m_variant;
     chunk.m_engine = slot->m_engine;
