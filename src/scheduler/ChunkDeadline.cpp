@@ -6,6 +6,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <numeric>
 
 #include "../capi/handles.h"
@@ -43,13 +44,16 @@ ChunkDeadline ChunkDeadline::of(const capi::Derived& derived,
 }
 
 double ChunkDeadline::after_call(double waiting, double block) const noexcept ANIRA_NONBLOCKING {
+    // How far past this call's end the block of the call that needs the window ends at least.
+    return after_gap(m_facts.m_lead - waiting, block);
+}
+
+double ChunkDeadline::after_gap(double gap, double block) const noexcept ANIRA_NONBLOCKING {
     const Facts& facts = m_facts;
     if (!(facts.m_host_rate > 0.0)) { return 0.0; }
     const double beta = facts.m_driver_ratio;
     const double smallest = facts.m_smallest_block;
     const double largest = facts.m_largest_block;
-    // How far past this call's end the block of the call that needs the window ends at least.
-    const double gap = facts.m_lead - waiting;
     double elements = 0.0;
     if (gap <= 0.0) {
         // The forming call needs it itself: its own collection.
@@ -89,9 +93,21 @@ std::chrono::nanoseconds saturated(double seconds) noexcept ANIRA_NONBLOCKING {
 
 }  // namespace
 
-std::chrono::nanoseconds ChunkDeadline::after_call_of_elements(double waiting, double call_block)
-    const noexcept ANIRA_NONBLOCKING {
-    return saturated(after_call(waiting + m_facts.m_fraction, block_of(call_block)));
+std::chrono::nanoseconds ChunkDeadline::after_call_of_elements(const ElementRange& waiting,
+                                                               double call_block) const noexcept
+    ANIRA_NONBLOCKING {
+    const double block = block_of(call_block);
+    // The gaps the range allows: the least at its most elements (and the fraction beyond).
+    const double least_gap = m_facts.m_lead - (waiting.m_most + m_facts.m_fraction);
+    const double most_gap = m_facts.m_lead - waiting.m_least;
+    double seconds = after_gap(least_gap, block);
+    // The rule falls from the forming call's own collection at g <= 0 to a later call's of its
+    // period just past 0, and rises with g from there: where the range holds both, the later
+    // call's at the least gap past 0 is the earliest too.
+    if (least_gap <= 0.0 && most_gap > 0.0) {
+        seconds = std::min(seconds, after_gap(std::numeric_limits<double>::min(), block));
+    }
+    return saturated(seconds);
 }
 
 std::chrono::nanoseconds ChunkDeadline::call_share_of_elements(double call_block) const noexcept

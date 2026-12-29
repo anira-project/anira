@@ -1013,11 +1013,12 @@ private:
      * @brief The whole elements the call carries on the reference stream, its block: what the
      * deadlines of the chunks it forms count from (ChunkDeadline)
      *
-     * From the call's loaded counts: a generator's request on its reference output, an input
-     * reference's count; an input-driven session whose reference is an output takes the fewest
-     * anchor elements a Streamed input carries (each count over the slot's elements per anchor
-     * element at the smallest legal anchor hop): the fewest gives the earliest deadline. 0 where
-     * the call carries none. A plain read, the driver thread's.
+     * From the call's loaded counts: an input reference's count, a generator's request on its
+     * reference output (m_reference_request), an output reference's request where the call
+     * carries one; a call of an input-driven session that carries no request on its output
+     * reference (a push) takes the least its Streamed inputs' counts allow (HardStream::
+     * inputs_in_anchor_elements), the least giving the earliest deadline. 0 where the call
+     * carries none. A plain read, the driver thread's.
      */
     double reference_block_of_call() const noexcept;
 
@@ -1052,6 +1053,10 @@ private:
     /// for a call that does not carry it; 0 before the first such call of a prepare. Driver
     /// thread only.
     size_t m_reference_block = 0;
+    /// The running call's request on an output reference (request_output(); 0 for an input
+    /// reference and for a push, which carries no output): its block where the reference is an
+    /// output (reference_block_of_call()). Driver thread only.
+    size_t m_reference_request = 0;
     /// The calls process() and pop_data() sent to the driver ratio's wait (ratio_waits()).
     uint64_t m_ratio_waits = 0;
     std::vector<size_t> m_input_counts;        ///< Per input slot: the request of the running call

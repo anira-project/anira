@@ -948,9 +948,11 @@ TEST(AbiJsonContract, TheSchedulingKeyNamesAClassAndItsValue) {
         EXPECT_NE(std::strstr(err.message, fragment), nullptr) << text << ": " << err.message;
     }
 
-    // A Hard handler is always REALTIME, whichever key the file names first.
+    // A Hard handler is always REALTIME, whichever key the file names first, and whatever the nice
+    // value: the class is refused ahead of its range, as the setter refuses it.
     for (const char* text : {R"({"hard": {}, "scheduling": {"policy": "normal", "nice": 0}})",
-                             R"({"scheduling": {"policy": "normal", "nice": 0}, "hard": {}})"}) {
+                             R"({"scheduling": {"policy": "normal", "nice": 0}, "hard": {}})",
+                             R"({"hard": {}, "scheduling": {"policy": "normal", "nice": 50}})"}) {
         anira_contract* contract = nullptr;
         anira_error err = ANIRA_ERROR_INIT;
         EXPECT_EQ(anira_contract_from_json(text, std::strlen(text), &contract, &err),

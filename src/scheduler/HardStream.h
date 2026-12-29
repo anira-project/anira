@@ -4,10 +4,13 @@
 #include <anira/abi/enums.h>
 #include <concurrentqueue.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
+#include <utility>
 #include <vector>
 
 #include "../capi/validate.h"
@@ -168,18 +171,55 @@ public:
      * @brief The anchor elements of the reference stream waiting for the next chunks, the next
      * window's first among them: ChunkDeadline's @f$A@f$
      *
-     * The reference stream's own count, so that a slot the host feeds at another rate or on
-     * another call moves nothing: an input reference's send ring (its first channel; every channel
-     * of a slot moves by the same count), a generator's demand no chunk covers yet
-     * (m_pending_pull_samples). An input-driven stream whose reference is an output takes the most
-     * any Streamed input holds in anchor elements (its first channel over the slot's elements per
-     * anchor element at the smallest legal anchor hop, SessionElement::input_hop_at): the most
-     * gives the earliest deadline. No allocation, no lock: the driver thread's, as
+     * The reference stream's own count, exactly, so that a slot the host feeds at another rate or
+     * on another call moves nothing: an input reference's send ring (its first channel; every
+     * channel of a slot moves by the same count), a generator's demand no chunk covers yet
+     * (m_pending_pull_samples). An input-driven stream whose reference is an output has no ring
+     * of its own: the range its Streamed inputs' send rings allow (inputs_in_anchor_elements(),
+     * their first channels). No allocation, no lock: the driver thread's, as
      * ready_anchor_elements().
      *
-     * @return The anchor elements, 0 without a Streamed input
+     * @return The anchor elements, {0, 0} without a Streamed input
      */
-    double waiting_anchor_elements() const;
+    ElementRange waiting_anchor_elements() const;
+
+    /**
+     * @brief `elements` of input `slot` as anchor elements, at the smallest legal anchor hop
+     *
+     * elements * anchor hop / the slot's hop at it (SessionElement::input_hop_at): one figure where
+     * the slot carries a whole number of elements per anchor element (the host passes such a count
+     * exactly), else that within one of the slot's elements, as many anchor elements either way
+     * (the host rounds such a count to a whole one). Nothing for a slot without a ring.
+     */
+    std::optional<ElementRange> input_in_anchor_elements(size_t slot,
+                                                         double elements) const noexcept;
+
+    /**
+     * @brief The anchor elements every Streamed input's `elements_of(slot)` allows: the reading of
+     * a reference stream that is an output (waiting_anchor_elements(), InferenceManager::
+     * reference_block_of_call())
+     *
+     * Each slot's range (input_in_anchor_elements()), intersected over the slots; where they
+     * disagree past their rounding (a host that feeds a slot further ahead), the range between
+     * them. {0, 0} without a Streamed input. `elements_of` is called for a slot with a ring only.
+     */
+    template <typename ElementsOf>
+    ElementRange inputs_in_anchor_elements(ElementsOf elements_of) const {
+        bool any = false;
+        double least = 0.0;
+        double most = 0.0;
+        for (size_t slot = 0; slot < m_session.num_inputs(); ++slot) {
+            if (m_session.input_hop(slot) == 0) { continue; }
+            const std::optional<ElementRange> range =
+                input_in_anchor_elements(slot, static_cast<double>(elements_of(slot)));
+            if (!range.has_value()) { continue; }
+            least = any ? std::max(least, range->m_least) : range->m_least;
+            most = any ? std::min(most, range->m_most) : range->m_most;
+            any = true;
+        }
+        if (least > most) { std::swap(least, most); }
+        return ElementRange{.m_least = std::max(least, 0.0), .m_most = std::max(most, 0.0)};
+    }
 
     /// Whether every Streamed send ring holds one hop of its slot (SessionElement::input_hop) in
     /// every channel: the per-hop rule where the calls run one anchor hop, and what a drop

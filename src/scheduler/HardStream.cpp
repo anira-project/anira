@@ -29,6 +29,7 @@
 #include "../utils/Logger.h"
 #include "../utils/RingBuffer.h"
 #include "../utils/RtLatch.h"
+#include "ChunkDeadline.h"
 #include "LatencyCalculator.h"
 #include "QueueCapacity.h"
 #include "SessionElement.h"
@@ -472,24 +473,33 @@ double HardStream::deadline_lead(const LatencyCalculator& calculator) const {
     return lead;
 }
 
-double HardStream::waiting_anchor_elements() const {
-    if (!m_input_driven) { return static_cast<double>(m_pending_pull_samples); }
+ElementRange HardStream::waiting_anchor_elements() const {
+    if (!m_input_driven) {
+        return ElementRange::exactly(static_cast<double>(m_pending_pull_samples));
+    }
     const SessionElement& session = m_session;
     // The reference stream is the anchor: its elements are anchor elements.
     if (session.reference_is_input()) {
-        return static_cast<double>(send_ring(session.reference_slot()).available(0));
+        return ElementRange::exactly(
+            static_cast<double>(send_ring(session.reference_slot()).available(0)));
     }
-    // An output reference: the most any Streamed input holds, in anchor elements.
+    // An output reference: what the Streamed inputs' rings allow.
+    return inputs_in_anchor_elements([this](size_t slot) { return send_ring(slot).available(0); });
+}
+
+std::optional<ElementRange> HardStream::input_in_anchor_elements(size_t slot,
+                                                                 double elements) const noexcept {
+    const SessionElement& session = m_session;
     const int64_t smallest = m_call_hops.m_smallest;
-    double waiting = 0.0;
-    for (size_t slot = 0; slot < session.num_inputs(); ++slot) {
-        const size_t hop = session.input_hop_at(slot, smallest);
-        if (session.input_hop(slot) == 0 || hop == 0) { continue; }
-        waiting = std::max(waiting,
-                           static_cast<double>(send_ring(slot).available(0)) *
-                               static_cast<double>(smallest) / static_cast<double>(hop));
-    }
-    return waiting;
+    const size_t hop = session.input_hop_at(slot, smallest);
+    if (session.input_hop(slot) == 0 || hop == 0 || smallest <= 0) { return std::nullopt; }
+    // Anchor elements per element of the slot.
+    const double per_element = static_cast<double>(smallest) / static_cast<double>(hop);
+    const double anchor_elements = elements * per_element;
+    // A whole number of the slot's elements per anchor element: the host passes the count
+    // exactly. Else it rounds it, and the position lies within one of the slot's elements.
+    const double unseen = hop % static_cast<size_t>(smallest) == 0 ? 0.0 : per_element;
+    return ElementRange{.m_least = anchor_elements - unseen, .m_most = anchor_elements + unseen};
 }
 
 void HardStream::drop_hop() {

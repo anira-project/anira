@@ -15,12 +15,14 @@
 #include <anira/anira.hpp>
 #include <array>
 #include <chrono>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <optional>
 #include <set>
 #include <span>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -35,6 +37,7 @@
 namespace {
 
 using anira::ChunkDeadline;
+using anira::ElementRange;
 
 constexpr double k_rate = 48000.0;
 
@@ -96,6 +99,20 @@ TEST(ChunkDeadline, TheThreeCasesByHand) {
     // A gap of 199 after a block of 400 leaves no room in the period: the next period, which starts
     // as this block has passed.
     EXPECT_DOUBLE_EQ(range.after_call(1.0, 400.0), seconds(400.5));
+    // A reading that is a range (an output reference read through inputs coarser than an anchor
+    // element) takes the earliest over it. Wholly past the lead: the forming call's own collection;
+    // wholly short of it: the rule at its most elements.
+    EXPECT_EQ(range.after_call_of_elements(ElementRange{.m_least = 300.0, .m_most = 310.0}, 64.0),
+              stamp_of(32.0));
+    EXPECT_EQ(range.after_call_of_elements(ElementRange{.m_least = 0.0, .m_most = 1.0}, 400.0),
+              stamp_of(400.5));
+    // Across the lead the rule falls from the forming call's own collection to a later call's of
+    // its period, the smallest block's half period: the earliest; unless the block leaves the
+    // period no room, where the later call's comes a period later and the forming call's is it.
+    EXPECT_EQ(range.after_call_of_elements(ElementRange{.m_least = 199.0, .m_most = 201.0}, 64.0),
+              stamp_of(0.5));
+    EXPECT_EQ(range.after_call_of_elements(ElementRange{.m_least = 199.0, .m_most = 201.0}, 512.0),
+              stamp_of(256.0));
     // A lead of 2000: the needing call ends at least 1999 past a block of 64, so its period starts
     // no earlier than 1999 - 512 past this call's end.
     const ChunkDeadline far(ChunkDeadline::Facts{.m_lead = 2000.0,
@@ -123,12 +140,27 @@ TEST(ChunkDeadline, TheThreeCasesByHand) {
                                                     .m_fraction = 0.5,
                                                     .m_driver_ratio = 1.0,
                                                     .m_host_rate = k_rate});
-    EXPECT_EQ(halves.after_call_of_elements(4.0, 2.0), as_stamp(halves.after_call(4.5, 1.5)));
-    EXPECT_EQ(halves.after_call_of_elements(4.0, 0.0), as_stamp(halves.after_call(4.5, 0.5)));
-    EXPECT_EQ(halves.after_call_of_elements(4.0, 9.0), as_stamp(halves.after_call(4.5, 2.0)));
+    EXPECT_EQ(halves.after_call_of_elements(ElementRange::exactly(4.0), 2.0),
+              as_stamp(halves.after_call(4.5, 1.5)));
+    EXPECT_EQ(halves.after_call_of_elements(ElementRange::exactly(4.0), 0.0),
+              as_stamp(halves.after_call(4.5, 0.5)));
+    EXPECT_EQ(halves.after_call_of_elements(ElementRange::exactly(4.0), 9.0),
+              as_stamp(halves.after_call(4.5, 2.0)));
     // Gap 5.5 after a block of 1.5 leaves no room in a period of 2: the next one.
     EXPECT_DOUBLE_EQ(halves.after_call(4.5, 1.5), seconds(1.5 + 3.5 + 0.5));
     EXPECT_EQ(halves.call_share_of_elements(2.0), stamp_of(1.5));
+    // The fraction can straddle the lead as well: 9 whole elements waiting may be 9.5, either side
+    // of a lead of 9.25. The forming call's own collection at the most is a block of 1.5; a later
+    // call of its period may need the window at once, the smallest block of 0.5: the earliest.
+    const ChunkDeadline straddled(ChunkDeadline::Facts{.m_lead = 9.25,
+                                                       .m_smallest_block = 0.5,
+                                                       .m_largest_block = 2.0,
+                                                       .m_lattice = 0.5,
+                                                       .m_fraction = 0.5,
+                                                       .m_driver_ratio = 1.0,
+                                                       .m_host_rate = k_rate});
+    EXPECT_DOUBLE_EQ(straddled.after_call(9.5, 1.5), seconds(1.5));
+    EXPECT_EQ(straddled.after_call_of_elements(ElementRange::exactly(9.0), 2.0), stamp_of(0.5));
     // No host rate, no time.
     EXPECT_EQ(ChunkDeadline{}.after_call(4.0, 2.0), 0.0);
     EXPECT_EQ(ChunkDeadline{}.call_share_of_elements(2.0), std::chrono::nanoseconds{0});
@@ -139,28 +171,46 @@ TEST(ChunkDeadline, TheThreeCasesByHand) {
                                                   .m_largest_block = 1.0,
                                                   .m_lattice = 1.0,
                                                   .m_host_rate = 1.0});
-    EXPECT_EQ(slow.after_call_of_elements(1.0, 1.0),
+    EXPECT_EQ(slow.after_call_of_elements(ElementRange::exactly(1.0), 1.0),
               std::chrono::nanoseconds(static_cast<int64_t>(365.0 * 24.0 * 3600.0 * 1e9)));
+    // A figure that is no number (a NaN ratio, which of() never derives) gives a chunk due at
+    // once, never a NaN converted to an integer.
+    const ChunkDeadline unknown(ChunkDeadline::Facts{.m_lead = 1.0,
+                                                     .m_smallest_block = 4.0,
+                                                     .m_largest_block = 4.0,
+                                                     .m_lattice = 4.0,
+                                                     .m_driver_ratio = std::nan(""),
+                                                     .m_host_rate = 48000.0});
+    EXPECT_TRUE(std::isnan(unknown.after_call(2.0, 4.0)));
+    EXPECT_EQ(unknown.after_call_of_elements(ElementRange::exactly(2.0), 4.0),
+              std::chrono::nanoseconds{0});
+    EXPECT_EQ(unknown.call_share_of_elements(4.0), std::chrono::nanoseconds{0});
 }
 
 namespace {
 
 // A handler over `model` (by default the mono pass-through of `hop`) behind a gate whose engine
 // declares `engine_flags` (the gate declared first, so that it outlives the handler).
+// A gate engine whose descriptor carries `flags` (set before its engine object is created).
+struct FlaggedGateEngine : anira_test::GateEngine {
+    explicit FlaggedGateEngine(uint32_t flags) { m_flags = flags; }
+};
+
 struct Rig {
     Rig(uint32_t threads, int64_t hop) : Rig(threads, anira_test::mono_stream_model(hop, 2)) {}
     Rig(uint32_t threads, anira::ModelConfig model, uint32_t engine_flags = 0)
         : m_context(threads)
         , m_model(std::move(model))
+        , m_engine(engine_flags)
         , m_handler(m_context,
                     m_model,
                     std::span<const anira_backend_id>{},
                     std::span<const anira_processor_desc>{},
-                    (m_engine.m_flags = engine_flags, m_engine.engine())) {}
+                    m_engine.engine()) {}
 
     anira_test::Context m_context;
     anira::ModelConfig m_model;
-    anira_test::GateEngine m_engine;
+    FlaggedGateEngine m_engine;
     anira_test::Handler m_handler;
 };
 
@@ -292,25 +342,17 @@ TEST(ChunkDeadline, EveryChunkOfAWorkerCallCarriesItsDeadline) {
     const size_t pool = session->m_struct_pool.size();
     for (const int64_t block : {100, 300, 7, 512, 1, 250, 64, 200}) {
         if (expected.size() + static_cast<size_t>((waiting + block) / k_hop) > pool) { break; }
-        const std::array<float*, 1> channels{buffer.data()};
-        const anira_tensor io =
-            anira_test::planar_f32(channels.data(), 1, static_cast<size_t>(block));
-        size_t delivered = 0;
-        static_cast<void>(anira_handler_process(handler, &io, 0, &io, 0, &delivered));
+        process_block(handler, buffer, block);
         waiting += block;
         for (; waiting >= k_hop; waiting -= k_hop) {
-            expected.push_back(rule.after_call_of_elements(static_cast<double>(waiting),
-                                                           static_cast<double>(block)));
+            expected.push_back(
+                rule.after_call_of_elements(ElementRange::exactly(static_cast<double>(waiting)),
+                                            static_cast<double>(block)));
         }
     }
     ASSERT_GE(expected.size(), 6U);
     // Every chunk formed is in flight; the k-th formed carries the time stamp k.
-    std::vector<std::chrono::nanoseconds> stamped(expected.size(), std::chrono::nanoseconds{-1});
-    for (const auto& chunk : session->m_struct_pool) {
-        if (chunk->m_free.load() || chunk->m_time_stamp >= stamped.size()) { continue; }
-        stamped[chunk->m_time_stamp] = chunk->m_deadline_after_call;
-    }
-    EXPECT_EQ(stamped, expected);
+    EXPECT_EQ(stamps_in_flight(*session, expected.size()), expected);
     // The stamps follow the calls' blocks and the elements waiting: no two calls' alike.
     const std::set<std::chrono::nanoseconds> distinct(expected.begin(), expected.end());
     EXPECT_GE(distinct.size(), 3U);
@@ -373,8 +415,9 @@ TEST(ChunkDeadline, AGeneratorsChunksCarryTheirDeadlineFromTheDemand) {
         pop_block(handler, buffer, request);
         demand += request;
         for (; demand >= k_hop; demand -= k_hop) {
-            expected.push_back(rule.after_call_of_elements(static_cast<double>(demand),
-                                                           static_cast<double>(request)));
+            expected.push_back(
+                rule.after_call_of_elements(ElementRange::exactly(static_cast<double>(demand)),
+                                            static_cast<double>(request)));
         }
     }
     ASSERT_GE(expected.size(), 3U);
@@ -495,13 +538,13 @@ TEST(ChunkDeadline, ASlotFedAtItsOwnRateMovesNoDeadline) {
         control_waiting += controls;
         for (; waiting >= k_hop; waiting -= k_hop, control_waiting -= 2) {
             const std::chrono::nanoseconds due =
-                rule.after_call_of_elements(static_cast<double>(waiting),
+                rule.after_call_of_elements(ElementRange::exactly(static_cast<double>(waiting)),
                                             static_cast<double>(block));
             expected.push_back(due);
             // Where the slot holds fewer anchor elements than the reference (64 per value).
-            const std::chrono::nanoseconds by_slot =
-                rule.after_call_of_elements(static_cast<double>(control_waiting * 64),
-                                            static_cast<double>(controls * 64));
+            const std::chrono::nanoseconds by_slot = rule.after_call_of_elements(
+                ElementRange::exactly(static_cast<double>(control_waiting * 64)),
+                static_cast<double>(controls * 64));
             if (by_slot != due) { ++placed_elsewhere; }
         }
     }
@@ -537,7 +580,8 @@ TEST(ChunkDeadline, EveryWindowOfAFlexibleSessionIsPlacedByItsOwnWaitingElements
         int64_t left = waiting + block;
         for (; left >= 64; left -= std::min<int64_t>(left, 256)) {
             formed.push_back(
-                rule.after_call_of_elements(static_cast<double>(left), static_cast<double>(block)));
+                rule.after_call_of_elements(ElementRange::exactly(static_cast<double>(left)),
+                                            static_cast<double>(block)));
             windows.insert(std::min<int64_t>(left, 256));
         }
         if (expected.size() + formed.size() > pool) { break; }
@@ -571,11 +615,155 @@ TEST(ChunkDeadline, ACallThatSkipsItsSubmissionLeavesTheNextCallItsOwnBlock) {
         const anira_tensor out = anira_test::planar_f32(channels.data(), 1, 1500);
         static_cast<void>(handler->m_manager->pop_data(&out));
     }
-    EXPECT_DOUBLE_EQ(session->hard_stream().waiting_anchor_elements(), 1500.0)
-        << "the skipped call's demand waits";
+    const ElementRange waiting = session->hard_stream().waiting_anchor_elements();
+    EXPECT_DOUBLE_EQ(waiting.m_least, 1500.0) << "the skipped call's demand waits";
+    EXPECT_DOUBLE_EQ(waiting.m_most, 1500.0);
     pop_block(handler, buffer, 1000);
     const ChunkDeadline& rule = session->hard_stream().m_deadline_rule;
-    const std::chrono::nanoseconds expected = rule.after_call_of_elements(2500.0, 1000.0);
-    ASSERT_NE(expected, rule.after_call_of_elements(2500.0, 2500.0)) << "the test tells them apart";
+    const std::chrono::nanoseconds expected =
+        rule.after_call_of_elements(ElementRange::exactly(2500.0), 1000.0);
+    ASSERT_NE(expected, rule.after_call_of_elements(ElementRange::exactly(2500.0), 2500.0))
+        << "the test tells them apart";
     EXPECT_EQ(stamps_in_flight(*session, 1), std::vector<std::chrono::nanoseconds>{expected});
+}
+
+// An input-driven session whose reference is an output (anchor "out", hop 128) has no ring of its
+// own: it reads its position through its inputs. A control input of hop 2 carries one value per 64
+// anchor elements, and the host passes the count its position has passed (floored), so the ring
+// shows up to 63 elements fewer than wait. Every chunk is stamped no later than the rule at its
+// true position and block, by process and by a push and a pop, through calls of 255 and 512 among
+// others (where reading the ring as it stands is late); exactly the rule at it where an input
+// moves with the anchor (audio, hop 128).
+TEST(ChunkDeadline, AnOutputReferenceIsNeverLaterThanItsTruePosition) {
+    constexpr int64_t k_hop = 128;
+    constexpr int64_t k_per_control = 64;
+    for (const bool with_audio : {false, true}) {
+        for (const bool pushes : {false, true}) {
+            SCOPED_TRACE(std::string(with_audio ? "audio and control" : "control only") +
+                         (pushes ? ", push and pop" : ", process"));
+            anira::ModelConfig model = anira_test::custom_model(2);
+            if (with_audio) { model.input(anira_test::stream_tensor("audio", 1, k_hop, k_hop)); }
+            model.input(anira_test::stream_tensor("control", 1, 2, 2));
+            model.output(anira_test::stream_tensor("out", 1, k_hop, k_hop));
+            model.anchor("out");
+            Rig rig(1, std::move(model));
+            const anira_test::DestroyFirst guard(rig.m_handler, &rig.m_engine);
+            anira::ContractHandle contract = contract_of(32, 512, 0.0, 0.5);
+            contract.hard_on_miss(ANIRA_MISS_ZEROS);
+            ASSERT_EQ(rig.m_handler.prepare(contract), ANIRA_OK) << rig.m_handler.m_err.message;
+            anira_handler* handler = rig.m_handler.m_handler;
+            const std::shared_ptr<anira::SessionElement> session = anira_test::session_of(handler);
+            ASSERT_NE(session, nullptr);
+            ASSERT_FALSE(session->reference_is_input());
+            const ChunkDeadline& rule = session->hard_stream().m_deadline_rule;
+            rig.m_engine.m_open.store(false);
+
+            // Per chunk: the rule at its true position and block, and at the ring as it stands.
+            std::vector<std::chrono::nanoseconds> exact;
+            size_t ring_late = 0;
+            std::vector<float> audio(512, 0.0F);
+            std::vector<float> control(16, 0.0F);
+            std::vector<float> out(512, 0.0F);
+            int64_t position = 0;  // the anchor elements the host has passed
+            int64_t covered = 0;   // the anchor elements the windows formed so far cover
+            int64_t control_waiting = 0;
+            const size_t pool = session->m_struct_pool.size();
+            for (const int64_t block : {255, 512, 100, 100, 37, 512, 64, 300}) {
+                const int64_t controls =
+                    ((position + block) / k_per_control) - (position / k_per_control);
+                std::vector<std::chrono::nanoseconds> formed;
+                int64_t control_left = control_waiting + controls;
+                int64_t start = covered;
+                const int64_t end = position + block;
+                while (control_left >= 2 && (!with_audio || end - start >= k_hop)) {
+                    const auto due = rule.after_call_of_elements(
+                        ElementRange::exactly(static_cast<double>(end - start)),
+                        static_cast<double>(block));
+                    formed.push_back(due);
+                    const auto by_ring = rule.after_call_of_elements(
+                        ElementRange::exactly(static_cast<double>(control_left * k_per_control)),
+                        static_cast<double>(block));
+                    if (by_ring > due) { ++ring_late; }
+                    control_left -= 2;
+                    start += k_hop;
+                }
+                if (exact.size() + formed.size() > pool) { break; }
+                const std::array<float*, 1> audio_channels{audio.data()};
+                const std::array<float*, 1> control_channels{control.data()};
+                const std::array<float*, 1> out_channels{out.data()};
+                std::vector<anira_tensor> inputs;
+                if (with_audio) {
+                    inputs.push_back(anira_test::planar_f32(audio_channels.data(),
+                                                            1,
+                                                            static_cast<size_t>(block)));
+                }
+                inputs.push_back(anira_test::planar_f32(control_channels.data(),
+                                                        1,
+                                                        static_cast<size_t>(controls)));
+                const anira_tensor output =
+                    anira_test::planar_f32(out_channels.data(), 1, static_cast<size_t>(block));
+                const auto num_inputs = static_cast<uint32_t>(inputs.size());
+                std::array<size_t, 1> delivered{};
+                if (pushes) {
+                    static_cast<void>(
+                        anira_handler_push_data_multi(handler, inputs.data(), num_inputs));
+                    static_cast<void>(
+                        anira_handler_pop_data_multi(handler, &output, 1, delivered.data()));
+                } else {
+                    static_cast<void>(anira_handler_process_multi(handler,
+                                                                  inputs.data(),
+                                                                  num_inputs,
+                                                                  &output,
+                                                                  1,
+                                                                  delivered.data()));
+                }
+                position = end;
+                covered = start;
+                control_waiting = control_left;
+                exact.insert(exact.end(), formed.begin(), formed.end());
+            }
+            ASSERT_GE(exact.size(), 4U);
+            const std::vector<std::chrono::nanoseconds> stamped =
+                stamps_in_flight(*session, exact.size());
+            for (size_t chunk = 0; chunk < exact.size(); ++chunk) {
+                EXPECT_GE(stamped[chunk], std::chrono::nanoseconds{0}) << "chunk " << chunk;
+                if (with_audio) {
+                    EXPECT_EQ(stamped[chunk], exact[chunk]) << "chunk " << chunk;
+                } else {
+                    EXPECT_LE(stamped[chunk], exact[chunk]) << "chunk " << chunk;
+                }
+            }
+            if (!with_audio) {
+                EXPECT_GT(ring_late, 0U) << "the ring as it stands would stamp some chunk late";
+            }
+        }
+    }
+}
+
+// A warm-up pass's chunk is collected by no call: it is due at once, whatever deadline its struct
+// carried from the stream before.
+TEST(ChunkDeadline, AWarmUpChunkIsDueAtOnce) {
+    Rig rig(2, 512);
+    const anira_test::DestroyFirst guard(rig.m_handler, &rig.m_engine);
+    ASSERT_EQ(rig.m_handler.prepare(contract_of(512, 512)), ANIRA_OK)
+        << rig.m_handler.m_err.message;
+    anira_handler* handler = rig.m_handler.m_handler;
+    const std::shared_ptr<anira::SessionElement> session = anira_test::session_of(handler);
+    ASSERT_NE(session, nullptr);
+    // No stream drives the session: every struct is free and carries a deadline left behind.
+    constexpr std::chrono::nanoseconds k_left_behind{12345};
+    for (const auto& chunk : session->m_struct_pool) {
+        ASSERT_TRUE(chunk->m_free.load());
+        chunk->m_deadline_after_call = k_left_behind;
+    }
+    static_cast<void>(handler->m_manager->warm_up_plan(0));
+    size_t due_at_once = 0;
+    for (const auto& chunk : session->m_struct_pool) {
+        if (chunk->m_deadline_after_call == std::chrono::nanoseconds{0}) {
+            ++due_at_once;
+        } else {
+            EXPECT_EQ(chunk->m_deadline_after_call, k_left_behind);
+        }
+    }
+    EXPECT_GE(due_at_once, 1U) << "the pass's struct is stamped due at once";
 }

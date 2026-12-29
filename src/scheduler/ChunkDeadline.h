@@ -14,6 +14,18 @@ struct Derived;
 struct HardContract;
 }  // namespace capi
 
+/// Anchor elements of the reference stream as the driver thread reads them: one figure
+/// (exactly()) where it reads the stream itself, a range where it reads it through inputs that do
+/// not show every element (HardStream::waiting_anchor_elements).
+struct ElementRange {
+    double m_least = 0.0;
+    double m_most = 0.0;
+
+    static ElementRange exactly(double elements) noexcept {
+        return ElementRange{.m_least = elements, .m_most = elements};
+    }
+};
+
 /**
  * @brief When the driver thread will collect a Hard chunk: its deadline, counted from the start of
  * the call that forms it (D15, #336)
@@ -57,8 +69,14 @@ struct HardContract;
  * in time; the run list (#337) serves the earliest first within one priority.
  *
  * @f$A@f$ and @f$b@f$ are the reference stream's (HardStream::waiting_anchor_elements,
- * InferenceManager::reference_block_of_call), so a slot the host feeds at another rate or on
- * another call moves neither; a host that passes a block outside its contract's range moves the
+ * InferenceManager::reference_block_of_call): an input reference's ring and count, a generator's
+ * demand and request, so a slot the host feeds at another rate or on another call moves neither.
+ * An output reference (an input-driven session whose anchor is an output) has no ring of its own
+ * to read: its @f$A@f$ is the range every Streamed input's ring allows, each within one of its
+ * elements where it carries no whole number of them per anchor element (the host rounds such a
+ * count), and its @f$b@f$ the call's request on it, or, for a call that carries none (a push), the
+ * least the inputs' counts allow. Where the reading is a range the rule takes the earliest over it
+ * (after_call_of_elements()). A host that passes a block outside its contract's range moves the
  * deadline as it moves the latency.
  */
 class ChunkDeadline {
@@ -107,20 +125,23 @@ public:
     double after_call(double waiting, double block) const noexcept ANIRA_NONBLOCKING;
 
     /**
-     * @brief after_call() from what the driver thread sees: whole elements of the reference
-     * stream
+     * @brief after_call() from what the driver thread sees: elements of the reference stream, a
+     * range where it cannot see every one
      *
-     * Where the grid's blocks are fractional elements the host's position holds up to
-     * Facts::m_fraction of an element more than the rings show, and a call that carries
+     * @f$A@f$ may be anywhere in @p waiting, and where the grid's blocks are fractional elements
+     * up to Facts::m_fraction of an element more than its most; a call that carries
      * @p call_block whole elements brought at least that less the fraction (and at least
-     * @f$M@f$, at most @f$X@f$): the rule takes the earliest, @p waiting plus the fraction and the
-     * smallest such block. Exact where every block is whole elements.
+     * @f$M@f$, at most @f$X@f$). The rule takes the earliest over all of them: the smallest such
+     * block and, as the rule falls from the forming call's own collection (@f$g \le 0@f$,
+     * @f$\beta b@f$) to a later call's of its period (@f$g@f$ just past 0, @f$\beta M@f$) and
+     * rises with @f$g@f$ from there, the most @f$A@f$, or a later call's where the range holds
+     * both. Exact where @p waiting is one figure and every block is whole elements.
      *
-     * @param waiting The whole elements waiting when the window forms, its own first among them
+     * @param waiting The elements waiting when the window forms, its own first among them
      * @param call_block The whole elements the call carries
      * @return The deadline after the call's start, from 0 to a year
      */
-    std::chrono::nanoseconds after_call_of_elements(double waiting, double call_block)
+    std::chrono::nanoseconds after_call_of_elements(const ElementRange& waiting, double call_block)
         const noexcept ANIRA_NONBLOCKING;
 
     /**
@@ -134,6 +155,9 @@ public:
     const Facts& facts() const noexcept { return m_facts; }
 
 private:
+    /// The rule at the gap @f$g@f$ (seconds; after_call() at @f$g = \Lambda^+ - A@f$).
+    double after_gap(double gap, double block) const noexcept ANIRA_NONBLOCKING;
+
     /// The call's block from its whole elements: at least @f$M@f$, at most @f$X@f$.
     double block_of(double call_block) const noexcept ANIRA_NONBLOCKING;
 
