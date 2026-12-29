@@ -2221,7 +2221,9 @@ public:
     /// without a blocking ratio, where 2.x neither waited nor collected; by the contract's
     /// driver_wait natively the backoff schedule's immediate and paused looks, then asleep on the
     /// inference's semaphore): for this block alone,
-    /// not for later inferences in flight (2.x waited for each of them); under set_non_realtime
+    /// not for later inferences in flight (2.x waited for each of them), but over a range whose
+    /// calls collect what they submit also for the inferences in flight, at most until
+    /// wait_until (anira_handler_process_wait); under set_non_realtime
     /// without limit and for every inference, as in 2.x.
     size_t pop_data(float* const* output_data,
                     size_t num_output_samples,

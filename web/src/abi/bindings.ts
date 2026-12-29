@@ -1627,7 +1627,8 @@ export class AniraBindings {
    * The share of each host block's period the driver thread may spend on inference,
    * running it or waiting for it: under worker execution the ordinary Hard entries that
    * request a Streamed output (anira_handler_process, anira_handler_pop_data and their
-   * multi forms) wait for their block up to that share of the call's own block (one that
+   * multi forms) wait for their block (over a range whose calls collect what they submit,
+   * for the inferences in flight too) up to that share of the call's own block (one that
    * does not carry the anchored slot, a pop of an input-driven model among them: the
    * block the last call that carried it moved, at most host_block_max), and the latency
    * is sized for that wait; a call that requests no Streamed output never waits in an
@@ -1636,11 +1637,12 @@ export class AniraBindings {
    * its inferences take stays below the ratio (anira_rt_verdict), and
    * ANIRA_EXECUTION_AUTO chooses inline only while every plan's share does. Under hybrid
    * execution a call whose block is not deliverable after its own share waits for the
-   * chunks the inference threads took up to that share of its own block, and the latency
-   * is sized with it as a worker's wait (at 0 it never waits, and a batch is collected a
-   * call later or more). ANIRA_DRIVER_RATIO_AUTO (the default) resolves when the handler
-   * is prepared: 0, no wait, under worker execution, 0.5 under inline and hybrid
-   * execution; an explicit value from 0 to 1 applies to either as it is;
+   * chunks the inference threads took (over a range whose calls collect what they submit,
+   * also once its block is) up to that share of its own block, and the latency is sized
+   * with it as a worker's wait (at 0 it never waits, and a batch is collected a call
+   * later or more). ANIRA_DRIVER_RATIO_AUTO (the default) resolves when the handler is
+   * prepared: 0, no wait, under worker execution, 0.5 under inline and hybrid execution;
+   * an explicit value from 0 to 1 applies to either as it is;
    * anira_handler_get_driver_ratio answers the resolved value. Replaces 3.0.0-alpha's
    * wait_ratio; the 2.x blocking_ratio.
    *
@@ -7434,12 +7436,13 @@ export class AniraBindings {
    * slot; on a generator the request also pulls the next inference, whose submit wakes a
    * sleeping inference thread as anira_handler_process's does. At a resolved driver_ratio
    * of 0 it never waits and reads no clock; above 0 a request (shape[1] above 0) waits
-   * for its block as anira_handler_process does, at most the ratio's share of the call's
-   * block's period from the call's start: the pop's own request on the anchored output of
-   * a generator, else the block the last push or process carried on the anchored input
-   * (at most host_block_max). Accepts a planar tensor. A missed block follows the miss
-   * policy and returns ANIRA_MISSED, where ANIRA_MISS_BYPASS delivers zeros (a pop has no
-   * input block to pass through).
+   * for its block as anira_handler_process does (over a range whose calls collect what
+   * they submit, also for the inferences the push before it submitted), at most the
+   * ratio's share of the call's block's period from the call's start: the pop's own
+   * request on the anchored output of a generator, else the block the last push or
+   * process carried on the anchored input (at most host_block_max). Accepts a planar
+   * tensor. A missed block follows the miss policy and returns ANIRA_MISSED, where
+   * ANIRA_MISS_BYPASS delivers zeros (a pop has no input block to pass through).
    *
    * @param handler The handler.
    * @param out The output block of the slot, as in anira_handler_process; shape[1] is the
@@ -7865,10 +7868,11 @@ export class AniraBindings {
 
   /**
    * anira_handler_pop_data that waits for the block's inference, as
-   * anira_handler_process_wait does: a finite timeout until the block is deliverable,
-   * ANIRA_WAIT_FOREVER for every inference in flight. A block not completed at the
-   * timeout is ANIRA_MISSED (ANIRA_MISS_BYPASS delivers zeros, a pop has no input block
-   * to pass through). Accepts a planar tensor.
+   * anira_handler_process_wait does: a finite timeout until the block is deliverable
+   * (over a range whose calls collect what they submit, until the inferences in flight
+   * are collected too), ANIRA_WAIT_FOREVER for every inference in flight. A block not
+   * completed at the timeout is ANIRA_MISSED (ANIRA_MISS_BYPASS delivers zeros, a pop has
+   * no input block to pass through). Accepts a planar tensor.
    *
    * @param handler The handler.
    * @param out The output block of the slot, as in anira_handler_process; shape[1] is the

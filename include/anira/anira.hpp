@@ -1017,9 +1017,10 @@ struct Hard {
     /// "driver_ratio"): ANIRA_DRIVER_RATIO_AUTO, the default, resolved when the handler is
     /// prepared (0 under worker execution, 0.5 under inline execution;
     /// InferenceHandler::get_driver_ratio answers it), or a share from 0 to 1. Under worker
-    /// execution above 0 the process and pop entries wait for a requested Streamed block up to
-    /// that share of the call's own block's period (a call that does not carry the anchored
-    /// slot: of the block the last one that did moved), and the latency is sized for that wait;
+    /// execution above 0 the process and pop entries wait for a requested Streamed block (over a
+    /// range whose calls collect what they submit, for the inferences in flight too) up to that
+    /// share of the call's own block's period (a call that does not carry the anchored slot: of
+    /// the block the last one that did moved), and the latency is sized for that wait;
     /// under inline execution a plan is comfortable while its inferences take less than that
     /// share of a block's period. The 2.x blocking_ratio.
     double driver_ratio = ANIRA_DRIVER_RATIO_AUTO;

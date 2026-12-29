@@ -793,16 +793,17 @@ typedef enum anira_execution {
      * model's shared slots, at most the inference threads) and the driver_ratio as its wait
      * share: inline's latency where a call's batch fits that share of the call, more by the
      * whole calls it needs otherwise, so a slow model costs latency, not misses. A call whose
-     * block is not deliverable after its own share waits for the oldest chunk in flight by the
-     * contract's driver_wait, until its start plus driver_ratio times its block's period
-     * (outside RealtimeSanitizer's scope, and it may read the clock); a chunk not done by then
-     * is a miss (on_miss, ANIRA_MISSED), which only contention makes. The verdict is the worse
-     * of a worker's of k parallel inferences and the driver thread's share of a block against
-     * the driver_ratio (anira_rt_verdict). A stateful handler, a host block range in which no
-     * call runs two inferences, and a context without inference threads of its own resolve to
-     * ANIRA_EXECUTION_INLINE with an Info record; a WebAssembly build refuses it at prepare
-     * (ANIRA_ERROR_NOT_SUPPORTED). Never chosen by anira on its own (ANIRA_EXECUTION_AUTO never
-     * resolves to it).
+     * block is not deliverable after its own share (over a range whose calls collect what they
+     * submit, also one whose block is, while a chunk is in flight) waits for the oldest chunk
+     * in flight by the contract's driver_wait, until its start plus driver_ratio times its
+     * block's period (outside RealtimeSanitizer's scope, and it may read the clock); a chunk
+     * not done by then is a miss (on_miss, ANIRA_MISSED), which only contention makes. The
+     * verdict is the worse of a worker's of k parallel inferences and the driver thread's share
+     * of a block against the driver_ratio (anira_rt_verdict). A stateful handler, a host block
+     * range in which no call runs two inferences, and a context without inference threads of
+     * its own resolve to ANIRA_EXECUTION_INLINE with an Info record; a WebAssembly build
+     * refuses it at prepare (ANIRA_ERROR_NOT_SUPPORTED). Never chosen by anira on its own
+     * (ANIRA_EXECUTION_AUTO never resolves to it).
      */
     ANIRA_EXECUTION_HYBRID = 3,
     ANIRA_EXECUTION_FORCE32 = 0x7fffffff

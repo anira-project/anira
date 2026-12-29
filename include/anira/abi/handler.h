@@ -1841,12 +1841,13 @@ ANIRA_API anira_status ANIRA_CALL anira_handler_push_data_multi(anira_handler* h
  * on a generator the request also pulls the next inference, whose submit wakes a
  * sleeping inference thread as anira_handler_process's does. At a resolved driver_ratio
  * of 0 it never waits and reads no clock; above 0 a request (shape[1] above 0) waits for
- * its block as anira_handler_process does, at most the ratio's share of the call's
- * block's period from the call's start: the pop's own request on the anchored output of
- * a generator, else the block the last push or process carried on the anchored input (at
- * most host_block_max). Accepts a planar tensor. A missed block follows the miss policy
- * and returns ANIRA_MISSED, where ANIRA_MISS_BYPASS delivers zeros (a pop has no input
- * block to pass through).
+ * its block as anira_handler_process does (over a range whose calls collect what they
+ * submit, also for the inferences the push before it submitted), at most the ratio's
+ * share of the call's block's period from the call's start: the pop's own request on the
+ * anchored output of a generator, else the block the last push or process carried on the
+ * anchored input (at most host_block_max). Accepts a planar tensor. A missed block
+ * follows the miss policy and returns ANIRA_MISSED, where ANIRA_MISS_BYPASS delivers
+ * zeros (a pop has no input block to pass through).
  * @param handler The handler.
  * @param out The output block of the slot, as in anira_handler_process; shape[1] is the
  *        request.
@@ -2197,10 +2198,11 @@ ANIRA_API anira_status ANIRA_CALL anira_handler_process_multi_wait(anira_handler
 
 /**
  * @brief anira_handler_pop_data that waits for the block's inference, as
- * anira_handler_process_wait does: a finite timeout until the block is deliverable,
- * ANIRA_WAIT_FOREVER for every inference in flight. A block not completed at the timeout
- * is ANIRA_MISSED (ANIRA_MISS_BYPASS delivers zeros, a pop has no input block to pass
- * through). Accepts a planar tensor.
+ * anira_handler_process_wait does: a finite timeout until the block is deliverable (over
+ * a range whose calls collect what they submit, until the inferences in flight are
+ * collected too), ANIRA_WAIT_FOREVER for every inference in flight. A block not
+ * completed at the timeout is ANIRA_MISSED (ANIRA_MISS_BYPASS delivers zeros, a pop has
+ * no input block to pass through). Accepts a planar tensor.
  * @param handler The handler.
  * @param out The output block of the slot, as in anira_handler_process; shape[1] is the
  *        request.
