@@ -220,6 +220,10 @@ std::optional<uint32_t> JobTable::claim() noexcept ANIRA_NONBLOCKING {
     JobRecord& record = m_records[top];
     const uint32_t generation = generation_of_word(record.m_word.load(std::memory_order::relaxed));
     record.m_word.store(word_of(generation, JobState::Claimed), std::memory_order::relaxed);
+    // The writer's side of an accessor's two looks (a seqlock's): the claimer's writes of the
+    // record's fields come behind this fence, so an accessor of the record's earlier ticket that
+    // read one of them, and then its acquire fence, finds the word changed at its second look.
+    std::atomic_thread_fence(std::memory_order::release);
     return top;
 }
 
@@ -543,7 +547,9 @@ void JobTable::run(SessionElement& session,
                 }
                 job_tensor::copy_box(host, model_end, host.shape, element_size);
                 record.m_input_copies.fetch_add(1, std::memory_order::relaxed);
-                record.m_input_released[i].store(1, std::memory_order::relaxed);
+                // The copy's reads of the host's memory happen before the host's look that
+                // reads the input released (release; ticket_input_released's acquire).
+                record.m_input_released[i].store(1, std::memory_order::release);
                 break;
             }
             case JobBinding::Empty:
@@ -559,7 +565,7 @@ void JobTable::run(SessionElement& session,
                     stored->read_packed(storage.data(), storage.size());
                     unlock_store(i);
                 }
-                record.m_input_released[i].store(1, std::memory_order::relaxed);
+                record.m_input_released[i].store(1, std::memory_order::release);
                 break;
             }
         }
@@ -600,9 +606,10 @@ void JobTable::run(SessionElement& session,
     SessionElement::PlanSlot* const taken = chunk.take_slot();
     const InferenceOutcome outcome = Core::run_inference(session, chunk, taken, executor, stop);
     if (taken != nullptr) { taken->release_chunk(); }
-    // anira reads no input of the job any more.
+    // anira reads no input of the job any more: the engine's reads of the host's memory happen
+    // before the host's look that reads an input released (release).
     for (size_t i = 0; i < m_form.m_inputs.size(); ++i) {
-        record.m_input_released[i].store(1, std::memory_order::relaxed);
+        record.m_input_released[i].store(1, std::memory_order::release);
     }
     record.m_chunks_done.store(1, std::memory_order::relaxed);
 

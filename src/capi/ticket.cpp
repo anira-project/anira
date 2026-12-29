@@ -788,8 +788,9 @@ anira_status ANIRA_CALL anira_handler_ticket_input_released(const anira_handler*
     }
     const OpenTicket open = open_ticket(handler, ticket);
     if (open.m_record == nullptr) { return open.m_status; }
+    // Acquire: the thread's reads of the host's memory happen before the host's reuse of it.
     const bool released = ended(open.m_word) || open.m_record->m_input_released[slot].load(
-                                                    std::memory_order::relaxed) != 0;
+                                                    std::memory_order::acquire) != 0;
     if (!still(open, ticket)) { return ANIRA_ERROR_TICKET_STALE; }
     if (!released) { return ANIRA_PENDING; }
     *out = anira_sync_token{};
