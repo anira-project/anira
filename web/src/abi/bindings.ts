@@ -6711,22 +6711,22 @@ export class AniraBindings {
    * stages every input), a slot whose bytes at the extents every plan loads at (its
    * largest window), or a chunk whose storage, would not fit the address space
    * (ANIRA_ERROR_CONFIG naming the slot and what bounds it: a window_max, the spec's
-   * window, or the spec's extents), a follower whose ratio's denominator divides no
-   * anchor window, or whose own window and the anchor's range by its time ratio leave it
-   * no legal window, and one whose smallest window or, without a window of its own, whose
-   * largest window by its time ratio passes int64 (ANIRA_ERROR_CONFIG naming the slot),
-   * all ahead of any load, and a processor that fills before_inference under the edge
-   * cost ANIRA_EDGE_ZERO_COPY when the model has a Buffer input (ANIRA_ERROR_CONFIG:
-   * every input is staged; a Static input a job leaves empty takes the store). Refused in
-   * this pre-release: a MEASURED budget whose warm-up runs no inference
-   * (ANIRA_WARMUP_NONE, FIXED 0; ANIRA_ERROR_CONFIG naming the warm-up),
-   * ANIRA_MISS_BYPASS when the anchor is an output or when a streamed output's channel
-   * count or ring dtype differs from the anchored input's, ANIRA_MISS_CALLBACK without a
-   * function (anira_contract_hard_set_miss_fn), a ring dtype that names no Streamed
-   * tensor, or one that differs from its spec's dtype while the processor does not fill
-   * the phase that moves that ring (ANIRA_ERROR_CONFIG naming the field), and a processor
-   * with a filled pre_process, post_process or reset whose bit is missing from its
-   * realtime_phases, since under a Hard contract those three phases run on the driver
+   * window, or the spec's extents), a follower for which no count of the anchor's range
+   * is a multiple of its ratio's denominator, or whose own window and the anchor's range
+   * by its time ratio leave it no legal window, and one whose smallest window or, without
+   * a window of its own, whose largest window by its time ratio passes int64
+   * (ANIRA_ERROR_CONFIG naming the slot), all ahead of any load, and a processor that
+   * fills before_inference under the edge cost ANIRA_EDGE_ZERO_COPY when the model has a
+   * Buffer input (ANIRA_ERROR_CONFIG: every input is staged; a Static input a job leaves
+   * empty takes the store). Refused in this pre-release: a MEASURED budget whose warm-up
+   * runs no inference (ANIRA_WARMUP_NONE, FIXED 0; ANIRA_ERROR_CONFIG naming the
+   * warm-up), ANIRA_MISS_BYPASS when the anchor is an output or when a streamed output's
+   * channel count or ring dtype differs from the anchored input's, ANIRA_MISS_CALLBACK
+   * without a function (anira_contract_hard_set_miss_fn), a ring dtype that names no
+   * Streamed tensor, or one that differs from its spec's dtype while the processor does
+   * not fill the phase that moves that ring (ANIRA_ERROR_CONFIG naming the field), and a
+   * processor with a filled pre_process, post_process or reset whose bit is missing from
+   * its realtime_phases, since under a Hard contract those three phases run on the driver
    * thread (ANIRA_ERROR_CONFIG naming the phase and realtime_phases).
    *
    * @param handler The handler.
