@@ -179,9 +179,9 @@ Benchmarks, minimal inference, C
   the build, the bypass engine as the baseline), ``advanced-benchmark`` (buffer sizes, models and
   engines, the ``ClearEngine`` of ``ClearEngine.h``, ``org.anira.examples.clear``, as the baseline of
   anira's own path). Each run's header says what prepare measured; nothing is held.
-- ``examples/minimal-inference/``: the minimal code per engine. Each reads the model path and the
-  shapes from anira's model files (``minimal_model.h``, over the read-back getters) and drives the
-  engine's own API, without the anira runtime. The ExecuTorch example does not link anira (anira
+- ``examples/minimal-inference/<engine>/``: the minimal code per engine. Each reads the model path
+  and the shapes from anira's model files (``minimal_model.h``, over the read-back getters) and
+  drives the engine's own API, without the anira runtime. The ExecuTorch example does not link anira (anira
   embeds its own ExecuTorch runtime, which a second copy must stay isolated from) and spells the
   path and the shapes out.
 - ``examples/minimal-inference/per-call-windows/`` (target ``minimal-per-call-windows``): per-call
@@ -193,7 +193,7 @@ Benchmarks, minimal inference, C
   each call runs one inference of its own block and the latency is 0. It streams the block pattern
   of `#228 <https://github.com/anira-project/anira/issues/228>`_, prints the windows each call ran
   and the warm-up's three points, and fails unless every block comes back at once, unchanged but
-  for the gain; the examples legs of CI run it on every platform.
+  for the gain; the examples legs of CI run it on Linux, macOS and Windows, shared and static.
 - ``test/contracts/install/main_c.c`` (``consumer_c``): a C host against the installed package, a
   registered engine, a handler prepared on the defaults, every plan's figure, factor and verdict
   printed, one block through ``anira_handler_process``.
