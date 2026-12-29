@@ -1,13 +1,15 @@
 // Per-call windows under a Hard contract, run inline: the case of no added latency.
 //
 // A model whose Time axis the call sets (ANIRA_DYNAMIC) declares a flexible window, the Time
-// extents one inference accepts: here any length from 1 to 4096 samples. Each call of a Hard
+// extents one inference accepts: here any length from 64 to 4096 samples. Each call of a Hard
 // session runs the largest legal windows its samples allow: a block below the smallest legal
 // window waits for the next call, a block above the largest runs as several inferences. Here
-// every block the host may pass (1 to 512 samples) is itself a legal window, so each call runs
-// one inference of exactly its block and nothing ever waits. Under inline execution the
-// inference runs inside the process call, so the handler adds no latency, whatever sequence of
-// blocks the host passes.
+// the host passes blocks of 64 to 512 samples in steps of 64, as a plugin host whose buffers
+// are multiples of 64 does: every block is itself a legal window, so each call runs one
+// inference of exactly its block and nothing ever waits. Under inline execution the inference
+// runs inside the process call, so the handler adds no latency, whatever sequence of blocks the
+// host passes. (A block of 37 samples would wait for the next call, and the latency would hold
+// what may wait: 63 samples.)
 //
 // A flexible window promises that the engine runs any legal length per call
 // (ANIRA_ENGINE_FLAG_DYNAMIC_TIME). Inline execution runs those lengths on the driver thread, so
@@ -123,23 +125,27 @@ int main() {
         anira::Context context{anira::ContextConfig{}};
 
         // The model: one mono Streamed input and output, [batch, channel, time], the Time extent
-        // set per call, and the flexible window [1, 4096]. Its one entry names the engine, no file.
+        // set per call, and the flexible window [64, 4096]. Its one entry names the engine, no
+        // file.
         anira::ModelConfig model;
         model.add_model(k_gain_engine_id);
         model.input(anira::TensorSpec("audio_in", ANIRA_DTYPE_F32, ANIRA_ROLE_STREAMED)
                         .axis(0, ANIRA_AXIS_BATCH, 1)
                         .axis(1, ANIRA_AXIS_CHANNEL, 1)
                         .axis(2, ANIRA_AXIS_TIME, ANIRA_DYNAMIC)
-                        .window(1, 4096, 0));
+                        .window(64, 4096, 0));
         model.output(anira::TensorSpec("audio_out", ANIRA_DTYPE_F32, ANIRA_ROLE_STREAMED)
                          .axis(0, ANIRA_AXIS_BATCH, 1)
                          .axis(1, ANIRA_AXIS_CHANNEL, 1)
                          .axis(2, ANIRA_AXIS_TIME, ANIRA_DYNAMIC)
-                         .window(1, 4096, 0));
+                         .window(64, 4096, 0));
 
-        // The contract: a host whose blocks vary from 1 to 512 samples at 48 kHz, as a plugin's do,
+        // The contract: a host whose blocks vary from 64 to 512 samples in steps of 64 at 48 kHz,
         // the inferences run inline (inside the process call); the budget is measured.
-        anira::Hard hard{.host_block_min = 1, .host_block_max = 512, .host_rate = 48000.0};
+        anira::Hard hard{.host_block_min = 64,
+                         .host_block_max = 512,
+                         .host_block_quantum = 64,
+                         .host_rate = 48000.0};
         hard.execution = ANIRA_EXECUTION_INLINE;
 
         anira::Pipeline pipeline;
@@ -161,10 +167,10 @@ int main() {
         const uint32_t latency = handler.get_latency(0);
         std::cout << "latency: " << latency << " samples\n";
 
-        // A block sequence such as a host that splits its device buffer passes (the pattern of
-        // anira issue #228), four times over. Each call runs one window of its own block, and its
-        // output is its own input times the gain: no sample of delay.
-        const std::vector<size_t> blocks = {512, 37, 1, 512, 256, 1, 1, 511, 64, 32, 512, 3};
+        // A block sequence such as a host that splits its device buffer passes, in any order,
+        // four times over. Each call runs one window of its own block, and its output is its own
+        // input times the gain: no sample of delay.
+        const std::vector<size_t> blocks = {512, 64, 128, 448, 64, 64, 320, 192, 512, 256, 384, 64};
         std::vector<float> in(512);
         std::vector<float> out(512);
         size_t position = 0;
