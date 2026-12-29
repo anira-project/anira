@@ -75,6 +75,16 @@ inline std::optional<size_t> padded(size_t bytes, size_t alignment) noexcept {
     return (bytes + alignment - 1) / alignment * alignment;
 }
 
+/// The smallest multiple of `quantum` (1 or more) at or above `value` (0 below 0): a window
+/// rounded up to a window quantum's grid; nothing where that multiple passes int64. The one
+/// round-up of a window, without an addition past int64.
+inline std::optional<int64_t> next_multiple(int64_t value, int64_t quantum) noexcept {
+    if (value <= 0) { return 0; }
+    const int64_t first = (value / quantum) + (value % quantum != 0 ? 1 : 0);
+    if (first > INT64_MAX / quantum) { return std::nullopt; }
+    return first * quantum;
+}
+
 /// Whether the tensor names one pointer per channel (ANIRA_TENSOR_PLANAR).
 inline bool is_planar(const anira_tensor& tensor) noexcept {
     return (tensor.flags & static_cast<uint32_t>(ANIRA_TENSOR_PLANAR)) != 0U;

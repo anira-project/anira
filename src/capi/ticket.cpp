@@ -196,7 +196,10 @@ bool legal_window(const JobSlot& slot, int64_t extent) noexcept ANIRA_NONBLOCKIN
 int64_t padded_window(const JobSlot& slot, int64_t extent) noexcept ANIRA_NONBLOCKING {
     int64_t window = std::max(extent, slot.m_window_min);
     if (slot.m_quantum > 1) {
-        window = ((window + slot.m_quantum - 1) / slot.m_quantum) * slot.m_quantum;
+        const std::optional<int64_t> next =
+            anira::tensor_run::next_multiple(window, slot.m_quantum);
+        if (!next.has_value()) { return 0; }
+        window = *next;
     }
     if (slot.m_window_max != ANIRA_UNBOUNDED && window > slot.m_window_max) { return 0; }
     return window;

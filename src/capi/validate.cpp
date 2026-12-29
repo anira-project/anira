@@ -19,6 +19,7 @@
 
 #include "../scheduler/HardStream.h"
 #include "../scheduler/LatencyCalculator.h"
+#include "../scheduler/TensorRun.h"
 #include "../utils/StatusError.h"
 #include "ext_registry.h"
 #include "handles.h"
@@ -118,11 +119,10 @@ const anira_tensor_spec* find_spec(const anira_model_config& model,
 // ---- the rules, one tensor at a time ------------------------------------------------------
 
 // Whether a window [window_min, window_max] (window_max ANIRA_UNBOUNDED: no upper end) holds a
-// multiple of quantum > 0, without forming a product past int64_t.
+// multiple of quantum > 0 within int64_t (tensor_run::next_multiple).
 bool holds_a_multiple(int64_t window_min, int64_t window_max, int64_t quantum) {
-    if (window_max == ANIRA_UNBOUNDED) { return true; }
-    const int64_t first = window_min / quantum + (window_min % quantum != 0 ? 1 : 0);
-    return window_max / quantum >= first;
+    const std::optional<int64_t> first = anira::tensor_run::next_multiple(window_min, quantum);
+    return first.has_value() && (window_max == ANIRA_UNBOUNDED || *first <= window_max);
 }
 
 // A tensor that has no window, as a refusal of its window, quantum, time ratio or anchor names

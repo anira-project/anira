@@ -44,3 +44,18 @@ TEST(TensorRun, PaddedRoundsUpToTheAlignmentAndAnswersNothingPastSizeT) {
     EXPECT_EQ(anira::tensor_run::padded(SIZE_MAX - 62, 64), std::nullopt);
     EXPECT_EQ(anira::tensor_run::padded(SIZE_MAX, 64), std::nullopt);
 }
+
+// A window rounded up to its quantum's grid: the next multiple at or above it, 0 below 0, and
+// nothing where that multiple passes int64 (no addition past it).
+TEST(TensorRun, NextMultipleRoundsAWindowUpToItsGridAndAnswersNothingPastInt64) {
+    EXPECT_EQ(anira::tensor_run::next_multiple(0, 8), std::optional<int64_t>(0));
+    EXPECT_EQ(anira::tensor_run::next_multiple(-3, 8), std::optional<int64_t>(0));
+    EXPECT_EQ(anira::tensor_run::next_multiple(1, 8), std::optional<int64_t>(8));
+    EXPECT_EQ(anira::tensor_run::next_multiple(8, 8), std::optional<int64_t>(8));
+    EXPECT_EQ(anira::tensor_run::next_multiple(9, 8), std::optional<int64_t>(16));
+    EXPECT_EQ(anira::tensor_run::next_multiple(7, 1), std::optional<int64_t>(7));
+    const int64_t last = INT64_MAX / 8 * 8;
+    EXPECT_EQ(anira::tensor_run::next_multiple(last, 8), std::optional<int64_t>(last));
+    EXPECT_EQ(anira::tensor_run::next_multiple(last + 1, 8), std::nullopt);
+    EXPECT_EQ(anira::tensor_run::next_multiple(int64_t{3} << 61, int64_t{1} << 62), std::nullopt);
+}

@@ -2291,17 +2291,20 @@ TEST(AbiJobs, ThePrepareRefusesWhatNoJobCouldRun) {
         const std::string message = handler.m_handler.m_err.message;
         EXPECT_NE(message.find("'out'"), std::string::npos) << message;
         EXPECT_NE(message.find("smallest window"), std::string::npos) << message;
+        EXPECT_NE(message.find("window_min of the anchor"), std::string::npos)
+            << "the advice that moves the smallest window: " << message;
     }
     {
-        // A follower whose first multiple of its quantum (7 * 2^60) past its smallest window
-        // (2^60 by 3/2) passes int64: no legal window (counted without an overflow).
+        // A follower whose first multiple of its quantum at or above its smallest window passes
+        // int64: 2^61 by 3 is 3 * 2^61, whose next multiple of 2^62 is 2^63. No legal window,
+        // counted without an overflow (tensor_run::next_multiple).
         ModelConfig model = custom_model();
-        TensorSpec in = buffer_tensor("in", int64_t{1} << 60);
-        in.window(int64_t{1} << 60, int64_t{1} << 60, 0);
+        TensorSpec in = buffer_tensor("in", int64_t{1} << 61);
+        in.window(int64_t{1} << 61, int64_t{1} << 61, 0);
         model.input(in);
         TensorSpec cond = buffer_tensor("cond", INT64_MAX);
-        cond.window_quantum(int64_t{7} << 60);
-        cond.time_ratio(3, 2);
+        cond.window_quantum(int64_t{1} << 62);
+        cond.time_ratio(3, 1);
         model.input(cond);
         model.output(anira_test::static_tensor("copy", {4}));
         anira::Async async;
@@ -2311,6 +2314,24 @@ TEST(AbiJobs, ThePrepareRefusesWhatNoJobCouldRun) {
         const std::string message = handler.m_handler.m_err.message;
         EXPECT_NE(message.find("'cond'"), std::string::npos) << message;
         EXPECT_NE(message.find("no legal window"), std::string::npos) << message;
+    }
+    {
+        // The follower's range counts whole multiples of its ratio's denominator: under the
+        // ratio (2^31 + 1)/(2^32 + 1) the anchor window 2^32 + 1 gives 2^31 + 1, though the
+        // anchor's window_min 2^32 by the numerator passes int64 (a rest product would). It
+        // prepares: no storage under ZERO_COPY, the Static output's alone.
+        ModelConfig model = custom_model();
+        TensorSpec in = buffer_tensor("in", (int64_t{1} << 32) + 1);
+        in.window(int64_t{1} << 32, (int64_t{1} << 32) + 1, 0);
+        model.input(in);
+        TensorSpec cond = buffer_tensor("cond", k_window_max, /*window=*/false);
+        cond.time_ratio((int64_t{1} << 31) + 1, (int64_t{1} << 32) + 1);
+        model.input(cond);
+        model.output(anira_test::static_tensor("copy", {4}));
+        anira::Async async;
+        async.edge_cost = ANIRA_EDGE_ZERO_COPY;
+        const IdentityHandler handler(context, ContractHandle(async), std::move(model));
+        EXPECT_EQ(handler.m_status, ANIRA_OK) << handler.m_handler.m_err.message;
     }
     {
         // A follower without a window of its own whose largest window (the anchor's by its

@@ -3673,9 +3673,9 @@ std::optional<LegalWindows> legal_windows(int64_t window_min,
         if (window_max != ANIRA_UNBOUNDED && window_max < window_min) { return std::nullopt; }
         return LegalWindows{.m_min = window_min, .m_max = window_max};
     }
-    const int64_t first = (window_min / quantum) + (window_min % quantum != 0 ? 1 : 0);
-    if (first > INT64_MAX / quantum) { return std::nullopt; }
-    const int64_t smallest = first * quantum;
+    const std::optional<int64_t> first = anira::tensor_run::next_multiple(window_min, quantum);
+    if (!first.has_value()) { return std::nullopt; }
+    const int64_t smallest = *first;
     if (window_max == ANIRA_UNBOUNDED) {
         return LegalWindows{.m_min = smallest, .m_max = ANIRA_UNBOUNDED};
     }
@@ -3684,20 +3684,35 @@ std::optional<LegalWindows> legal_windows(int64_t window_min,
     return LegalWindows{.m_min = smallest, .m_max = largest};
 }
 
-// a * num / den of a window bound, ANIRA_UNBOUNDED staying unbounded; rounded down (a largest
-// window) or up (a smallest one).
-int64_t scaled_window(int64_t window, int64_t num, int64_t den, bool round_up) noexcept {
-    if (window == ANIRA_UNBOUNDED) { return ANIRA_UNBOUNDED; }
-    // In two parts, the whole multiples of den and the rest, so that no product passes int64
-    // before the check: a bound past it is no bound a job reaches.
-    const int64_t whole = window / den;
-    const int64_t rest = window % den;
-    if (whole != 0 && num > INT64_MAX / whole) { return ANIRA_UNBOUNDED; }
-    if (rest != 0 && num > INT64_MAX / rest) { return ANIRA_UNBOUNDED; }
-    const int64_t base = whole * num;
-    const int64_t part = rest * num;
-    const int64_t extra = (part / den) + (round_up && part % den != 0 ? 1 : 0);
-    return base > INT64_MAX - extra ? ANIRA_UNBOUNDED : base + extra;
+// The Time extents a follower of time ratio num/den (lowest terms, both 1 or more) takes under
+// the anchor's windows [anchor_min, anchor_max]: a whole count only where the anchor's window is
+// a multiple of den (k * den gives k * num), so its smallest is the first such multiple's and its
+// largest the last's (ANIRA_UNBOUNDED under an unbounded anchor, or past int64). No rest product:
+// a largest below the smallest leaves no window, and the smallest past int64 is `m_min_past`.
+struct FollowerRange {
+    int64_t m_min = 0;
+    int64_t m_max = 0;
+    bool m_min_past = false;
+};
+
+FollowerRange follower_range(int64_t anchor_min,
+                             int64_t anchor_max,
+                             int64_t num,
+                             int64_t den) noexcept {
+    FollowerRange range;
+    const int64_t first = (anchor_min / den) + (anchor_min % den != 0 ? 1 : 0);
+    if (first > INT64_MAX / num) {
+        range.m_min_past = true;
+        range.m_min = ANIRA_UNBOUNDED;
+    } else {
+        range.m_min = first * num;
+    }
+    range.m_max = ANIRA_UNBOUNDED;
+    if (anchor_max != ANIRA_UNBOUNDED) {
+        const int64_t last = anchor_max / den;
+        if (last <= INT64_MAX / num) { range.m_max = last * num; }
+    }
+    return range;
 }
 
 // A slot as an Async refusal names it.
@@ -3816,13 +3831,14 @@ anira::scheduler::JobForm job_form(const anira_model_config& model,
         const std::optional<LegalWindows> legal =
             legal_windows(rows.m_window_min, largest, rows.m_window_quantum);
         if (!legal.has_value()) {
-            throw StatusError(
-                ANIRA_ERROR_CONFIG,
-                "contract: window_max " + std::to_string(contract.m_window_max) +
-                    " leaves the anchor, " + job_slot_text(true, index, spec) +
-                    ", no legal window: none of its window [" + std::to_string(rows.m_window_min) +
-                    ", " + std::to_string(largest) + "] is a multiple of its window_quantum " +
-                    std::to_string(rows.m_window_quantum));
+            throw StatusError(ANIRA_ERROR_CONFIG,
+                              "contract: window_max " + window_bound_text(contract.m_window_max) +
+                                  " leaves the anchor, " + job_slot_text(true, index, spec) +
+                                  ", no legal window: none of its window [" +
+                                  window_bound_text(rows.m_window_min) + ", " +
+                                  window_bound_text(largest) +
+                                  "] is a multiple of its window_quantum " +
+                                  std::to_string(rows.m_window_quantum) + " within int64");
         }
         anchor = *legal;
     }
@@ -3875,28 +3891,34 @@ anira::scheduler::JobForm job_form(const anira_model_config& model,
                     slot.m_ratio_num = num / common;
                     slot.m_ratio_den = den / common;
                     // Its extent is the anchor's by the ratio; its own window bounds it beside.
-                    const int64_t follower_min =
-                        scaled_window(anchor.m_min, slot.m_ratio_num, slot.m_ratio_den, true);
-                    const int64_t follower_max =
-                        scaled_window(anchor.m_max, slot.m_ratio_num, slot.m_ratio_den, false);
+                    const FollowerRange range = follower_range(anchor.m_min,
+                                                               anchor.m_max,
+                                                               slot.m_ratio_num,
+                                                               slot.m_ratio_den);
+                    const int64_t follower_min = range.m_min;
+                    const int64_t follower_max = range.m_max;
+                    const std::string ratio_text =
+                        std::to_string(slot.m_ratio_num) + "/" + std::to_string(slot.m_ratio_den);
+                    // The smallest past int64: no anchor window gives the follower a count.
+                    if (range.m_min_past) {
+                        throw StatusError(ANIRA_ERROR_CONFIG,
+                                          "model: " + job_slot_text(is_input, i, spec) +
+                                              ": its smallest window, the anchor's window_min " +
+                                              std::to_string(anchor.m_min) + " by its time ratio " +
+                                              ratio_text +
+                                              ", passes int64: no job could run; set a smaller "
+                                              "window_min of the anchor or a smaller time ratio");
+                    }
                     // A bounded anchor whose largest window by the ratio passes int64 leaves a
                     // follower without a window of its own no bound a job could reach: refused,
                     // where it would turn unbounded (its own window bounds it otherwise).
-                    // The smallest past int64 (the anchor's window_min is always bounded): no
-                    // anchor window gives the follower a count, its own window or none.
-                    if (follower_min == ANIRA_UNBOUNDED ||
-                        (anchor.m_max != ANIRA_UNBOUNDED && follower_max == ANIRA_UNBOUNDED &&
-                         row.m_window_max == ANIRA_UNBOUNDED)) {
+                    if (anchor.m_max != ANIRA_UNBOUNDED && follower_max == ANIRA_UNBOUNDED &&
+                        row.m_window_max == ANIRA_UNBOUNDED) {
                         throw StatusError(ANIRA_ERROR_CONFIG,
-                                          "model: " + job_slot_text(is_input, i, spec) + ": its " +
-                                              (follower_min == ANIRA_UNBOUNDED
-                                                   ? "smallest window, the anchor's " +
-                                                         std::to_string(anchor.m_min)
-                                                   : "largest window, the anchor's " +
-                                                         std::to_string(anchor.m_max)) +
-                                              " by its time ratio " +
-                                              std::to_string(slot.m_ratio_num) + "/" +
-                                              std::to_string(slot.m_ratio_den) +
+                                          "model: " + job_slot_text(is_input, i, spec) +
+                                              ": its largest window, the anchor's " +
+                                              std::to_string(anchor.m_max) + " by its time ratio " +
+                                              ratio_text +
                                               ", passes int64: set a smaller window_max (the "
                                               "contract's, or the anchor spec's window), or give "
                                               "the tensor a window of its own");
@@ -3912,11 +3934,9 @@ anira::scheduler::JobForm job_form(const anira_model_config& model,
                         throw StatusError(
                             ANIRA_ERROR_CONFIG,
                             "model: " + job_slot_text(is_input, i, spec) +
-                                " follows the anchor by its time ratio " +
-                                std::to_string(slot.m_ratio_num) + "/" +
-                                std::to_string(slot.m_ratio_den) + ", which gives it windows [" +
-                                window_bound_text(follower_min) + ", " +
-                                window_bound_text(follower_max) + "]; its own window [" +
+                                " follows the anchor by its time ratio " + ratio_text +
+                                ", which gives it windows [" + window_bound_text(follower_min) +
+                                ", " + window_bound_text(follower_max) + "]; its own window [" +
                                 window_bound_text(row.m_window_min) + ", " +
                                 window_bound_text(row.m_window_max) + "] (window_quantum " +
                                 std::to_string(row.m_window_quantum) +
