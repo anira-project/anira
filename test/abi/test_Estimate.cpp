@@ -90,6 +90,12 @@ constexpr EngineTime k_plugin{.m_a = 0.05, .m_b = 0.002};
 constexpr EngineTime k_slow_plugin{.m_a = 0.5, .m_b = 0.002};
 /// The line, erratic at the smallest window.
 constexpr EngineTime k_erratic{.m_a = 0.2, .m_b = 0.0004, .m_erratic_window = 64};
+/// Level: a large overhead and little per element (0.51 ms at the smallest window, 0.91 ms at the
+/// largest), above the convex engine at the small windows and far below it at the large ones.
+constexpr EngineTime k_level{.m_a = 0.5, .m_b = 0.0001};
+/// Its overhead heavier (0.91 ms at the smallest window, 0.95 ms at a window of 512): above the
+/// plugin engine at the small windows, below it at 512.
+constexpr EngineTime k_heavy_level{.m_a = 0.9, .m_b = 0.0001};
 
 constexpr const char* k_linear_id = "test.estimate_linear";
 constexpr const char* k_sublinear_id = "test.estimate_sublinear";
@@ -98,6 +104,8 @@ constexpr const char* k_plugin_id = "test.estimate_plugin";
 constexpr const char* k_slow_plugin_id = "test.estimate_slow_plugin";
 constexpr const char* k_humped_id = "test.estimate_humped";
 constexpr const char* k_erratic_id = "test.estimate_erratic";
+constexpr const char* k_level_id = "test.estimate_level";
+constexpr const char* k_heavy_level_id = "test.estimate_heavy_level";
 
 /// The calls of the erratic engine at its erratic window.
 std::atomic<uint64_t> g_erratic_calls{0};
@@ -145,12 +153,13 @@ std::vector<anira_backend_id> candidates_of(std::span<const char* const> ids) {
 // ---- the model, the handler, the contract ------------------------------------------------------
 
 /// A mono pass-through model, one custom row per id of `ids`: "in" and "out", [Channel 1, Time]
-/// on a dynamic Time axis with the flexible window [`window_min`, unbounded] on `quantum` (0:
+/// on a dynamic Time axis with the flexible window [`window_min`, `window_max`] on `quantum` (0:
 /// none), or with `fixed` the fixed window of that extent.
 ModelConfig model_of(std::span<const char* const> ids,
                      int64_t window_min,
                      int64_t quantum,
-                     int64_t fixed = 0) {
+                     int64_t fixed = 0,
+                     int64_t window_max = ANIRA_UNBOUNDED) {
     ModelConfig model;
     for (const char* id : ids) { model.add_model_path(id, "custom-processor"); }
     for (const bool input : {true, false}) {
@@ -160,7 +169,7 @@ ModelConfig model_of(std::span<const char* const> ids,
         if (fixed > 0) {
             spec.window(fixed, fixed, 0);
         } else {
-            spec.window(window_min, ANIRA_UNBOUNDED, 0);
+            spec.window(window_min, window_max, 0);
             if (quantum > 0) { spec.window_quantum(quantum); }
         }
         if (input) {
@@ -665,6 +674,81 @@ TEST(AbiEstimate, TheCurvesPeakBetweenTheEndsSizesTheSessionAndTheWarnings) {
                                             .c_str(),
                                         "native"),
               1U);
+#endif
+}
+
+// The stream is sized at each window (#330), and an add compares the estimates window by window:
+// beside a worker stream measured on the convex engine, a variant on the level engine, whose peak
+// lies far below the stream's but whose small windows take longer, warns (a comparison of the
+// peaks would not).
+TEST(AbiEstimate, AnAddedVariantSlowerAtSomeWindowsWarnsThoughItsPeakIsLower) {
+    ASSERT_TRUE(anira_test::fresh_core());
+    const anira_test::Context context(2, anira_test::k_default_wait, ANIRA_LOG_INFO);
+    anira_test::RecordCollector collector;
+    constexpr std::array<const char*, 2> k_ids{k_convex_id, k_level_id};
+    constexpr std::array<const EngineTime*, 2> k_times{&k_convex, &k_level};
+    constexpr std::array<const char*, 1> k_stream_ids{k_convex_id};
+    constexpr std::array<const char*, 1> k_added_ids{k_level_id};
+    Rig rig(context, k_ids, k_times, model_of(k_stream_ids, k_low, k_quantum));
+    ASSERT_EQ(rig.prepare(measured_contract(32.0, 4096.0, 0.0, ANIRA_EXECUTION_WORKER)), ANIRA_OK)
+        << rig.m_err.message;
+    const anira::TimeEstimate stream =
+        anira_test::session_of(rig.m_handler)->hard_stream().m_budget;
+    const ModelConfig added_model = model_of(k_added_ids, k_low, k_quantum);
+    uint32_t index = 99;
+    anira_error err = ANIRA_ERROR_INIT;
+    ASSERT_EQ(anira_handler_add_variant(rig.m_handler, added_model.native(), &index, &err),
+              ANIRA_OK)
+        << err.message;
+    const std::vector<anira_plan_info> rows = rig.rows();
+    ASSERT_EQ(rows.size(), 2U);
+    const anira::TimeEstimate added = estimate_of(rows[1]);
+    EXPECT_LT(added.peak(), stream.peak() * 0.75) << "the added plan's peak is far below";
+    EXPECT_GT(added.at(k_low), stream.at(k_low) * 2.0) << "its smallest window takes longer";
+    EXPECT_FALSE(stream.covers(added));
+#ifdef ENABLE_LOGGING
+    EXPECT_EQ(anira_test::count_records(collector,
+                                        "needs more per inference than the stream is sized for "
+                                        "at some window",
+                                        "native"),
+              1U);
+#endif
+}
+
+// A hybrid stream's batches read the estimates window by window too. On windows of 64 to 512 (a
+// call of 4096 runs eight) and host blocks from 64, a stream measured on the plugin engine (0.18 ms
+// at the smallest window, 1.07 ms at the largest) collects every batch in its own call. A variant
+// added on the heavy level engine (0.91 ms and 0.95 ms), whose peak is the lower, takes more than
+// the driver's share of a block of 64 at the smallest window: its batches need a call more than
+// the stream's delay, and the add warns.
+TEST(AbiEstimate, AHybridAddReadsTheStreamsEstimateAtEachWindow) {
+    ASSERT_TRUE(anira_test::fresh_core());
+    const anira_test::Context context(2, anira_test::k_default_wait, ANIRA_LOG_INFO);
+    anira_test::RecordCollector collector;
+    constexpr std::array<const char*, 2> k_ids{k_plugin_id, k_heavy_level_id};
+    constexpr std::array<const EngineTime*, 2> k_times{&k_plugin, &k_heavy_level};
+    constexpr std::array<const char*, 1> k_stream_ids{k_plugin_id};
+    constexpr std::array<const char*, 1> k_added_ids{k_heavy_level_id};
+    constexpr int64_t k_largest = 512;
+    Rig rig(context, k_ids, k_times, model_of(k_stream_ids, k_low, k_quantum, 0, k_largest));
+    ASSERT_EQ(rig.prepare(measured_contract(64.0, 4096.0, 0.0, ANIRA_EXECUTION_HYBRID)), ANIRA_OK)
+        << rig.m_err.message;
+    ASSERT_EQ(anira_handler_get_execution(rig.m_handler), ANIRA_EXECUTION_HYBRID);
+    const anira::TimeEstimate stream =
+        anira_test::session_of(rig.m_handler)->hard_stream().m_budget;
+    const ModelConfig added_model = model_of(k_added_ids, k_low, k_quantum, 0, k_largest);
+    uint32_t index = 99;
+    anira_error err = ANIRA_ERROR_INIT;
+    ASSERT_EQ(anira_handler_add_variant(rig.m_handler, added_model.native(), &index, &err),
+              ANIRA_OK)
+        << err.message;
+    const std::vector<anira_plan_info> rows = rig.rows();
+    ASSERT_EQ(rows.size(), 2U);
+    const anira::TimeEstimate added = estimate_of(rows[1]);
+    EXPECT_LT(added.peak(), stream.peak()) << "the added plan's peak is the lower";
+    EXPECT_GT(added.at(k_low), stream.at(k_low) * 2.0) << "its smallest window takes longer";
+#ifdef ENABLE_LOGGING
+    EXPECT_EQ(anira_test::count_records(collector, "the hybrid stream is sized for", "native"), 1U);
 #endif
 }
 
