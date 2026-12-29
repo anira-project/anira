@@ -5,7 +5,7 @@ anira computes the latency of every session in closed form, together with the nu
 
 The model behind the formulas is the scheduler's actual worst case:
 
-* every inference takes exactly the Hard contract's budget,
+* every inference takes exactly the Hard contract's budget (where the calls vary in length, its window's estimate, :ref:`latency-window-time`),
 * an inference thread that waits idle starts the job it is handed up to its worst pickup late (the session's pickup margin, :ref:`usage-pickup-margin`), and one that is busy starts its next job as soon as it is done,
 * at most :math:`n` inferences run at once (the session's instances), in submission order,
 * an inference is submitted by the host callback that completes its hop of input,
@@ -128,13 +128,32 @@ A range of whole samples without a quantum counts every whole anchor sample from
 Calls that vary in length
 -------------------------
 
+Every Hard session runs per-call windows (:ref:`usage-flexible-windows`), and its rule in plain words is: one latency per session, the worst call's, made of what may wait for the next call (fewer than the smallest legal anchor hop) and, under worker and hybrid execution, the calls an inference may take. No latency is added only where neither happens: inline execution, and every host block a legal window. A fixed window is the case of one legal window and the closed forms above.
+
 Where the model declares a flexible window, each call runs the largest legal windows its elements allow (:ref:`usage-flexible-windows`): fewer than the smallest legal anchor hop :math:`R` (the reference stream size above) wait for the next call, and a call forms windows of several lengths, so the closed forms' one inference per hop no longer counts them. The calculator counts windows instead, per block :math:`j/G` of the contract's grid as a constant block. A call forms at most :math:`r` windows (several of the largest a call holds, one between and, where the legal hops step by more than :math:`R`, the smallest ones their remainder still holds), and :math:`w` calls at most :math:`\min(w r, \lceil w j / G \rceil)`, since each window is at least :math:`R`; so the :math:`x` windows from one to another span at least :math:`g(x) = \max(\lceil x/r \rceil, \lfloor (x-1) G / j \rfloor + 1) - 1` calls. With every window's time :math:`\tau` the largest the session's estimate gives a window the band's calls can hold (:ref:`usage-flexible-windows`: the line or the curve through the window lengths the warm-up measured, under a measured budget one estimate at or above every plan's at each window, so that any plan may run any call; an explicit budget's figure for every window), a window is done at most :math:`\delta = \max_m [(m+1)\tau + \tau_\mu - g(mn + 1)]` blocks after its call, collected :math:`D = \max(0, \lceil \delta - \beta \rceil)` calls later, and the latency is
 
 .. math::
 
    \Lambda = \frac{U - 1}{U} + \frac{D j}{G}
 
-hops at the worst block, :math:`U = \operatorname{lcm}(G, R)` the units of a hop that count whole elements: what may wait, fewer than :math:`R` elements, and the :math:`D` blocks the host pops meanwhile. A model whose smallest window is 1 waits for nothing, so an inline session (:math:`D = 0`) whose every block is a legal window has no latency at all. The slots are :math:`\min((D+1) r, \lceil (D+1) j/G \rceil)`, the send rings one block and :math:`R - 1` elements, and the search over :math:`m` is finite while :math:`\tau \min(r, j/G) < n`. The bound covers constant blocks, and the next section every sequence of them; it is an upper bound, checked against an exact event simulation of the windows. Units past :math:`2^{48}` per hop are ``ANIRA_ERROR_CONFIG`` at prepare.
+hops at the worst block, :math:`U = \operatorname{lcm}(G, R)` the units of a hop that count whole elements: what may wait, fewer than :math:`R` elements, and the :math:`D` blocks the host pops meanwhile. A smallest anchor hop of 1 waits for nothing, so an inline session (:math:`D = 0`) of whole-element blocks has no latency at all, whatever the blocks. A larger :math:`R` counts the adaptation :math:`(U-1)/U` whatever the blocks: an upper bound where every block of the grid is itself a legal window, which leaves nothing waiting. The slots are :math:`\min((D+1) r, \lceil (D+1) j/G \rceil)`, the send rings one block and :math:`R - 1` elements, and the search over :math:`m` is finite while :math:`\tau \min(r, j/G) < n`. The bound covers constant blocks, and the next section every sequence of them; it is an upper bound, checked against an exact event simulation of the windows. Units past :math:`2^{48}` per hop are ``ANIRA_ERROR_CONFIG`` at prepare.
+
+.. _latency-window-time:
+
+Each window's inference time
+----------------------------
+
+Where the calls vary in length, :math:`T` is no longer one figure. An inference of the anchor's window :math:`L` takes :math:`T_{est}(L)`, estimated from the three window lengths the warm-up measured: the smallest legal window :math:`L_l`, the legal window nearest the middle :math:`L_m` and the largest a call runs :math:`L_h` (:ref:`usage-flexible-windows`):
+
+.. math::
+
+   T_{est}(L) = \max\bigl(\text{line}(L), \text{parabola}(L)\bigr), \qquad L_l \le L \le L_h,
+
+the line through the two ends, exact where an inference costs an overhead plus a time per element, and the parabola through the three points, which counts only where the middle point lies above the line by more than the warm-up's stability tolerance: it is concave then, and on or above the line between the ends. Nothing is extrapolated outside the measured range. Every figure reads it: the queue's :math:`\kappa` per band of blocks (the largest the estimate gives a window the band's calls hold, above), the inline load as the sum of a call's windows' estimates, hybrid's share per window, and the real-time factor ``rt_factor`` as the worst window's time per hop period, usually the smallest window's, where an inference's overhead weighs most. Under a measured budget with several plans the session is sized for an estimate at or above every plan's at each window (the line through the larger figure at each end, with the larger bow), so that any plan may run any call. An explicit budget is one figure for every window.
+
+**Its limit.** Three points describe a time that grows linearly or bends gently. A time that bends more sharply between them, a cliff such as a cache size crossed at some length, is underestimated there: an inference of such a length can take longer than the latency allows for, and it shows at run time as misses under the overload contract (*When the inference does not keep up*, above). A prepare never refuses a model for being slow (an inline execution's fit excepted), so a model with such a cliff declares what it knows: a fixed window, or an explicit budget at its slowest length.
+
+**The plan row** reports the three points, not the curve: ``measured_low_window``, ``measured_mid_window`` and ``measured_high_window`` (the anchor's window, in anchor elements) with ``measured_low_ms``, ``measured_mid_ms`` and ``measured_high_ms`` (:ref:`usage-plan-report`). A fixed window reports its one window as both ends and no middle (0), a row without a measurement none. The curve follows from the points, and the prepare logs which estimate each plan uses and why (:doc:`logging`).
 
 .. _latency-sequences:
 
@@ -142,6 +161,15 @@ Sequences of host blocks
 ------------------------
 
 A range's host may pass its blocks in any order, and what a call needs depends on the calls before it (`#228 <https://github.com/anira-project/anira/issues/228>`_): a short block that completes a hop, followed at once by a long one, needs that hop's result sooner than any block held from call to call. The latency covers every sequence of the grid's blocks under a **burst host**: the blocks of one device period, at most ``host_block_max`` in all, are called at the period's start, each as soon as the call before it returned, and the next period starts the period's samples later (a DAW that splits its device buffer at automation points or loop ends). A **paced host**, each call one block's period after the one before, is the burst host with one block per period, so the figure covers it too, and constant blocks are one of its sequences.
+
+The block patterns the figure covers, every block one of the grid's (the two ends of the range and the multiples of its quantum between them, :ref:`usage-host-blocks`):
+
+* a constant block, held from call to call;
+* any sequence of the grid's blocks, one per call, in any order: a short block that completes a hop followed by a long one included;
+* a device period split into several calls (at automation points, loop ends, a CLAP host's events), at most ``host_block_max`` in all, called back to back at the period's start;
+* a paced host, one block per period.
+
+It does not cover a block off the grid: one below ``host_block_min`` or off the quantum (a host that passes such blocks declares a smaller ``host_block_min`` or its ``host_block_quantum``; a block above ``host_block_max`` is refused). Nor does it cover calls that run ahead of their samples' time, more than ``host_block_max`` within one device period, such as a render faster than real time: a call may then find a result not done, which misses under the overload contract unless the call waits for it (the ``_wait`` entries, :ref:`usage-wait`).
 
 Counted in units of :math:`1/U` hops and of a hop's period (:math:`U = G`, or :math:`\operatorname{lcm}(G, R)` where the calls vary in length), a window is formed by a call that starts at most when the window's first element arrived plus the fewer than :math:`R` elements that waited before it, and must be done when the first call that needs it has waited its own block's share :math:`\beta b`. Two cases decide:
 
@@ -195,7 +223,7 @@ The figure is the delay, in samples of each output, between a sample entering an
 A measured latency
 ------------------
 
-Under a measured budget, the default, :math:`T` is the slowest plan's warm-up figure, so the latency depends on the machine and on its load at the prepare that measured it (a later prepare of the model reuses that figure, :ref:`usage-budget-warmup`): a DAW's delay compensation sees it differ per machine, as it already does per block size. An explicit budget gives a reproducible figure. Below the first :math:`T` at which a :math:`d_m` or :math:`S` steps, the latency and the entry count (the :math:`2S` structures, ``anira_handler_num_entries``) do not move with :math:`T`; a probe of the bundled models at 48 kHz, bisected, put those edges at the figures below, with the pickup margin of the default ``ANIRA_WAIT_BLOCKING`` (0.1 ms on every platform) counted. Each is an edge of a call's first batch (:math:`m = 0`), so it lies the margin below the edge of the time alone (5.354, 25.625, 7.125, 10.688 and 14.229 ms), as under ``ANIRA_WAIT_SPIN_BACKOFF``, whose margin is 0.1 ms too, except on Windows, where it lies 0.5 ms below it:
+Under a measured budget, the default, :math:`T` is the slowest plan's warm-up figure (where the calls vary in length, the estimate at each window covering every plan's, :ref:`latency-window-time`), so the latency depends on the machine and on its load at the prepare that measured it (a later prepare of the model reuses that figure, :ref:`usage-budget-warmup`): a DAW's delay compensation sees it differ per machine, as it already does per block size. An explicit budget gives a reproducible figure. Below the first :math:`T` at which a :math:`d_m` or :math:`S` steps, the latency and the entry count (the :math:`2S` structures, ``anira_handler_num_entries``) do not move with :math:`T`; a probe of the bundled models at 48 kHz, bisected, put those edges at the figures below, with the pickup margin of the default ``ANIRA_WAIT_BLOCKING`` (0.1 ms on every platform) counted. Each is an edge of a call's first batch (:math:`m = 0`), so it lies the margin below the edge of the time alone (5.354, 25.625, 7.125, 10.688 and 14.229 ms), as under ``ANIRA_WAIT_SPIN_BACKOFF``, whose margin is 0.1 ms too, except on Windows, where it lies 0.5 ms below it:
 
 .. list-table::
    :header-rows: 1
