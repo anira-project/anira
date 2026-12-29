@@ -130,7 +130,8 @@ add to it in two ways:
 - **What waits.** Elements a call cannot run as a legal window wait for the next call: a block
   below the smallest legal window, or what a split leaves below it (a block of 300 under
   ``[64, 256]`` runs 256 and leaves 44). The host may pass such a block at any time, so the latency
-  counts the most that may wait, one less than the smallest anchor hop, in every call.
+  counts the most that may wait, one less than the smallest anchor hop, in every call; nothing
+  where no block of the contract's grid leaves an element waiting (below).
 - **The inference.** Under worker and hybrid execution a window's result may come one or more calls
   after the call that formed it, and the latency adds those calls, every window's time taken as
   the largest the session's estimate gives a window the calls of a block hold (an explicit budget's
@@ -138,15 +139,20 @@ add to it in two ways:
   them (:ref:`latency-sequences`). Inline execution runs every window inside its call and adds
   nothing here.
 
-**No added latency**, the classic plugin mode, holds only where both are nothing: inline execution,
-and every host block a legal window (a block above the largest splitting into legal windows with
-nothing left over). anira reports it where the smallest legal anchor hop is one element and the
-blocks are whole elements (a window from 1, with no window quantum above 1 and no time ratio that
-makes the anchor hops coarser): every block is then legal, or splits with nothing left over. A
-larger smallest anchor hop reports what may wait, one less than it, whatever the blocks, even where
-every block of the grid is itself a legal window. Inline, under blocks of 1 to 512 at 48 kHz,
-``[1, 4096]`` reports 0 samples and ``[64, 4096]`` 63 (a block of 37 waits for the next call); the
-example ``examples/minimal-inference/per-call-windows/`` runs the first (:ref:`examples-benchmarks`).
+**No added latency**, the classic plugin mode, holds where both are nothing: inline execution, and
+every host block a legal window (a block above the largest splitting into legal windows with
+nothing left over). anira checks every block of the contract's grid: each must bring whole anchor
+elements that its call's windows consume exactly from nothing waiting. Then no call of any
+sequence of the blocks leaves an element waiting, each window is formed by the call that brings
+its first element, and the latency counts nothing for what waits (an inline session reports 0).
+This holds for any whole-element blocks over a smallest anchor hop of one element (a window from 1,
+with no window quantum above 1 and no time ratio that makes the anchor hops coarser). Where one
+block of the grid leaves elements waiting, the latency holds what may wait, one less than the
+smallest anchor hop, in every call. Inline at 48 kHz, ``[64, 4096]`` reports 0 samples under blocks
+of 64 to 512 on the quantum 64, every block a legal window, and 63 under blocks of 1 to 512 (a block
+of 37 waits for the next call); ``[1, 4096]`` reports 0 under both. The example
+``examples/minimal-inference/per-call-windows/`` runs the first (:ref:`examples-benchmarks`). A grid
+of more than 2^20 blocks is not checked and counts what may wait.
 
 **What prepare asks of the engines.** Every plan of a model with a flexible window runs on an engine
 that takes each call at its own Time extent (``ANIRA_ENGINE_FLAG_DYNAMIC_TIME``: every built-in
