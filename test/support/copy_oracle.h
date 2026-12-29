@@ -18,15 +18,15 @@
 // the C handler's pipeline) that a scenario keeps closed while it calls the library: an
 // inference submitted by a call is held on its inference thread, so no call ever sees a result
 // of its own submissions, whatever the machine load or the sanitizer. A chunk the thread passes
-// over unrun (its block missed, #338) is held at the same gate (pass_over_at_the_gate, through
-// the library's pass-over seam): it completes no sooner than it would have had it run, so
-// whether a thread took a chunk before a miss marked it or after changes nothing a call sees.
-// Between two calls settle() opens the gate, collects until the session has no submitted inference
-// left (the driver-thread list HardStream::m_time_stamps is empty) and closes the gate again: the
-// next call finds every earlier result in the receive rings, in submission order. A scenario
-// that wants a starved block leaves the settle out. Nothing is synchronised by a sleep of a
-// chosen length and nothing is measured against the wall clock; the one wait is a poll with a
-// failure timeout that a passing run never reaches.
+// over unrun (its block missed, #338) is held at the same gate (handler_support.h's
+// PassOversAtTheGate, through the library's pass-over seam): it completes no sooner than it would
+// have had it run, so whether a thread took a chunk before a miss marked it or after changes
+// nothing a call sees. Between two calls settle() opens the gate, collects until the session has no
+// submitted inference left (the driver-thread list HardStream::m_time_stamps is empty) and closes
+// the gate again: the next call finds every earlier result in the receive rings, in submission
+// order. A scenario that wants a starved block leaves the settle out. Nothing is synchronised by a
+// sleep of a chosen length and nothing is measured against the wall clock; the one wait is a poll
+// with a failure timeout that a passing run never reaches.
 //
 // Two kinds of call wait inside the library and cannot run against a closed gate. The waiting
 // stems of InferenceManager are recorded on a non-real-time session, where every collection
@@ -490,18 +490,6 @@ inline anira::ContractHandle recording_contract(anira_miss_policy policy,
 
 // ---- the session -------------------------------------------------------------------------------
 
-/// The pass-over seam of the oracle's sessions (InferenceThread::set_pass_over_seam): a chunk an
-/// inference thread passes over waits at the gate, inside it as an inference in the engine is
-/// (m_in_process), and is counted once the gate lets it through.
-inline void pass_over_at_the_gate(void* gate) noexcept {
-    if (gate == nullptr) { return; }
-    GateEngine& held = *static_cast<GateEngine*>(gate);
-    held.m_in_process.fetch_add(1);
-    while (!held.m_open.load()) { std::this_thread::sleep_for(std::chrono::microseconds(100)); }
-    held.m_passed_over.fetch_add(1);
-    held.m_in_process.fetch_sub(1);
-}
-
 /// A C handler prepared for a recording (see "The sessions" in the file comment): the context
 /// (two threads), the gate engine of the custom row, the handler over a pipeline of that row
 /// alone (and the processors of `processors`), prepared under `contract`, and the session it
@@ -514,11 +502,8 @@ public:
                    Model engine = Model::PassThrough,
                    std::span<const anira_processor_desc> processors = {})
         : m_gate(make_gate(engine))
+        , m_pass_overs(*m_gate)
         , m_handler(m_context, model, m_candidates, processors, m_gate->engine()) {
-        // The session that is set last holds the passed-over chunks; the one before gets the
-        // seam back when this one is destroyed (sessions of a test live nested).
-        m_previous_seam = anira::scheduler::InferenceThread::pass_over_seam();
-        anira::scheduler::InferenceThread::set_pass_over_seam(&pass_over_at_the_gate, m_gate.get());
         const anira_status prepared = m_handler.prepare(contract);
         EXPECT_EQ(prepared, ANIRA_OK) << m_handler.m_err.message;
         if (prepared != ANIRA_OK) { return; }
@@ -527,8 +512,6 @@ public:
     ~HandlerSession() {
         m_gate->m_open.store(true);
         m_handler.destroy();
-        anira::scheduler::InferenceThread::set_pass_over_seam(m_previous_seam.m_seam,
-                                                              m_previous_seam.m_context);
     }
     HandlerSession(const HandlerSession&) = delete;
     HandlerSession& operator=(const HandlerSession&) = delete;
@@ -547,14 +530,14 @@ public:
 
 private:
     Context m_context;
-    /// The pass-over seam set before this session's, given back at its destruction.
-    anira::scheduler::InferenceThread::PassOverSeam m_previous_seam;
     /// The custom rows only: the models name no engine.
     std::vector<anira_backend_id> m_candidates{{.struct_size = sizeof(anira_backend_id),
                                                 .engine = ANIRA_ENGINE_CUSTOM,
                                                 .provider = ANIRA_PROVIDER_CPU,
                                                 .engine_id = k_custom}};
     std::unique_ptr<GateEngine> m_gate;  ///< before the handler, which dies first
+    /// The passed-over chunks held at the gate (the session that is made last holds them).
+    PassOversAtTheGate m_pass_overs;
     Handler m_handler;
     std::shared_ptr<anira::SessionElement> m_session;
 };

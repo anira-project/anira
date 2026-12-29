@@ -679,6 +679,43 @@ private:
     anira_custom_engine* m_engine = nullptr;
 };
 
+/// The pass-over seam (anira::scheduler::InferenceThread::set_pass_over_seam) of a test whose
+/// engine holds every inference at a gate: a chunk an inference thread passes over (its block
+/// missed, #338) waits at the same gate, inside it as an inference in the engine is (m_in_process),
+/// and is counted once let through (m_passed_over). So it completes no sooner than one that runs,
+/// and what a test reads of the chunks in flight, or of the rings, while the gate is closed does
+/// not depend on whether a thread took a chunk before a miss marked it or after.
+inline void pass_over_at_the_gate(void* gate) noexcept {
+    if (gate == nullptr) { return; }
+    GateEngine& held = *static_cast<GateEngine*>(gate);
+    held.m_in_process.fetch_add(1);
+    while (!held.m_open.load()) { std::this_thread::sleep_for(std::chrono::microseconds(100)); }
+    held.m_passed_over.fetch_add(1);
+    held.m_in_process.fetch_sub(1);
+}
+
+/// Holds every chunk passed over at `gate` while it lives (pass_over_at_the_gate()), and gives the
+/// seam it found back: guards of a test live nested, the last one's gate holding. Declared after
+/// the gate and destroyed after the handler is (its in-flight work drained).
+class PassOversAtTheGate {
+public:
+    explicit PassOversAtTheGate(GateEngine& gate)
+        : m_previous(anira::scheduler::InferenceThread::pass_over_seam()) {
+        anira::scheduler::InferenceThread::set_pass_over_seam(&pass_over_at_the_gate, &gate);
+    }
+    ~PassOversAtTheGate() {
+        anira::scheduler::InferenceThread::set_pass_over_seam(m_previous.m_seam,
+                                                              m_previous.m_context);
+    }
+    PassOversAtTheGate(const PassOversAtTheGate&) = delete;
+    PassOversAtTheGate& operator=(const PassOversAtTheGate&) = delete;
+    PassOversAtTheGate(PassOversAtTheGate&&) = delete;
+    PassOversAtTheGate& operator=(PassOversAtTheGate&&) = delete;
+
+private:
+    anira::scheduler::InferenceThread::PassOverSeam m_previous;
+};
+
 /// The port of test_OneSidedStreaming's ParamFillGeneratorBackend: sleeps m_first_sleep_us on
 /// its first call and m_sleep_us afterwards, then fills every element of output 0 with element
 /// 0 of input 0.
