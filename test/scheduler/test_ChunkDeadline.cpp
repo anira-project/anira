@@ -187,15 +187,36 @@ TEST(ChunkDeadline, TheThreeCasesByHand) {
     EXPECT_EQ(unknown.call_share_of_elements(4.0), std::chrono::nanoseconds{0});
 }
 
+// How far a position on the lattice may lie beyond what a floored count of a slot shows: a control
+// slot of one value per 64 anchor elements on a lattice of 1 shows a position up to 63 elements
+// short; on a lattice of 512, whose positions are whole values of it, none; the reference stream
+// itself on a lattice of half an element, half of one (the fraction).
+TEST(ChunkDeadline, WhatAFlooredCountLeavesUnseen) {
+    const ChunkDeadline ones(ChunkDeadline::Facts{.m_lattice = 1.0});
+    EXPECT_DOUBLE_EQ(ones.unseen_through(2, 128), 63.0);
+    EXPECT_DOUBLE_EQ(ones.unseen_through(128, 128), 0.0);
+    EXPECT_DOUBLE_EQ(ones.unseen_through(256, 128), 0.0) << "two per anchor element";
+    // Three per two anchor elements: a whole position holds a whole or a half slot element, up to
+    // half of 2/3 of an anchor element unseen.
+    EXPECT_DOUBLE_EQ(ones.unseen_through(3, 2), (2.0 / 3.0) * 0.5);
+    const ChunkDeadline blocks(ChunkDeadline::Facts{.m_lattice = 512.0});
+    EXPECT_DOUBLE_EQ(blocks.unseen_through(2, 128), 0.0);
+    const ChunkDeadline halves(ChunkDeadline::Facts{.m_lattice = 0.5, .m_fraction = 0.5});
+    EXPECT_DOUBLE_EQ(halves.unseen_through(1, 1), 0.5);
+    EXPECT_DOUBLE_EQ(halves.unseen_through(2, 1), 0.0) << "two per element: half a one is one";
+    // No lattice: anywhere within one element of the slot.
+    EXPECT_DOUBLE_EQ(ChunkDeadline{}.unseen_through(2, 128), 64.0);
+}
+
 namespace {
 
-// A handler over `model` (by default the mono pass-through of `hop`) behind a gate whose engine
-// declares `engine_flags` (the gate declared first, so that it outlives the handler).
 // A gate engine whose descriptor carries `flags` (set before its engine object is created).
 struct FlaggedGateEngine : anira_test::GateEngine {
     explicit FlaggedGateEngine(uint32_t flags) { m_flags = flags; }
 };
 
+// A handler over `model` (by default the mono pass-through of `hop`) behind a gate whose engine
+// declares `engine_flags` (the gate declared first, so that it outlives the handler).
 struct Rig {
     Rig(uint32_t threads, int64_t hop) : Rig(threads, anira_test::mono_stream_model(hop, 2)) {}
     Rig(uint32_t threads, anira::ModelConfig model, uint32_t engine_flags = 0)
@@ -630,16 +651,26 @@ TEST(ChunkDeadline, ACallThatSkipsItsSubmissionLeavesTheNextCallItsOwnBlock) {
 // An input-driven session whose reference is an output (anchor "out", hop 128) has no ring of its
 // own: it reads its position through its inputs. A control input of hop 2 carries one value per 64
 // anchor elements, and the host passes the count its position has passed (floored), so the ring
-// shows up to 63 elements fewer than wait. Every chunk is stamped no later than the rule at its
-// true position and block, by process and by a push and a pop, through calls of 255 and 512 among
-// others (where reading the ring as it stands is late); exactly the rule at it where an input
-// moves with the anchor (audio, hop 128).
+// shows up to 63 elements fewer than wait on a lattice of 1. Every chunk is stamped no later than
+// the rule at its true position and block, by process and by a push and a pop, through calls of
+// 255 and 512 among others (where reading the ring as it stands is late); exactly the rule at it
+// where an input moves with the anchor (audio, hop 128) and where the lattice's positions are
+// whole values of the control (a fixed block of 512).
 TEST(ChunkDeadline, AnOutputReferenceIsNeverLaterThanItsTruePosition) {
     constexpr int64_t k_hop = 128;
     constexpr int64_t k_per_control = 64;
-    for (const bool with_audio : {false, true}) {
+    struct Case {
+        bool m_with_audio;
+        bool m_fixed;
+    };
+    for (const Case shape : {Case{.m_with_audio = false, .m_fixed = false},
+                             Case{.m_with_audio = true, .m_fixed = false},
+                             Case{.m_with_audio = false, .m_fixed = true}}) {
+        const bool with_audio = shape.m_with_audio;
+        const bool exact_reading = shape.m_with_audio || shape.m_fixed;
         for (const bool pushes : {false, true}) {
             SCOPED_TRACE(std::string(with_audio ? "audio and control" : "control only") +
+                         (shape.m_fixed ? ", fixed 512" : ", 32 to 512") +
                          (pushes ? ", push and pop" : ", process"));
             anira::ModelConfig model = anira_test::custom_model(2);
             if (with_audio) { model.input(anira_test::stream_tensor("audio", 1, k_hop, k_hop)); }
@@ -648,7 +679,7 @@ TEST(ChunkDeadline, AnOutputReferenceIsNeverLaterThanItsTruePosition) {
             model.anchor("out");
             Rig rig(1, std::move(model));
             const anira_test::DestroyFirst guard(rig.m_handler, &rig.m_engine);
-            anira::ContractHandle contract = contract_of(32, 512, 0.0, 0.5);
+            anira::ContractHandle contract = contract_of(shape.m_fixed ? 512 : 32, 512, 0.0, 0.5);
             contract.hard_on_miss(ANIRA_MISS_ZEROS);
             ASSERT_EQ(rig.m_handler.prepare(contract), ANIRA_OK) << rig.m_handler.m_err.message;
             anira_handler* handler = rig.m_handler.m_handler;
@@ -668,7 +699,10 @@ TEST(ChunkDeadline, AnOutputReferenceIsNeverLaterThanItsTruePosition) {
             int64_t covered = 0;   // the anchor elements the windows formed so far cover
             int64_t control_waiting = 0;
             const size_t pool = session->m_struct_pool.size();
-            for (const int64_t block : {255, 512, 100, 100, 37, 512, 64, 300}) {
+            const std::vector<int64_t> blocks =
+                shape.m_fixed ? std::vector<int64_t>(8, 512)
+                              : std::vector<int64_t>{255, 512, 100, 100, 37, 512, 64, 300};
+            for (const int64_t block : blocks) {
                 const int64_t controls =
                     ((position + block) / k_per_control) - (position / k_per_control);
                 std::vector<std::chrono::nanoseconds> formed;
@@ -727,17 +761,62 @@ TEST(ChunkDeadline, AnOutputReferenceIsNeverLaterThanItsTruePosition) {
                 stamps_in_flight(*session, exact.size());
             for (size_t chunk = 0; chunk < exact.size(); ++chunk) {
                 EXPECT_GE(stamped[chunk], std::chrono::nanoseconds{0}) << "chunk " << chunk;
-                if (with_audio) {
+                if (exact_reading) {
                     EXPECT_EQ(stamped[chunk], exact[chunk]) << "chunk " << chunk;
                 } else {
                     EXPECT_LE(stamped[chunk], exact[chunk]) << "chunk " << chunk;
                 }
             }
-            if (!with_audio) {
+            if (!exact_reading) {
                 EXPECT_GT(ring_late, 0U) << "the ring as it stands would stamp some chunk late";
             }
         }
     }
+}
+
+// The inputs of an output reference agree in the latency's model (every one at the call's
+// position): their ranges meet, and an input at the anchor's rate pins the reading. Where they do
+// not meet, the host has fed one ahead of the others, and the reading is every position any of them
+// allows. A held count of the control (one value per 64 anchor elements on a lattice of 1) shows
+// up to 63 elements beyond it; a carried one up to 63 either way.
+TEST(ChunkDeadline, TheInputsOfAnOutputReferenceMeetOrSpanTheirRanges) {
+    anira::ModelConfig model = anira_test::custom_model(2);
+    model.input(anira_test::stream_tensor("audio", 1, 128, 128));
+    model.input(anira_test::stream_tensor("control", 1, 2, 2));
+    model.output(anira_test::stream_tensor("out", 1, 128, 128));
+    model.anchor("out");
+    Rig rig(1, std::move(model));
+    anira::ContractHandle contract = contract_of(32, 512);
+    contract.hard_on_miss(ANIRA_MISS_ZEROS);
+    ASSERT_EQ(rig.m_handler.prepare(contract), ANIRA_OK) << rig.m_handler.m_err.message;
+    const std::shared_ptr<anira::SessionElement> session =
+        anira_test::session_of(rig.m_handler.m_handler);
+    ASSERT_NE(session, nullptr);
+    const anira::HardStream& stream = session->hard_stream();
+    using Count = anira::HardStream::InputCount;
+    const auto read = [&stream](size_t audio, size_t controls, Count count) {
+        return stream.inputs_anchor_range(
+            [audio, controls](size_t slot) { return slot == 0 ? audio : controls; },
+            count);
+    };
+    // The audio pins the control's range.
+    const ElementRange met = read(300, 4, Count::Held);
+    EXPECT_DOUBLE_EQ(met.m_least, 300.0);
+    EXPECT_DOUBLE_EQ(met.m_most, 300.0);
+    // The audio at the least the control allows, and a carried count within one value either way.
+    const ElementRange at_least = read(256, 4, Count::Held);
+    EXPECT_DOUBLE_EQ(at_least.m_least, 256.0);
+    EXPECT_DOUBLE_EQ(at_least.m_most, 256.0);
+    const ElementRange carried = read(200, 3, Count::Carried);
+    EXPECT_DOUBLE_EQ(carried.m_least, 200.0);
+    EXPECT_DOUBLE_EQ(carried.m_most, 200.0);
+    // The audio fed ahead of the control: the ranges do not meet, and the reading spans both.
+    const ElementRange spanned = read(300, 1, Count::Held);
+    EXPECT_DOUBLE_EQ(spanned.m_least, 64.0);
+    EXPECT_DOUBLE_EQ(spanned.m_most, 300.0);
+    const ElementRange spanned_carried = read(300, 1, Count::Carried);
+    EXPECT_DOUBLE_EQ(spanned_carried.m_least, 1.0);
+    EXPECT_DOUBLE_EQ(spanned_carried.m_most, 300.0);
 }
 
 // A warm-up pass's chunk is collected by no call: it is due at once, whatever deadline its struct

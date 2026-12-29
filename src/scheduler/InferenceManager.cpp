@@ -389,7 +389,9 @@ double InferenceManager::reference_block_of_call() const noexcept {
         return static_cast<double>(m_reference_request);
     }
     // An input-driven call that carries none (a push): the least its inputs' counts allow.
-    return m_stream.inputs_in_anchor_elements([this](size_t slot) { return m_input_counts[slot]; })
+    return m_stream
+        .inputs_anchor_range([this](size_t slot) { return m_input_counts[slot]; },
+                             HardStream::InputCount::Carried)
         .m_least;
 }
 

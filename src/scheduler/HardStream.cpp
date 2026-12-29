@@ -484,22 +484,22 @@ ElementRange HardStream::waiting_anchor_elements() const {
             static_cast<double>(send_ring(session.reference_slot()).available(0)));
     }
     // An output reference: what the Streamed inputs' rings allow.
-    return inputs_in_anchor_elements([this](size_t slot) { return send_ring(slot).available(0); });
+    return inputs_anchor_range([this](size_t slot) { return send_ring(slot).available(0); },
+                               InputCount::Held);
 }
 
-std::optional<ElementRange> HardStream::input_in_anchor_elements(size_t slot,
-                                                                 double elements) const noexcept {
+std::optional<ElementRange> HardStream::input_anchor_range(size_t slot,
+                                                           double elements,
+                                                           InputCount count) const noexcept {
     const SessionElement& session = m_session;
     const int64_t smallest = m_call_hops.m_smallest;
     const size_t hop = session.input_hop_at(slot, smallest);
     if (session.input_hop(slot) == 0 || hop == 0 || smallest <= 0) { return std::nullopt; }
-    // Anchor elements per element of the slot.
-    const double per_element = static_cast<double>(smallest) / static_cast<double>(hop);
-    const double anchor_elements = elements * per_element;
-    // A whole number of the slot's elements per anchor element: the host passes the count
-    // exactly. Else it rounds it, and the position lies within one of the slot's elements.
-    const double unseen = hop % static_cast<size_t>(smallest) == 0 ? 0.0 : per_element;
-    return ElementRange{.m_least = anchor_elements - unseen, .m_most = anchor_elements + unseen};
+    const double anchor_elements =
+        elements * static_cast<double>(smallest) / static_cast<double>(hop);
+    const double unseen = m_deadline_rule.unseen_through(static_cast<int64_t>(hop), smallest);
+    const double least = count == InputCount::Held ? anchor_elements : anchor_elements - unseen;
+    return ElementRange{.m_least = least, .m_most = anchor_elements + unseen};
 }
 
 void HardStream::drop_hop() {

@@ -10,7 +10,6 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
-#include <utility>
 #include <vector>
 
 #include "../capi/validate.h"
@@ -171,54 +170,75 @@ public:
      * @brief The anchor elements of the reference stream waiting for the next chunks, the next
      * window's first among them: ChunkDeadline's @f$A@f$
      *
-     * The reference stream's own count, exactly, so that a slot the host feeds at another rate or
-     * on another call moves nothing: an input reference's send ring (its first channel; every
-     * channel of a slot moves by the same count), a generator's demand no chunk covers yet
-     * (m_pending_pull_samples). An input-driven stream whose reference is an output has no ring
-     * of its own: the range its Streamed inputs' send rings allow (inputs_in_anchor_elements(),
-     * their first channels). No allocation, no lock: the driver thread's, as
-     * ready_anchor_elements().
+     * The reference stream's own count, so that a slot the host feeds at another rate or on
+     * another call moves nothing: an input reference's send ring (its first channel; every channel
+     * of a slot moves by the same count), a generator's demand no chunk covers yet
+     * (m_pending_pull_samples), each one figure. An input-driven stream whose reference is an
+     * output has no ring of its own: the range its Streamed inputs' send rings allow
+     * (inputs_anchor_range(), their first channels, held counts). No allocation, no lock: the
+     * driver thread's, as ready_anchor_elements().
      *
      * @return The anchor elements, {0, 0} without a Streamed input
      */
     ElementRange waiting_anchor_elements() const;
 
+    /// What a count of an input stands for (input_anchor_range()).
+    enum class InputCount : uint8_t {
+        Held,     ///< What its send ring holds: a floored position less whole windows
+        Carried,  ///< What one call carries: the difference of two floored positions
+    };
+
     /**
-     * @brief `elements` of input `slot` as anchor elements, at the smallest legal anchor hop
+     * @brief `elements` of input `slot` as the anchor elements they allow, at the smallest legal
+     * anchor hop
      *
-     * elements * anchor hop / the slot's hop at it (SessionElement::input_hop_at): one figure where
-     * the slot carries a whole number of elements per anchor element (the host passes such a count
-     * exactly), else that within one of the slot's elements, as many anchor elements either way
-     * (the host rounds such a count to a whole one). Nothing for a slot without a ring.
+     * In the latency's model of the host (every Streamed input at the call's position, each
+     * count the floor of that position's: docs/sphinx/latency.rst), a count shows the position
+     * up to ChunkDeadline::unseen_through() short: @f$x = @f$ elements * anchor hop / the slot's
+     * hop at it (SessionElement::input_hop_at), and the position @f$[x, x + u]@f$ for a held
+     * count, @f$[x - u, x + u]@f$ for a carried one. @f$u = 0@f$ where the lattice's positions
+     * are whole elements of the slot. Nothing for a slot without a ring.
      */
-    std::optional<ElementRange> input_in_anchor_elements(size_t slot,
-                                                         double elements) const noexcept;
+    std::optional<ElementRange> input_anchor_range(size_t slot,
+                                                   double elements,
+                                                   InputCount count) const noexcept;
 
     /**
      * @brief The anchor elements every Streamed input's `elements_of(slot)` allows: the reading of
      * a reference stream that is an output (waiting_anchor_elements(), InferenceManager::
      * reference_block_of_call())
      *
-     * Each slot's range (input_in_anchor_elements()), intersected over the slots; where they
-     * disagree past their rounding (a host that feeds a slot further ahead), the range between
-     * them. {0, 0} without a Streamed input. `elements_of` is called for a slot with a ring only.
+     * Each slot's range (input_anchor_range()), intersected over the slots: an input that moves
+     * with the anchor pins it. Where they do not meet, the host has fed some slot ahead of or
+     * behind the call's position, outside the latency's model: every position any of them allows
+     * (the least of their least, the most of their most), whose earliest is no later than any
+     * one slot's reading. {0, 0} without a Streamed input. `elements_of` is called for a slot
+     * with a ring only.
      */
     template <typename ElementsOf>
-    ElementRange inputs_in_anchor_elements(ElementsOf elements_of) const {
+    ElementRange inputs_anchor_range(ElementsOf elements_of, InputCount count) const {
         bool any = false;
-        double least = 0.0;
-        double most = 0.0;
+        ElementRange common;
+        ElementRange every;
         for (size_t slot = 0; slot < m_session.num_inputs(); ++slot) {
             if (m_session.input_hop(slot) == 0) { continue; }
             const std::optional<ElementRange> range =
-                input_in_anchor_elements(slot, static_cast<double>(elements_of(slot)));
+                input_anchor_range(slot, static_cast<double>(elements_of(slot)), count);
             if (!range.has_value()) { continue; }
-            least = any ? std::max(least, range->m_least) : range->m_least;
-            most = any ? std::min(most, range->m_most) : range->m_most;
-            any = true;
+            if (!any) {
+                common = *range;
+                every = *range;
+                any = true;
+                continue;
+            }
+            common.m_least = std::max(common.m_least, range->m_least);
+            common.m_most = std::min(common.m_most, range->m_most);
+            every.m_least = std::min(every.m_least, range->m_least);
+            every.m_most = std::max(every.m_most, range->m_most);
         }
-        if (least > most) { std::swap(least, most); }
-        return ElementRange{.m_least = std::max(least, 0.0), .m_most = std::max(most, 0.0)};
+        const ElementRange& read = common.m_least <= common.m_most ? common : every;
+        return ElementRange{.m_least = std::max(read.m_least, 0.0),
+                            .m_most = std::max(read.m_most, 0.0)};
     }
 
     /// Whether every Streamed send ring holds one hop of its slot (SessionElement::input_hop) in

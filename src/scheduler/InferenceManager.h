@@ -1017,8 +1017,8 @@ private:
      * reference output (m_reference_request), an output reference's request where the call
      * carries one; a call of an input-driven session that carries no request on its output
      * reference (a push) takes the least its Streamed inputs' counts allow (HardStream::
-     * inputs_in_anchor_elements), the least giving the earliest deadline. 0 where the call
-     * carries none. A plain read, the driver thread's.
+     * inputs_anchor_range, carried counts), the least giving the earliest deadline. 0 where the
+     * call carries none. A plain read, the driver thread's.
      */
     double reference_block_of_call() const noexcept;
 

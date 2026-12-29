@@ -83,6 +83,10 @@ double ChunkDeadline::block_of(double call_block) const noexcept ANIRA_NONBLOCKI
 
 namespace {
 
+// The least gap past 0: a later call's collection of the forming call's period (beta M where
+// b + M <= X), or of the next period, where the rule is constant up to M.
+constexpr double k_just_past_zero = std::numeric_limits<double>::min();
+
 // Seconds as a duration from 0 to a year: a lead of 2^48 elements at a rate of one element a
 // second would pass nanoseconds' range, and NaN (no figure a validated contract gives) is 0.
 std::chrono::nanoseconds saturated(double seconds) noexcept ANIRA_NONBLOCKING {
@@ -103,11 +107,30 @@ std::chrono::nanoseconds ChunkDeadline::after_call_of_elements(const ElementRang
     double seconds = after_gap(least_gap, block);
     // The rule falls from the forming call's own collection at g <= 0 to a later call's of its
     // period just past 0, and rises with g from there: where the range holds both, the later
-    // call's at the least gap past 0 is the earliest too.
+    // call's is the earliest too.
     if (least_gap <= 0.0 && most_gap > 0.0) {
-        seconds = std::min(seconds, after_gap(std::numeric_limits<double>::min(), block));
+        seconds = std::min(seconds, after_gap(k_just_past_zero, block));
     }
     return saturated(seconds);
+}
+
+double ChunkDeadline::unseen_through(int64_t elements,
+                                     int64_t anchor_elements) const noexcept ANIRA_NONBLOCKING {
+    if (elements <= 0 || anchor_elements <= 0) { return 0.0; }
+    const double per_element = static_cast<double>(anchor_elements) / static_cast<double>(elements);
+    // q as a reduced fraction: its denominator is what a position may hold of an element beyond
+    // the whole ones (m_fraction = 1 - 1/denominator).
+    const auto lattice_denominator = std::llround(1.0 / (1.0 - m_facts.m_fraction));
+    const auto lattice_numerator =
+        std::llround(m_facts.m_lattice * static_cast<double>(lattice_denominator));
+    // No lattice: a position may lie anywhere within one element of the stream.
+    if (lattice_numerator <= 0 || lattice_denominator <= 0) { return per_element; }
+    // q r, reduced: the fractions of an element of the stream a position on the lattice holds
+    // are multiples of 1/d, at most 1 - 1/d.
+    const int64_t numerator = static_cast<int64_t>(lattice_numerator) * elements;
+    const int64_t denominator = static_cast<int64_t>(lattice_denominator) * anchor_elements;
+    const int64_t reduced = denominator / std::gcd(numerator, denominator);
+    return reduced > 1 ? per_element * (1.0 - (1.0 / static_cast<double>(reduced))) : 0.0;
 }
 
 std::chrono::nanoseconds ChunkDeadline::call_share_of_elements(double call_block) const noexcept

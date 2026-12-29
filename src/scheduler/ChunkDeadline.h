@@ -4,6 +4,7 @@
 #include <anira/abi/export.h>
 
 #include <chrono>
+#include <cstdint>
 
 namespace anira {
 
@@ -72,12 +73,14 @@ struct ElementRange {
  * InferenceManager::reference_block_of_call): an input reference's ring and count, a generator's
  * demand and request, so a slot the host feeds at another rate or on another call moves neither.
  * An output reference (an input-driven session whose anchor is an output) has no ring of its own
- * to read: its @f$A@f$ is the range every Streamed input's ring allows, each within one of its
- * elements where it carries no whole number of them per anchor element (the host rounds such a
- * count), and its @f$b@f$ the call's request on it, or, for a call that carries none (a push), the
- * least the inputs' counts allow. Where the reading is a range the rule takes the earliest over it
- * (after_call_of_elements()). A host that passes a block outside its contract's range moves the
- * deadline as it moves the latency.
+ * to read: in the latency's model of the host (every Streamed input at the call's position, each
+ * count the floor of that position's), its @f$A@f$ is the range every Streamed input's ring allows
+ * (up to unseen_through() beyond what the slot's count shows: 0 where the lattice's positions are
+ * whole elements of the slot), and its @f$b@f$ the call's request on it, or, for a call that
+ * carries none (a push), the least the inputs' counts allow. Where the reading is a range the rule
+ * takes the earliest over it (after_call_of_elements()). A host that feeds a slot ahead of the
+ * call's position, like one that passes a block outside its contract's range, is outside that
+ * model and moves the deadline as it moves the latency.
  */
 class ChunkDeadline {
 public:
@@ -150,6 +153,19 @@ public:
      */
     std::chrono::nanoseconds call_share_of_elements(double call_block) const noexcept
         ANIRA_NONBLOCKING;
+
+    /**
+     * @brief How far a stream's position may lie beyond what a floored count of another stream
+     * shows, in anchor elements
+     *
+     * A stream of @p elements elements per @p anchor_elements anchor elements counts a position on
+     * the lattice @f$q@f$ as the floor of @f$P r@f$, @f$r@f$ its elements per anchor element: the
+     * position lies up to @f$p (1 - 1/d)@f$ beyond @f$p@f$ times the count, @f$p = 1/r@f$ and
+     * @f$d@f$ the denominator of @f$q r@f$ (0 where @f$q r@f$ is whole). Of the reference stream
+     * itself (@f$r = 1@f$) that is Facts::m_fraction.
+     */
+    double unseen_through(int64_t elements,
+                          int64_t anchor_elements) const noexcept ANIRA_NONBLOCKING;
 
     /// The figures of the rule (what prepare derived).
     const Facts& facts() const noexcept { return m_facts; }
