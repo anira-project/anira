@@ -5,7 +5,6 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <functional>
 #include <limits>
 #include <stdexcept>
 #include <utility>
@@ -25,6 +24,15 @@ namespace {
 double anchor_hop(const capi::Derived& derived) noexcept {
     const capi::DerivedSpec* anchor = capi::anchor_spec(derived);
     return anchor != nullptr ? static_cast<double>(anchor->m_hop) : 0.0;
+}
+
+/// The largest `times` gives an anchor window between the anchor hops `from` and `to` (D34): its
+/// peak over the anchor's windows there (capi::anchor_window_at).
+double peak_between_hops(const TimeEstimate& times,
+                         const capi::Derived& derived,
+                         int64_t from,
+                         int64_t to) noexcept {
+    return times.peak(capi::anchor_window_at(derived, from), capi::anchor_window_at(derived, to));
 }
 
 // Absolute tolerance for the ceilings of times measured in host blocks or hops. The
@@ -287,8 +295,7 @@ CallWindows most_call_time(const capi::CallAnchorHops& calls,
             .m_windows = 1 + last_tail};
         if (steps >= 1) {
             const int64_t tail = (step - 1) / smallest;
-            const double before = times.peak(capi::anchor_window_at(derived, smallest),
-                                             capi::anchor_window_at(derived, last - step)) +
+            const double before = peak_between_hops(times, derived, smallest, last - step) +
                                   (static_cast<double>(tail) * smallest_time);
             if (before > found.m_time) { found = {.m_time = before, .m_windows = 1 + tail}; }
         }
@@ -339,9 +346,10 @@ LargestWindowsShare largest_windows_share(const capi::CallAnchorHops& calls,
             call = most_call_time(calls, held, periods, derived);
         } else {
             const int64_t windows = calls.most_windows(brought);
-            const double peak =
-                periods.peak(capi::anchor_window_at(derived, calls.m_smallest),
-                             capi::anchor_window_at(derived, std::min(held, calls.m_largest)));
+            const double peak = peak_between_hops(periods,
+                                                  derived,
+                                                  calls.m_smallest,
+                                                  std::min(held, calls.m_largest));
             call = {.m_time = static_cast<double>(ceil_div(windows, parallel)) * peak,
                     .m_windows = windows};
         }
@@ -590,8 +598,7 @@ void LatencyCalculator::windows_over_band(const capi::CallAnchorHops& calls,
         // largest block's call can hold: the estimate's peak there bounds each one's time (D34).
         const int64_t held = calls.held(elements_brought(last, grid.m_hop, calls.m_smallest));
         const double kappa =
-            periods.peak(capi::anchor_window_at(derived, calls.m_smallest),
-                         capi::anchor_window_at(derived, std::min(held, calls.m_largest)));
+            peak_between_hops(periods, derived, calls.m_smallest, std::min(held, calls.m_largest));
         const WindowsWorstCase band =
             windows_worst_case(calls, first, last, grid.m_hop, kappa, pickup, m_beta, m_n);
         if (!band.m_feasible && first < last) {
@@ -898,8 +905,7 @@ LatencyCalculator::LatencyCalculator(const capi::Derived& derived,
     const TimeEstimate periods = times.scaled(hard.m_host_rate, 1000.0 * reference_size);
     const capi::CallAnchorHops calls = capi::call_anchor_hops(derived, hard);
     m_calls_vary = calls.varies();
-    m_kappa = m_calls_vary ? periods.peak(capi::anchor_window_at(derived, calls.m_smallest),
-                                          capi::anchor_window_at(derived, calls.m_largest))
+    m_kappa = m_calls_vary ? peak_between_hops(periods, derived, calls.m_smallest, calls.m_largest)
                            : periods.at(capi::anchor_window_at(derived, calls.m_smallest));
     // The pickup delays a job's start, not its inference: it enters every batch's delay once and
     // leaves kappa, and with it the feasibility below, as the budget alone makes them.
@@ -1093,50 +1099,13 @@ void LatencyCalculator::size_for_block_sequences(const capi::CallAnchorHops& cal
     // than the largest or the step passes the smallest) to the largest; equal windows at their
     // peak (a queue of shorter ones takes no longer), each window at its own estimate, and each
     // call's windows at their sum.
-    std::vector<std::function<QueueBound(double)>> models;
-    if (!m_calls_vary) {
-        const double time = m_kappa * unit;
-        models.emplace_back([&host, time, unit](double wait) {
-            return lanes_of_equal_windows(host, wait, time, unit);
-        });
-    } else {
-        const int64_t hop = calls.m_smallest;
-        const auto fewest = static_cast<int64_t>(
-            std::floor(static_cast<double>(grid.m_first) * static_cast<double>(hop) /
-                       static_cast<double>(grid.m_hop)));
-        const bool splits =
-            calls.held(elements_brought(grid.m_last, grid.m_hop, hop)) > calls.m_largest ||
-            calls.m_step > hop;
-        const capi::CallAnchorHops formed{
-            .m_smallest = splits ? hop : calls.next_hop(std::max(hop, fewest)),
-            .m_step = calls.m_step,
-            .m_largest = calls.m_largest};
-        const capi::DerivedSpec* const anchor = capi::anchor_spec(derived);
-        const int64_t overlap = anchor != nullptr ? anchor->m_overlap : 0;
-        const double peak = unit * periods.peak(capi::anchor_window_at(derived, formed.m_smallest),
-                                                capi::anchor_window_at(derived, formed.m_largest));
-        const double shortest =
-            unit * static_cast<double>(formed.m_smallest) / static_cast<double>(hop);
-        const double ratio =
-            periods.largest_per_hop(formed, overlap) * static_cast<double>(hop) / host.m_parallel;
-        const double excess =
-            unit / host.m_parallel *
-            periods.largest_above(formed, overlap, host.m_parallel / static_cast<double>(hop));
-        const double share = largest_windows_share(calls, grid, 1, periods, derived, 0.0).m_share;
-        models.emplace_back([&host, peak, shortest](double wait) {
-            return lanes_of_equal_windows(host, wait, peak, shortest);
-        });
-        models.emplace_back([&host, peak, ratio, excess](double wait) {
-            return windows_in_order(host, wait, peak, ratio, excess);
-        });
-        models.emplace_back(
-            [&host, peak, share](double wait) { return calls_in_order(host, wait, peak, share); });
-    }
     double latency = std::numeric_limits<double>::infinity();
     double delay = std::numeric_limits<double>::infinity();
-    for (const std::function<QueueBound(double)>& model : models) {
+    // One model of the pool, evaluated against the wait of a call of the window's own period and of
+    // a later one: the latency it needs and the delay it bounds, where it keeps up.
+    const auto take = [&](const auto& model) {
         const QueueBound own = model(own_wait);
-        if (!own.m_keeps_up) { continue; }
+        if (!own.m_keeps_up) { return; }
         double needed = unit - 1.0;
         // A queue that outlasts the smallest block's wait: a call of the window's own period may
         // need it, which the latency then holds (where a period holds one block, the largest whose
@@ -1154,6 +1123,37 @@ void LatencyCalculator::size_for_block_sequences(const capi::CallAnchorHops& cal
         }
         latency = std::min(latency, needed);
         delay = std::min(delay, own.m_delay);
+    };
+    if (!m_calls_vary) {
+        const double time = m_kappa * unit;
+        take([&](double wait) { return lanes_of_equal_windows(host, wait, time, unit); });
+    } else {
+        const int64_t hop = calls.m_smallest;
+        const auto fewest = static_cast<int64_t>(
+            std::floor(static_cast<double>(grid.m_first) * static_cast<double>(hop) /
+                       static_cast<double>(grid.m_hop)));
+        const bool splits =
+            calls.held(elements_brought(grid.m_last, grid.m_hop, hop)) > calls.m_largest ||
+            calls.m_step > hop;
+        const capi::CallAnchorHops formed{
+            .m_smallest = splits ? hop : calls.next_hop(std::max(hop, fewest)),
+            .m_step = calls.m_step,
+            .m_largest = calls.m_largest};
+        const capi::DerivedSpec* const anchor = capi::anchor_spec(derived);
+        const int64_t overlap = anchor != nullptr ? anchor->m_overlap : 0;
+        const double peak =
+            unit * peak_between_hops(periods, derived, formed.m_smallest, formed.m_largest);
+        const double shortest =
+            unit * static_cast<double>(formed.m_smallest) / static_cast<double>(hop);
+        const double ratio =
+            periods.largest_per_hop(formed, overlap) * static_cast<double>(hop) / host.m_parallel;
+        const double excess =
+            unit / host.m_parallel *
+            periods.largest_above(formed, overlap, host.m_parallel / static_cast<double>(hop));
+        const double share = largest_windows_share(calls, grid, 1, periods, derived, 0.0).m_share;
+        take([&](double wait) { return lanes_of_equal_windows(host, wait, peak, shortest); });
+        take([&](double wait) { return windows_in_order(host, wait, peak, ratio, excess); });
+        take([&](double wait) { return calls_in_order(host, wait, peak, share); });
     }
     // No model keeps up: the closed forms sized one block's burst; the session is flagged.
     if (std::isinf(latency)) {
