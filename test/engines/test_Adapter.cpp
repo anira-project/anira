@@ -1251,7 +1251,8 @@ TEST(Adapter, ADataDependentSlotTakesACallsCapacity) {
 // CallSlot takes a data-dependent output's descriptor at the engine's rank alone, and delivers
 // what a runtime produced: into the front of the memory with the produced extent written back
 // into the descriptor, ANIRA_ERROR_ENGINE for another extent on another axis, and
-// ANIRA_ERROR_CAPACITY past the capacity, the needed extent in the message and nothing copied.
+// ANIRA_ERROR_CAPACITY past the capacity, the needed extent in the message and in the
+// descriptor (which an Async job's error names) and nothing copied.
 TEST(Adapter, ACallSlotDeliversADataDependentOutputWithinItsCapacity) {
     anira::engine::TensorInfo record;
     record.m_dims = {1, ANIRA_DATA_DEPENDENT};
@@ -1289,7 +1290,8 @@ TEST(Adapter, ACallSlotDeliversADataDependentOutputWithinItsCapacity) {
         EXPECT_NE(message.find("capacity of 4 (it needs 5)"), std::string::npos) << message;
     }
     EXPECT_EQ(memory, (std::array<int64_t, 4>{k_guard, k_guard, k_guard, k_guard}));
-    EXPECT_EQ(descriptor.shape[1], 4);
+    EXPECT_EQ(descriptor.shape[1], 5) << "the descriptor carries the extent the model needs";
+    descriptor.shape[1] = 4;
     // What the runtime made, against the call: another extent off the marked axis, another
     // rank, a negative extent are the engine's failure, and change nothing.
     const std::array<int64_t, 2> other_axis{2, 1};
@@ -1382,10 +1384,11 @@ TEST(Adapter, ASlotTheAdapterCopiesKeepsTheProvidersMove) {
               "copied; readback");
 }
 
-// The produced tensor lands packed at the front of the memory when the data-dependent axis is not
-// the outermost one that varies ([2, N]: both rows, one after the other), and a descriptor with
-// explicit row-major strides gets the produced shape's, so it describes that block.
-TEST(Adapter, ACallSlotDeliversAPackedBlockAndItsStrides) {
+// The produced tensor lands pitched when the data-dependent axis is not the outermost one that
+// varies ([2, N]: each row at the front of the destination's own row, the rest untouched; #325,
+// decided for M3-C), and the descriptor gets the produced extent at the capacity's row-major
+// strides, so it describes that block.
+TEST(Adapter, ACallSlotDeliversAPitchedBlockAndItsStrides) {
     anira::engine::TensorInfo record;
     record.m_dims = {2, ANIRA_DATA_DEPENDENT};
     record.m_dtype = ANIRA_DTYPE_F32;
@@ -1402,11 +1405,22 @@ TEST(Adapter, ACallSlotDeliversAPackedBlockAndItsStrides) {
     const std::array<int64_t, 2> produced{2, 3};
     EXPECT_EQ(slot.deliver_data_dependent(taken, produced, produced_data.data(), descriptor),
               6 * sizeof(float));
-    EXPECT_EQ(memory, (std::array<float, 8>{1.0F, 2.0F, 3.0F, 4.0F, 5.0F, 6.0F, -1.0F, -1.0F}));
+    EXPECT_EQ(memory, (std::array<float, 8>{1.0F, 2.0F, 3.0F, -1.0F, 4.0F, 5.0F, 6.0F, -1.0F}));
     EXPECT_EQ(descriptor.shape[0], 2);
     EXPECT_EQ(descriptor.shape[1], 3);
-    EXPECT_EQ(descriptor.strides[0], 3);
+    EXPECT_EQ(descriptor.strides[0], 4);
     EXPECT_EQ(descriptor.strides[1], 1);
+
+    // All-zero strides in: the pitched block needs explicit ones out.
+    memory.fill(-1.0F);
+    anira_tensor packed;
+    anira_tensor_init_host(&packed, memory.data(), ANIRA_DTYPE_F32, 2, capacity.data());
+    const anira::engine::CallSlot::Memory taken_packed = slot.memory_of(packed);
+    EXPECT_EQ(slot.deliver_data_dependent(taken_packed, produced, produced_data.data(), packed),
+              6 * sizeof(float));
+    EXPECT_EQ(memory, (std::array<float, 8>{1.0F, 2.0F, 3.0F, -1.0F, 4.0F, 5.0F, 6.0F, -1.0F}));
+    EXPECT_EQ(packed.strides[0], 4);
+    EXPECT_EQ(packed.strides[1], 1);
 }
 
 // The binding check takes any engine extent on an axis the record declares data-dependent: an
