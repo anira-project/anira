@@ -640,7 +640,15 @@ void InferenceThread::run_taken(const Taken& taken) noexcept {
         posts = posts || !session.m_actor.empty();
     }
     if (posts) {
-        m_run_list.post(1);
+        // One chunk at most may start behind this thread's release or let-go. A thread in its
+        // loop takes that unit itself at its next look, so it adds it and wakes nobody (no
+        // system call); a thread outside its loop (a host's execute()) or told to stop wakes
+        // one that sleeps.
+        if (m_in_loop.load(std::memory_order::relaxed) && !should_exit()) {
+            m_run_list.add_units(1);
+        } else {
+            m_run_list.post(1);
+        }
         notify_work();
     }
     if (slot != nullptr) { slot->release_chunk(); }

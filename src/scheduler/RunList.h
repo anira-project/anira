@@ -50,6 +50,9 @@
  * - by a thread that lets a held session go, when its ring is not empty;
  * - by a thread that gives an instance back, when a chunk may start now that it finds behind
  *   the release (release-then-look).
+ * One release or let-go makes one chunk startable at most, so its thread posts one unit, which a
+ * thread inside its loop takes itself at its next look: it adds the unit and wakes nobody; a
+ * thread outside its loop (a host's execute()) wakes one.
  * Each pair is a store and a load on either side, all sequentially consistent: a push and the
  * pusher's look at the hold or the instances against a let-go or a release and that thread's
  * look at the ring. Either the pusher sees the session free or the instance given back and
