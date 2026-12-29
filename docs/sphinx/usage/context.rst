@@ -720,9 +720,14 @@ taken optimistic, since a margin too large only adds latency: ``BLOCKING``'s cov
 after an idle gap of 0.1 or 1 ms, not every longer one (up to about 160 µs); the spin's lies 4 to 13
 µs below Linux's after 1 ms idle; Windows' 0.5 ms is the maintainer's choice, a little under the
 Windows images' 0.47 to 0.54 ms (after 0.1 ms to 1 s idle); and macOS's 0.1 ms stays optimistic
-against the CI's virtual machine, 132 to 197 µs, until Apple hardware is measured (#255). The idle
-wait is the group's: the first context's, whatever a later one asks for (one core, many contexts,
-below). An inline session has none: its call runs its inferences itself.
+against the CI's virtual machine, 132 to 197 µs, until Apple hardware is measured (#255). The run
+list (#337) left them where they were: measured side by side with the job queue before it on the
+build server (#338, Linux x86_64, the threads in the normal class), an idle thread's p99 pickup
+under ``BLOCKING`` is 3.0 µs after 0.1 ms idle and 5.1 µs after 1 ms (the job queue: 3.8 and 4.9),
+under ``SPIN_BACKOFF`` 80.7 and 100.1 µs (the same), and 255 idle sessions on the list beside the
+one picked add about a microsecond. The idle wait is the group's: the first context's, whatever a
+later one asks for (one core, many contexts, below). An inline session has none: its call runs its
+inferences itself.
 
 The margin is a delay of a job's start, not part of its inference time: a thread that waits idle
 picks up a call's first job up to the margin late, and a thread that is busy takes its next job as
