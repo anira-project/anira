@@ -292,6 +292,9 @@ bool RunList::take(Reader reader, Taken& out) noexcept {
             out.m_owed = owed();
             return false;
         }
+#ifdef ANIRA_TEST_SEAMS
+        pick_seam(PickSeamPoint::Chosen);
+#endif
         Actor& actor = chosen->m_actor;
         if (actor.one_at_a_time()) {
             // The hold first: from it on this thread alone pops the session's ring, so its head

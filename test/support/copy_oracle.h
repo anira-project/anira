@@ -17,9 +17,12 @@
 // Determinism. The session's model is a gate (test/abi/handler_support.h: a GateEngine added to
 // the C handler's pipeline) that a scenario keeps closed while it calls the library: an
 // inference submitted by a call is held on its inference thread, so no call ever sees a result
-// of its own submissions, whatever the machine load or the sanitizer. Between two calls
-// settle() opens the gate, collects until the session has no submitted inference left (the
-// driver-thread list HardStream::m_time_stamps is empty) and closes the gate again: the
+// of its own submissions, whatever the machine load or the sanitizer. A chunk the thread passes
+// over unrun (its block missed, #338) is held at the same gate (pass_over_at_the_gate, through
+// the library's pass-over seam): it completes no sooner than it would have had it run, so
+// whether a thread took a chunk before a miss marked it or after changes nothing a call sees.
+// Between two calls settle() opens the gate, collects until the session has no submitted inference
+// left (the driver-thread list HardStream::m_time_stamps is empty) and closes the gate again: the
 // next call finds every earlier result in the receive rings, in submission order. A scenario
 // that wants a starved block leaves the settle out. Nothing is synchronised by a sleep of a
 // chosen length and nothing is measured against the wall clock; the one wait is a poll with a
@@ -74,6 +77,7 @@
 #include "capi/port.h"
 #include "scheduler/HardStream.h"
 #include "scheduler/InferenceManager.h"
+#include "scheduler/InferenceThread.h"
 #include "scheduler/SessionElement.h"
 #include "utils/RingBuffer.h"
 
@@ -486,6 +490,17 @@ inline anira::ContractHandle recording_contract(anira_miss_policy policy,
 
 // ---- the session -------------------------------------------------------------------------------
 
+/// The pass-over seam of the oracle's sessions (InferenceThread::set_pass_over_seam): a chunk an
+/// inference thread passes over waits at the gate, inside it as an inference in the engine is
+/// (m_in_process), and is counted once the gate lets it through.
+inline void pass_over_at_the_gate(void* gate) noexcept {
+    GateEngine& held = *static_cast<GateEngine*>(gate);
+    held.m_in_process.fetch_add(1);
+    while (!held.m_open.load()) { std::this_thread::sleep_for(std::chrono::microseconds(100)); }
+    held.m_passed_over.fetch_add(1);
+    held.m_in_process.fetch_sub(1);
+}
+
 /// A C handler prepared for a recording (see "The sessions" in the file comment): the context
 /// (two threads), the gate engine of the custom row, the handler over a pipeline of that row
 /// alone (and the processors of `processors`), prepared under `contract`, and the session it
@@ -499,6 +514,7 @@ public:
                    std::span<const anira_processor_desc> processors = {})
         : m_gate(make_gate(engine))
         , m_handler(m_context, model, m_candidates, processors, m_gate->engine()) {
+        anira::scheduler::InferenceThread::set_pass_over_seam(&pass_over_at_the_gate, m_gate.get());
         const anira_status prepared = m_handler.prepare(contract);
         EXPECT_EQ(prepared, ANIRA_OK) << m_handler.m_err.message;
         if (prepared != ANIRA_OK) { return; }
@@ -507,6 +523,7 @@ public:
     ~HandlerSession() {
         m_gate->m_open.store(true);
         m_handler.destroy();
+        anira::scheduler::InferenceThread::set_pass_over_seam(nullptr, nullptr);
     }
     HandlerSession(const HandlerSession&) = delete;
     HandlerSession& operator=(const HandlerSession&) = delete;

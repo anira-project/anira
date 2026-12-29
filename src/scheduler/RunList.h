@@ -282,6 +282,7 @@ public:
 
     /// Where take()'s pick seam is called (set_pick_seam()).
     enum class PickSeamPoint : uint8_t {
+        Chosen,       ///< the pick's scan chose a session, before any hold or claim
         Held,         ///< the pick took the hold of a session its scan found a chunk on
         FoundEmpty,   ///< ... and then found its ring empty, before it lets go
         Claimed,      ///< the pick claimed an instance of the chunk's model, before its pop

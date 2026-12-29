@@ -59,6 +59,11 @@ std::atomic<unsigned int> s_num_realtime_takers{0};
 // work.
 std::atomic<uint64_t> s_num_blocking_waits{0};
 std::atomic<uint64_t> s_num_spin_waits{0};
+#ifdef ANIRA_TEST_SEAMS
+/// The pass-over seam (InferenceThread::set_pass_over_seam) and its context.
+std::atomic<void (*)(void*)> s_pass_over_seam{nullptr};
+std::atomic<void*> s_pass_over_context{nullptr};
+#endif
 /// Counts a wait for work on `counter` once (`counted` says whether it was): the test seam above,
 /// in a build with tests alone.
 void count_wait([[maybe_unused]] std::atomic<uint64_t>& counter,
@@ -293,6 +298,16 @@ uint64_t InferenceThread::num_blocking_waits() noexcept {
 
 uint64_t InferenceThread::num_spin_waits() noexcept {
     return s_num_spin_waits.load(std::memory_order::relaxed);
+}
+
+void InferenceThread::set_pass_over_seam(void (*seam)(void* context), void* context) noexcept {
+#ifdef ANIRA_TEST_SEAMS
+    s_pass_over_context.store(context, std::memory_order::release);
+    s_pass_over_seam.store(seam, std::memory_order::release);
+#else
+    static_cast<void>(seam);
+    static_cast<void>(context);
+#endif
 }
 
 std::chrono::nanoseconds InferenceThread::worst_pickup(anira_wait_strategy wait) noexcept {
@@ -636,6 +651,12 @@ void InferenceThread::run_taken(const Taken& taken, bool looping) noexcept {
                                       "An inference of session %d was passed over: its block "
                                       "was missed, so no call can deliver its output",
                                       session.m_session_id);
+#ifdef ANIRA_TEST_SEAMS
+            if (void (*const seam)(void*) = s_pass_over_seam.load(std::memory_order::acquire);
+                seam != nullptr) {
+                seam(s_pass_over_context.load(std::memory_order::acquire));
+            }
+#endif
             session.complete_with_zeros(chunk_ptr);
         } else if (stale || session.m_initialized.load(std::memory_order::seq_cst)) {
             if (!stale) {

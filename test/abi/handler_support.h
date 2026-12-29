@@ -629,10 +629,12 @@ public:
 
     /// One inference: the gate, the failure or run(), the count.
     virtual anira_status process(const anira_engine_ctx& ctx) noexcept {
+        m_in_process.fetch_add(1);
         wait_open();
         anira_status status = failure();
         if (status == ANIRA_OK) { status = run(ctx); }
         m_calls.fetch_add(1);
+        m_in_process.fetch_sub(1);
         return status;
     }
 
@@ -641,6 +643,9 @@ public:
 
     std::atomic<bool> m_open{true};
     std::atomic<int> m_calls{0};
+    std::atomic<int> m_in_process{0};  ///< inferences inside process(): at the gate or running
+    /// Chunks passed over at this gate (copy_oracle.h's pass-over seam), counted once let through.
+    std::atomic<int> m_passed_over{0};
     std::atomic<bool> m_fail{false};                  ///< every inference fails while set
     std::atomic<anira_status> m_fail_next{ANIRA_OK};  ///< the next inference fails with it, once
     uint32_t m_flags = 0;                             ///< the descriptor's, set before engine()
