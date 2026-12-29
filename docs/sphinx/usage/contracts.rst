@@ -44,12 +44,12 @@ device (``hard_host_blocks``).
 - ``host_block_min == host_block_max`` is a fixed block, at the lowest latency, for a host that
   never changes it.
 - ``host_block_min`` below the maximum lets the host deliver any smaller block; the latency anira
-  reserves covers every block of the range held from call to call. A plugin declares the range its
-  host promises: JUCE's ``prepareToPlay`` names the largest block only
-  (``hard_host_blocks(1, samplesPerBlock, sampleRate)``), CLAP's ``activate`` both ends. Under worker
-  execution a host that changes the size between calls can still miss a block in rare sequences (a
-  full block right after a short one that completed a hop, `#228
-  <https://github.com/anira-project/anira/issues/228>`_).
+  reserves covers every sequence of the range's blocks, those of a host that calls the blocks of
+  one device period back to back included (:ref:`latency-sequences`, `#228
+  <https://github.com/anira-project/anira/issues/228>`_): where an inference does not fit the
+  smallest block's wait, the latency holds at least one hop and a whole ``host_block_max``. A
+  plugin declares the range its host promises: JUCE's ``prepareToPlay`` names the largest block
+  only (``hard_host_blocks(1, samplesPerBlock, sampleRate)``), CLAP's ``activate`` both ends.
 - The blocks of a range: the two ends and every multiple of the range's quantum between them. The
   quantum is ``host_block_quantum`` where the contract declares one; else one anchor element, or
   ``host_block_min`` where that is smaller (:ref:`usage-fractional-blocks`). The blocks are counted
@@ -124,8 +124,9 @@ the smallest legal window, what waits for the next call counts in every call's l
 the smallest anchor hop. A model whose smallest window is 1 waits for nothing, so an inline session
 whose every block is a legal window adds no latency, the classic plugin mode. Under worker and
 hybrid execution the latency adds the calls a window's inference may take, every window's time
-taken as the largest the plan's estimate gives a window a call runs (an explicit budget's figure
-without a measured one), over every block of the contract's grid as a constant block.
+taken as the largest the session's estimate gives a window the calls of a block hold (an explicit
+budget's figure without a measured one), over every block of the contract's grid and every sequence
+of them (:ref:`latency-sequences`).
 
 **What prepare asks of the engines.** Every plan of a model with a flexible window runs on an engine
 that takes each call at its own Time extent (``ANIRA_ENGINE_FLAG_DYNAMIC_TIME``: every built-in
@@ -203,11 +204,9 @@ The default has a limit anira cannot see, since the host's rate is in neither th
 contract: a host whose blocks are finer than a fractional minimum (the 64-sample host above, whose
 range starts at 1/32 yet passes 65/2048) is under-counted. Such a host declares its quantum.
 
-What the latency guarantees is the same with or without a quantum. Inline, a varying sequence of
-the range's blocks never misses (:ref:`usage-execution`). Under worker execution the latency covers
-each block of the range held from call to call; a sequence that varies the block can need more,
-a hop completed late by a short block and needed soon after (`#228
-<https://github.com/anira-project/anira/issues/228>`_, which a fractional range shares).
+What the latency guarantees is the same with or without a quantum: every sequence of the range's
+blocks, under a host that calls the blocks of one device period back to back as under one that
+paces them (:ref:`latency-sequences`); inline, at the adaptation alone (:ref:`usage-execution`).
 
 The quantum is in anchor elements, finite and above 0 (``ANIRA_ERROR_INVALID_ARGUMENT`` from the
 setter, ``ANIRA_ERROR_JSON`` from a contract file), whatever the blocks; prepare refuses blocks

@@ -86,10 +86,10 @@ Both plugins declare the host's real block range on the Hard contract, since nei
 fixed block: JUCE's ``prepareToPlay(sampleRate, samplesPerBlock)`` names the largest block only
 (``hard_host_blocks(1, samplesPerBlock, sampleRate)``), CLAP's ``activate(sampleRate,
 minFrameCount, maxFrameCount)`` both ends (``hard_host_blocks(max(1, minFrameCount), maxFrameCount,
-sampleRate)``). anira sizes the latency for every block size of the range, which the plugins report
-to the host (``setLatencySamples``, the CLAP latency extension) for compensation; a fixed contract
-under a host that changes its block size would miss blocks instead. A host that changes the size
-between calls can still miss a block, rarely (`#228 <https://github.com/anira-project/anira/issues/228>`_).
+sampleRate)``). anira sizes the latency for every sequence of block sizes of the range, a host that
+splits one device buffer into several calls included (:ref:`latency-sequences`), which the plugins
+report to the host (``setLatencySamples``, the CLAP latency extension) for compensation; a fixed
+contract under a host that changes its block size would miss blocks instead.
 
 Both offer as backends the engines this build compiled in (``anira::enabled_engines()``) that the
 model file has an entry for, then the bypass, last. The default is ONNX Runtime where the build has

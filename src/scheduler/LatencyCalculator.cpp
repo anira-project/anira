@@ -26,6 +26,15 @@ double anchor_hop(const capi::Derived& derived) noexcept {
     return anchor != nullptr ? static_cast<double>(anchor->m_hop) : 0.0;
 }
 
+/// The largest `times` gives an anchor window between the anchor hops `from` and `to` (D34): its
+/// peak over the anchor's windows there (capi::anchor_window_at).
+double peak_between_hops(const TimeEstimate& times,
+                         const capi::Derived& derived,
+                         int64_t from,
+                         int64_t to) noexcept {
+    return times.peak(capi::anchor_window_at(derived, from), capi::anchor_window_at(derived, to));
+}
+
 // Absolute tolerance for the ceilings of times measured in host blocks or hops. The
 // inputs are float milliseconds and sample rates, so anything closer to an integer than
 // this is that integer; it also keeps a value that is exactly one host block from being
@@ -286,8 +295,7 @@ CallWindows most_call_time(const capi::CallAnchorHops& calls,
             .m_windows = 1 + last_tail};
         if (steps >= 1) {
             const int64_t tail = (step - 1) / smallest;
-            const double before = times.peak(capi::anchor_window_at(derived, smallest),
-                                             capi::anchor_window_at(derived, last - step)) +
+            const double before = peak_between_hops(times, derived, smallest, last - step) +
                                   (static_cast<double>(tail) * smallest_time);
             if (before > found.m_time) { found = {.m_time = before, .m_windows = 1 + tail}; }
         }
@@ -338,9 +346,10 @@ LargestWindowsShare largest_windows_share(const capi::CallAnchorHops& calls,
             call = most_call_time(calls, held, periods, derived);
         } else {
             const int64_t windows = calls.most_windows(brought);
-            const double peak =
-                periods.peak(capi::anchor_window_at(derived, calls.m_smallest),
-                             capi::anchor_window_at(derived, std::min(held, calls.m_largest)));
+            const double peak = peak_between_hops(periods,
+                                                  derived,
+                                                  calls.m_smallest,
+                                                  std::min(held, calls.m_largest));
             call = {.m_time = static_cast<double>(ceil_div(windows, parallel)) * peak,
                     .m_windows = windows};
         }
@@ -378,6 +387,133 @@ LatencyCalculator::InlineBlock inline_block_in_periods(const capi::Derived& deri
             .m_inferences = ceil_div(found.m_block, grid.m_hop)};
 }
 
+/// What every model of the pool reads of a burst host
+/// (LatencyCalculator::size_for_block_sequences), in units of 1/U hops and of the hop's period: the
+/// largest block X, the pickup, the parallel inferences n, and U itself.
+struct BurstHost {
+    double m_largest = 0.0;
+    double m_pickup = 0.0;
+    double m_parallel = 1.0;
+    double m_unit = 1.0;
+};
+
+/// What one model of the pool bounds over a burst host's sequences against one wait (the needing
+/// call's wait beside its start: beta M for a call of the window's own device period, M + beta M
+/// for a later period's): whether the pool keeps up in it; whether a queue of windows ends past the
+/// wait and not within one period of the needed window's start, and then the largest such queue's
+/// time beyond the stream's time of the windows ahead of the needed one (m_queue); and the longest
+/// a window takes from its submission to its end (m_delay), which bounds the slots.
+struct QueueBound {
+    bool m_keeps_up = false;
+    bool m_passes = false;
+    double m_queue = 0.0;
+    double m_delay = 0.0;
+};
+
+/// The smallest whole x >= `first` with base + x step > wait; infinity where none lies below 2^52
+/// (every later x lowers the figure that reads it, so none that large decides).
+double first_passing(double base, double step, double wait, double first) {
+    if (base + (first * step) > wait) { return first; }
+    if (!(step > 0.0)) { return std::numeric_limits<double>::infinity(); }
+    double x = std::max(std::floor((wait - base) / step), first);
+    if (!(x < 0x1p52)) { return std::numeric_limits<double>::infinity(); }
+    while (!(base + (x * step) > wait)) { x += 1.0; }
+    return x;
+}
+
+/// Counts `queue` into `bound` where it does not end within one period of the needed window's
+/// start (queue - wait > 1 - X: the windows ahead were submitted at most that much before it): the
+/// larger of the two.
+void count_queue(QueueBound& bound, const BurstHost& host, double wait, double queue) {
+    if (!(queue > wait - host.m_largest + 1.0)) { return; }
+    bound.m_queue = bound.m_passes ? std::max(bound.m_queue, queue) : queue;
+    bound.m_passes = true;
+}
+
+/// Windows of one time `time` each, each at least `window` long, on the lanes of n: exact where
+/// every window takes that time (the needed window's lane holds the m before it, which end (m + 1)
+/// time after the first's start, m n windows ahead), and a bound of shorter times (a queue of
+/// equal windows takes no less). Keeps up while time < n window; of the queues that pass the wait,
+/// the first decides (each later window lowers the figure).
+QueueBound lanes_of_equal_windows(const BurstHost& host, double wait, double time, double window) {
+    QueueBound bound;
+    const double n = host.m_parallel;
+    bound.m_keeps_up = time < n * window;
+    if (!bound.m_keeps_up) { return bound; }
+    const double before = first_passing(host.m_pickup + time, time, wait, 0.0);
+    if (!std::isinf(before)) {
+        count_queue(bound,
+                    host,
+                    wait,
+                    host.m_pickup + ((before + 1.0) * time) - (before * n * window));
+    }
+    // A window's delay from its submission: m windows before it on its lane, submitted at most as
+    // much earlier as their m n windows arrive beyond one period (X - 1); the largest at the m that
+    // ends the period or the next.
+    const double most = std::max(std::floor((host.m_largest - 1.0) / (n * window)), 0.0);
+    double delay = 0.0;
+    for (const double ahead : {0.0, most, most + 1.0}) {
+        delay = std::max(
+            delay,
+            ((ahead + 1.0) * time) - std::max(0.0, (ahead * n * window) - host.m_largest + 1.0));
+    }
+    bound.m_delay = host.m_pickup + delay;
+    return bound;
+}
+
+/// Windows of their own times (D34) on n executors in submission order, each at most `peak`: a
+/// window starts once the windows ahead of it since the pool was last idle, beside at most n - 1
+/// that were running then (the peak each), took their time over n (list scheduling), and each
+/// window ahead adds at most `excess` beyond the stream's time of its elements, at most `ratio`
+/// of them (its time over n per element: below 1 to keep up). The needed window alone, or behind
+/// the fewest windows whose queue passes the wait.
+QueueBound windows_in_order(const BurstHost& host,
+                            double wait,
+                            double peak,
+                            double ratio,
+                            double excess) {
+    QueueBound bound;
+    bound.m_keeps_up = ratio < 1.0;
+    if (!bound.m_keeps_up) { return bound; }
+    const double n = host.m_parallel;
+    const double behind = (n - 1.0) * peak / n;
+    if (host.m_pickup + peak > wait) { count_queue(bound, host, wait, host.m_pickup + peak); }
+    const double ahead = first_passing(host.m_pickup + peak + behind, peak / n, wait, 1.0);
+    if (!std::isinf(ahead)) {
+        count_queue(bound, host, wait, host.m_pickup + peak + behind + (ahead * excess));
+    }
+    bound.m_delay = host.m_pickup + peak + behind + (ratio * std::max(host.m_largest - 1.0, 0.0));
+    return bound;
+}
+
+/// Each call's windows at their sum, at most `share` of the call's block period on one executor
+/// (largest_windows_share()): the windows ahead of the needed one since the pool was last idle
+/// came from calls that brought their elements and at most two blocks more (the first call's
+/// windows before them, the last call's block), so they take at most share (Delta + 2 X) / n
+/// beside n - 1 that were running, Delta their elements; keeps up while share < n. The bound
+/// where windows of their own times do not keep up one by one (a short window's overhead, which
+/// only a long one in the same call can form).
+QueueBound calls_in_order(const BurstHost& host, double wait, double peak, double share) {
+    QueueBound bound;
+    const double n = host.m_parallel;
+    bound.m_keeps_up = share < n;
+    if (!bound.m_keeps_up) { return bound; }
+    const double behind = (n - 1.0) * peak / n;
+    const double rate = share / n;
+    if (host.m_pickup + peak > wait) { count_queue(bound, host, wait, host.m_pickup + peak); }
+    // Behind at least one window (Delta >= U), the queue falls as Delta grows: the smallest Delta
+    // whose queue passes the wait decides.
+    const double base = host.m_pickup + peak + behind + (rate * 2.0 * host.m_largest);
+    double ahead = host.m_unit;
+    if (!(base + (rate * ahead) > wait)) {
+        ahead = rate > 0.0 ? std::max((wait - base) / rate, host.m_unit)
+                           : std::numeric_limits<double>::infinity();
+    }
+    if (!std::isinf(ahead)) { count_queue(bound, host, wait, base + (rate * ahead) - ahead); }
+    bound.m_delay = host.m_pickup + peak + behind + (rate * ((3.0 * host.m_largest) + host.m_unit));
+    return bound;
+}
+
 }  // namespace
 
 LatencyCalculator::WindowsWorstCase LatencyCalculator::windows_worst_case(
@@ -411,8 +547,8 @@ LatencyCalculator::WindowsWorstCase LatencyCalculator::windows_worst_case(
     // A window's chunk is done at most delay blocks after its call: the window m n before it, on
     // its lane, started a pickup after its own call, and the m + 1 windows of the lane since then
     // took tau each (every window's time the session's budget, under a MEASURED budget the largest
-    // the estimate gives any window, D34). An infeasible band is capped at one call's burst, as
-    // burst_batches().
+    // the estimate gives a window the band's calls can hold, D34). An infeasible band is capped at
+    // one call's burst, as burst_batches().
     const int64_t cap = result.m_feasible ? 0 : std::max<int64_t>(ceil_div(windows, n), 1);
     double delay = std::numeric_limits<double>::lowest();
     for (int64_t m = 0; m < k_max_batches; ++m) {
@@ -448,6 +584,8 @@ void LatencyCalculator::windows_over_band(const capi::CallAnchorHops& calls,
                                           const BlockGrid& grid,
                                           int64_t low,
                                           int64_t high,
+                                          const TimeEstimate& periods,
+                                          const capi::Derived& derived,
                                           double pickup,
                                           WindowsWorstCase& worst) const {
     // The bands still to bound: a band whose bound does not keep up while its blocks might is
@@ -456,8 +594,13 @@ void LatencyCalculator::windows_over_band(const capi::CallAnchorHops& calls,
     while (!bands.empty()) {
         const auto [first, last] = bands.back();
         bands.pop_back();
+        // Every window a call of the band runs lies between the smallest and the largest its
+        // largest block's call can hold: the estimate's peak there bounds each one's time (D34).
+        const int64_t held = calls.held(elements_brought(last, grid.m_hop, calls.m_smallest));
+        const double kappa =
+            peak_between_hops(periods, derived, calls.m_smallest, std::min(held, calls.m_largest));
         const WindowsWorstCase band =
-            windows_worst_case(calls, first, last, grid.m_hop, m_kappa, pickup, m_beta, m_n);
+            windows_worst_case(calls, first, last, grid.m_hop, kappa, pickup, m_beta, m_n);
         if (!band.m_feasible && first < last) {
             const int64_t middle = ((first / grid.m_quantum) + (last / grid.m_quantum)) / 2;
             bands.emplace_back(first, middle * grid.m_quantum);
@@ -709,6 +852,13 @@ LatencyCalculator::LatencyCalculator(const capi::Derived& derived,
                                      const capi::HardContract& hard,
                                      uint32_t num_instances,
                                      double budget_ms,
+                                     double pickup_ms)
+    : LatencyCalculator(derived, hard, num_instances, TimeEstimate::flat(budget_ms), pickup_ms) {}
+
+LatencyCalculator::LatencyCalculator(const capi::Derived& derived,
+                                     const capi::HardContract& hard,
+                                     uint32_t num_instances,
+                                     const TimeEstimate& times,
                                      double pickup_ms) {
     // The hop of every tensor: its samples per inference, 0 for a tensor without a stream.
     m_input_sizes.reserve(derived.m_inputs.size());
@@ -749,7 +899,14 @@ LatencyCalculator::LatencyCalculator(const capi::Derived& derived,
     if (m_rho.m_numerator <= 0) {
         throw std::invalid_argument("contract: host_block_max is too small to represent.");
     }
-    m_kappa = hop_periods(derived, hard, budget_ms);
+    // The estimate in hop periods, every figure scaled as hop_periods() scales a time, and the
+    // anchor hops the calls run (D22): kappa is the one window's time where the calls run one, else
+    // the largest the estimate gives any window a call runs (D34).
+    const TimeEstimate periods = times.scaled(hard.m_host_rate, 1000.0 * reference_size);
+    const capi::CallAnchorHops calls = capi::call_anchor_hops(derived, hard);
+    m_calls_vary = calls.varies();
+    m_kappa = m_calls_vary ? peak_between_hops(periods, derived, calls.m_smallest, calls.m_largest)
+                           : periods.at(capi::anchor_window_at(derived, calls.m_smallest));
     // The pickup delays a job's start, not its inference: it enters every batch's delay once and
     // leaves kappa, and with it the feasibility below, as the budget alone makes them.
     const double pickup = hop_periods(derived, hard, pickup_ms);
@@ -766,13 +923,14 @@ LatencyCalculator::LatencyCalculator(const capi::Derived& derived,
     // Calls that vary in length (D22): each runs the largest legal windows its elements allow,
     // sized by the bound of size_for_varying_windows() instead of the closed forms below, which
     // count one inference per hop.
-    const capi::CallAnchorHops calls = capi::call_anchor_hops(derived, hard);
-    m_calls_vary = calls.varies();
     if (m_calls_vary) {
-        size_for_varying_windows(calls, grid, pickup);
+        size_for_varying_windows(calls, grid, periods, derived, pickup);
     } else {
         size_for_one_hop(grid, pickup);
     }
+    // Over a range, every sequence of its blocks as well (#228): a block of the grid may follow
+    // any other, and a burst host calls the blocks of one device period at once.
+    if (m_is_range) { size_for_block_sequences(calls, grid, periods, derived, pickup); }
 
     // Send rings: one host block plus the largest leftover the adaptation can leave: fewer than
     // one hop of the smallest anchor hop where the calls vary, whatever the block.
@@ -796,6 +954,8 @@ LatencyCalculator::LatencyCalculator(const capi::Derived& derived,
 
 void LatencyCalculator::size_for_varying_windows(const capi::CallAnchorHops& calls,
                                                  const BlockGrid& grid,
+                                                 const TimeEstimate& periods,
+                                                 const capi::Derived& derived,
                                                  double pickup) {
     // A block of j units brings ceil(j R / G) anchor elements (R the smallest anchor hop, the
     // reference stream's hop), so the leftover a call keeps (fewer than R) is counted on the units
@@ -815,7 +975,7 @@ void LatencyCalculator::size_for_varying_windows(const capi::CallAnchorHops& cal
     // band.
     WindowsWorstCase worst;
     for_each_band(grid, [&](int64_t low, int64_t high) {
-        windows_over_band(calls, grid, low, high, pickup, worst);
+        windows_over_band(calls, grid, low, high, periods, derived, pickup, worst);
     });
     if (worst.m_delay > (k_max_grid_units - m_varying_units) / factor) {
         throw std::invalid_argument(
@@ -885,6 +1045,147 @@ void LatencyCalculator::size_for_one_hop(const BlockGrid& grid, double pickup) {
     }
 }
 
+void LatencyCalculator::size_for_block_sequences(const capi::CallAnchorHops& calls,
+                                                 const BlockGrid& grid,
+                                                 const TimeEstimate& periods,
+                                                 const capi::Derived& derived,
+                                                 double pickup) {
+    // Every call's windows from an idle pool end within the call's own wait, at every block of the
+    // grid: each call then collects what it formed before it returns, so the next call (of the same
+    // device period or a later one) finds the pool idle again, and the chunking's latency holds
+    // every sequence (inline execution, sized for no inference time, always). The windows of a call
+    // run in ceil(c / n) batches of the slowest it holds, or one after the other at their own
+    // estimates on one executor, the share hybrid's driver share forms (largest_windows_share(),
+    // largest_hybrid_share()).
+    const double own_share =
+        m_calls_vary ? largest_windows_share(calls, grid, m_n, periods, derived, pickup).m_share
+                     : largest_hybrid_share(grid, m_n, m_kappa, pickup);
+    if (batch_delay(own_share, m_beta) == 0) { return; }
+
+    // Else a burst host's sequences decide, in units of 1/U hops (U = G, or lcm(G, R) where the
+    // calls vary: the units of size_for_varying_windows()), every time in the same units of the
+    // hop's period. A window j is formed by a call that starts at most when the elements before it
+    // arrived (fewer than R had waited), a_j <= O_j + U - 1, at the start of its device period or
+    // after the calls before it in the period returned, and must be done when the first call that
+    // needs it, A > Lambda U + O_j, has waited its own block's share b beta. That call is one of
+    // the window's own period, which holds at most X: the latency must then hold the period, Lambda
+    // U >= U - 1 + X (or, where a period holds one block, 2 M > X, the largest block whose wait the
+    // window outlasts); or one of a later period, which starts at least the smallest block M after
+    // the window's call and no earlier than X before the samples it brings: the time between the
+    // two is at least Lambda U + 2 - U - Omega, Omega the most a period's blocks s up to the call
+    // less its wait b beta can be, X - beta M where two blocks fit in a period (2 M <= X), else (1
+    // - beta) X. The window must be done by then: its own time and the pickup after its start, or a
+    // queue of windows formed before it (a QueueBound, against beta M for its own period and M +
+    // beta M for a later one).
+    const int64_t units = m_calls_vary ? m_varying_units : grid.m_hop;
+    const auto unit = static_cast<double>(units);
+    // U is a multiple of G: each unit of the grid is a whole number of these units.
+    const int64_t units_per_grid_unit = units / grid.m_hop;
+    const auto per_grid_unit = static_cast<double>(units_per_grid_unit);
+    const BurstHost host{.m_largest = static_cast<double>(grid.m_last) * per_grid_unit,
+                         .m_pickup = pickup * unit,
+                         .m_parallel = static_cast<double>(m_n),
+                         .m_unit = unit};
+    const double smallest = static_cast<double>(grid.m_first) * per_grid_unit;
+    const double own_wait = m_beta * smallest;
+    const double later_wait = smallest + own_wait;
+    const bool two_blocks_fit = grid.m_first <= grid.m_last - grid.m_first;
+    const double burst =
+        two_blocks_fit ? host.m_largest - own_wait : (1.0 - m_beta) * host.m_largest;
+    // Each model of the pool that keeps up bounds the latency and the slots; the least of each is
+    // taken. One window per hop: the lanes of equal windows, exact. Calls that vary in length
+    // (D34): the windows a sequence can form, from the smallest a call forms (fewer than R wait,
+    // a block brings at least floor(M) elements, a call forms one window unless it holds more
+    // than the largest or the step passes the smallest) to the largest; equal windows at their
+    // peak (a queue of shorter ones takes no longer), each window at its own estimate, and each
+    // call's windows at their sum.
+    double latency = std::numeric_limits<double>::infinity();
+    double delay = std::numeric_limits<double>::infinity();
+    // One model of the pool, evaluated against the wait of a call of the window's own period and of
+    // a later one: the latency it needs and the delay it bounds, where it keeps up.
+    const auto bound_by = [&](const auto& model) {
+        const QueueBound own = model(own_wait);
+        if (!own.m_keeps_up) { return; }
+        double needed = unit - 1.0;
+        // A queue that outlasts the smallest block's wait: a call of the window's own period may
+        // need it, which the latency then holds (where a period holds one block, the largest whose
+        // wait the window's delay outlasts).
+        if (own.m_passes) {
+            needed = std::max(needed,
+                              unit - 1.0 +
+                                  (two_blocks_fit || !(m_beta > 0.0)
+                                       ? host.m_largest
+                                       : std::min(host.m_largest, own.m_delay / m_beta)));
+        }
+        // One that outlasts a smallest block and its wait: a call of a later period may.
+        if (const QueueBound later = model(later_wait); later.m_passes) {
+            needed = std::max(needed, unit - 2.0 + burst + later.m_queue);
+        }
+        latency = std::min(latency, needed);
+        delay = std::min(delay, own.m_delay);
+    };
+    if (!m_calls_vary) {
+        const double time = m_kappa * unit;
+        bound_by([&](double wait) { return lanes_of_equal_windows(host, wait, time, unit); });
+    } else {
+        const int64_t hop = calls.m_smallest;
+        const auto fewest = static_cast<int64_t>(
+            std::floor(static_cast<double>(grid.m_first) * static_cast<double>(hop) /
+                       static_cast<double>(grid.m_hop)));
+        const bool splits =
+            calls.held(elements_brought(grid.m_last, grid.m_hop, hop)) > calls.m_largest ||
+            calls.m_step > hop;
+        const capi::CallAnchorHops formed{
+            .m_smallest = splits ? hop : calls.next_hop(std::max(hop, fewest)),
+            .m_step = calls.m_step,
+            .m_largest = calls.m_largest};
+        const capi::DerivedSpec* const anchor = capi::anchor_spec(derived);
+        const int64_t overlap = anchor != nullptr ? anchor->m_overlap : 0;
+        const double peak =
+            unit * peak_between_hops(periods, derived, formed.m_smallest, formed.m_largest);
+        const double shortest =
+            unit * static_cast<double>(formed.m_smallest) / static_cast<double>(hop);
+        const double ratio =
+            periods.largest_per_hop(formed, overlap) * static_cast<double>(hop) / host.m_parallel;
+        const double excess =
+            unit / host.m_parallel *
+            periods.largest_above(formed, overlap, host.m_parallel / static_cast<double>(hop));
+        const double share = largest_windows_share(calls, grid, 1, periods, derived, 0.0).m_share;
+        bound_by([&](double wait) { return lanes_of_equal_windows(host, wait, peak, shortest); });
+        bound_by([&](double wait) { return windows_in_order(host, wait, peak, ratio, excess); });
+        bound_by([&](double wait) { return calls_in_order(host, wait, peak, share); });
+    }
+    // No model keeps up: the pool falls behind the blocks themselves, which the closed forms flag
+    // (a call's windows at their sum keep up wherever their batches on n lanes do, calls_in_order),
+    // and the burst they sized stands. The flag is set again for a session that reaches this
+    // alone; an unbounded latency must not reach the refusal below.
+    if (std::isinf(latency)) {
+        m_feasible = false;
+        return;
+    }
+    if (!(latency < static_cast<double>(k_max_grid_units))) {
+        throw std::invalid_argument(
+            "contract: the latency of the host blocks under this inference time is too large to "
+            "represent.");
+    }
+    if (latency > unit - 1.0) {
+        m_sequence_units = units;
+        m_sequence_numerator = std::max(units - 1, ceil_with_epsilon(latency));
+    }
+    // The windows formed and not yet collected: those formed after the first not done when the
+    // last call collected, which started at most its delay before, a period and fewer than R
+    // elements before that call's block: fewer than (2 X + delay + U - 1) / U windows of R. A
+    // delay of at most the smallest block ends before the next period starts, so that only the
+    // last call's period and the call's own block hold them: at most (2 X + U - 1) / U.
+    if (delay > 0.0) {
+        const int64_t slots =
+            delay <= smallest
+                ? static_cast<int64_t>(std::floor(((2.0 * host.m_largest) + unit - 1.0) / unit))
+                : ceil_with_epsilon(((2.0 * host.m_largest) + delay + unit - 1.0) / unit) - 1;
+        m_sequence_structs = static_cast<size_t>(std::max<int64_t>(slots, 1));
+    }
+}
+
 double LatencyCalculator::get_latency_hops() const {
     if (m_calls_vary) {
         return static_cast<double>(m_varying_numerator) / static_cast<double>(m_varying_units);
@@ -898,8 +1199,16 @@ double LatencyCalculator::get_latency_hops_over_grid() const {
     return std::max(fixed, static_cast<double>(m_grid_numerator) / static_cast<double>(m_grid_hop));
 }
 
+double LatencyCalculator::get_latency_hops_over_sequences() const {
+    double const grid = get_latency_hops_over_grid();
+    if (m_sequence_units == 0) { return grid; }
+    return std::max(
+        grid,
+        static_cast<double>(m_sequence_numerator) / static_cast<double>(m_sequence_units));
+}
+
 std::vector<float> LatencyCalculator::get_output_latencies() const {
-    double const hops = get_latency_hops_over_grid();
+    double const hops = get_latency_hops_over_sequences();
     std::vector<float> result;
     result.reserve(m_output_sizes.size());
     for (size_t const output_size : m_output_sizes) {
@@ -935,8 +1244,8 @@ unsigned int LatencyCalculator::latency_samples(int64_t size,
 }
 
 std::vector<unsigned int> LatencyCalculator::get_synced_output_latencies() const {
-    // floor(P_i Lambda) in exact integer arithmetic, for the fixed block and for the grid,
-    // each synchronized across the outputs; the larger of the two per output.
+    // floor(P_i Lambda) in exact integer arithmetic, for the fixed block, for the grid and for the
+    // sequences of its blocks, each synchronized across the outputs; the largest per output.
     auto per_output = [&](int64_t numerator, int64_t denominator) {
         std::vector<unsigned int> latencies;
         latencies.reserve(m_output_sizes.size());
@@ -948,17 +1257,26 @@ std::vector<unsigned int> LatencyCalculator::get_synced_output_latencies() const
         }
         return sync_latencies(latencies, m_output_sizes);
     };
+    const auto raise_to = [](std::vector<unsigned int>& result,
+                             const std::vector<unsigned int>& other) {
+        for (size_t i = 0; i < result.size(); ++i) { result[i] = std::max(result[i], other[i]); }
+    };
     // Calls that vary in length: the one bound over every block (size_for_varying_windows()).
-    if (m_calls_vary) { return per_output(m_varying_numerator, m_varying_units); }
-    std::vector<unsigned int> result = per_output(m_latency_numerator, m_rho.m_denominator);
-    if (m_is_range) {
-        std::vector<unsigned int> const grid = per_output(m_grid_numerator, m_grid_hop);
-        for (size_t i = 0; i < result.size(); ++i) { result[i] = std::max(result[i], grid[i]); }
+    std::vector<unsigned int> result = m_calls_vary
+                                           ? per_output(m_varying_numerator, m_varying_units)
+                                           : per_output(m_latency_numerator, m_rho.m_denominator);
+    if (m_is_range && !m_calls_vary) { raise_to(result, per_output(m_grid_numerator, m_grid_hop)); }
+    if (m_sequence_units > 0) {
+        raise_to(result, per_output(m_sequence_numerator, m_sequence_units));
     }
     return result;
 }
 
 size_t LatencyCalculator::get_num_structs() const {
+    return std::max(m_num_structs, m_sequence_structs);
+}
+
+size_t LatencyCalculator::get_num_structs_over_grid() const {
     return m_num_structs;
 }
 

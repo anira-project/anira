@@ -1816,7 +1816,7 @@ TEST(AbiWarmup, TheSessionRunsTheSlowestPlansFigure) {
     const std::shared_ptr<anira::SessionElement> session =
         anira_test::session_of(handler.m_handler);
     ASSERT_NE(session, nullptr);
-    EXPECT_DOUBLE_EQ(session->hard_stream().m_budget_ms, slowest);
+    EXPECT_DOUBLE_EQ(session->hard_stream().m_budget.peak(), slowest);
     EXPECT_GE(engine.m_calls.load(), 4) << "UNTIL_STABLE runs four at least";
 }
 
@@ -1855,7 +1855,7 @@ TEST(AbiWarmup, AModelTooSlowForTheStreamStillPrepares) {
     const std::shared_ptr<anira::SessionElement> session =
         anira_test::session_of(handler.m_handler);
     ASSERT_NE(session, nullptr);
-    EXPECT_DOUBLE_EQ(session->hard_stream().m_budget_ms, plan_row(handler).budget_ms);
+    EXPECT_DOUBLE_EQ(session->hard_stream().m_budget.peak(), plan_row(handler).budget_ms);
     std::vector<float> block(k_block, 0.5F);
     const std::array<float*, 1> ptrs{block.data()};
     const anira_tensor io = anira_test::planar_f32(ptrs.data(), 1, k_block);
@@ -1879,7 +1879,7 @@ TEST(AbiWarmup, AnExplicitBudgetIsNotReplacedByTheMeasurement) {
     const std::shared_ptr<anira::SessionElement> session =
         anira_test::session_of(handler.m_handler);
     ASSERT_NE(session, nullptr);
-    EXPECT_DOUBLE_EQ(session->hard_stream().m_budget_ms, 1.0);
+    EXPECT_DOUBLE_EQ(session->hard_stream().m_budget.peak(), 1.0);
     // The factor and the verdict are the measurement's, not the declared budget's.
     EXPECT_GE(plan_row(handler).measured_ms, 30.0);
     EXPECT_GE(plan_row(handler).rt_factor, 2.8);
@@ -1998,7 +1998,7 @@ TEST(AbiWarmup, AnEntryCountThatMovesPreparesTheUserCodeAgain) {
     const anira::LatencyCalculator at_figure(handler.m_handler->m_derived,
                                              hard,
                                              session->m_num_instances,
-                                             session->hard_stream().m_budget_ms,
+                                             session->hard_stream().m_budget,
                                              session->hard_stream().m_pickup_margin_ms);
     ASSERT_NE(at_pass.get_num_structs(), at_figure.get_num_structs())
         << "the geometry no longer moves the entry count";

@@ -332,8 +332,10 @@ typedef struct anira_plan_info {
      * MEASURED budget (measured_ms: the maximum of its last four inferences), the contract's
      * figure under an EXPLICIT one. For a flexible window, whose calls vary in length, under a
      * MEASURED budget the estimate at the largest window a call runs, measured_high_ms (the
-     * line's value there); the session is sized for the largest the estimate gives any window a
-     * call runs, which is that unless the curve peaks between the ends.
+     * line's value there); the session is sized at each window for an estimate at or above
+     * every plan's there (the line through the larger figure at each end, with the larger bow),
+     * and each band of the contract's blocks for the largest that estimate gives a window its
+     * calls can hold.
      */
     double budget_ms;
     /**

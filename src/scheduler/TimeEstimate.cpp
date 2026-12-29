@@ -127,6 +127,98 @@ double TimeEstimate::largest_per_hop(const capi::CallAnchorHops& calls,
     return largest;
 }
 
+double TimeEstimate::largest_above(const capi::CallAnchorHops& calls,
+                                   int64_t overlap,
+                                   double per_element) const noexcept {
+    const int64_t first_hop = calls.m_smallest;
+    const int64_t step = calls.varies() ? calls.m_step : 0;
+    if (first_hop < 1) { return std::numeric_limits<double>::lowest(); }
+    const auto above = [this, overlap, per_element](int64_t hop) {
+        const int64_t window = hop > std::numeric_limits<int64_t>::max() - overlap
+                                   ? std::numeric_limits<int64_t>::max()
+                                   : hop + overlap;
+        return at(window) - (per_element * static_cast<double>(hop));
+    };
+    double largest = above(first_hop);
+    if (step <= 0 || calls.m_largest <= first_hop) { return largest; }
+    const int64_t last_legal = first_hop + ((calls.m_largest - first_hop) / step * step);
+    largest = std::max(largest, above(last_legal));
+    if (!(m_bow > 0.0) || !spans_windows()) { return largest; }
+    // In the hop h (largest_per_hop): T = A + B h - bow h^2, so T - p h is concave with its top at
+    // h = (B - p) / (2 bow); the two legal hops around it decide between the ends.
+    const auto span = static_cast<double>(m_points.m_high.m_window - m_points.m_low.m_window);
+    const auto shift = static_cast<double>(overlap - m_points.m_low.m_window);
+    const double rise = m_slope + (m_bow * span);
+    const double top = (rise - (2.0 * m_bow * shift) - per_element) / (2.0 * m_bow);
+    if (!(top > static_cast<double>(first_hop) && top < static_cast<double>(last_legal))) {
+        return largest;
+    }
+    const int64_t below =
+        first_hop +
+        (static_cast<int64_t>((top - static_cast<double>(first_hop)) / static_cast<double>(step)) *
+         step);
+    largest = std::max(largest, above(below));
+    if (below <= last_legal - step) { largest = std::max(largest, above(below + step)); }
+    return largest;
+}
+
+TimeEstimate TimeEstimate::covering(const TimeEstimate& first,
+                                    const TimeEstimate& second) noexcept {
+    const bool first_spans = first.spans_windows();
+    const bool second_spans = second.spans_windows();
+    if (!first_spans && !second_spans) {
+        return flat(std::max(first.m_points.m_high.m_ms, second.m_points.m_high.m_ms));
+    }
+    if (first_spans && second_spans &&
+        (first.m_points.m_low.m_window != second.m_points.m_low.m_window ||
+         first.m_points.m_high.m_window != second.m_points.m_high.m_window)) {
+        return flat(std::max(first.peak(), second.peak()));
+    }
+    // The windows of the one that spans them (both, where both do): the larger figure at each end,
+    // the line through them, and the larger bow. A flat estimate's figure is its value at both
+    // ends and its bow 0. The ends are the measured points themselves, not the line read there:
+    // low + slope (high - low) can round an ulp below high, and the covering would not cover.
+    const auto end = [](const TimeEstimate& estimate, bool high) {
+        if (!estimate.spans_windows()) { return estimate.m_points.m_high.m_ms; }
+        return high ? estimate.m_points.m_high.m_ms : estimate.m_points.m_low.m_ms;
+    };
+    const TimeEstimate& spanning = first_spans ? first : second;
+    TimeEstimate covered = spanning;
+    MeasuredPoints& points = covered.m_points;
+    points.m_low.m_ms = std::max(end(first, false), end(second, false));
+    points.m_high.m_ms = std::max(end(first, true), end(second, true));
+    points.m_mid.m_ms = std::max(first.at(points.m_mid.m_window), second.at(points.m_mid.m_window));
+    covered.m_slope = (points.m_high.m_ms - points.m_low.m_ms) /
+                      static_cast<double>(points.m_high.m_window - points.m_low.m_window);
+    covered.m_bow = std::max(first.m_bow, second.m_bow);
+    // The middle point (the larger estimate there) against the covering line, as through() states
+    // it; 0 without a middle.
+    covered.m_middle_above_line =
+        points.m_mid.m_window != 0
+            ? points.m_mid.m_ms - (points.m_low.m_ms +
+                                   (covered.m_slope * static_cast<double>(points.m_mid.m_window -
+                                                                          points.m_low.m_window)))
+            : 0.0;
+    return covered;
+}
+
+bool TimeEstimate::covers(const TimeEstimate& other) const noexcept {
+    // A flat figure: at or below this estimate's least, an end (the bow is never below 0), read
+    // from the measured points as covering() takes them.
+    if (!other.spans_windows()) {
+        const double least = spans_windows() ? std::min(m_points.m_low.m_ms, m_points.m_high.m_ms)
+                                             : m_points.m_high.m_ms;
+        return other.m_points.m_high.m_ms <= least;
+    }
+    if (!spans_windows()) { return other.peak() <= m_points.m_high.m_ms; }
+    if (other.m_points.m_low.m_window != m_points.m_low.m_window ||
+        other.m_points.m_high.m_window != m_points.m_high.m_window) {
+        return false;
+    }
+    return other.m_points.m_low.m_ms <= m_points.m_low.m_ms &&
+           other.m_points.m_high.m_ms <= m_points.m_high.m_ms && other.m_bow <= m_bow;
+}
+
 TimeEstimate TimeEstimate::scaled(double multiplier, double divisor) const noexcept {
     const auto scale = [multiplier, divisor](double figure) {
         return figure * multiplier / divisor;

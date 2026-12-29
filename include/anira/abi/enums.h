@@ -450,8 +450,10 @@ typedef enum anira_budget_kind {
 #endif
     /**
      * What the warm-up pass measures at prepare (default): the slowest plan's figure, each
-     * plan's the maximum of its last four inferences, without a margin. Needs a pass of at
-     * least one inference: ANIRA_WARMUP_NONE and FIXED 0 are ANIRA_ERROR_CONFIG at prepare.
+     * plan's the maximum of its last four inferences, without a margin; where the calls vary in
+     * length (a flexible window), an estimate at or above every plan's at each window. Needs a
+     * pass of at least one inference: ANIRA_WARMUP_NONE and FIXED 0 are ANIRA_ERROR_CONFIG at
+     * prepare.
      */
     ANIRA_BUDGET_MEASURED = 0,
     /**

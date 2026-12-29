@@ -15,6 +15,7 @@
 #include "../utils/RingBuffer.h"
 #include "LatencyCalculator.h"
 #include "SessionElement.h"
+#include "TimeEstimate.h"
 #if defined(_WIN32)
 #include "../utils/HighResolutionTimer.h"
 #endif
@@ -242,29 +243,31 @@ public:
     /// thread.
     capi::CallAnchorHops m_call_hops;
 
-    /// The inference time the next prepare() sizes the stream for, in ms (LatencyCalculator's
-    /// T): the contract's explicit budget from the construction on; a 3.x handler sets it before
-    /// each prepare (one clock step for its warm-up pass under a MEASURED budget, then the
-    /// slowest plan's figure: the largest of its estimate over the windows the calls run, D34). The
-    /// contract keeps what the user set. Control thread only, while no chunk of the session exists.
-    double m_budget_ms;
+    /// The inference time the next prepare() sizes the stream for at each window, in ms
+    /// (LatencyCalculator's T): the contract's explicit budget for every window from the
+    /// construction on; a 3.x handler sets it before each prepare (one clock step for its warm-up
+    /// pass under a MEASURED budget, then the estimate covering every plan's, D34:
+    /// TimeEstimate::covering; where the calls run one window its one figure, the slowest plan's).
+    /// Its peak is the figure a record names. The contract keeps what the user set. Control thread
+    /// only, while no chunk of the session exists.
+    TimeEstimate m_budget;
     /// The wait strategy of the pool when the session was created, the one m_pickup_margin_ms was
     /// taken for (Core::create_session, scheduler::InferenceThread::worst_pickup): the core's, or
     /// the creating context's for the core's first user. Recorded for every Hard stream, an inline
     /// one too, whose margin is 0 whatever the strategy; the margins of the two strategies are
     /// equal on most platforms, so this is what tells them apart. Control thread only, as
-    /// m_budget_ms.
+    /// m_budget.
     anira_wait_strategy m_pickup_wait = ANIRA_WAIT_SPIN_BACKOFF;
-    /// The pickup margin prepare() sizes the stream for beside m_budget_ms, in ms
+    /// The pickup margin prepare() sizes the stream for beside m_budget, in ms
     /// (Core::create_session): for a session whose inferences the inference threads run (worker,
     /// a stateful one included, and hybrid; capi::uses_inference_threads) the longest an idle
     /// inference thread takes to pick up a job or a ticket under the pool's wait strategy
     /// (m_pickup_wait, scheduler::InferenceThread::worst_pickup), the same where the host lends the
     /// pool its threads; 0 for an inline session. A delay of a job's start, not part of its
     /// inference time: the latency counts it once per call (LatencyCalculator's pickup, beside its
-    /// T, m_budget_ms), since an inference thread that picks up from idle starts its job the margin
+    /// T, m_budget), since an inference thread that picks up from idle starts its job the margin
     /// late and one that is busy starts its next at once, and it moves no real-time verdict of the
-    /// stream and no feasibility. Control thread only, as m_budget_ms.
+    /// stream and no feasibility. Control thread only, as m_budget.
     double m_pickup_margin_ms = 0.0;
 
     unsigned long m_current_queue = 0;         ///< The time stamp of the next submitted chunk

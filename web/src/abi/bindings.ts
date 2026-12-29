@@ -1465,14 +1465,14 @@ export class AniraBindings {
    * 64 samples has the smallest block 1/32, and 65/2048 occurs). The host moves a
    * stream's elements by the accumulation rule, floor(b_1 + ... + b_k) by its k-th call,
    * whatever block each call carries (anira_contract_create_hard). With a quantum or
-   * without, under worker execution the latency covers each block of the range held from
-   * call to call, and a sequence that varies the block can need more (issue #228);
-   * inline, a varying sequence never misses. 0, the default, declares none: the quantum
-   * is then one anchor element, or host_block_min where that is smaller (the blocks of a
-   * range from 1/2048 are its multiples), counted from host_block_min on every figure; a
-   * range whose host_block_min is below one anchor element logs one Warning at
-   * anira_handler_prepare naming that step and this field. Known limit: a host whose
-   * blocks are finer than such a minimum (a 64-sample host's range from 1/32 of a
+   * without, the latency covers every sequence of the range's blocks, those of a burst
+   * host included, which calls the blocks of one device period back to back (issue #228;
+   * under inline execution the adaptation alone). 0, the default, declares none: the
+   * quantum is then one anchor element, or host_block_min where that is smaller (the
+   * blocks of a range from 1/2048 are its multiples), counted from host_block_min on
+   * every figure; a range whose host_block_min is below one anchor element logs one
+   * Warning at anira_handler_prepare naming that step and this field. Known limit: a host
+   * whose blocks are finer than such a minimum (a 64-sample host's range from 1/32 of a
    * control-rate frame, where 65/2048 occurs) is under-counted, which anira cannot
    * detect: it declares its quantum. A fixed contract (host_block_min == host_block_max),
    * and two ends a relative 1e-6 apart, have one block whatever the quantum. Read at

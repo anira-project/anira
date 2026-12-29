@@ -752,7 +752,9 @@ TEST(AbiCallWindows, ADropUnderOverloadKeepsTheStreamAligned) {
             ASSERT_NO_FATAL_FAILURE(rig.prepare(
                 range_contract(1.0, 512.0, anira_test::k_rate, ANIRA_EXECUTION_WORKER, 0.1)));
             anira_handler* h = rig.m_handler.m_handler;
-            const std::vector<size_t> blocks(12, 512);
+            // Enough calls of two windows each to run out of the session's chunks, whatever the
+            // latency over sequences of blocks (#330) sized them for.
+            const std::vector<size_t> blocks((anira_handler_num_entries(h) / 2) + 6, 512);
             std::vector<float> output;
             {
                 const GateHeld held;
@@ -760,7 +762,8 @@ TEST(AbiCallWindows, ADropUnderOverloadKeepsTheStreamAligned) {
                 EXPECT_EQ(anira_handler_rt_error(h), ANIRA_ERROR_CAPACITY);
             }
             const std::vector<float> after =
-                generator ? pop_stream(h, blocks) : stream(h, blocks, true, 1, size_t{512} * 12);
+                generator ? pop_stream(h, blocks)
+                          : stream(h, blocks, true, 1, size_t{512} * blocks.size());
             output.insert(output.end(), after.begin(), after.end());
             const size_t latency = anira_handler_get_latency(h, 0);
             for (size_t n = 0; n < output.size(); ++n) {

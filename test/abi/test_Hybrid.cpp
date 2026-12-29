@@ -917,10 +917,12 @@ TEST(AbiHybrid, TheWaitFollowsTheBlock) {
 // A varying block sequence (#228's kind): hop 512, blocks up to 4096, an explicit budget of 3.5
 // hop periods, the ratio 0.5, k = 4. A call of 1024 samples forms two chunks whose batch the
 // calculator collects two calls later (d = 2 for that block), but a call of 4096 right after it
-// needs the second of them at once. In the 1024 call the driver thread's chunk waits until a helper
-// took the second, which is held until the driver thread waits; the 4096 call waits for it in its
-// own call and delivers its block without a miss. The preconditions come from the handler and the
-// calculator at run time.
+// needs the second of them at once. The latency over sequences of blocks covers that (#330); the
+// contract declares three blocks of 512 instead (between the short call's own chunks and the long
+// call's need), so that the wait happens. In the 1024 call the driver thread's chunk waits until a
+// helper took the second, which is held until the driver thread waits; the 4096 call waits for it
+// in its own call and delivers its block without a miss. The preconditions come from the handler
+// and the calculator at run time.
 TEST(AbiHybrid, ALongerCallWaitsForAnEarlierCallsHelperChunk) {
     const Context context(k_pool);
     HybridEngine engine;
@@ -928,11 +930,10 @@ TEST(AbiHybrid, ALongerCallWaitsForAnEarlierCallsHelperChunk) {
     constexpr double k_hop_period_ms = 1000.0 * k_block / k_slow_rate;
     constexpr uint32_t k_short = 2 * k_block;
     constexpr uint32_t k_long = 8 * k_block;
-    ASSERT_EQ(
-        handler.prepare(
-            contract_of(ANIRA_EXECUTION_HYBRID, k_slow_rate, 3.5 * k_hop_period_ms, k_long, 1)),
-        ANIRA_OK)
-        << handler.m_err.message;
+    anira::ContractHandle contract =
+        contract_of(ANIRA_EXECUTION_HYBRID, k_slow_rate, 3.5 * k_hop_period_ms, k_long, 1);
+    contract.hard_latency("out", 3 * k_block);
+    ASSERT_EQ(handler.prepare(contract), ANIRA_OK) << handler.m_err.message;
     const std::shared_ptr<anira::SessionElement> session =
         anira_test::session_of(handler.m_handler);
     ASSERT_NE(session, nullptr);
@@ -1579,7 +1580,7 @@ TEST(AbiHybrid, TheLatencyOfACallOfSeveralBatchesIsTheCalculators) {
     const anira::LatencyCalculator calculator(session->m_derived,
                                               session->hard_stream().m_contract,
                                               k_parallel,
-                                              session->hard_stream().m_budget_ms,
+                                              session->hard_stream().m_budget,
                                               session->hard_stream().m_pickup_margin_ms);
     EXPECT_EQ(anira_handler_get_latency(handler.m_handler, 0),
               calculator.get_synced_output_latencies()[0]);
@@ -1588,14 +1589,14 @@ TEST(AbiHybrid, TheLatencyOfACallOfSeveralBatchesIsTheCalculators) {
     EXPECT_EQ(anira::LatencyCalculator::hybrid_delay(session->m_derived,
                                                      session->hard_stream().m_contract,
                                                      k_parallel,
-                                                     session->hard_stream().m_budget_ms,
+                                                     session->hard_stream().m_budget,
                                                      session->hard_stream().m_pickup_margin_ms),
               1)
         << "the second batch";
     EXPECT_EQ(anira::LatencyCalculator::hybrid_delay(session->m_derived,
                                                      session->hard_stream().m_contract,
                                                      8,
-                                                     session->hard_stream().m_budget_ms,
+                                                     session->hard_stream().m_budget,
                                                      session->hard_stream().m_pickup_margin_ms),
               0)
         << "one batch would fit the ratio's half";

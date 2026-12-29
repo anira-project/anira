@@ -45,7 +45,8 @@ export type HardContractOptions = {
    * The inference budget in milliseconds (`ANIRA_BUDGET_EXPLICIT`, `anira::Hard::budget` from a
    * duration): how long an inference may take before its block is late, a reproducible latency.
    * Left out (the default), the budget the warm-up pass measures (`ANIRA_BUDGET_MEASURED`): the
-   * slowest plan's figure, a latency that depends on the machine. The warm-up pass also measures
+   * slowest plan's figure (where the calls vary in length, an estimate at or above every plan's at
+   * each window), a latency that depends on the machine. The warm-up pass also measures
    * the inference time; a measured budget is the maximum of its last four inferences; under an
    * explicit budget the timings are only reported.
    */

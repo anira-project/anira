@@ -92,6 +92,51 @@ public:
      */
     double largest_per_hop(const capi::CallAnchorHops& calls, int64_t overlap) const noexcept;
 
+    /**
+     * @brief The largest amount by which a window's time exceeds a time per anchor element, over
+     * the legal anchor hops
+     *
+     * max over the legal anchor hops h a call runs (as largest_per_hop()) of at(h + overlap) -
+     * `per_element` h: how far one inference outlasts the stream's time of the elements its window
+     * advances, at `per_element` per element (LatencyCalculator's queue of windows behind one
+     * another). Exact over the legal hops: the difference is linear in h, or concave on the curve
+     * (its top between two legal hops, both evaluated).
+     *
+     * @param calls The anchor hops the calls run; its smallest at least 1
+     * @param overlap What the anchor's window holds beyond its hop
+     * @param per_element The time per anchor element subtracted, in the estimate's unit
+     * @return The largest difference; the lowest double for a smallest hop below 1
+     */
+    double largest_above(const capi::CallAnchorHops& calls,
+                         int64_t overlap,
+                         double per_element) const noexcept;
+
+    /**
+     * @brief One estimate at or above two at every window: what a session whose plans have these
+     * estimates is sized for (any plan may run any call)
+     *
+     * Over the windows both span: the line through the larger figure at each end and the larger
+     * bow, which lies on or above each estimate's line and curve; a flat estimate raises the ends
+     * to its figure. Two estimates over different windows (never one session's plans: their
+     * warm-ups measure the same windows) are the larger peak for every window.
+     *
+     * @param first One estimate
+     * @param second The other, in the same unit
+     * @return The estimate at or above both
+     */
+    static TimeEstimate covering(const TimeEstimate& first, const TimeEstimate& second) noexcept;
+
+    /**
+     * @brief Whether this estimate lies at or above `other` at every window, judged
+     * conservatively: what a stream sized for this one can take (a plan added beside it)
+     *
+     * True where `other` is flat and at or below this one's least figure, where this one is flat
+     * and at or above `other`'s peak, and over the same windows where `other`'s ends and bow are at
+     * or below this one's; false otherwise, also where it would hold between differently measured
+     * windows.
+     */
+    bool covers(const TimeEstimate& other) const noexcept;
+
     /// The same estimate with every figure times `multiplier` over `divisor`, in that order (as
     /// LatencyCalculator::hop_periods forms kappa, so that a flat figure scales to the same
     /// double).
