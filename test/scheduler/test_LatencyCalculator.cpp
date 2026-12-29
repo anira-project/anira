@@ -3228,6 +3228,16 @@ struct TimedRun {
     size_t m_in_flight = 0;  // the most windows formed and not yet collected at a call
 };
 
+/// What a call waits for (InferenceManager::wait_for_block): its block alone, or, where the
+/// calculator counts on every call collecting what it formed
+/// (LatencyCalculator::calls_collect_what_they_form), also the windows it formed.
+enum class CallWait { Block, Formed };
+
+/// The wait of a session's calls: the calculator's.
+CallWait call_wait_of(const LatencyCalculator& calculator) {
+    return calculator.calls_collect_what_they_form() ? CallWait::Formed : CallWait::Block;
+}
+
 /// The exact time-based event simulation of a session under a host whose device periods are
 /// `periods`. A burst host calls the blocks of a period at the period's start, each when the one
 /// before returned; a paced host (`burst` false) each block at its own start. A call brings its
@@ -3235,13 +3245,15 @@ struct TimedRun {
 /// allow, each a job on the first of n executors to be free (a pickup after the call where one is
 /// idle; at once on the driver thread under `inline_execution`), and waits up to its block's share
 /// of the driver ratio for the outputs it pops at `latency` samples: it returns once the jobs
-/// those need are done, collecting in order what is done then; a block not deliverable at that
-/// deadline is a miss.
+/// those need are done (under CallWait::Formed, where it formed windows, once every window in
+/// flight is done, at most at the deadline), collecting in order what is done then; a block not
+/// deliverable at that deadline is a miss.
 TimedRun simulate_timed(const TimedCase& c,
                         const Periods& periods,
                         int64_t latency,
                         bool burst,
-                        bool inline_execution = false) {
+                        bool inline_execution = false,
+                        CallWait wait = CallWait::Block) {
     TimedRun run;
     int64_t position = 0;
     int64_t formed = 0;
@@ -3256,6 +3268,7 @@ TimedRun simulate_timed(const TimedCase& c,
             if (!burst) { time = position * c.m_time_scale; }
             position += block;
             const int64_t elements = position / c.m_units;
+            const size_t formed_before = windows.size();
             for (int64_t hop = c.m_hops.largest_at_or_below(elements - formed); hop > 0;
                  hop = c.m_hops.largest_at_or_below(elements - formed)) {
                 int64_t end = time;
@@ -3286,6 +3299,13 @@ TimedRun simulate_timed(const TimedCase& c,
             int64_t returned = deadline;
             if (deliverable && done <= deadline) {
                 returned = std::max(time, done);
+                // Samples come out in order: the windows a call formed are collected once every
+                // window in flight is done.
+                if (wait == CallWait::Formed && windows.size() > formed_before) {
+                    for (size_t j = collected; j < windows.size(); ++j) {
+                        returned = std::max(returned, std::min(deadline, ends[j]));
+                    }
+                }
             } else {
                 run.m_missed = true;
             }
@@ -3299,14 +3319,19 @@ TimedRun simulate_timed(const TimedCase& c,
     return run;
 }
 
-/// The least latency at which `periods` never miss.
-int64_t least_latency(const TimedCase& c, const Periods& periods, bool burst) {
+/// The least latency at which `periods` never miss under a paced host, by bisection. A miss is
+/// monotone in the latency there: each call starts at its own block's start whenever the one
+/// before returned, so no return moves a job, and a larger latency needs a prefix of the same
+/// jobs. (Under a burst host it is not in general: where a call returns once its block is
+/// deliverable, a larger latency lets it return sooner, and the next call of the period starts,
+/// and must be done, sooner; the sequences' checks probe latencies one by one instead.)
+int64_t least_paced_latency(const TimedCase& c, const Periods& periods) {
     int64_t high = 1;
-    while (simulate_timed(c, periods, high, burst).m_missed) { high *= 2; }
+    while (simulate_timed(c, periods, high, false).m_missed) { high *= 2; }
     int64_t low = 0;
     while (low < high) {
         const int64_t middle = (low + high) / 2;
-        if (simulate_timed(c, periods, middle, burst).m_missed) {
+        if (simulate_timed(c, periods, middle, false).m_missed) {
             low = middle + 1;
         } else {
             high = middle;
@@ -3415,15 +3440,21 @@ Periods adversarial_periods(const TimedCase& c, int64_t tiny, bool burst, size_t
     return periods;
 }
 
-/// What the oracle found over a case's sequences: the most latency any needed and the most windows
-/// any held in flight (each run's no-miss and slot checks are expectations of its own).
+/// What the oracle found over a case's sequences: whether one misses one sample below the reported
+/// latency (the figure is reached), whether one misses at the grid's figure, every block held from
+/// call to call (the sequences need more), and the most windows any held in flight (each run's
+/// no-miss and slot checks are expectations of its own). Each latency is probed itself: under a
+/// burst host a miss is not monotone in the latency where a call returns once its block is
+/// deliverable (least_paced_latency()).
 struct SequenceCheck {
-    int64_t m_needed = 0;
+    bool m_reached = false;
+    bool m_needs_more_than_grid = false;
     size_t m_in_flight = 0;
 };
 
-/// Runs `periods` at the case's reported latency under the host: no miss and no more windows in
-/// flight than the slots, and the least latency they need.
+/// Runs `periods` at the case's reported latency under the host, every call waiting as the
+/// session's calls do (call_wait_of()): no miss and no more windows in flight than the slots; and
+/// one sample below it and at the grid's figure.
 void expect_covered(const TimedCase& c,
                     const LatencyCalculator& calculator,
                     const Periods& periods,
@@ -3431,13 +3462,22 @@ void expect_covered(const TimedCase& c,
                     SequenceCheck& check,
                     const std::string& what) {
     const auto reported = static_cast<int64_t>(calculator.get_synced_output_latencies()[0]);
-    const TimedRun run = simulate_timed(c, periods, reported, burst);
+    const CallWait wait = call_wait_of(calculator);
+    const TimedRun run = simulate_timed(c, periods, reported, burst, false, wait);
     EXPECT_FALSE(run.m_missed) << c.describe() << ", " << what << (burst ? ", burst" : ", paced")
                                << ", latency " << reported;
     EXPECT_LE(run.m_in_flight, calculator.get_num_structs())
-        << c.describe() << ", " << what << (burst ? ", burst" : ", paced");
+        << c.describe() << ", " << what << (burst ? ", burst" : ", paced") << ": "
+        << run.m_in_flight << " windows in flight";
     check.m_in_flight = std::max(check.m_in_flight, run.m_in_flight);
-    check.m_needed = std::max(check.m_needed, least_latency(c, periods, burst));
+    if (reported > 0 && simulate_timed(c, periods, reported - 1, burst, false, wait).m_missed) {
+        check.m_reached = true;
+    }
+    const auto grid = static_cast<int64_t>(std::floor(calculator.get_latency_hops_over_grid() *
+                                                      static_cast<double>(c.m_hops.m_first)));
+    if (grid < reported && simulate_timed(c, periods, grid, burst, false, wait).m_missed) {
+        check.m_needs_more_than_grid = true;
+    }
 }
 
 /// The sequences of the oracle under both hosts: random ones and the worst pattern with up to
@@ -3507,7 +3547,7 @@ TEST(LatencyCalculatorSequences, TheControlRateCaseNeedsTwoSamples) {
     EXPECT_EQ(std::floor(calculator.get_latency_hops_over_grid()), 1.0)
         << "every block held from call to call: 1 sample";
     std::mt19937 random(294);
-    EXPECT_EQ(check_sequences(c, random, 2).m_needed, 2);
+    EXPECT_TRUE(check_sequences(c, random, 2).m_reached) << "a sequence misses at 1 sample";
 }
 
 // #228's pattern: blocks of 512, 37, 1, 512, 256, 1, 1, 511, 64, 32, 512, 3 at 48 kHz under a
@@ -3659,21 +3699,16 @@ TEST(LatencyCalculatorSequences, RandomAndWorstSequencesNeverMiss) {
                 << c.describe();
         }
         const SequenceCheck check = check_sequences(c, random, 3);
-        const auto reported = static_cast<int64_t>(calculator.get_synced_output_latencies()[0]);
         EXPECT_GE(calculator.get_latency_hops_over_sequences(),
                   calculator.get_latency_hops_over_grid() - 1e-12);
         const bool sequence_raises = calculator.get_latency_hops_over_sequences() >
                                      calculator.get_latency_hops_over_grid() + 1e-12;
-        if (check.m_needed == reported) { ++reached; }
+        if (check.m_reached) { ++reached; }
         if (sequence_raises) {
             ++raised;
             // How close the worst sequences found come to the figure the bound raised it to.
-            if (check.m_needed == reported) { ++raised_reached; }
-            if (check.m_needed >
-                static_cast<int64_t>(std::floor(calculator.get_latency_hops_over_grid() *
-                                                static_cast<double>(c.m_hops.m_first)))) {
-                ++raised_needed;
-            }
+            if (check.m_reached) { ++raised_reached; }
+            if (check.m_needs_more_than_grid) { ++raised_needed; }
         }
         if (c.m_bow > 0) { ++curves; }
         ++checked;
@@ -3720,7 +3755,7 @@ TEST(LatencyCalculatorSequences, ConstantBlocksStillEqualTheClosedForms) {
                                    static_cast<size_t>(8 * o.m_q * o.m_inference_samples / block) +
                                    200,
                                std::vector<int64_t>{block});
-        EXPECT_EQ(least_latency(c, constant, false),
+        EXPECT_EQ(least_paced_latency(c, constant),
                   static_cast<int64_t>(calculator.get_synced_output_latencies()[0]))
             << c.describe();
         EXPECT_LE(simulate_timed(c, constant, calculator.get_synced_output_latencies()[0], false)
@@ -3872,11 +3907,10 @@ TEST(LatencyCalculatorSequences, WhereNothingWaitsInlineAddsNothingAndWorkerNeve
         ASSERT_EQ(worker.nothing_waits(), varies) << c.describe();
         const SequenceCheck check = check_sequences(c, random, 3);
         // The sequences' bound, without the adaptation, raises the figure above every block held.
-        const auto reported = static_cast<int64_t>(worker.get_synced_output_latencies()[0]);
         if (worker.get_latency_hops_over_sequences() >
             worker.get_latency_hops_over_grid() + 1e-12) {
             ++raised;
-            if (check.m_needed == reported) { ++raised_reached; }
+            if (check.m_reached) { ++raised_reached; }
         }
         ++workers;
     }
@@ -3887,6 +3921,147 @@ TEST(LatencyCalculatorSequences, WhereNothingWaitsInlineAddsNothingAndWorkerNeve
     EXPECT_GT(raised_reached, 0U) << "and the worst sequences found reach it in some cases";
     EXPECT_GT(waiting_grids, 40U) << "and many where an element may wait";
     EXPECT_GT(waiting_needed, 5U) << "whose sequences need some of the adaptation";
+}
+
+namespace {
+
+/// A range whose calls' windows, from an idle pool, end inside each call's own wait: the
+/// calculator counts on every call collecting what it formed. On `periods` under a burst host a
+/// call that waited for its block alone (CallWait::Block) misses at the reported latency
+/// (`old_misses`) or holds more windows than the slots; one that also waits for the windows it
+/// formed (CallWait::Formed, the session's) does neither, nor does any random or worst-pattern
+/// sequence under a burst or a paced host.
+void expect_collecting_covers(const TimedCase& c, const Periods& periods, bool old_misses) {
+    const LatencyCalculator calculator = c.calculator();
+    ASSERT_TRUE(calculator.is_feasible()) << c.describe();
+    ASSERT_TRUE(calculator.calls_collect_what_they_form()) << c.describe();
+    const auto reported = static_cast<int64_t>(calculator.get_synced_output_latencies()[0]);
+    const TimedRun old_wait = simulate_timed(c, periods, reported, true, false, CallWait::Block);
+    if (old_misses) {
+        EXPECT_TRUE(old_wait.m_missed) << c.describe() << ": the old wait misses";
+    } else {
+        EXPECT_GT(old_wait.m_in_flight, calculator.get_num_structs())
+            << c.describe() << ": the old wait holds more windows than the slots";
+    }
+    const TimedRun wait = simulate_timed(c, periods, reported, true, false, CallWait::Formed);
+    EXPECT_FALSE(wait.m_missed) << c.describe();
+    EXPECT_LE(wait.m_in_flight, calculator.get_num_structs()) << c.describe();
+    std::mt19937 random(330);
+    static_cast<void>(check_sequences(c, random, 3));
+}
+
+}  // namespace
+
+// A burst host's period of 80 and 48 samples at the start of a stream, under windows of 8 + 3 i up
+// to 38, blocks of 48 to 128 on the quantum 16, an inference of 3 + w / 4 sample periods (a pickup
+// of 3), one inference at a time and a driver ratio of 1/2: the reported latency (87 samples) lets
+// the first call need nothing. Had it returned at once, the second call, at once after it, would
+// need the first call's two windows by its own wait of 24 sample periods, and they end at 28: a
+// miss (at 4 samples, where the first call needs them, it would not miss). The first call waits for
+// its windows instead.
+TEST(LatencyCalculatorSequences, AFirstCallCollectsItsWindowsBeforeTheNextCallOfItsPeriod) {
+    TimedCase c;
+    c.m_varying = true;
+    c.m_hops = {.m_first = 8, .m_step = 3, .m_last = 38};
+    c.m_first = 48;
+    c.m_quantum = 16;
+    c.m_last = 128;
+    c.m_overhead = 12;
+    c.m_per_element = 1;
+    c.m_pickup = 12;
+    c.m_beta_num = 2;
+    expect_collecting_covers(c, {{80, 48}}, true);
+    EXPECT_FALSE(simulate_timed(c, {{80, 48}}, 4, true, false, CallWait::Block).m_missed)
+        << "a larger latency missed where a smaller one did not";
+}
+
+// The same with windows of 4 + 4 i, no largest, blocks of 12 to 52 on the quantum 4, an inference
+// of w / 4 sample periods (a pickup of 3), one inference at a time and a driver ratio of 1/2: a
+// period of 12 and 16 samples at the start of a stream, the first call needing nothing at the
+// reported 12 samples.
+TEST(LatencyCalculatorSequences, AFirstCallCollectsItsWindowEvenWhereItsBlockNeedsNone) {
+    TimedCase c;
+    c.m_varying = true;
+    c.m_hops = {.m_first = 4, .m_step = 4, .m_last = 0};
+    c.m_first = 12;
+    c.m_quantum = 4;
+    c.m_last = 52;
+    c.m_per_element = 1;
+    c.m_pickup = 12;
+    c.m_beta_num = 2;
+    expect_collecting_covers(c, {{12, 16}}, true);
+}
+
+// Windows of 32 + 8 i up to 120, blocks of 160 to 960 on the quantum 80, an inference of
+// (11 + 2 w) / 4 sample periods, one at a time and a driver ratio of 3/4: 8 slots, the windows of a
+// call of 960 samples (8 of 120). A call of 160 samples (120 and 40) at the start needs nothing at
+// the reported 160 samples; had it returned at once, its two windows would still hold their slots
+// when the next period's call of 960 formed its 8: 10 in flight. It collects them instead.
+TEST(LatencyCalculatorSequences, AFirstCallCollectsItsWindowsBeforeALargeBlockFormsItsOwn) {
+    TimedCase c;
+    c.m_varying = true;
+    c.m_hops = {.m_first = 32, .m_step = 8, .m_last = 120};
+    c.m_first = 160;
+    c.m_quantum = 80;
+    c.m_last = 960;
+    c.m_overhead = 11;
+    c.m_per_element = 2;
+    c.m_beta_num = 3;
+    expect_collecting_covers(c, {{160}, {960}}, false);
+    EXPECT_EQ(c.calculator().get_num_structs(), 8U);
+}
+
+// Random grids whose calls' windows often end inside each call's own wait (the calculator then
+// counts on every call collecting what it formed): flexible windows from 1 to 64 elements on steps
+// of 1 to 8, some without a largest, quanta on the windows or the step, blocks up to 4096 elements,
+// driver ratios, pickups, one to three inferences in parallel and a line that keeps up. Under the
+// session's wait no random or worst-pattern sequence misses or holds more windows in flight than
+// the slots, under a burst or a paced host.
+TEST(LatencyCalculatorSequences, RangesWhoseCallsCollectWhatTheyFormNeverMissNorOverrun) {
+    std::mt19937 random(392);
+    const auto pick = [&random](int64_t low, int64_t high) {
+        return std::uniform_int_distribution<int64_t>(low, high)(random);
+    };
+    size_t collecting = 0;
+    size_t checked = 0;
+    for (int i = 0; i < 800; ++i) {
+        TimedCase c;
+        c.m_varying = true;
+        c.m_hops.m_first = std::array<int64_t, 9>{1, 2, 3, 4, 5, 8, 16, 32, 64}.at(pick(0, 8));
+        c.m_hops.m_step = std::array<int64_t, 6>{1, 1, 2, 3, 4, 8}.at(pick(0, 5));
+        c.m_hops.m_last = pick(0, 3) == 0 ? 0 : c.m_hops.m_first + (c.m_hops.m_step * pick(1, 16));
+        c.m_units = std::array<int64_t, 4>{1, 1, 2, 3}.at(pick(0, 3));
+        const std::array<int64_t, 3> bases{c.m_hops.m_first,
+                                           c.m_hops.m_step,
+                                           c.m_hops.m_first + c.m_hops.m_step};
+        c.m_quantum = c.m_units * bases.at(pick(0, 2)) * pick(1, 2);
+        c.m_first = c.m_quantum * pick(1, 3);
+        c.m_last = c.m_first + (c.m_quantum * pick(1, 10));
+        if (c.m_last > 4096 || !capi::call_anchor_hops(c.derived(), c.contract()).varies()) {
+            continue;
+        }
+        c.m_n = pick(1, 3);
+        c.m_beta_num = pick(0, 4);
+        c.m_pickup = std::array<int64_t, 4>{0, 2, 12, 30}.at(pick(0, 3));
+        c.m_overhead = pick(0, 10 * c.m_hops.m_first * c.m_units);
+        c.m_per_element = pick(0, 3) * c.m_units;
+        // Keep up at every legal window a call runs with a margin: below 0.97 n of its time.
+        bool keeps_up = true;
+        const int64_t largest_run = capi::call_anchor_hops(c.derived(), c.contract()).m_largest;
+        const int64_t top =
+            c.m_hops.m_last > 0 ? std::min(c.m_hops.m_last, largest_run) : largest_run;
+        for (int64_t hop = c.m_hops.m_first; hop <= top; hop += c.m_hops.m_step) {
+            if (100 * c.time_of(hop) >= 97 * c.m_n * hop * 4 * c.m_units) { keeps_up = false; }
+        }
+        if (!keeps_up) { continue; }
+        const LatencyCalculator calculator = c.calculator();
+        if (!calculator.is_feasible()) { continue; }
+        static_cast<void>(check_sequences(c, random, 3));
+        if (calculator.calls_collect_what_they_form()) { ++collecting; }
+        ++checked;
+    }
+    EXPECT_GT(checked, 300U);
+    EXPECT_GT(collecting, 80U) << "many of the grids must count on it";
 }
 
 // The paths where no sequence bound stands: a range whose windows keep up neither one by one nor
