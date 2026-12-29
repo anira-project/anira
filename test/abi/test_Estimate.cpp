@@ -738,7 +738,10 @@ TEST(AbiEstimate, AnAddedPlansPointsCarryTheHooksEstimate) {
 
 // Where the curve peaks between the ends, the session is sized for that peak, above the largest
 // window's figure (budget_ms); an explicit budget between the two is below what the plan needs, so
-// the prepare warns, naming the peak, and so does a variant added beside that stream.
+// the prepare warns, naming the peak, and so does a variant added beside that stream. The humped
+// engine gives that curve where the machine measured it quietly (measured_quietly()); a loaded one
+// (a sanitizer's) may measure points that give the line or a curve topped at an end, and the test
+// then has nothing to show and skips.
 TEST(AbiEstimate, TheCurvesPeakBetweenTheEndsSizesTheSessionAndTheWarnings) {
     ASSERT_TRUE(anira_test::fresh_core());
     const anira_test::Context context(2, anira_test::k_default_wait, ANIRA_LOG_INFO);
@@ -751,6 +754,12 @@ TEST(AbiEstimate, TheCurvesPeakBetweenTheEndsSizesTheSessionAndTheWarnings) {
         << rig.m_err.message;
     const anira_plan_info measured = rig.rows()[0];
     const anira::TimeEstimate estimate = estimate_of(measured);
+    if (!measured_quietly(measured, k_humped) &&
+        (!estimate.is_curve() || estimate.peak() <= measured.measured_high_ms * 1.05)) {
+        GTEST_SKIP() << "measured too noisily for the curve's shape: " << measured.measured_low_ms
+                     << ", " << measured.measured_mid_ms << " and " << measured.measured_high_ms
+                     << " ms";
+    }
     ASSERT_TRUE(estimate.is_curve());
     const double peak_ms = estimate.peak();
     ASSERT_GT(peak_ms, measured.measured_high_ms * 1.05) << "the curve peaks between the ends";
