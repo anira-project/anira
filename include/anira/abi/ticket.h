@@ -227,22 +227,23 @@ typedef struct anira_job_counts {
  * @return ANIRA_OK and the ticket; ANIRA_ERROR_INVALID_ARGUMENT for a NULL handler, NULL out, a
  *         NULL array with a length above 0, a length other than the list's, a deadline_ms that
  *         is not finite, a non-empty tensor of a State slot, an empty Buffer input, NULL
- *         memory, a negative extent, a negative stride, memory that does not start on a
- *         multiple of the element size, or ANIRA_TENSOR_READ_ONLY on an output;
- *         ANIRA_ERROR_NOT_PREPARED before a successful prepare; ANIRA_ERROR_WRONG_CONTRACT on a
- *         handler prepared under a Hard contract; ANIRA_ERROR_NOT_SUPPORTED for a domain other
- *         than host memory, an acquire token of any kind but ANIRA_SYNC_NONE, or a flag bit
- *         this library does not know; ANIRA_ERROR_CONFIG for a dtype or a rank other than the
- *         spec's, an extent other than the spec's or its window's (the message names the slot,
- *         the extent and the window), a follower whose run extent is no legal window of its
- *         own, a tensor that would be staged under the edge cost ANIRA_EDGE_ZERO_COPY or under
- *         an unbounded effective window (the message names window_max), an empty or a strided
- *         destination of a data-dependent output, ANIRA_PAD_ZEROS padding a job over a
- *         data-dependent output with a Time axis the job sets; ANIRA_ERROR_CAPACITY when every
- *         ticket is open (back-pressure, counted as refused), when the reader slots of the plan
- *         table are all held by other submits at once, or when the session's ring has no free
- *         position because an inference thread was preempted between the two steps of a pop
- *         (rare; each counted as refused: submit again).
+ *         memory, a negative extent, a negative stride, extents or strides that address past
+ *         int64, memory that does not start on a multiple of the element size, or
+ *         ANIRA_TENSOR_READ_ONLY on an output; ANIRA_ERROR_NOT_PREPARED before a successful
+ *         prepare; ANIRA_ERROR_WRONG_CONTRACT on a handler prepared under a Hard contract;
+ *         ANIRA_ERROR_NOT_SUPPORTED for a domain other than host memory, an acquire token of
+ *         any kind but ANIRA_SYNC_NONE, or a flag bit this library does not know;
+ *         ANIRA_ERROR_CONFIG for a dtype or a rank other than the spec's, an extent other than
+ *         the spec's or its window's (the message names the slot, the extent and the window), a
+ *         follower whose run extent is no legal window of its own, a tensor that would be
+ *         staged under the edge cost ANIRA_EDGE_ZERO_COPY or under an unbounded effective
+ *         window (the message names window_max), an empty or a strided destination of a
+ *         data-dependent output, ANIRA_PAD_ZEROS padding a job over a data-dependent output
+ *         with a Time axis the job sets; ANIRA_ERROR_CAPACITY when every ticket is open
+ *         (back-pressure, counted as refused), when the reader slots of the plan table are all
+ *         held by other submits at once, or when the session's ring has no free position
+ *         because an inference thread was preempted between the two steps of a pop (rare; each
+ *         counted as refused: submit again).
  * @par Thread contract
  * [thread-safe] ANIRA_NONBLOCKING
  * @since ABI 0.5

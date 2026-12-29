@@ -1971,9 +1971,10 @@ export class AniraBindings {
    * anira_handler_prepare, which refuses a window_max below the anchor's window_min, one
    * that holds no legal window of it, one at which a tensor's extents at the largest
    * window or the chunk's storage would not fit the address space, one that leaves a
-   * follower none of its own windows, and one that a follower's time ratio carries past
-   * int64 where the follower has no window of its own (ANIRA_ERROR_CONFIG, naming the
-   * slot). A refusal leaves the limit as it was.
+   * follower none of its own windows, one at which no count of the anchor's range is a
+   * multiple of a follower's time ratio's denominator, and one that a follower's time
+   * ratio carries past int64 where the follower has no window of its own
+   * (ANIRA_ERROR_CONFIG, naming the slot). A refusal leaves the limit as it was.
    *
    * @param contract An Async contract.
    * @param window_max The largest window one inference of a job takes, in Time-axis
