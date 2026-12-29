@@ -2667,7 +2667,7 @@ TEST(LatencyCalculatorVarying, InlineWaitsOnlyForTheSmallestWindow) {
 // grid is itself a legal window. Windows from 64 under blocks of 64 to 512 on the quantum 64: each
 // block, held or in any order, runs as one window and leaves nothing waiting, yet the inline
 // latency is 63.
-TEST(LatencyCalculatorVarying, ASmallestWindowAboveOneCountsItsAdaptationWhateverTheBlocks) {
+TEST(LatencyCalculatorVarying, ASmallestAnchorHopAboveOneCountsItsAdaptationWhateverTheBlocks) {
     const LegalHops hops{.m_first = 64, .m_step = 1, .m_last = 0};
     for (int64_t block = 64; block <= 512; block += 64) {
         EXPECT_EQ(simulate_varying({.m_hops = hops, .m_block = block}, 64).m_latency, 0)
