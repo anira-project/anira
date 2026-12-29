@@ -22,21 +22,22 @@ namespace anira {
  *   UNCLAIMED (k_state_unclaimed) from its formation until somebody claims it to run it; DRIVER
  *   (k_state_driver) from the driver thread's claim (claim_for_driver()), which sets DONE itself
  *   behind the inference in the same call (Core::run_batch); POOL (k_state_pool) from the claim
- *   of an inference thread that took the chunk's ticket under hybrid execution
- *   (claim_for_pool()), which sets DONE at the end of its job. Nobody waits for an UNCLAIMED or a
+ *   of an inference thread that took the chunk's offer under hybrid execution
+ *   (claim_for_pool()), which sets DONE at the end of its run. Nobody waits for an UNCLAIMED or a
  *   DRIVER chunk (awaits_driver()); the driver thread waits for a POOL one as for a worker chunk.
  * - The claim sequence (bits k_sequence_shift and up): which formation of the struct the claim
  *   state belongs to, the session's count of the chunks it formed (form_unclaimed()). A hybrid
- *   ticket carries it, so a ticket that outlived its chunk (the struct collected and formed again
+ *   offer carries it, so an offer that outlived its chunk (the struct collected and formed again
  *   meanwhile) finds another sequence and claims nothing.
- * No bit: a worker chunk formed and in flight (queued, or running on an inference thread), or a
- * free struct.
+ * No bit: a worker chunk formed and in flight (on its session's ring, or running on an inference
+ * thread), or a free struct.
  *
  * Who writes what, and with which order:
  * - The driver thread clears the word (reset(), relaxed) when it frees the struct after
  *   collecting the chunk or reclaiming it as stale, and a reset of the session clears every
- *   free struct's. A formed chunk therefore starts with neither bit; the dispatch's hand-off
- *   (the inference queue, the dispatch gate) publishes that to the completer.
+ *   free struct's. A formed chunk therefore starts with neither bit; the hand-off to the
+ *   inference threads (the push on the session's ring of the run list) publishes that to the
+ *   completer.
  * - The driver thread forms a driver-thread session's chunk UNCLAIMED with its sequence (a
  *   release store: what the chunk's formation wrote is the claimer's to read once its claim
  *   acquired the word). Each claim is one compare-and-swap from that exact value, the driver
@@ -82,7 +83,7 @@ public:
     static constexpr uint32_t k_state_unclaimed = 1U << 2U;
     /// A driver-thread session's chunk the driver thread claimed and runs.
     static constexpr uint32_t k_state_driver = 1U << 3U;
-    /// A hybrid session's chunk an inference thread claimed through its ticket and runs.
+    /// A hybrid session's chunk an inference thread claimed through its offer and runs.
     static constexpr uint32_t k_state_pool = 1U << 4U;
     /// The claim states together.
     static constexpr uint32_t k_states = k_state_unclaimed | k_state_driver | k_state_pool;
@@ -122,7 +123,7 @@ public:
     }
 
     /// The chunk is formed for the driver thread to run, or for an inference thread to claim
-    /// through its ticket: UNCLAIMED, with the claim sequence of this formation. The driver
+    /// through its offer: UNCLAIMED, with the claim sequence of this formation. The driver
     /// thread, while it forms the chunk in a free struct (its word cleared, nobody else holds
     /// it); a release store, so that a claim that acquires the word reads the chunk as formed.
     void form_unclaimed(uint32_t sequence) noexcept {
@@ -150,7 +151,7 @@ public:
     /// The driver thread claims an UNCLAIMED chunk to run it: UNCLAIMED -> DRIVER, one
     /// compare-and-swap from the exact word it read (its sequence kept). False for a chunk that
     /// is not UNCLAIMED any more (completed as zeros at its formation, or claimed by an inference
-    /// thread through its ticket), which the driver thread leaves alone.
+    /// thread through its offer), which the driver thread leaves alone.
     [[nodiscard]] bool claim_for_driver() noexcept {
         uint32_t expected = m_word.load(std::memory_order::relaxed);
         if ((expected & (k_done | k_states)) != k_state_unclaimed) { return false; }
@@ -160,10 +161,10 @@ public:
                                               std::memory_order::relaxed);
     }
 
-    /// An inference thread claims the chunk its ticket names to run it: UNCLAIMED -> POOL, one
-    /// compare-and-swap from the exact word of the ticket's formation (unclaimed_word(sequence)).
+    /// An inference thread claims the chunk its offer names to run it: UNCLAIMED -> POOL, one
+    /// compare-and-swap from the exact word of the offer's formation (unclaimed_word(sequence)).
     /// False when the chunk is claimed already (the driver thread ran it, or runs it), or when the
-    /// struct holds another formation now: the ticket outlived its chunk.
+    /// struct holds another formation now: the offer outlived its chunk.
     [[nodiscard]] bool claim_for_pool(uint32_t sequence) noexcept {
         uint32_t expected = unclaimed_word(sequence);
         return m_word.compare_exchange_strong(expected,

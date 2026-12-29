@@ -53,7 +53,6 @@
 #include "../scheduler/FigureKey.h"
 #include "../scheduler/HardStream.h"
 #include "../scheduler/InferenceManager.h"
-#include "../scheduler/InferenceThread.h"
 #include "../scheduler/LatencyCalculator.h"
 #include "../scheduler/SessionElement.h"
 #include "../scheduler/ThreadGroup.h"
@@ -3697,6 +3696,9 @@ BuildOutcome build_handler(anira_handler& handler,
                                                       prepared_contract.m_edge_cost,
                                                       "anira_handler_prepare",
                                                       make_session);
+    // The handler's resolved scheduling pair (prepare_handler resolved AUTO above): its priority
+    // is what the run list orders the session's chunks by (D15). A Hard handler is REALTIME.
+    handler.m_manager->session().m_priority = prepared_contract.m_scheduling.m_value;
     handler.m_manager->set_miss_policy(prepared_hard.m_on_miss);
     handler.m_miss_fn = prepared_hard.m_miss_fn;
     handler.m_miss_user_data = prepared_hard.m_miss_user_data;
@@ -4585,6 +4587,8 @@ size_t add_variant_live(anira_handler& handler, const anira_model_config& added)
                                                     k_entry,
                                                     make_session);
     anira::SessionElement& built = build.m_manager->session();
+    // The build runs under the handler's scheduling pair, as its playing session does.
+    built.m_priority = handler.m_scheduling.load(std::memory_order_relaxed).m_value;
 
     // The rows of the new plans, in the build's order, which is the order they join the table in.
     std::vector<anira::capi::Plan> plans;
@@ -4714,7 +4718,7 @@ size_t add_variant_live(anira_handler& handler, const anira_model_config& added)
     // No inference thread is inside a job of the pass any more (a job gives its count on the
     // slot back behind its done signal): the slots move, and the handler has the variant.
     for (const std::shared_ptr<anira::SessionElement::PlanSlot>& slot : built.m_plans) {
-        anira::Core::wait_until_unused(build.m_manager->shared_session(), *slot);
+        anira::Core::wait_until_unused(*slot);
     }
     commit_added_plans(handler,
                        build.m_manager->shared_session(),
@@ -4824,8 +4828,8 @@ struct MovedSelection {
 //    session's for its life), and the wait for the leases of the driver thread's entries
 //    (synchronize_plans): no entry that could still stamp one of the plans is running.
 // 4. The wait for the chunks stamped with one of the plans to leave the inference threads
-//    (Core::wait_until_unused, which also keeps a gated session's dispatch chain moving,
-//    so a driver thread that never calls again holds nothing back). Such chunks are
+//    (Core::wait_until_unused, then the run list's grace period, behind which no pick reads a
+//    ring entry that named one of the plans' models). Such chunks are
 //    delivered as every chunk is: their results are in their structs, whose slot nothing on
 //    the driver thread reads.
 // 5. The release, on this thread: the prepared handle of each plan goes back (a registered
@@ -4884,7 +4888,7 @@ std::optional<MovedSelection> finish_removal(anira_handler& handler,
 
     for (std::shared_ptr<anira::SessionElement::PlanSlot>& slot : taken) {
         if (slot == nullptr) { continue; }
-        anira::Core::wait_until_unused(session, *slot);
+        anira::Core::wait_until_unused(*slot);
         slot->m_prepared.reset();
         std::shared_ptr<anira::engine::Loaded> loaded = std::move(slot->m_loaded);
         slot.reset();

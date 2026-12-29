@@ -4,12 +4,12 @@
 /**
  * @file ChunkMark.h
  * @brief Whether the calling thread runs a chunk of a handler's session: the mark an inference
- * thread makes around each job, which refuses a control entry of that handler called inside it
+ * thread makes around each chunk, which refuses a control entry of that handler called inside it
  *
- * An inference thread runs every job of a session inside a ChunkMark of the session
- * (InferenceThread::process_job, and serve_ticket for a hybrid chunk it took): the processor's
+ * An inference thread runs every chunk of a session inside a ChunkMark of the session
+ * (InferenceThread::run_taken, a worker chunk and a hybrid offer it took alike): the processor's
  * inference hooks and the engine call of the chunk run inside it, and so does whatever a later
- * job kind runs there for the session. A control entry of a handler (anira_handler_prepare,
+ * kind of work runs there for the session. A control entry of a handler (anira_handler_prepare,
  * anira_handler_add_variant, anira_handler_remove_variant, anira_handler_destroy) asks
  * runs_chunk_of() before it takes the handler's control lock: called on an inference thread
  * inside a chunk of the handler's session, it could wait for that very chunk (a removal of the

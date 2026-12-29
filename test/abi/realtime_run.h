@@ -502,8 +502,12 @@ struct CountingMeter {
     uint64_t (*m_read)() noexcept = nullptr;
     uint64_t m_entered = 0;
     uint64_t m_count = 0;
+    uint64_t m_calls = 0;  ///< the calls metered
 
-    void enter() noexcept { m_entered = m_read(); }
+    void enter() noexcept {
+        ++m_calls;
+        m_entered = m_read();
+    }
     void leave() noexcept { m_count += m_read() - m_entered; }
 };
 

@@ -141,11 +141,10 @@ position, and the site "no free inference queue" logs one Warning per prepare). 
 another one (two threads drive one handler) records it and logs it as a violation, like every other
 refusal; a selection entry that met another one inside the handler (``set_plan``, ``set_variant``,
 ``set_backend``) and a ``set_static_input`` that met another store of the same slot return it and
-record nothing: legal overlaps, the caller calls again. A
-chunk a queue of the core has no room for is recorded too (zeros at its position, logged once per prepare): a prepare reserves room for
-every chunk of its pool, so that takes an inference thread stalled inside its dequeue while the
-handler's other chunks go round, or a drain of another handler (its prepare or destroy) that has
-no memory to set the chunk aside or to requeue it.
+record nothing: legal overlaps, the caller calls again. A chunk its session's ring of the run list
+has no room for is recorded too (zeros at its position, one Error per prepare, "A chunk found no
+room on its session's ring of the run list!"): the ring holds the whole chunk pool, so only an
+anira bug gets there.
 
 **The latch.** A record is latched per handler and per kind of status: the first occurrence after
 ``prepare`` or ``reset`` is logged, later ones increment a suppressed counter with one relaxed add.
@@ -155,7 +154,7 @@ condition) without re-arming anything, and the re-arm (``prepare`` and ``reset``
 ``prepare`` for the operational sites) logs the final count; the summary runs on the drain thread, or
 in ``anira_drain_log`` under ``ANIRA_LOG_DRAIN_MANUAL`` and on WebAssembly. The same latch, per site,
 covers the operational conditions that would otherwise fire on every block: missing samples, an output
-stream nobody pops, an engine without a model, an inference dropped for a full queue, a host tensor
+stream nobody pops, an engine without a model, an inference dropped for a full ring, a host tensor
 whose dtype is not its slot's (the input is not pushed, the output is zero-filled and reports 0), a
 failed inference. A failed inference (an engine exception, or an engine call that returns a
 failure) zero-fills its output, never the previous job's data, sets ``ANIRA_ERROR_ENGINE`` and is one

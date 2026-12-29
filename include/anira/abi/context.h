@@ -18,8 +18,8 @@
  * capacity and drain interval first win with a warning), registers the config's log sink and
  * probes the capabilities. The clock and the shutdown family of the core are abi/core.h. Two
  * contexts in one copy are two views of one core with two log sinks. The thread groups and the
- * inference queue are core-owned; natively a group's threads exist while a session that runs on
- * them does (on WebAssembly the group that runs REALTIME work while a context does too);
+ * run list are core-owned; natively a group's threads exist while a session that runs on them
+ * does (on WebAssembly the group that runs REALTIME work while a context does too);
  * anira_shutdown is refused while a context or a handler lives. In this pre-release every
  * context is Host-only (the host domain alone): the probe reports the compiled-in engines on
  * the providers their runtimes report usable here (every engine on ANIRA_PROVIDER_CPU, its

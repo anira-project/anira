@@ -34,14 +34,14 @@ The configuration
   half the hardware threads, at least one; ``0`` means the host brings its own threads (below). The
   idle wait is what an idle inference thread of the group does, and nothing else:
   ``ANIRA_WAIT_BLOCKING``, the default natively, spins through the backoff schedule's immediate and
-  paused looks and then sleeps on the job queue's semaphore, so that a call that hands sleeping
-  threads jobs wakes them once, a system call on the driver thread (on Apple platforms one
-  ``semaphore_signal`` per thread woken); ``ANIRA_WAIT_SPIN_BACKOFF``, the default on WebAssembly,
-  backs off (:ref:`usage-backoff`) and the driver thread signals nothing. A host that keeps its
-  audio callback free of system calls sets ``ANIRA_WAIT_SPIN_BACKOFF``; :doc:`../architecture`
-  compares the two. How the driver thread waits for a result is the Hard contract's
-  ``driver_wait`` (:ref:`usage-driver-wait`). The realtime threads run at real-time priority where
-  the system grants it (:ref:`usage-thread-scheduling`).
+  paused looks and then sleeps on the group's semaphore, so that a call that pushes chunks to the
+  run list wakes the sleeping threads once, a system call on the driver thread (on Apple platforms
+  one ``semaphore_signal`` per thread woken); ``ANIRA_WAIT_SPIN_BACKOFF``, the default on
+  WebAssembly, backs off (:ref:`usage-backoff`) and the driver thread signals nothing. A host that
+  keeps its audio callback free of system calls sets ``ANIRA_WAIT_SPIN_BACKOFF``;
+  :doc:`../architecture` compares the two. How the driver thread waits for a result is the Hard
+  contract's ``driver_wait`` (:ref:`usage-driver-wait`). The realtime threads run at real-time
+  priority where the system grants it (:ref:`usage-thread-scheduling`).
 - **Logging:** ``log_level``, ``log_drain``, ``log_queue_capacity``, ``log_flags``,
   ``log_sink(callback, user_data)``, or all at once with ``log(desc)``; :doc:`../logging` says what
   each does.
@@ -116,11 +116,10 @@ In C: ``anira_context_config_set_realtime_threads``, ``_set_realtime_idle_wait``
   count anira's threads of each group now; a host's threads are not counted.
 - **A group grows and never shrinks while it runs:** its size is the largest count among the live
   contexts, and a ``prepare`` grows it to its context's count. A context with fewer threads stops
-  none, so no thread that holds an instance of a loaded model gives up the jobs of other sessions
-  waiting for it (#211). A model loaded before a growth keeps the instance count it was prepared
-  with (``ANIRA_INSTANCES_AUTO`` resolves against the group that runs the handler's work, the
-  realtime threads for a Hard handler, the normal threads under a realtime ``SHARED``): fewer
-  instances than threads, never more.
+  none (#211). A model loaded before a growth keeps the instance count it was prepared with
+  (``ANIRA_INSTANCES_AUTO`` resolves against the group that runs the handler's work, the realtime
+  threads for a Hard handler, the normal threads under a realtime ``SHARED``): fewer instances
+  than threads, never more.
 
 .. _usage-thread-scheduling:
 
@@ -238,9 +237,9 @@ context's, not anira's default``).
 
 On macOS and iOS the kernel has a fail-safe: a real-time thread that runs for about a second
 without blocking is demoted to the timeshare band for about two seconds. Both wait strategies block
-between jobs after a few microseconds of spinning (``ANIRA_WAIT_BLOCKING`` on the queue's
+between jobs after a few microseconds of spinning (``ANIRA_WAIT_BLOCKING`` on the group's
 semaphore, ``ANIRA_WAIT_SPIN_BACKOFF`` in the sleeps of its last phase, below), so threads that
-keep up are never demoted. Threads under sustained overload, whose queue never runs dry, block in
+keep up are never demoted. Threads under sustained overload, whose run list never runs dry, block in
 neither and can be demoted while the overload lasts.
 
 .. _usage-backoff:
@@ -248,21 +247,21 @@ neither and can be demoted while the overload lasts.
 How an idle inference thread backs off
 --------------------------------------
 
-Under ``ANIRA_WAIT_SPIN_BACKOFF`` an idle inference thread looks for a job, and between two empty
-looks it backs off by one schedule (``src/utils/Backoff.h``), which the driver thread's wait under
-``driver_wait`` ``ANIRA_WAIT_SPIN_BACKOFF`` (every sleep no longer than the time left to its
-deadline), the engine room's wait for a free instance of a model and anira's short spin locks
-share. ``ANIRA_WAIT_BLOCKING``, an idle inference thread's and the driver thread's alike, spins
-through the schedule's immediate and paused looks and then sleeps on a semaphore instead of the
-sleeps:
+Under ``ANIRA_WAIT_SPIN_BACKOFF`` an idle inference thread looks at the run list for a chunk it may
+start, and between two empty looks it backs off by one schedule (``src/utils/Backoff.h``), which
+the driver thread's wait under ``driver_wait`` ``ANIRA_WAIT_SPIN_BACKOFF`` (every sleep no longer
+than the time left to its deadline), the engine room's wait for a free instance of a model and
+anira's short spin locks share. ``ANIRA_WAIT_BLOCKING``, an idle inference thread's and the driver
+thread's alike, spins through the schedule's immediate and paused looks and then sleeps on a
+semaphore instead of the sleeps:
 
 1. The immediate and paused looks: 16 looks at once, then 128 with a CPU pause hint before each,
-   a few microseconds of spinning, no sleep, which takes a job that comes right behind the last
+   a few microseconds of spinning, no sleep, which takes a chunk that comes right behind the last
    one;
 2. the sleeps: a sleep before every look, without a yield: 10, 20, 40 and 80 µs, and 100 µs from
-   there on until a job comes.
+   there on until a chunk comes.
 
-The thread starts the schedule over after every job. The schedule was chosen by measurement
+The thread starts the schedule over after every chunk. The schedule was chosen by measurement
 (``anira_backoff_probe``, :ref:`contributing-backoff-probe`, on the build server and on five CI
 images): of the shapes measured, it keeps the idle CPU at or below that of the schedule before it
 (4 looks, 32 paused, then a yield and a fixed 100 µs sleep) and has the shortest pickup on the
@@ -274,9 +273,11 @@ p99 in µs (the idle CPU as the mean, in % of one core, of one idle thread); bef
 schedule, after = this one, blocking = ``ANIRA_WAIT_BLOCKING`` as it waited before #302 (the job
 queue's moodycamel semaphore, up to 10,000 looks at its count before the sleep, and the chunk's
 semaphore without a spin), blocking (#302) = ``ANIRA_WAIT_BLOCKING`` since, the one wait of #302:
-the schedule's immediate and paused looks, then the job queue's semaphore or the chunk's (the
-probe's ``blocking`` shape, :ref:`contributing-backoff-probe`). The pickup is from an enqueue to
-the dequeue after an idle gap; the overshoot is a driver-thread wait's past a completion 0.01 ms
+the schedule's immediate and paused looks, then the job queue's semaphore (the thread group's
+semaphore of the run list since #337) or the chunk's (the probe's ``blocking`` shape,
+:ref:`contributing-backoff-probe`). The pickup of these rows is from an enqueue on the job queue
+to the dequeue after an idle gap (the probe measures a chunk's push to the run list to its done
+signal since #337); the overshoot is a driver-thread wait's past a completion 0.01 ms
 after the wait began, ``Core::wait_for_chunk`` itself under ``driver_wait`` ``SPIN_BACKOFF`` with
 the schedule (``BLOCKING`` for the blocking rows). CI's rows are run 50841701910 of
 ``build_benchmark`` (1addebf5), the blocking (#302) rows run 50903905813 (9eaa551e; macOS its
@@ -713,7 +714,7 @@ the group that runs its work (the realtime threads', or the normal threads' unde
 ``ANIRA_THREADS_SHARED``), the **pickup margin**: the backoff schedule's longest sleep, 0.1 ms,
 under ``ANIRA_WAIT_SPIN_BACKOFF`` (on WebAssembly too, where an idle Worker parks on the core's wake
 word and a notify ends the park at once; on Windows 0.5 ms, the sleep and 0.4 ms of the lateness of
-its high-resolution timer), one wake from the queue's semaphore, 0.1 ms, under
+its high-resolution timer), one wake from the group's semaphore, 0.1 ms, under
 ``ANIRA_WAIT_BLOCKING`` on every platform. The values are the CI's p99 pickups (the table above),
 taken optimistic, since a margin too large only adds latency: ``BLOCKING``'s covers every image
 after an idle gap of 0.1 or 1 ms, not every longer one (up to about 160 µs); the spin's lies 4 to 13

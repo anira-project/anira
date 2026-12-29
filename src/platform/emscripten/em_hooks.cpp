@@ -302,9 +302,8 @@ std::atomic<uint32_t> s_next_model_serial{1};
 // The loaded models of now, by serial: what a scope's registry measures its objects against
 // when a model was unloaded (anira::em::release_unloaded_js_models). The descriptor's load adds
 // a serial and its unload takes it out, on the control threads; a thread that runs engine calls
-// copies the list. A spin lock of atomics alone, as the scheduler's wait lists have (a Wasm
-// Worker and the main thread wait on it alike), held for a few words and never across a call
-// into JavaScript.
+// copies the list. A spin lock of atomics alone (a Wasm Worker and the main thread wait on it
+// alike), held for a few words and never across a call into JavaScript.
 std::atomic<bool> s_loaded_locked{false};
 std::vector<uint32_t> s_loaded_serials;
 

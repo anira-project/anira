@@ -49,15 +49,14 @@ and ``getLatency``):
   one hop of leftover when the block is no multiple of the hop. An output's capacity is P × hop plus
   its latency;
 - **its Static values and its State pairs** (two buffers per State tensor);
-- **its room in the core's job queue:** a producer of 368 bytes and one block of 564 bytes per 32
-  chunks beyond the first (about 1.5 KiB up to 33 chunks; 0.9 KiB for a stateful handler, which
-  has one chunk in the queue at a time). The room stays with the queue for the next handler.
+- **its ring on the core's run list** (a handler on the inference threads): 24 bytes per chunk of
+  its pool, allocated at prepare.
 
 The bundled gain model (``audio_in`` / ``audio_out`` [1, 1, 512] float32, the Static ``gain`` and
 ``gain_out`` [1]) at a host block of 512 at 48 kHz, a 5 ms budget and two instances: 4 chunks of
-4224 bytes (16.5 KiB), a send ring of 2 KiB, a receive ring of 10 KiB, 1.5 KiB of queue room, about
-30 KiB in all beside the handler's fixed objects. At a block of 128 with a 1 s budget it keeps far
-more chunks in flight and takes 1.7 MiB.
+4224 bytes (16.5 KiB), a send ring of 2 KiB, a receive ring of 10 KiB, 96 bytes of ring on the run
+list, about 29 KiB in all beside the handler's fixed objects. At a block of 128 with a 1 s budget
+it keeps far more chunks in flight and takes 1.7 MiB.
 
 The model keeps memory of its own, depending on the engine: ONNX Runtime builds a session per
 executor (one per shared instance, one per stateful handler) from the config's bytes, each with its

@@ -17,7 +17,8 @@ Which engines are supported?
 How does anira stay real-time safe?
    The ``ANIRA_NONBLOCKING`` entries never allocate or lock: the driver thread copies into and out
    of preallocated rings, runs the processor's ``pre_process`` / ``post_process`` (which must keep
-   the processor's real-time promise) and enqueues chunks into a lock-free queue. Under worker
+   the processor's real-time promise) and pushes chunks onto its session's lock-free ring of the
+   run list. Under worker
    execution, what ``auto`` chooses for every built-in engine, the inferences run on the context's
    inference threads, two thread groups per process shared by every handler (:ref:`usage-execution`
    for inline and hybrid). The driver thread waits only where the host asks for it: in a ``_wait``

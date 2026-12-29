@@ -2219,9 +2219,10 @@ public:
     }
     /// How an idle realtime thread waits for work (the driver thread's waits follow the
     /// contract's Hard::driver_wait), by default the platform's: ANIRA_WAIT_BLOCKING natively
-    /// (the backoff schedule's immediate and paused looks, then asleep on the job queue's
-    /// semaphore, which a call of the driver thread posts once while an inference thread sleeps
-    /// there: a system call on the driver thread) and ANIRA_WAIT_SPIN_BACKOFF on WebAssembly.
+    /// (the backoff schedule's immediate and paused looks, then asleep on the thread group's
+    /// semaphore, which a call of the driver thread that pushes chunks to the run list posts
+    /// once while an inference thread sleeps there: a system call on the driver thread) and
+    /// ANIRA_WAIT_SPIN_BACKOFF on WebAssembly.
     /// ANIRA_WAIT_SPIN_BACKOFF keeps the driver thread free of system calls. Refused by the
     /// Context for a realtime group set to ANIRA_THREADS_SHARED.
     ContextConfig& realtime_idle_wait(anira_wait_strategy wait) {
@@ -4409,11 +4410,14 @@ private:
  * NULL. The process and pop entries wait for their block under a driver ratio above 0
  * (Hard::driver_ratio, get_driver_ratio()) when the call requests a Streamed output, up to that
  * share of the block's period, outside RealtimeSanitizer's scope; at 0, the default under worker
- * execution, and for a push or a call that requests no Streamed output they never wait and read
- * no clock. Under the context's ANIRA_WAIT_BLOCKING (the native default) a call that submits
- * inferences to the inference threads wakes the threads asleep on the job queue once, a system
- * call on the driver thread, outside RealtimeSanitizer's scope (the wake alone); under
- * ANIRA_WAIT_SPIN_BACKOFF the submit makes none. The _wait twins wait for the inference the call
+ * execution, and for a push or a call that requests no Streamed output they never wait. A call
+ * that hands chunks to the inference threads (worker, a hybrid call's offers) pushes them onto
+ * its session's ring of the run list and reads the monotonic clock once, when it pushes the
+ * first (or at its start, when it waits), to date their deadlines; a call that hands none reads
+ * none for them. Under the context's ANIRA_WAIT_BLOCKING (the native default) such a call wakes
+ * the inference threads asleep on their group's semaphore once, a system call on the driver
+ * thread, outside RealtimeSanitizer's scope (the wake alone); under ANIRA_WAIT_SPIN_BACKOFF the
+ * push makes none. The _wait twins wait for the inference the call
  * needs, up to timeout_ms (0 or more, or ANIRA_WAIT_FOREVER; any other negative value or NaN is
  * ANIRA_ERROR_INVALID_ARGUMENT); they are not nonblocking. A finite timeout counts from the start
  * of the call and ends once the call's block is deliverable (a call without a Streamed output: once
@@ -4825,7 +4829,8 @@ public:
     /// (WebAssembly: waits for its Worker to leave the loop); a run_loop() on a thread of the
     /// host's is asked to return only (poll has_exited()).
     void stop() noexcept { anira_inference_thread_stop(m_thread); }
-    /// anira_inference_thread_execute: one dequeue on the caller's thread; whether it ran one.
+    /// anira_inference_thread_execute: one pick from the run list on the caller's thread; whether
+    /// it ran a chunk.
     bool execute() noexcept { return anira_inference_thread_execute(m_thread) != 0U; }
     /// anira_inference_thread_run_loop: the loop on the caller's thread, until stop().
     void run_loop() noexcept { anira_inference_thread_run_loop(m_thread); }

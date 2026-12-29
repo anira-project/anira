@@ -564,7 +564,7 @@ inline anira_processor_desc spinning_processor(const char* id = nullptr,
 /// inference thread inside process, is gone before the object dies; a DestroyFirst declared
 /// after the Handler opens the gate before the handler's destroy drains the in-flight work.
 /// A closed gate holds one inference thread per shared slot of the loaded model inside process;
-/// the jobs beyond them wait on the model's wait list (their threads go back to the queue); a
+/// the chunks beyond them wait on their sessions' rings of the run list (no thread holds one); a
 /// test that needs N calls inside process at once sets max_instances(N).
 class GateEngine {
 public:

@@ -12,7 +12,7 @@
  * A host that configured a thread group with a count of 0 (the realtime threads,
  * anira_context_config_set_realtime_threads, or the normal threads) drives that group's work
  * itself: it creates anira_inference_thread objects for the classes of work they serve
- * (ANIRA_THREAD_REALTIME, ANIRA_THREAD_NORMAL), bound to the core's queue, and either lets
+ * (ANIRA_THREAD_REALTIME, ANIRA_THREAD_NORMAL), bound to the core's run list, and either lets
  * anira start a thread for each (anira_inference_thread_start: an OS thread natively, a Wasm
  * Worker on WebAssembly) or runs the loop on a thread of its own
  * (anira_inference_thread_run_loop). A host thread may also serve beside anira's own. The
@@ -45,8 +45,8 @@ extern "C" {
 #define ANIRA_THREAD_NORMAL 2u
 
 /**
- * @brief Creates an inference thread bound to the core's queue, a host thread of the group of
- * its classes: the realtime group's for a thread that serves REALTIME work (alone or
+ * @brief Creates an inference thread bound to the core's run list, a host thread of the group
+ * of its classes: the realtime group's for a thread that serves REALTIME work (alone or
  * with NORMAL), the normal group's for NORMAL alone. It waits for work by that group's
  * idle wait as the core reconciled it (the first user's), and
  * anira_inference_thread_start gives it the group's name and OS class. The classes are
@@ -86,12 +86,12 @@ ANIRA_API void ANIRA_CALL anira_inference_thread_run_loop(anira_inference_thread
                                                           ANIRA_NOEXCEPT;
 
 /**
- * @brief One step of the loop: dequeues and dispatches one inference if any is pending. The
- * dequeue is allocation-free; the engine call and host callbacks may allocate and block.
- * A thread's first call may allocate what its platform allocates at a thread's first
- * access to the library's thread-local storage (an Apple dynamic library, a dlopen'ed
- * library on glibc); later calls do not, but on glibc one may once after the process
- * loaded or unloaded another library with thread-local storage.
+ * @brief One step of the loop: takes one chunk from the run list and runs it, if one may start
+ * now. The pick is allocation-free; the engine call and host callbacks may allocate and
+ * block. A thread's first call may allocate what its platform allocates at a thread's
+ * first access to the library's thread-local storage (an Apple dynamic library, a
+ * dlopen'ed library on glibc); later calls do not, but on glibc one may once after the
+ * process loaded or unloaded another library with thread-local storage.
  * @param thread The object.
  * @return Nonzero when an inference was dispatched.
  * @par Thread contract

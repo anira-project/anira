@@ -93,7 +93,7 @@ fails the prepare.
 **Unload.** A model is unloaded when the last handler that holds it is destroyed or prepared again,
 or removes its variant (:js:meth:`InferenceHandler.removeVariant`); anira waits until no inference of
 the model is in flight first. The call then wakes the Workers, and each calls ``destroy`` on its
-object of the model at its next look at the queue: at once when the Worker is parked, else behind
+object of the model at its next look at the run list: at once when the Worker is parked, else behind
 the inference it is running, which is another model's. No further audio is needed for it. The call
 that unloaded does not wait for the Workers and returns before their objects are released, where
 natively it returns with the memory released: the main thread must not block on a Worker. The model

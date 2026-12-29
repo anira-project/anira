@@ -346,8 +346,8 @@ TEST_P(InferenceControlTest, ResetStatefulHammer) {
     // stale work captive until the worker's next task boundary, so the pool can be transiently
     // exhausted right after the hammer: fresh chunks submitted in that window complete as
     // silence at their stream positions (time-aligned, self-recovering). Let the stale work
-    // finish, then verify the chain still processes end-to-end: with a wedged dispatch gate the
-    // fresh chunks below would never complete and the wait would time out.
+    // finish, then verify the chain still processes end-to-end: with a session left held on the
+    // run list the fresh chunks below would never complete and the wait would time out.
     std::this_thread::sleep_for(std::chrono::milliseconds(500));
     for (size_t block = 0; block < 3; block++) {
         for (size_t i = 0; i < buffer_size; i++) {

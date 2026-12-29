@@ -1,0 +1,566 @@
+#include <anira/abi/config.h>
+#include <anira/abi/engine.h>
+#include <anira/abi/enums.h>
+#include <anira/abi/handler.h>
+#include <anira/abi/log.h>
+#include <anira/abi/status.h>
+#include <anira/abi/tensor.h>
+#include <anira/abi/thread.h>
+
+#include <algorithm>
+#include <anira/anira.hpp>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "../abi/handler_support.h"
+#include "../support/log_record_collector.h"
+#include "gtest/gtest.h"
+#include "scheduler/Core.h"
+#include "scheduler/SessionElement.h"
+#include "scheduler/ThreadGroup.h"
+
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef PSAPI_VERSION
+#define PSAPI_VERSION 2  // GetProcessMemoryInfo is kernel32's K32GetProcessMemoryInfo
+#endif
+// clang-format off
+#include <windows.h>
+#include <psapi.h>
+// clang-format on
+#elif defined(__APPLE__)
+#include <mach/mach.h>
+#elif defined(__linux__)
+#include <unistd.h>
+
+#include <fstream>
+#endif
+
+// The sessions on the run list (src/scheduler/RunList.h, #337): what the core and its sessions
+// take in memory; a stateless session that fills its whole struct pool with nobody taking its
+// chunks, every chunk run afterwards; a stateful session that holds every chunk of a large call on
+// its ring, run one at a time; a chunk its ring has no room for, a dropped hop; the order on one
+// thread (a short hop's chunks due first before a long hop's, a higher priority first under
+// overload); and many sessions at once with resets and destroys mid-flight.
+
+using namespace anira;
+
+namespace {
+
+constexpr double k_mib = 1024.0 * 1024.0;
+
+/// The process's resident memory in bytes, or -1 where this test cannot read it.
+long long resident_bytes() {
+#if defined(_WIN32)
+    PROCESS_MEMORY_COUNTERS counters{};
+    if (GetProcessMemoryInfo(GetCurrentProcess(), &counters, sizeof(counters)) == 0) { return -1; }
+    return static_cast<long long>(counters.WorkingSetSize);
+#elif defined(__APPLE__)
+    mach_task_basic_info_data_t info{};
+    mach_msg_type_number_t count = MACH_TASK_BASIC_INFO_COUNT;
+    if (task_info(mach_task_self(),
+                  MACH_TASK_BASIC_INFO,
+                  reinterpret_cast<task_info_t>(&info),  // NOLINT(*-reinterpret-cast) the API's
+                  &count) != KERN_SUCCESS) {
+        return -1;
+    }
+    return static_cast<long long>(info.resident_size);
+#elif defined(__linux__)
+    std::ifstream statm("/proc/self/statm");
+    long long pages = 0;
+    long long resident = 0;
+    if (!(statm >> pages >> resident)) { return -1; }
+    return resident * static_cast<long long>(sysconf(_SC_PAGESIZE));
+#else
+    return -1;
+#endif
+}
+
+/// The process's virtual size in bytes (Linux: VmSize), or -1 elsewhere.
+long long virtual_bytes() {
+#if defined(__linux__)
+    std::ifstream statm("/proc/self/statm");
+    long long pages = 0;
+    if (!(statm >> pages)) { return -1; }
+    return pages * static_cast<long long>(sysconf(_SC_PAGESIZE));
+#else
+    return -1;
+#endif
+}
+
+/// A core nobody uses, freed, so that the next user creates it anew; false when another test's
+/// objects still hold it (a binary run in one launch).
+bool fresh_core() {
+    Core::shutdown();
+    return Core::release_core_if_idle() || !Core::has_core();
+}
+
+/// One mono Streamed tensor of `window` samples on either side, hop = window, on the custom row
+/// with `instances` shared instances; stateful when asked (its session is exclusive).
+anira::ModelConfig hop_model(int64_t window, uint32_t instances, bool stateful = false) {
+    anira::ModelConfig model = anira_test::custom_model(instances);
+    model.input(anira_test::stream_tensor("in", 1, window, window));
+    model.output(anira_test::stream_tensor("out", 1, window, window));
+    if (stateful) { model.state(ANIRA_MODEL_STATEFUL); }
+    return model;
+}
+
+/// One call of `block` samples of 0.25 through the handler (its output, which is not looked at,
+/// goes to the same buffer).
+anira_status process_block(anira_handler* handler, size_t block) {
+    std::vector<float> samples(block, 0.25F);
+    const std::array<float*, 1> channels{samples.data()};
+    const std::array<int64_t, 2> shape{1, static_cast<int64_t>(block)};
+    anira_tensor io{};
+    anira_tensor_init_host_planar(&io,
+                                  static_cast<const void*>(channels.data()),
+                                  1,
+                                  ANIRA_DTYPE_F32,
+                                  2,
+                                  shape.data());
+    size_t delivered = 0;
+    return anira_handler_process(handler, &io, 0, &io, 0, &delivered);
+}
+
+/// A thread of the host's own (the context has no threads of its own) that the test steps by hand:
+/// runs every chunk the run list lets it start, on the calling thread, and returns how many it ran.
+struct HostThread {
+    explicit HostThread(const anira_test::Context& context) {
+        anira_error err = ANIRA_ERROR_INIT;
+        EXPECT_EQ(anira_inference_thread_create(context.m_context,
+                                                ANIRA_THREAD_REALTIME,
+                                                &m_thread,
+                                                &err),
+                  ANIRA_OK)
+            << err.message;
+    }
+    ~HostThread() { anira_inference_thread_destroy(m_thread); }
+    HostThread(const HostThread&) = delete;
+    HostThread& operator=(const HostThread&) = delete;
+    HostThread(HostThread&&) = delete;
+    HostThread& operator=(HostThread&&) = delete;
+
+    size_t run_all() const {
+        size_t ran = 0;
+        while (anira_inference_thread_execute(m_thread) != 0U) { ++ran; }
+        return ran;
+    }
+
+    anira_inference_thread* m_thread = nullptr;
+};
+
+/// A gate engine that counts the inferences inside its process at once.
+class InsideGate : public anira_test::GateEngine {
+public:
+    anira_status process(const anira_engine_ctx& ctx) noexcept override {
+        m_inside.fetch_add(1);
+        const anira_status status = GateEngine::process(ctx);
+        m_inside.fetch_sub(1);
+        return status;
+    }
+
+    /// Waits until `count` inferences are inside, at most 10 s; false at the bound.
+    bool wait_inside(int count) const {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (m_inside.load() < count) {
+            if (std::chrono::steady_clock::now() > deadline) { return false; }
+            std::this_thread::sleep_for(std::chrono::microseconds(100));
+        }
+        return true;
+    }
+
+    std::atomic<int> m_inside{0};
+};
+
+/// The order the inference threads ran the chunks of several handlers in: one tag per inference.
+class RunOrder {
+public:
+    void note(char tag) {
+        const std::lock_guard<std::mutex> lock(m_mutex);
+        m_tags.push_back(tag);
+    }
+
+    std::string tags() const {
+        const std::lock_guard<std::mutex> lock(m_mutex);
+        return m_tags;
+    }
+
+    /// Waits until `count` inferences are noted, at most 20 s; false at the bound.
+    bool wait_for(size_t count) const {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+        while (tags().size() < count) {
+            if (std::chrono::steady_clock::now() > deadline) { return false; }
+            std::this_thread::sleep_for(std::chrono::microseconds(200));
+        }
+        return true;
+    }
+
+private:
+    mutable std::mutex m_mutex;
+    std::string m_tags;
+};
+
+/// A pass-through engine that notes its tag in a RunOrder for every inference it runs.
+class TaggedEngine : public anira_test::GateEngine {
+public:
+    TaggedEngine(RunOrder& order, char tag) : m_order(&order), m_tag(tag) {}
+
+    anira_status run(const anira_engine_ctx& ctx) noexcept override {
+        m_order->note(m_tag);
+        return anira_test::passthrough(ctx);
+    }
+
+private:
+    RunOrder* m_order;
+    char m_tag;
+};
+
+/// A Hard contract of `block` samples a call at the test rate, at ratio 0, under `priority` (a
+/// REALTIME scheduling value).
+anira::ContractHandle contract_at(uint32_t block, double budget_ms, int32_t priority = 80) {
+    anira::ContractHandle contract =
+        anira_test::explicit_contract(block, anira_test::k_rate, ANIRA_MISS_ZEROS, 0.0, budget_ms);
+    contract.scheduling(anira::Scheduling{.policy = ANIRA_SCHEDULING_REALTIME, .value = priority});
+    return contract;
+}
+
+/// Waits until the engine ran `count` inferences, at most 20 s.
+void wait_for_calls(const anira_test::GateEngine& engine, int count) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+    while (engine.m_calls.load() < count && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::microseconds(200));
+    }
+}
+
+}  // namespace
+
+// ---- memory -------------------------------------------------------------------------------------
+
+// The core takes little resident memory: a context's registration alone (no engine is probed, so
+// the engines of the build do not count). The bound leaves room for Debug and the sanitizer trees.
+TEST(RunListSessions, TheCoreTakesLittleResidentMemory) {
+    if (!fresh_core()) { GTEST_SKIP() << "another test's objects hold the core"; }
+    const long long before = resident_bytes();
+    if (before < 0) { GTEST_SKIP() << "no resident-memory reading on this platform"; }
+    anira_context_config* config = nullptr;
+    ASSERT_EQ(anira_context_config_create(&config, nullptr), ANIRA_OK);
+    ASSERT_EQ(anira_context_config_set_log_drain(config, ANIRA_LOG_DRAIN_MANUAL, 10), ANIRA_OK);
+    const scheduler::GroupSizes counts = Core::register_context(*config);
+    const long long after = resident_bytes();
+    Core::unregister_context(counts);
+    anira_context_config_destroy(config);
+    const double taken = static_cast<double>(after - before) / k_mib;
+    std::printf("the core takes %.2f MiB resident\n", taken);
+    EXPECT_LT(taken, 16.0);
+}
+
+// A session's ring holds its struct pool's references and nothing more: 64 sessions beside a
+// running one cost less than 64 MiB of address space. Linux: VmSize.
+TEST(RunListSessions, SixtyFourSessionsTakeLittleVirtualMemory) {
+    if (virtual_bytes() < 0) { GTEST_SKIP() << "no virtual-size reading on this platform"; }
+    const anira_test::Context context(2);
+    anira_test::Handler first(context, hop_model(512, 2));
+    ASSERT_EQ(first.prepare(anira_test::explicit_contract()), ANIRA_OK) << first.m_err.message;
+    const long long before = virtual_bytes();
+    std::vector<std::unique_ptr<anira_test::Handler>> handlers;
+    for (int i = 0; i < 64; ++i) {
+        handlers.push_back(std::make_unique<anira_test::Handler>(context, hop_model(512, 2)));
+        ASSERT_EQ(handlers.back()->prepare(anira_test::explicit_contract()), ANIRA_OK)
+            << handlers.back()->m_err.message;
+    }
+    const long long after = virtual_bytes();
+    for (int block = 0; block < 8; ++block) {
+        for (const auto& handler : handlers) {
+            const anira_status status = process_block(handler->m_handler, anira_test::k_block);
+            EXPECT_TRUE(status == ANIRA_OK || status == ANIRA_MISSED) << status;
+        }
+    }
+    handlers.clear();
+    const double taken = static_cast<double>(after - before) / k_mib;
+    std::printf("64 sessions take %.1f MiB of address space\n", taken);
+    EXPECT_LT(taken, 64.0);
+}
+
+// ---- capacity ----------------------------------------------------------------------------------
+
+// A stateless session with a struct pool in the hundreds fills every struct with nobody taking
+// its chunks (the context has no threads of its own): every chunk is on its ring at once and none
+// is dropped; the host's thread then runs every one of them.
+TEST(RunListSessions, AStatelessSessionFillsItsWholePoolWithoutADrop) {
+    anira_test::RecordCollector collector;
+    InsideGate engine;
+    const anira_test::Context context(0);
+    {
+        anira_test::Handler handler(context, hop_model(64, 1), {}, {}, engine.engine());
+        const anira_test::DestroyFirst destroy_first(handler, &engine);
+        constexpr uint32_t k_host_block = 8192;
+        ASSERT_EQ(handler.prepare(anira_test::explicit_contract(k_host_block,
+                                                                anira_test::k_rate,
+                                                                ANIRA_MISS_ZEROS,
+                                                                0.0,
+                                                                /*budget_ms=*/0.5)),
+                  ANIRA_OK)
+            << handler.m_err.message;
+        const uint32_t pool = anira_handler_num_entries(handler.m_handler);
+        const uint32_t hops_per_call = k_host_block / 64;
+        ASSERT_GE(pool, 4 * hops_per_call) << "the geometry no longer makes a large pool";
+        const uint32_t calls = pool / hops_per_call;
+        for (uint32_t call = 0; call < calls; ++call) {
+            static_cast<void>(process_block(handler.m_handler, k_host_block));
+        }
+        EXPECT_EQ(engine.m_calls.load(), 0) << "nothing consumes before the host's thread runs";
+        const HostThread host(context);
+        EXPECT_EQ(host.run_all(), static_cast<size_t>(calls) * hops_per_call);
+        EXPECT_EQ(engine.m_calls.load(), static_cast<int>(calls * hops_per_call))
+            << "a chunk was dropped instead of pushed (pool " << pool << ")";
+    }
+    anira_drain_log();
+#ifdef ENABLE_LOGGING
+    EXPECT_EQ(anira_test::count_records(collector, "no room on its session's ring", "rt"), 0U);
+#endif
+}
+
+// A stateful session holds every chunk of a call on its ring until the thread that holds the
+// session lets it go, one at a time, in order. The ring holds the struct pool: the 128 chunks of a
+// call of 8192 samples at hop 64, after a re-prepare mid-stream as well, and a whole file of 200
+// hops of 2048 in one call: every chunk reaches the engine.
+TEST(RunListSessions, AStatefulSessionHoldsEveryChunkOfALargeCall) {
+    anira_test::RecordCollector collector;
+    anira_test::GateEngine engine;
+    const anira_test::Context context(2);
+    {
+        anira_test::Handler handler(context,
+                                    hop_model(64, 1, /*stateful=*/true),
+                                    {},
+                                    {},
+                                    engine.engine());
+        const anira_test::DestroyFirst destroy_first(handler, &engine);
+        constexpr uint32_t k_host_block = 8192;
+        constexpr int k_hops_per_call = static_cast<int>(k_host_block / 64);
+        for (int round = 0; round < 2; ++round) {
+            ASSERT_EQ(handler.prepare(anira_test::explicit_contract(k_host_block,
+                                                                    anira_test::k_rate,
+                                                                    ANIRA_MISS_ZEROS,
+                                                                    0.0,
+                                                                    /*budget_ms=*/0.5)),
+                      ANIRA_OK)
+                << handler.m_err.message;
+            const int before = engine.m_calls.load();
+            for (int call = 0; call < 4; ++call) {
+                static_cast<void>(process_block(handler.m_handler, k_host_block));
+                const int expected = before + ((call + 1) * k_hops_per_call);
+                wait_for_calls(engine, expected);
+                ASSERT_EQ(engine.m_calls.load(), expected)
+                    << "round " << round << ", call " << call << ": a held chunk was dropped";
+            }
+        }
+    }
+    {
+        anira_test::GateEngine file_engine;
+        anira_test::Handler handler(context,
+                                    hop_model(2048, 1, /*stateful=*/true),
+                                    {},
+                                    {},
+                                    file_engine.engine());
+        const anira_test::DestroyFirst destroy_first(handler, &file_engine);
+        constexpr uint32_t k_file = 200 * 2048;
+        ASSERT_EQ(handler.prepare(anira_test::explicit_contract(k_file, anira_test::k_rate)),
+                  ANIRA_OK)
+            << handler.m_err.message;
+        static_cast<void>(process_block(handler.m_handler, k_file));
+        wait_for_calls(file_engine, 200);
+        EXPECT_EQ(file_engine.m_calls.load(), 200) << "a whole-file call dropped chunks";
+    }
+    anira_drain_log();
+#ifdef ENABLE_LOGGING
+    EXPECT_EQ(anira_test::count_records(collector, "no room on its session's ring", "rt"), 0U);
+#endif
+}
+
+// ---- a dropped chunk ---------------------------------------------------------------------------
+
+// A chunk its ring has no room for completes as zeros at its stream position and is a dropped hop:
+// rt_error says ANIRA_ERROR_CAPACITY, as for a hop with no free struct. The ring holds the struct
+// pool, so nothing refuses a chunk but anira's own bug: forced white-box by sizing the ring of a
+// prepared session for one chunk (nobody pops it: the context has no threads of its own) and
+// letting one call form two.
+TEST(RunListSessions, AChunkItsRingHasNoRoomForIsADroppedHop) {
+    anira_test::RecordCollector collector;
+    const anira_test::Context context(0);
+    anira_test::Handler handler(context, hop_model(64, 1));
+    ASSERT_EQ(handler.prepare(anira_test::explicit_contract(128,
+                                                            anira_test::k_rate,
+                                                            ANIRA_MISS_ZEROS,
+                                                            0.0,
+                                                            /*budget_ms=*/0.5)),
+              ANIRA_OK)
+        << handler.m_err.message;
+    ASSERT_EQ(anira_handler_rt_error(handler.m_handler), ANIRA_OK);
+    const std::shared_ptr<SessionElement> session = anira_test::session_of(handler.m_handler);
+    ASSERT_NE(session, nullptr);
+    session->m_actor.prepare(1, session->m_priority, session->one_chunk_at_a_time());
+    static_cast<void>(process_block(handler.m_handler, 128));
+    EXPECT_EQ(anira_handler_rt_error(handler.m_handler), ANIRA_ERROR_CAPACITY);
+    EXPECT_FALSE(session->m_actor.empty()) << "the first chunk is on the ring";
+    anira_drain_log();
+#ifdef ENABLE_LOGGING
+    EXPECT_EQ(anira_test::count_records(collector, "no room on its session's ring", "rt"), 1U);
+#endif
+}
+
+// ---- the order on one thread --------------------------------------------------------------------
+
+// A hop-64 session's chunks go before a hop-4096 session's when they are due first, though the long
+// hop's chunk went onto its ring first: on the context's one realtime thread, at one priority, the
+// order is the deadline (when the driver thread will collect the chunk: the next call, 1.3 ms out
+// for the short hop, 85 ms for the long one). A third handler's chunk holds the thread inside its
+// engine while the two push, so that both are on the list when it looks.
+TEST(RunListSessions, ShortHopChunksDueFirstGoBeforeALongHopsChunk) {
+    if (!fresh_core()) { GTEST_SKIP() << "the core is held by another test's objects"; }
+    RunOrder order;
+    InsideGate blocker;
+    TaggedEngine long_engine(order, 'L');
+    TaggedEngine short_engine(order, 'S');
+    const anira_test::Context context(1);
+    anira_test::Handler busy(context, hop_model(64, 1), {}, {}, blocker.engine());
+    anira_test::Handler long_hop(context, hop_model(4096, 1), {}, {}, long_engine.engine());
+    anira_test::Handler short_hop(context, hop_model(64, 1), {}, {}, short_engine.engine());
+    const anira_test::DestroyFirst destroy_short(short_hop);
+    const anira_test::DestroyFirst destroy_long(long_hop);
+    const anira_test::DestroyFirst destroy_busy(busy, &blocker);
+    ASSERT_EQ(busy.prepare(contract_at(64, 0.5)), ANIRA_OK) << busy.m_err.message;
+    ASSERT_EQ(long_hop.prepare(contract_at(4096, 5.0)), ANIRA_OK) << long_hop.m_err.message;
+    ASSERT_EQ(short_hop.prepare(contract_at(64, 0.5)), ANIRA_OK) << short_hop.m_err.message;
+    ASSERT_EQ(anira_num_realtime_threads(), 1U);
+
+    blocker.m_open.store(false);
+    static_cast<void>(process_block(busy.m_handler, 64));
+    ASSERT_TRUE(blocker.wait_inside(1));
+    static_cast<void>(process_block(long_hop.m_handler, 4096));
+    const auto shorts = std::min<size_t>(4, anira_handler_num_entries(short_hop.m_handler));
+    for (size_t call = 0; call < shorts; ++call) {
+        static_cast<void>(process_block(short_hop.m_handler, 64));
+    }
+    blocker.m_open.store(true);
+    ASSERT_TRUE(order.wait_for(1 + shorts));
+    EXPECT_EQ(order.tags(), std::string(shorts, 'S') + "L")
+        << "the long hop's chunk went before short-hop chunks due first";
+    EXPECT_EQ(anira_handler_rt_error(short_hop.m_handler), ANIRA_OK);
+    EXPECT_EQ(anira_handler_rt_error(long_hop.m_handler), ANIRA_OK);
+}
+
+// Under overload a higher-priority Hard handler goes first: on the context's one realtime thread,
+// held inside another handler's engine while both push, the chunks of the handler at priority 90
+// run before those of the handler at priority 30, though the latter's went onto its ring first and
+// are due first.
+TEST(RunListSessions, AHigherPriorityHardHandlerGoesFirstUnderOverload) {
+    if (!fresh_core()) { GTEST_SKIP() << "the core is held by another test's objects"; }
+    RunOrder order;
+    InsideGate blocker;
+    TaggedEngine high_engine(order, 'H');
+    TaggedEngine low_engine(order, 'L');
+    const anira_test::Context context(1);
+    anira_test::Handler busy(context, hop_model(256, 1), {}, {}, blocker.engine());
+    anira_test::Handler low(context, hop_model(256, 1), {}, {}, low_engine.engine());
+    anira_test::Handler high(context, hop_model(256, 1), {}, {}, high_engine.engine());
+    const anira_test::DestroyFirst destroy_high(high);
+    const anira_test::DestroyFirst destroy_low(low);
+    const anira_test::DestroyFirst destroy_busy(busy, &blocker);
+    ASSERT_EQ(busy.prepare(contract_at(256, 2.0)), ANIRA_OK) << busy.m_err.message;
+    ASSERT_EQ(low.prepare(contract_at(256, 2.0, 30)), ANIRA_OK) << low.m_err.message;
+    ASSERT_EQ(high.prepare(contract_at(256, 2.0, 90)), ANIRA_OK) << high.m_err.message;
+    ASSERT_EQ(anira_num_realtime_threads(), 1U);
+    anira_scheduling policy = ANIRA_SCHEDULING_AUTO;
+    int32_t value = 0;
+    ASSERT_EQ(anira_handler_get_scheduling(high.m_handler, &policy, &value), ANIRA_OK);
+    EXPECT_EQ(policy, ANIRA_SCHEDULING_REALTIME);
+    EXPECT_EQ(value, 90);
+
+    blocker.m_open.store(false);
+    static_cast<void>(process_block(busy.m_handler, 256));
+    ASSERT_TRUE(blocker.wait_inside(1));
+    const auto calls = std::min<size_t>(
+        {3, anira_handler_num_entries(low.m_handler), anira_handler_num_entries(high.m_handler)});
+    for (size_t call = 0; call < calls; ++call) {
+        static_cast<void>(process_block(low.m_handler, 256));
+    }
+    for (size_t call = 0; call < calls; ++call) {
+        static_cast<void>(process_block(high.m_handler, 256));
+    }
+    blocker.m_open.store(true);
+    ASSERT_TRUE(order.wait_for(2 * calls));
+    EXPECT_EQ(order.tags(), std::string(calls, 'H') + std::string(calls, 'L'))
+        << "the lower priority went first";
+    EXPECT_EQ(anira_handler_rt_error(low.m_handler), ANIRA_OK);
+    EXPECT_EQ(anira_handler_rt_error(high.m_handler), ANIRA_OK);
+}
+
+// ---- many sessions at once
+// ------------------------------------------------------------------------
+
+// Many Hard sessions on few realtime threads at once, of mixed hops, priorities and kinds
+// (stateless on two shared instances, stateful one chunk at a time), each driven by a thread of its
+// own as fast as it goes (ratio 0: the inference threads fall behind, structs run out, hops drop),
+// with a reset every 37 calls and each handler destroyed with its chunks in flight and made again:
+// every call returns without a failure, every release returns, and nothing hangs. Under
+// ThreadSanitizer the race check of the run list's sections, picks, holds, instance claims and
+// units together, with sessions coming and going.
+TEST(RunListSessions, ManySessionsWithResetsAndDestroysMidFlightRunCleanly) {
+    constexpr size_t k_sessions = 8;
+    constexpr int k_lives = 2;
+    constexpr int k_calls = 150;
+    constexpr std::array<int32_t, 4> k_priorities{90, 30, 80, 60};
+    const anira_test::Context context(3);
+    std::atomic<int> failures{0};
+    std::atomic<int> inferences{0};
+    std::vector<std::thread> drivers;
+    drivers.reserve(k_sessions);
+    for (size_t index = 0; index < k_sessions; ++index) {
+        drivers.emplace_back([&context, &failures, &inferences, &k_priorities, index] {
+            const int64_t hop = int64_t{64} << (index % 4);
+            const bool stateful = (index / 4) == 1;
+            anira_test::GateEngine engine;
+            for (int life = 0; life < k_lives; ++life) {
+                anira_test::Handler handler(context,
+                                            hop_model(hop, 2, stateful),
+                                            {},
+                                            {},
+                                            engine.engine());
+                if (handler.prepare(contract_at(static_cast<uint32_t>(hop),
+                                                2.0,
+                                                k_priorities[index % k_priorities.size()])) !=
+                    ANIRA_OK) {
+                    failures.fetch_add(1);
+                    return;
+                }
+                for (int call = 0; call < k_calls; ++call) {
+                    if (ANIRA_FAILED(process_block(handler.m_handler, static_cast<size_t>(hop)))) {
+                        failures.fetch_add(1);
+                    }
+                    if (call % 37 == 36) { anira_handler_reset(handler.m_handler); }
+                }
+                // Destroyed with chunks in flight: its release takes it off the run list and
+                // waits for them.
+                handler.destroy();
+            }
+            inferences.fetch_add(engine.m_calls.load());
+        });
+    }
+    for (std::thread& driver : drivers) { driver.join(); }
+    EXPECT_EQ(failures.load(), 0);
+    EXPECT_GT(inferences.load(), 0) << "no chunk ran";
+}

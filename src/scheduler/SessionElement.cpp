@@ -4,7 +4,6 @@
 #include <anira/abi/export.h>
 #include <anira/abi/status.h>
 #include <anira/abi/tensor.h>
-#include <concurrentqueue.h>
 
 #include <algorithm>
 #include <atomic>
@@ -28,8 +27,7 @@
 #include "../utils/Logger.h"
 #include "../utils/RtLatch.h"
 #include "ChunkStorage.h"
-#include "HardStream.h"        // IWYU pragma: keep (the complete Hard stream of m_hard_stream)
-#include "InstanceWaitList.h"  // IWYU pragma: keep (the complete wait list of PlanSlot)
+#include "HardStream.h"  // IWYU pragma: keep (the complete Hard stream of m_hard_stream)
 #include "TensorRun.h"
 
 namespace anira {
@@ -46,12 +44,10 @@ SessionElement::SessionElement(int new_session_id,
                                const capi::Derived& derived,
                                const capi::HardContract* hard,
                                uint32_t num_instances,
-                               moodycamel::ProducerToken&& producer_token,
                                anira::RtLatch* rt_latch,
                                std::atomic<uint32_t>* selection)
     : m_current_plan(selection != nullptr ? *selection : m_current_plan_own)
     , m_session_id(new_session_id)
-    , m_producer_token(std::move(producer_token))
     , m_handler(handler)
     , m_processor(processor)
     , m_internal_latency(std::move(internal_latency))
@@ -411,12 +407,8 @@ bool SessionElement::inference_threads_run_own_executor() const noexcept {
     return stateful() && !on_driver_thread();
 }
 
-bool SessionElement::has_dispatch_gate() const noexcept {
+bool SessionElement::one_chunk_at_a_time() const noexcept {
     return m_hard_stream != nullptr && inference_threads_run_own_executor();
-}
-
-size_t SessionElement::queue_capacity() const noexcept {
-    return has_dispatch_gate() ? 1 : m_num_structs;
 }
 
 bool SessionElement::own_executor() const noexcept {
@@ -455,26 +447,26 @@ void SessionElement::clear() {
 
 void SessionElement::complete_with_zeros(
     const std::shared_ptr<ThreadSafeStruct>& thread_safe_struct) noexcept {
-    // The global queue rejected the task (momentarily full), so this inference is
-    // dropped. Completing it with zeroed output keeps the stream time-aligned:
-    // the output side consumes the task at its correct position like any other
-    // and frees the struct, it just yields silence for this chunk.
+    // The chunk is not run (its ring had no room, its session is not running, or an offer's
+    // sequence wrapped onto another plan). Completing it with zeroed output keeps the stream
+    // time-aligned: the output side consumes it at its correct position like any other and frees
+    // the struct, it just yields silence for this chunk.
     // noexcept: a memset, plain stores, and the done signal (the completion word's fetch_or,
-    // and the semaphore's release for a registered waiter, see anira::Semaphore). The release
-    // of the dispatch gate that follows a drop therefore always runs.
+    // and the semaphore's release for a registered waiter, see anira::Semaphore). What the
+    // caller gives back behind a drop (an instance, a session's hold) therefore always goes back.
     thread_safe_struct->zero_outputs();
     thread_safe_struct->m_completed_as_zeros = true;  // before the done signal
     // The chunk's count on its plan slot goes back here while the chunk is the caller's: the
-    // driver thread's, or an inference thread's that claimed it through a hybrid ticket and drops
-    // it (InferenceThread::serve_ticket, a sequence that wrapped onto another plan). Nothing for a
-    // chunk an inference thread's job completes this way: the job took the slot and gives the
-    // count back at its end.
+    // driver thread's, or an inference thread's that claimed it through a hybrid offer and drops
+    // it (InferenceThread::run_taken, a sequence that wrapped onto another plan). Nothing for a
+    // chunk an inference thread took off its slot first: that thread gives the count back at its
+    // end.
     thread_safe_struct->leave_slot();
     thread_safe_struct->m_completion.complete();
 }
 
-SessionElement::ThreadSafeStruct* SessionElement::ticket_chunk(uint32_t entry,
-                                                               uint32_t sequence) const noexcept {
+SessionElement::ThreadSafeStruct* SessionElement::offer_chunk(uint32_t entry,
+                                                              uint32_t sequence) const noexcept {
     if (!m_initialized.load(std::memory_order::seq_cst) || entry >= m_struct_pool.size()) {
         return nullptr;
     }
@@ -489,7 +481,7 @@ void SessionElement::prepare() {
 void SessionElement::prepare(const CustomLatencies& custom_latencies,
                              const RingDtypes& ring_dtypes) {
     // The Hard stream first: its latency sizes the pool (twice the steady-state bound) and its
-    // rings, and its dispatch chain is reset before the pool is rebuilt. A session without one
+    // rings. A session without one
     // runs one chunk per instance, the parallel inferences it is sized for.
     m_num_structs = m_hard_stream != nullptr ? m_hard_stream->prepare(custom_latencies, ring_dtypes)
                                              : m_num_instances;

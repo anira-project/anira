@@ -22,6 +22,7 @@
 #include "gtest/gtest.h"
 #include "scheduler/Core.h"
 #include "scheduler/InferenceThread.h"
+#include "scheduler/RunList.h"
 #include "scheduler/SessionElement.h"
 #include "scheduler/Warmup.h"
 
@@ -526,22 +527,22 @@ TEST(InferenceThreadTimer, AHostThreadRunsItsJobsWithTheTimerOfItsExecute) {
 #endif
 
 #if !defined(__EMSCRIPTEN__)
-// An inference thread under ANIRA_WAIT_BLOCKING sleeps on the queue between jobs and sees its
-// stop within a slice of its wait (5 ms, as late as the kernel's own timeout allows): a stop of a
-// thread asleep there joins long before any job comes.
-TEST(InferenceThreadWait, ABlockingThreadAsleepOnTheQueueStops) {
-    InferenceQueue queue(0);
-    scheduler::InferenceThread thread(queue, ANIRA_WAIT_BLOCKING);
+// An inference thread under ANIRA_WAIT_BLOCKING sleeps on the run list's semaphore between
+// chunks and sees its stop within a slice of its wait (5 ms, as late as the kernel's own timeout
+// allows): a stop of a thread asleep there joins long before any chunk comes.
+TEST(InferenceThreadWait, ABlockingThreadAsleepOnTheRunListStops) {
+    scheduler::RunList list;
+    scheduler::InferenceThread thread(list, ANIRA_WAIT_BLOCKING);
     ASSERT_TRUE(thread.start());
     const auto deadline =
         std::chrono::steady_clock::now() + std::chrono::seconds(anira_test::k_wait_s);
-    while (queue.sleepers() == 0 && std::chrono::steady_clock::now() < deadline) {
+    while (list.sleepers() == 0 && std::chrono::steady_clock::now() < deadline) {
         std::this_thread::yield();
     }
-    ASSERT_EQ(queue.sleepers(), 1U) << "the idle thread sleeps on the queue's semaphore";
+    ASSERT_EQ(list.sleepers(), 1U) << "the idle thread sleeps on the run list's semaphore";
     const auto stop = std::chrono::steady_clock::now();
     thread.stop();
     EXPECT_LT(std::chrono::steady_clock::now() - stop, std::chrono::seconds(1));
-    EXPECT_EQ(queue.sleepers(), 0U);
+    EXPECT_EQ(list.sleepers(), 0U);
 }
 #endif

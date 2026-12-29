@@ -171,9 +171,9 @@ The gates
        every name on static and shared legs, and the wasm link exports
        ``web/src/abi/exports_wasm.txt``.
    * - ``anira_exports``, ``anira_abi_namespaces``
-     - No engine runtime and no private dependency (``thl``, ``moodycamel``, ``nlohmann``) in the
-       library's or a plugin-shaped module's export table; no ``thl`` symbol outside ``thl::anira``
-       and no ``moodycamel`` one anywhere in the library (``cmake/abi-namespaces.cmake``).
+     - No engine runtime and no private dependency (``thl``, ``nlohmann``) in the library's or a
+       plugin-shaped module's export table; no ``thl`` symbol outside ``thl::anira`` anywhere in
+       the library (``cmake/abi-namespaces.cmake``).
    * - ``anira_abi_layout``
      - Every Tier-1 ``sizeof`` / ``offsetof`` and enum width, natively and under node, against
        ``abi/layout-0.txt``.

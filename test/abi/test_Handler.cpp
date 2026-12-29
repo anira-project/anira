@@ -43,6 +43,7 @@
 #include "handler_support.h"
 #include "scheduler/Core.h"
 #include "scheduler/InferenceThread.h"
+#include "scheduler/SessionElement.h"
 #include "utils/RingBuffer.h"
 
 namespace {
@@ -1194,15 +1195,15 @@ bool wait_until(Done&& done, std::chrono::milliseconds timeout) {
 
 }  // namespace
 
-// A pool stop does not wait for the jobs that wait for a busy instance. One instance, two
-// threads: the gate holds the first inference inside the engine and the second job waits on
-// the model's wait list while its thread goes back to the queue. Core::shutdown (the
-// library-unload hook's backstop, the one pool stop a live handler allows) tells every thread
-// first: the idle one leaves at once, and the holder, done with its inference, gives the
-// waiting job up (its chunk fails: zeros, ANIRA_ERROR_ENGINE on the latch, one log record)
-// instead of running it, so the stop returns as soon as the holder's inference does. The
-// handler is destroyed cleanly after.
-TEST(AbiHandler, APoolStopDoesNotWaitForAThreadWaitingForABusyInstance) {
+// A pool stop does not wait for the chunks that wait for a busy instance. One instance, two
+// threads: the gate holds the first inference inside the engine and the second chunk waits on
+// its session's ring of the run list (a thread takes a chunk only with an instance claimed), no
+// thread holding it. Core::shutdown (the library-unload hook's backstop, the one pool stop a live
+// handler allows) tells every thread first: the idle one leaves at once, and the holder leaves
+// once its inference is done, so the stop returns as soon as the holder's inference does. The
+// waiting chunk stays on its ring, nothing given up, and the handler is destroyed cleanly after
+// (its release completes the chunk as zeros).
+TEST(AbiHandler, APoolStopDoesNotWaitForAChunkWaitingForABusyInstance) {
     const Context context(2);
     anira::ModelConfig model = gain_with_custom();
     model.max_instances(1);
@@ -1217,10 +1218,9 @@ TEST(AbiHandler, APoolStopDoesNotWaitForAThreadWaitingForABusyInstance) {
     anira_handler* h = handler.m_handler;
     ASSERT_EQ(anira_num_realtime_threads(), 2U);
     anira_drain_log();
-    RecordCollector collector;
 
     // Two blocks, two inferences: the first holds the instance behind the closed gate, the
-    // second waits on the wait list.
+    // second waits on its ring.
     gate.m_open.store(false);
     for (size_t k = 1; k <= 2; ++k) {
         const std::vector<float> in = ramp(k);
@@ -1230,9 +1230,9 @@ TEST(AbiHandler, APoolStopDoesNotWaitForAThreadWaitingForABusyInstance) {
     }
     ASSERT_TRUE(
         wait_until([&gate]() { return gate.m_entered.load() == 1; }, std::chrono::seconds(5)));
-    // The idle thread polls the queue every 100 us at most: after 200 ms the job waits.
     std::this_thread::sleep_for(std::chrono::milliseconds(200));
     EXPECT_EQ(gate.m_entered.load(), 1) << "one instance, one inference inside the engine";
+    EXPECT_EQ(anira_test::session_of(h)->m_actor.size(), 1U) << "the second chunk waits";
 
     std::atomic<bool> stopped{false};
     std::thread stopper([&stopped]() {
@@ -1251,13 +1251,10 @@ TEST(AbiHandler, APoolStopDoesNotWaitForAThreadWaitingForABusyInstance) {
     gate.m_open.store(true);
     stopper.join();
     EXPECT_EQ(anira_num_realtime_threads(), 0U);
-    EXPECT_EQ(gate.m_calls.load(), 1) << "the waiter's chunk never reached the engine";
+    EXPECT_EQ(gate.m_calls.load(), 1) << "the waiting chunk never reached the engine";
     EXPECT_EQ(gate.m_entered.load(), 1);
-    EXPECT_EQ(anira_handler_rt_error(h), ANIRA_ERROR_ENGINE) << "the given-up chunk failed";
-    anira_drain_log();
-#ifdef ENABLE_LOGGING
-    EXPECT_EQ(anira_test::count_records(collector, "stopped before an instance", "rt"), 1U);
-#endif
+    EXPECT_EQ(anira_test::session_of(h)->m_actor.size(), 1U) << "it is still on its ring";
+    EXPECT_EQ(anira_handler_rt_error(h), ANIRA_OK) << "nothing was given up";
 }
 
 TEST(AbiHandler, GeneratorSetsItsStaticInputAndPopPulls) {
