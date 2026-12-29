@@ -3688,7 +3688,7 @@ std::optional<LegalWindows> legal_windows(int64_t window_min,
 // the anchor's windows [anchor_min, anchor_max]: a whole count only where the anchor's window is
 // a multiple of den (k * den gives k * num), so its smallest is the first such multiple's and its
 // largest the last's (ANIRA_UNBOUNDED under an unbounded anchor, or past int64). No rest product:
-// a largest below the smallest means no anchor window is such a multiple.
+// a largest below the smallest means no count of the anchor's range is such a multiple.
 struct FollowerRange {
     std::optional<int64_t> m_min;  ///< nothing: the smallest passes int64
     int64_t m_max = ANIRA_UNBOUNDED;
@@ -3911,9 +3911,12 @@ anira::scheduler::JobForm job_form(const anira_model_config& model,
                             "model: " + job_slot_text(is_input, i, spec) +
                                 ": its smallest window, the anchor's smallest " +
                                 std::to_string(anchor.m_min) +
-                                " rounded up to a multiple of its time ratio's denominator " +
-                                std::to_string(slot.m_ratio_den) + ", by its time ratio " +
-                                ratio_text +
+                                (slot.m_ratio_den > 1
+                                     ? " rounded up to a multiple of its time ratio's "
+                                       "denominator " +
+                                           std::to_string(slot.m_ratio_den) + ","
+                                     : std::string()) +
+                                " by its time ratio " + ratio_text +
                                 ", passes int64: no job could run; set a smaller window_min of "
                                 "the anchor or a smaller time ratio");
                     }

@@ -173,11 +173,33 @@ anira_status host_tensor_status(const anira_tensor& tensor,
             }
         }
     }
-    const size_t element_size = anira::tensor_run::dtype_size(slot.m_dtype);
+    // Every product the conformance check and the copies form over the descriptor fits int64: the
+    // extents' (zero extents aside, as a packed stride steps over them) and the largest element
+    // offset, in bytes. A descriptor past it describes no memory a host has.
+    const auto element_size = static_cast<int64_t>(anira::tensor_run::dtype_size(slot.m_dtype));
+    int64_t product = 1;
+    int64_t reach = 0;
+    for (uint32_t axis = planar ? 1U : 0U; axis < tensor.ndim; ++axis) {
+        const int64_t extent = tensor.shape[axis];
+        if (extent == 0) { continue; }
+        const int64_t stride = any_stride ? tensor.strides[axis] : 0;
+        if (product > INT64_MAX / extent ||
+            (stride > 0 && extent - 1 > (INT64_MAX - reach) / stride)) {
+            why = "the tensor's extents or strides address past int64";
+            return ANIRA_ERROR_INVALID_ARGUMENT;
+        }
+        product *= extent;
+        reach += (extent - 1) * stride;
+    }
+    if (!any_stride) { reach = product - 1; }
+    if (element_size > 0 && reach > INT64_MAX / element_size) {
+        why = "the tensor's extents or strides address past int64";
+        return ANIRA_ERROR_INVALID_ARGUMENT;
+    }
     if (!planar && element_size > 1 &&
         (reinterpret_cast<uintptr_t>(
              anira::scheduler::job_tensor::first_element(tensor)) %  // NOLINT
-         element_size) != 0) {
+         static_cast<size_t>(element_size)) != 0) {
         why = "the tensor's memory does not start on a multiple of its element size";
         return ANIRA_ERROR_INVALID_ARGUMENT;
     }

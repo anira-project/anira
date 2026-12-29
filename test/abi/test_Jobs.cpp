@@ -1786,12 +1786,59 @@ TEST(AbiJobs, AFollowerOfAReducedRatioRunsOnlyOnMultiplesOfItsDenominator) {
     EXPECT_EQ(submit_row(handler.get(), row(source.data(), 6), row(made.data(), 4), &status),
               ANIRA_TICKET_INVALID);
     EXPECT_EQ(status, ANIRA_ERROR_CONFIG) << "6 is no multiple of 4";
+    // 5 by 3/4 truncates to 3, a legal window of the output: only the exact count refuses it.
+    EXPECT_EQ(submit_row(handler.get(), row(source.data(), 5), row(made.data(), 3), &status),
+              ANIRA_TICKET_INVALID);
+    EXPECT_EQ(status, ANIRA_ERROR_CONFIG) << "5 is no multiple of 4";
+}
+
+// A host descriptor whose extents address past int64 is refused at submit before any product over
+// it (the packed strides, the conformance check): under an unbounded window a [2, 2^62] float
+// tensor counts 2^63 elements.
+TEST(AbiJobs, ADescriptorAddressingPastInt64IsRefused) {
+    const Context context;
+    ModelConfig model = custom_model();
+    for (const bool is_input : {true, false}) {
+        TensorSpec spec(is_input ? "in" : "out", ANIRA_DTYPE_F32, ANIRA_ROLE_BUFFER);
+        spec.axis(0, ANIRA_AXIS_ANY, 2).axis(1, ANIRA_AXIS_TIME, ANIRA_DYNAMIC);
+        if (is_input) {
+            model.input(spec);
+        } else {
+            model.output(spec);
+        }
+    }
+    const IdentityHandler handler(context, async_contract(), std::move(model));
+    ASSERT_EQ(handler.m_status, ANIRA_OK) << handler.m_handler.m_err.message;
+    AlignedFloats data(16);
+    anira_tensor input{};
+    const std::array<int64_t, 2> past{2, int64_t{1} << 62};
+    anira_tensor_init_host(&input, data.data(), ANIRA_DTYPE_F32, 2, past.data());
+    anira_tensor output{};
+    anira_tensor_init_host(&output, data.data(), ANIRA_DTYPE_F32, 2, past.data());
+    anira_ticket ticket = ANIRA_TICKET_INVALID;
+    EXPECT_EQ(
+        anira_handler_submit(handler.get(), &input, 1, &output, 1, nullptr, -1.0, nullptr, &ticket),
+        ANIRA_ERROR_INVALID_ARGUMENT);
+    EXPECT_EQ(ticket, ANIRA_TICKET_INVALID);
+    // Strides that reach past it with few elements: [2, 2] at a stride of 2^62 on the channel.
+    const std::array<int64_t, 2> two{2, 2};
+    anira_tensor_init_host(&input, data.data(), ANIRA_DTYPE_F32, 2, two.data());
+    input.strides[0] = int64_t{1} << 62;
+    input.strides[1] = 1;
+    anira_tensor_init_host(&output, data.data(), ANIRA_DTYPE_F32, 2, two.data());
+    EXPECT_EQ(
+        anira_handler_submit(handler.get(), &input, 1, &output, 1, nullptr, -1.0, nullptr, &ticket),
+        ANIRA_ERROR_INVALID_ARGUMENT)
+        << "2^62 elements of 4 bytes";
+    EXPECT_EQ(ticket, ANIRA_TICKET_INVALID);
 }
 
 // A padded job's window is counted without an addition past int64: a one-byte anchor of window
 // [1, INT64_MAX] on quantum 5 (its largest INT64_MAX - 2) and a job of INT64_MAX - 3 under
 // ANIRA_PAD_ZEROS pads to INT64_MAX - 2, which ANIRA_EDGE_ZERO_COPY cannot stage: refused at
-// submit, no ticket (the sum wrapped, and the job ran off the grid in place). 64 bits.
+// submit, no ticket. The old sum wrapped past int64: CI's ASan+UBSan leg (halt_on_error) stops
+// on it; elsewhere time_extent_status refuses the unpadded run as no legal window, so the
+// status alone does not tell the two apart. 64 bits.
 TEST(AbiJobs, APaddedWindowNearInt64sEndIsCountedWithoutOverflow) {
     const Context context;
     ModelConfig model = custom_model();
@@ -2373,6 +2420,23 @@ TEST(AbiJobs, ThePrepareRefusesWhatNoJobCouldRun) {
         EXPECT_NE(message.find("together"), std::string::npos) << message;
         EXPECT_NE(message.find("'b'"), std::string::npos) << message;
         EXPECT_NE(message.find("extents are the spec's"), std::string::npos) << message;
+    }
+    {
+        // An anchor range [4, 5] holds no multiple of the ratio 2^62/3's denominator: refused as
+        // such, though its smallest count (6 by the ratio) passes int64 too.
+        ModelConfig model = custom_model();
+        TensorSpec in = buffer_tensor("in", 5);
+        in.window(4, 5, 0);
+        model.input(in);
+        TensorSpec cond = buffer_tensor("cond", k_window_max, /*window=*/false);
+        cond.time_ratio(int64_t{1} << 62, 3);
+        model.input(cond);
+        model.output(buffer_tensor("out", 5, /*window=*/false));
+        const IdentityHandler handler(context, async_contract(), std::move(model));
+        EXPECT_EQ(handler.m_status, ANIRA_ERROR_CONFIG);
+        const std::string message = handler.m_handler.m_err.message;
+        EXPECT_NE(message.find("denominator 3"), std::string::npos) << message;
+        EXPECT_EQ(message.find("smallest window"), std::string::npos) << message;
     }
     {
         // A follower whose smallest window, the anchor's 2^33 by its ratio 2^31, passes int64:
