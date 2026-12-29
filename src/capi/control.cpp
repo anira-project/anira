@@ -35,6 +35,7 @@
 #include <memory>
 #include <mutex>
 #include <new>
+#include <numeric>
 #include <optional>
 #include <span>
 #include <string>
@@ -3692,7 +3693,8 @@ int64_t scaled_window(int64_t window, int64_t num, int64_t den, bool round_up) n
     if (whole != 0 && num > INT64_MAX / whole) { return ANIRA_UNBOUNDED; }
     if (rest != 0 && num > INT64_MAX / rest) { return ANIRA_UNBOUNDED; }
     const int64_t base = whole * num;
-    const int64_t extra = round_up ? ((rest * num) + den - 1) / den : (rest * num) / den;
+    const int64_t part = rest * num;
+    const int64_t extra = (part / den) + (round_up && part % den != 0 ? 1 : 0);
     return base > INT64_MAX - extra ? ANIRA_UNBOUNDED : base + extra;
 }
 
@@ -3702,37 +3704,57 @@ std::string job_slot_text(bool is_input, size_t slot, const anira_tensor_spec& s
            spec.m_name + "'";
 }
 
-// A job slot's template: the extents every plan loads and warms up at (engine::Model, the
-// warm-up's scratch): its Time axis at its largest window, a data-dependent axis at the warm-up's
-// capacity of 1, every other extent the spec's.
-std::vector<int64_t> template_of(const anira::scheduler::JobSlot& slot) {
+// A job slot's extents as every plan's record holds them (engine::Model, in the spec's order):
+// its Time axis at its largest window (unbounded: ANIRA_DYNAMIC), a data-dependent axis
+// ANIRA_DATA_DEPENDENT, every other extent the spec's.
+std::vector<int64_t> job_record_extents(const anira::scheduler::JobSlot& slot) {
     std::vector<int64_t> dims = slot.m_dims;
     if (slot.m_time_axis.has_value()) { dims[*slot.m_time_axis] = slot.m_window_max; }
+    return dims;
+}
+
+// The extents every plan loads and warms up at (the warm-up's scratch): the record's, a
+// data-dependent axis at the warm-up's capacity of 1.
+std::vector<int64_t> job_warm_up_extents(const anira::scheduler::JobSlot& slot) {
+    std::vector<int64_t> dims = job_record_extents(slot);
     if (slot.m_data_dependent_axis.has_value()) { dims[*slot.m_data_dependent_axis] = 1; }
     return dims;
 }
 
-// The refusal of a slot whose bytes pass the address space: the slot, its extents, and what bounds
-// them (a window_max where its Time axis follows the anchor; the spec's window for a window of its
-// own; the spec's extents otherwise).
-std::string past_address_space(bool is_input,
-                               size_t slot,
-                               const anira_tensor_spec& spec,
-                               const anira::scheduler::JobSlot& job) {
+// A slot's warm-up extents as a refusal names them.
+std::string job_extents_text(const anira::scheduler::JobSlot& slot) {
     std::string extents;
-    for (const int64_t extent : template_of(job)) {
+    for (const int64_t extent : job_warm_up_extents(slot)) {
         extents += (extents.empty() ? "" : ", ") + std::to_string(extent);
     }
-    std::string bound = "its extents are the spec's";
-    if (job.m_time_axis.has_value()) {
-        bound = job.m_follows_anchor
-                    ? "set a smaller window_max (the contract's, or the spec's window)"
-                    : "set a smaller window (the spec's: the contract's window_max does not cap a "
-                      "tensor that does not follow the anchor)";
-    }
-    return job_slot_text(is_input, slot, spec) + ", [" + extents +
-           "] elements at its largest window, which holds more bytes than this address space: " +
-           bound;
+    return "[" + extents + "] elements" +
+           (slot.m_time_axis.has_value() ? " at its largest window" : "");
+}
+
+// What bounds a slot's bytes, as a refusal advises: a window_max where its Time axis follows the
+// anchor, the spec's window for a window of its own, the spec's extents without a Time axis the
+// job sets.
+std::string job_bound_text(const anira::scheduler::JobSlot& slot) {
+    if (!slot.m_time_axis.has_value()) { return "its extents are the spec's"; }
+    return slot.m_follows_anchor
+               ? "set a smaller window_max (the contract's, or the spec's window)"
+               : "set a smaller window (the spec's: the contract's window_max does not cap a "
+                 "tensor that does not follow the anchor)";
+}
+
+// The refusal of a slot whose bytes at its warm-up extents pass the address space: the slot, its
+// extents, and what bounds them.
+std::string past_address_space_text(bool is_input,
+                                    size_t slot,
+                                    const anira_tensor_spec& spec,
+                                    const anira::scheduler::JobSlot& job) {
+    return "contract: " + job_slot_text(is_input, slot, spec) + " holds more bytes than this " +
+           "address space at " + job_extents_text(job) + ": " + job_bound_text(job);
+}
+
+// A window bound as a refusal names it.
+std::string window_text(int64_t window) {
+    return window == ANIRA_UNBOUNDED ? std::string("unbounded") : std::to_string(window);
 }
 
 // The form of an Async handler's jobs (scheduler::JobForm), from the first variant and its
@@ -3745,12 +3767,14 @@ std::string past_address_space(bool is_input,
 // is its extents with the Time axis at its effective maximum; none for an unbounded one, a
 // data-dependent output, a State slot, and a Buffer input under the edge cost
 // ANIRA_EDGE_ZERO_COPY (submit binds it in place or refuses it). `stage_inputs`: the processor
-// fills before_inference, so every input of a job is staged (JobForm::m_stage_inputs). Throws
-// ANIRA_ERROR_CONFIG, ahead of any load, for a window_max below the anchor's window_min, a range
-// without a legal window, an output that follows an anchor the model does not have, an
-// unbounded input that before_inference would stage, and a slot or a chunk whose bytes at the
-// largest window do not fit the address space (the template every plan loads at, and the
-// chunk's storage).
+// fills before_inference, so every input of a job is staged (JobForm::m_stage_inputs). A
+// follower's ratio is kept in lowest terms. Throws ANIRA_ERROR_CONFIG, ahead of any load, for a
+// window_max below the anchor's window_min, an anchor or a follower without a legal window (a
+// follower's: its own window within the anchor's by its ratio), an output that follows an anchor
+// the model does not have, a follower without a window of its own whose largest window passes
+// int64, an unbounded input that before_inference would stage, a slot whose bytes at the extents
+// every plan loads and warms up at do not fit the address space (job_warm_up_extents, every
+// bounded slot, stored or not), and a chunk whose storage at the largest windows does not.
 anira::scheduler::JobForm job_form(const anira_model_config& model,
                                    const anira::capi::Derived& derived,
                                    const anira_contract& snapshot,
@@ -3838,9 +3862,14 @@ anira::scheduler::JobForm job_form(const anira_model_config& model,
                                               "input with a Time axis as the anchor");
                     }
                     slot.m_follows_anchor = true;
-                    slot.m_ratio_num = has_ratio ? spec.m_ratio_num : 1;
-                    slot.m_ratio_den =
+                    // In lowest terms: a whole count by the ratio is then a multiple of its
+                    // denominator, and no product of the spec's terms passes int64 needlessly.
+                    const int64_t num = has_ratio ? spec.m_ratio_num : 1;
+                    const int64_t den =
                         has_ratio ? (spec.m_ratio_den != 0 ? spec.m_ratio_den : 1) : 1;
+                    const int64_t common = std::gcd(num, den);
+                    slot.m_ratio_num = num / common;
+                    slot.m_ratio_den = den / common;
                     // Its extent is the anchor's by the ratio; its own window bounds it beside.
                     const int64_t follower_min =
                         scaled_window(anchor.m_min, slot.m_ratio_num, slot.m_ratio_den, true);
@@ -3857,7 +3886,9 @@ anira::scheduler::JobForm job_form(const anira_model_config& model,
                                               std::to_string(anchor.m_max) + " by its time ratio " +
                                               std::to_string(slot.m_ratio_num) + "/" +
                                               std::to_string(slot.m_ratio_den) +
-                                              ", passes int64: set a smaller window_max");
+                                              ", passes int64: set a smaller window_max (the "
+                                              "contract's, or the anchor spec's window), or give "
+                                              "the tensor a window of its own");
                     }
                     slot.m_window_min = std::max(row.m_window_min, follower_min);
                     slot.m_window_max = row.m_window_max == ANIRA_UNBOUNDED ? follower_max
@@ -3865,6 +3896,20 @@ anira::scheduler::JobForm job_form(const anira_model_config& model,
                                             ? row.m_window_max
                                             : std::min(row.m_window_max, follower_max);
                     slot.m_quantum = row.m_window_quantum;
+                    if (!legal_windows(slot.m_window_min, slot.m_window_max, slot.m_quantum)
+                             .has_value()) {
+                        throw StatusError(
+                            ANIRA_ERROR_CONFIG,
+                            "model: " + job_slot_text(is_input, i, spec) +
+                                " follows the anchor by its time ratio " +
+                                std::to_string(slot.m_ratio_num) + "/" +
+                                std::to_string(slot.m_ratio_den) + ", which gives it windows [" +
+                                window_text(follower_min) + ", " + window_text(follower_max) +
+                                "]; its own window [" + window_text(row.m_window_min) + ", " +
+                                window_text(row.m_window_max) + "] (window_quantum " +
+                                std::to_string(row.m_window_quantum) +
+                                ") leaves it no legal window there: no job could run");
+                    }
                 } else {
                     // An input of its own window: its spec's legal windows.
                     const std::optional<LegalWindows> own =
@@ -3898,12 +3943,12 @@ anira::scheduler::JobForm job_form(const anira_model_config& model,
                                       " is unbounded, and anira stages nothing of a job's size; "
                                       "set a window_max");
             }
-            // The slot at its template fits the address space: the extents every plan loads and
-            // warms up at (the Time axis at its largest window, a data-dependent axis at the
-            // warm-up's capacity of 1), stored or not; its buffer in the chunk is in the sum below.
+            // The slot fits the address space at the extents every plan loads and warms up at
+            // (job_warm_up_extents), stored or not; its buffer in the chunk is in the sum below.
             if (!slot.unbounded() &&
-                !anira::tensor_run::bytes_of(template_of(slot), slot.m_dtype).has_value()) {
-                throw StatusError(ANIRA_ERROR_CONFIG, past_address_space(is_input, i, spec, slot));
+                !anira::tensor_run::bytes_of(job_warm_up_extents(slot), slot.m_dtype).has_value()) {
+                throw StatusError(ANIRA_ERROR_CONFIG,
+                                  past_address_space_text(is_input, i, spec, slot));
             }
         }
         return slots;
@@ -3911,10 +3956,11 @@ anira::scheduler::JobForm job_form(const anira_model_config& model,
     form.m_inputs = side(true);
     form.m_outputs = side(false);
     // The chunk's storage, every stored slot rounded up to the default boundary (the session's
-    // chunk sums again at the plans' alignment: ThreadSafeStruct); the slot at which the sum passes
-    // the address space is named.
+    // chunk sums again at the plans' alignment: ThreadSafeStruct); the refusal names the slot at
+    // which the sum passes the address space (each slot fits on its own: checked above).
     constexpr size_t k_boundary = anira::engine::Loaded::k_default_buffer_alignment;
     size_t chunk = 0;
+    bool windowed = false;
     for (const bool is_input : {true, false}) {
         const std::vector<anira::scheduler::JobSlot>& slots =
             is_input ? form.m_inputs : form.m_outputs;
@@ -3922,15 +3968,20 @@ anira::scheduler::JobForm job_form(const anira_model_config& model,
         for (size_t i = 0; i < slots.size(); ++i) {
             const anira::scheduler::JobSlot& slot = slots[i];
             if (!slot.has_storage()) { continue; }
+            windowed = windowed || slot.m_time_axis.has_value();
             const std::optional<size_t> bytes =
                 anira::tensor_run::bytes_of(slot.m_storage_dims, slot.m_dtype);
             const std::optional<size_t> padded =
                 bytes.has_value() ? anira::tensor_run::padded(*bytes, k_boundary) : std::nullopt;
             if (!padded.has_value() || *padded > SIZE_MAX - chunk) {
-                throw StatusError(ANIRA_ERROR_CONFIG,
-                                  "contract: the chunk's storage of a job's tensors passes this "
-                                  "address space at " +
-                                      past_address_space(is_input, i, specs[i], slot));
+                throw StatusError(
+                    ANIRA_ERROR_CONFIG,
+                    "contract: the chunk's storage of a job's tensors, every stored slot up to " +
+                        job_slot_text(is_input, i, specs[i]) + " (" + job_extents_text(slot) +
+                        "), passes this address space together: " +
+                        (windowed ? std::string("set a smaller window_max (the contract's, or the "
+                                                "spec's window)")
+                                  : std::string("the stored slots' extents are the spec's")));
             }
             chunk += *padded;
         }
@@ -4005,8 +4056,9 @@ void check_async_contract(const anira_model_config& model,
 // boundary it needs (PlanSlot::m_in_place_inputs, m_buffer_alignment). Then two refusals that
 // need the loaded models: under an unbounded effective window a slot that a plan would stage
 // (D3: anira holds nothing of the job's size; ANIRA_ERROR_CONFIG naming window_max), and a
-// data-dependent output whose engine side has another rank or order than its spec (a layout:
-// the destination's description is the spec's, ANIRA_ERROR_NOT_SUPPORTED naming the plan).
+// data-dependent output whose engine side has other extents than the record of its slot holds
+// (job_record_extents: a layout moved an axis; the destination's description is the spec's,
+// ANIRA_ERROR_NOT_SUPPORTED naming the plan).
 void bind_job_plans(const anira_handler& handler,
                     anira::SessionElement& session,
                     const anira::scheduler::JobForm& form) {
@@ -4040,7 +4092,8 @@ void bind_job_plans(const anira_handler& handler,
                 if (!is_input && marked.has_value()) {
                     const std::vector<anira::engine::TensorInfo>& engine_side =
                         loaded.model().m_outputs;
-                    if (i >= engine_side.size() || engine_side[i].m_dims != slots[i].m_dims) {
+                    if (i >= engine_side.size() ||
+                        engine_side[i].m_dims != job_record_extents(slots[i])) {
                         throw StatusError(ANIRA_ERROR_NOT_SUPPORTED,
                                           "plan " + std::to_string(index) + ": " +
                                               job_slot_text(false, i, spec) +

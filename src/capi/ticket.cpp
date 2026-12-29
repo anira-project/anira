@@ -205,8 +205,8 @@ int64_t padded_window(const JobSlot& slot, int64_t extent) noexcept ANIRA_NONBLO
 // a * num / den when it is a count; -1 otherwise, a negative anchor and a product past int64
 // included (the anchor's extent is the host's, read before its own check).
 int64_t follow(int64_t anchor, const JobSlot& slot) noexcept ANIRA_NONBLOCKING {
-    if (slot.m_ratio_num == slot.m_ratio_den) { return anchor; }
     if (anchor < 0 || slot.m_ratio_num <= 0 || slot.m_ratio_den <= 0) { return -1; }
+    if (slot.m_ratio_num == slot.m_ratio_den) { return anchor; }
     const int64_t num = slot.m_ratio_num;
     const int64_t whole = anchor / slot.m_ratio_den;
     const int64_t rest = anchor % slot.m_ratio_den;

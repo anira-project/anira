@@ -31,3 +31,16 @@ TEST(TensorRun, BytesOfCountsOrAnswersNothingPastTheAddressSpace) {
                   std::nullopt);
     }
 }
+
+// A chunk's buffers start on the alignment: the round-up of a byte count, nothing where it passes
+// size_t (the chunk's sums refuse it).
+TEST(TensorRun, PaddedRoundsUpToTheAlignmentAndAnswersNothingPastSizeT) {
+    EXPECT_EQ(anira::tensor_run::padded(0, 64), std::optional<size_t>(0));
+    EXPECT_EQ(anira::tensor_run::padded(1, 64), std::optional<size_t>(64));
+    EXPECT_EQ(anira::tensor_run::padded(64, 64), std::optional<size_t>(64));
+    EXPECT_EQ(anira::tensor_run::padded(65, 64), std::optional<size_t>(128));
+    EXPECT_EQ(anira::tensor_run::padded(7, 1), std::optional<size_t>(7));
+    EXPECT_EQ(anira::tensor_run::padded(SIZE_MAX - 63, 64), std::optional<size_t>(SIZE_MAX - 63));
+    EXPECT_EQ(anira::tensor_run::padded(SIZE_MAX - 62, 64), std::nullopt);
+    EXPECT_EQ(anira::tensor_run::padded(SIZE_MAX, 64), std::nullopt);
+}

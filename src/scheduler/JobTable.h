@@ -125,9 +125,9 @@ struct JobSlot {
     int64_t m_window_min = 0;
     int64_t m_window_max = 0;
     int64_t m_quantum = 0;
-    /// The slot's Time extent follows the anchor's by m_ratio_num / m_ratio_den (the anchor
-    /// itself 1/1, an output without a declared ratio 1/1); false for an input that is a window of
-    /// its own (no ratio declared).
+    /// The slot's Time extent follows the anchor's by m_ratio_num / m_ratio_den, in lowest terms
+    /// (the anchor itself 1/1, an output without a declared ratio 1/1); false for an input that is
+    /// a window of its own (no ratio declared).
     bool m_follows_anchor = false;
     int64_t m_ratio_num = 1;
     int64_t m_ratio_den = 1;

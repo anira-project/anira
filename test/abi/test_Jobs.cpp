@@ -1724,6 +1724,53 @@ TEST(AbiJobs, AFollowerOfAnAnchorExtentNearInt64sEndIsRefused) {
     EXPECT_EQ(ticket, ANIRA_TICKET_INVALID);
 }
 
+// A follower's ratio counts in lowest terms: 2^61/2^60 is 2/1, so an anchor window of 4 gives the
+// follower 8, which the spec's terms would carry past int64 (the prepare refused it as such).
+TEST(AbiJobs, AFollowersRatioCountsInLowestTerms) {
+    const Context context;
+    ModelConfig model = custom_model();
+    model.input(buffer_tensor("in", 4));
+    TensorSpec cond = buffer_tensor("cond", k_window_max, /*window=*/false);
+    cond.time_ratio(int64_t{1} << 61, int64_t{1} << 60);
+    model.input(cond);
+    model.output(buffer_tensor("out", 4, /*window=*/false));
+    const IdentityHandler handler(context, async_contract(), std::move(model));
+    ASSERT_EQ(handler.m_status, ANIRA_OK) << handler.m_handler.m_err.message;
+    AlignedFloats a(4);
+    AlignedFloats b(8);
+    AlignedFloats c(4);
+    for (size_t i = 0; i < 4; ++i) { a[i] = static_cast<float>(i) + 1.0F; }
+    const std::array<anira_tensor, 2> inputs{row(a.data(), 4), row(b.data(), 8)};
+    const anira_tensor out = row(c.data(), 4);
+    anira_ticket ticket = ANIRA_TICKET_INVALID;
+    ASSERT_EQ(anira_handler_submit(handler.get(),
+                                   inputs.data(),
+                                   2,
+                                   &out,
+                                   1,
+                                   nullptr,
+                                   -1.0,
+                                   nullptr,
+                                   &ticket),
+              ANIRA_OK)
+        << handler.m_handler.m_err.message;
+    EXPECT_EQ(wait_ended(handler.get(), ticket), ANIRA_TICKET_DONE);
+    for (size_t i = 0; i < 4; ++i) { EXPECT_EQ(c[i], a[i]) << i; }
+    const std::array<anira_tensor, 2> off{row(a.data(), 4), row(b.data(), 6)};
+    anira_ticket refused = ANIRA_TICKET_INVALID;
+    EXPECT_EQ(anira_handler_submit(handler.get(),
+                                   off.data(),
+                                   2,
+                                   &out,
+                                   1,
+                                   nullptr,
+                                   -1.0,
+                                   nullptr,
+                                   &refused),
+              ANIRA_ERROR_CONFIG)
+        << "the follower's extent is the anchor's by the ratio, 8";
+}
+
 // A follower's inference runs at the anchor's window by its ratio, which must be a legal window
 // of its own: a follower input whose own window is smaller than the anchor's is refused above it,
 // and so is a discarded output (both would overflow the chunk's storage, sized at their own).
@@ -2018,14 +2065,67 @@ private:
 
 }  // namespace
 
+// A processor's before_inference under the edge cost ZERO_COPY is refused over a Buffer input
+// (ThePrepareRefusesWhatNoJobCouldRun), not over a Static one: a job may leave a Static input
+// empty, taking the handler's store into the slot's storage, so nothing of the host's is staged.
+// A model whose job inputs are Static alone prepares and runs such a job; a job that carries its
+// Static input is refused at submit (it would be staged under the cost).
+TEST(AbiJobs, AStaticOnlyModelRunsUnderABeforeInferenceProcessorAndZeroCopy) {
+    const Context context;
+    const std::vector<anira_backend_id> candidates = custom_candidates();
+    anira_processor_desc processor = ANIRA_PROCESSOR_DESC_INIT;
+    processor.before_inference = quiet_hook;
+    const std::array<anira_processor_desc, 1> processors{processor};
+    anira::Async async;
+    async.edge_cost = ANIRA_EDGE_ZERO_COPY;
+    {
+        // A Static input may be left empty (the handler's store, no tensor of the host's): a
+        // model whose job inputs are Static alone prepares.
+        IdentityRig rig;
+        Handler statics(context, static_model(), candidates, processors, rig.m_engine.engine());
+        anira_error err = ANIRA_ERROR_INIT;
+        ASSERT_EQ(statics.prepare(ContractHandle(async), &err), ANIRA_OK) << err.message;
+        AlignedFloats value(4);
+        AlignedFloats copy(4);
+        const anira_tensor none = empty_tensor();
+        const anira_tensor out = of_shape(copy.data(), {4});
+        anira_ticket ticket = ANIRA_TICKET_INVALID;
+        ASSERT_EQ(anira_handler_submit(statics.m_handler,
+                                       &none,
+                                       1,
+                                       &out,
+                                       1,
+                                       nullptr,
+                                       -1.0,
+                                       nullptr,
+                                       &ticket),
+                  ANIRA_OK)
+            << "an empty Static input takes the store: nothing of the host's is staged";
+        EXPECT_EQ(wait_ended(statics.m_handler, ticket), ANIRA_TICKET_DONE);
+        const anira_tensor in = of_shape(value.data(), {4});
+        anira_ticket refused = ANIRA_TICKET_INVALID;
+        EXPECT_EQ(anira_handler_submit(statics.m_handler,
+                                       &in,
+                                       1,
+                                       &out,
+                                       1,
+                                       nullptr,
+                                       -1.0,
+                                       nullptr,
+                                       &refused),
+                  ANIRA_ERROR_CONFIG)
+            << "a Static input of the host's would be staged under the cost";
+    }
+}
+
 // What the prepare refuses because no job could run, every refusal ahead of any load: a plan that
 // copies a slot under an unbounded window (nothing of the job's size is staged), the edge cost
 // ZERO_COPY over such a plan (no plan left), a processor's before_inference under the edge cost
-// ZERO_COPY over a Buffer input (every input staged; a Static-only model runs, its jobs leaving the
-// Static input empty), a slot without storage whose template passes the address space, an
-// independent input or a data-dependent output past it, a follower of no window of its own whose
-// largest window passes int64, and a chunk whose slots fit the address space one by one but not
-// together.
+// ZERO_COPY over a Buffer input (every input staged), a slot without storage whose template passes
+// the address space, an independent input, a slot without a Time axis or a data-dependent output
+// past it, a follower whose own window holds none of the anchor's by its ratio, a follower of no
+// window of its own whose largest window passes int64, and a chunk whose slots fit the address
+// space one by one but not together.
 TEST(AbiJobs, ThePrepareRefusesWhatNoJobCouldRun) {
     const Context context;
     const std::vector<anira_backend_id> candidates = custom_candidates();
@@ -2064,42 +2164,6 @@ TEST(AbiJobs, ThePrepareRefusesWhatNoJobCouldRun) {
             << handler.m_handler.m_err.message;
         EXPECT_NE(std::string(handler.m_handler.m_err.message).find("'in'"), std::string::npos)
             << "names the Buffer input";
-        // A Static input may be left empty (the handler's store, no tensor of the host's): a
-        // model whose job inputs are Static alone prepares.
-        IdentityRig rig;
-        Handler statics(context, static_model(), candidates, processors, rig.m_engine.engine());
-        anira_error err = ANIRA_ERROR_INIT;
-        ASSERT_EQ(statics.prepare(ContractHandle(async), &err), ANIRA_OK) << err.message;
-        AlignedFloats value(4);
-        AlignedFloats copy(4);
-        const anira_tensor none = empty_tensor();
-        const anira_tensor out = of_shape(copy.data(), {4});
-        anira_ticket ticket = ANIRA_TICKET_INVALID;
-        ASSERT_EQ(anira_handler_submit(statics.m_handler,
-                                       &none,
-                                       1,
-                                       &out,
-                                       1,
-                                       nullptr,
-                                       -1.0,
-                                       nullptr,
-                                       &ticket),
-                  ANIRA_OK)
-            << "an empty Static input takes the store: nothing of the host's is staged";
-        EXPECT_EQ(wait_ended(statics.m_handler, ticket), ANIRA_TICKET_DONE);
-        const anira_tensor in = of_shape(value.data(), {4});
-        anira_ticket refused = ANIRA_TICKET_INVALID;
-        EXPECT_EQ(anira_handler_submit(statics.m_handler,
-                                       &in,
-                                       1,
-                                       &out,
-                                       1,
-                                       nullptr,
-                                       -1.0,
-                                       nullptr,
-                                       &refused),
-                  ANIRA_ERROR_CONFIG)
-            << "a Static input of the host's would be staged under the cost";
     }
     {
         // A slot without storage (a Buffer input under ZERO_COPY) is still a template the plans
@@ -2171,6 +2235,39 @@ TEST(AbiJobs, ThePrepareRefusesWhatNoJobCouldRun) {
         const IdentityHandler handler(context, async_contract(), std::move(model));
         EXPECT_EQ(handler.m_status, ANIRA_ERROR_CONFIG) << handler.m_handler.m_err.message;
         EXPECT_NE(std::string(handler.m_handler.m_err.message).find("'boxes'"), std::string::npos)
+            << handler.m_handler.m_err.message;
+    }
+    {
+        // A slot without a Time axis the job sets, its spec's extents past the address space.
+        ModelConfig model = custom_model();
+        model.input(buffer_tensor("in", 1024));
+        TensorSpec big("big", ANIRA_DTYPE_F32, ANIRA_ROLE_BUFFER);
+        big.axis(0, ANIRA_AXIS_ANY, 1).axis(1, ANIRA_AXIS_ANY, int64_t{1} << 62);
+        model.output(big);
+        const IdentityHandler handler(context, async_contract(), std::move(model));
+        EXPECT_EQ(handler.m_status, ANIRA_ERROR_CONFIG) << handler.m_handler.m_err.message;
+        EXPECT_NE(std::string(handler.m_handler.m_err.message).find("'big'"), std::string::npos)
+            << handler.m_handler.m_err.message;
+        EXPECT_NE(std::string(handler.m_handler.m_err.message).find("extents are the spec's"),
+                  std::string::npos)
+            << handler.m_handler.m_err.message;
+    }
+    {
+        // A follower (1/1) whose own window [1000, 2000] holds none of the anchor's [1, 512].
+        ModelConfig model = custom_model();
+        model.input(buffer_tensor("in", 512));
+        TensorSpec cond("cond", ANIRA_DTYPE_F32, ANIRA_ROLE_BUFFER);
+        cond.axis(0, ANIRA_AXIS_ANY, 1).axis(1, ANIRA_AXIS_TIME, ANIRA_DYNAMIC);
+        cond.window(1000, 2000, 0);
+        cond.time_ratio(1, 1);
+        model.input(cond);
+        model.output(buffer_tensor("out", 512, /*window=*/false));
+        const IdentityHandler handler(context, async_contract(), std::move(model));
+        EXPECT_EQ(handler.m_status, ANIRA_ERROR_CONFIG);
+        EXPECT_NE(std::string(handler.m_handler.m_err.message).find("'cond'"), std::string::npos)
+            << handler.m_handler.m_err.message;
+        EXPECT_NE(std::string(handler.m_handler.m_err.message).find("no legal window"),
+                  std::string::npos)
             << handler.m_handler.m_err.message;
     }
     {
@@ -2384,6 +2481,60 @@ TEST(AbiJobs, AJobOverADataDependentOutputGetsWhatTheModelMade) {
                                    &ticket),
               ANIRA_ERROR_CONFIG)
         << "the engine writes the destination packed";
+}
+
+// A data-dependent output may carry a Time axis the job sets beside the axis the model decides.
+// Under a bounded window the plan's record holds that Time axis at the largest window, which is
+// no layout of the engine side: the prepare takes it, and a job gets what the model made, pitched
+// in the destination of [T, 2, capacity].
+TEST(AbiJobs, ADataDependentOutputWithATimeAxisRunsUnderABoundedWindow) {
+    const Context context;
+    ModelConfig model;
+    const std::span<const std::byte> bytes(
+        reinterpret_cast<const std::byte*>(anira_test::k_time_positions_onnx.data()),  // NOLINT
+        anira_test::k_time_positions_onnx.size());
+    model.add_model_bytes(ANIRA_ENGINE_ONNXRUNTIME, bytes);
+    model.input(buffer_tensor("data", 64));
+    TensorSpec positions("positions", ANIRA_DTYPE_I64, ANIRA_ROLE_BUFFER);
+    positions.axis(0, ANIRA_AXIS_TIME, ANIRA_DYNAMIC)
+        .axis(1, ANIRA_AXIS_ANY, 2)
+        .axis(2, ANIRA_AXIS_ANY, ANIRA_DATA_DEPENDENT);
+    model.output(positions);
+    Handler handler(context, model, onnxruntime_only());
+    ASSERT_EQ(handler.prepare(async_contract(0, 0, 50, 64)), ANIRA_OK) << handler.m_err.message;
+
+    AlignedFloats data(4);
+    data[0] = 1.0F;
+    data[2] = 2.0F;
+    std::array<int64_t, 32> made{};
+    made.fill(-1);
+    const anira_tensor input = row(data.data(), 4);
+    anira_tensor output{};
+    const std::array<int64_t, 3> capacity{4, 2, 4};
+    anira_tensor_init_host(&output, made.data(), ANIRA_DTYPE_I64, 3, capacity.data());
+    anira_ticket ticket = ANIRA_TICKET_INVALID;
+    ASSERT_EQ(anira_handler_submit(handler.m_handler,
+                                   &input,
+                                   1,
+                                   &output,
+                                   1,
+                                   nullptr,
+                                   -1.0,
+                                   nullptr,
+                                   &ticket),
+              ANIRA_OK)
+        << handler.m_err.message;
+    ASSERT_EQ(wait_ended(handler.m_handler, ticket), ANIRA_TICKET_DONE);
+    size_t extent = 0;
+    ASSERT_EQ(anira_handler_ticket_output_extent(handler.m_handler, ticket, 0, &extent), ANIRA_OK);
+    EXPECT_EQ(extent, 2U) << "two non-zero elements";
+    for (size_t t = 0; t < 4; ++t) {
+        // Per Time step the positions [[0, 0], [0, 2]] at the front of each row of capacity 4.
+        const std::array<int64_t, 8> expected{0, 0, -1, -1, 0, 2, -1, -1};
+        for (size_t k = 0; k < 8; ++k) {
+            EXPECT_EQ(made[(t * 8) + k], expected[k]) << t << " " << k;
+        }
+    }
 }
 #endif
 
