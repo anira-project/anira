@@ -47,9 +47,13 @@
  * - by the submitting call, for each chunk it pushed that may start now as the look behind that
  *   push reads it (each push its own look: an earlier push's says nothing of a let-go or a
  *   release since): a session not held, and a free instance of the chunk's model;
- * - by a thread that lets a held session go, when its ring is not empty;
- * - by a thread that gives an instance back, when a chunk may start now that it finds behind
- *   the release (release-then-look).
+ * - by a thread behind every chunk it took, once it gave back what the pick took (the instance,
+ *   the hold), when a chunk may start now that it finds anywhere on the list (any_startable(),
+ *   release-then-look): the chunk its release or let-go made startable, and one whose unit its
+ *   own pick consumed, which a push put on a ring while the pick held its session (the push's
+ *   look found it held and posted nothing) or which another pick's scan missed (it read that
+ *   ring ahead of the push, and the chunk it was posted for was taken: it dropped its unit;
+ *   #337).
  * One release or let-go makes one chunk startable at most, so its thread posts one unit, which a
  * thread inside its loop takes itself at its next look: it adds the unit and wakes nobody; a
  * thread outside its loop (a host's execute()) wakes one. A pick owes a unit too where it gave
@@ -58,8 +62,11 @@
  * time (the holder of the earlier one looks behind its let-go).
  * Each pair is a store and a load on either side, all sequentially consistent: a push and the
  * pusher's look at the hold or the instances against a let-go or a release and that thread's
- * look at the ring. Either the pusher sees the session free or the instance given back and
- * posts, or the releaser sees the chunk and posts.
+ * look at the list. Either the pusher sees the session free or the instance given back and
+ * posts, or the releaser sees the chunk and posts. A scan is no snapshot: it reads one ring after
+ * the other, so a pick may miss a chunk pushed behind its read of that ring and find nothing,
+ * while the chunk's unit went into a pick that took another; that taker's look behind its chunk
+ * posts for it.
  *
  * WebAssembly: no count. An idle Worker parks on the wake word (InferenceThread::notify_work)
  * and looks at the list each time it wakes.

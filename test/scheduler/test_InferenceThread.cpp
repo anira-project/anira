@@ -678,7 +678,9 @@ TEST(InferenceThreadUnits, AHostsExecuteWakesASleeperForTheChunkBehindIt) {
 
 // A host's pick that owes a unit posts it with a wake: it looks no more. Its pick takes a chunk
 // without a model and leaves a head on a model with a free instance behind it (a unit owed, its
-// push's having gone to the pick); a thread asleep on the semaphore is woken, one system call.
+// push's having gone to the pick); a thread asleep on the semaphore is woken, a system call. The
+// host's look behind its chunk may post a second unit for the same head (#337), which the
+// waiter, running nothing, leaves on the ring: a spurious wake, never a lost one.
 TEST(InferenceThreadUnits, AHostsPickThatOwesAUnitWakesASleeper) {
     auto model = anira_test::slots_only(1);
     const anira_test::StandIn session(80, 2);
@@ -693,7 +695,7 @@ TEST(InferenceThreadUnits, AHostsPickThatOwesAUnitWakesASleeper) {
         list.add_units(1);
         const uint32_t wakes = list.wake_calls();
         EXPECT_TRUE(host.execute()) << "the chunk without a model";
-        EXPECT_EQ(list.wake_calls() - wakes, 1U) << "the owed unit woke nobody";
+        EXPECT_GE(list.wake_calls() - wakes, 1U) << "the owed unit woke nobody";
         EXPECT_TRUE(waiter.took());
     }
     list.remove(session.session());
@@ -796,5 +798,43 @@ TEST(InferenceThreadUnits, ExecuteBesideTheObjectsOwnLoopTakesNothing) {
         thread.stop();
     }
     list.remove(session.session());
+}
+#endif
+
+#if !defined(__EMSCRIPTEN__)
+// Behind every chunk it ran, a thread looks at the whole list and owes a unit for any chunk that
+// may start, not only its own session's next one (#337). The list here holds two chunks of two
+// stateful sessions and one unit: the other unit went into a pick that took the first chunk, or
+// into a pick that found nothing because a push tore its scan. The host's thread takes the first
+// chunk with the unit, and its let-go looks: the second chunk gets the unit, and the next
+// execute() takes it. Before, a let-go looked at its own ring alone, and the second chunk waited
+// for a push that, at a stream's end, never came (the hang of VariantSet's add beside a playing
+// stateful handler and its twin).
+// The first chunk is a stateful session's (its pick takes a hold) or a chunk that claims neither a
+// hold nor an instance: the look comes behind either.
+TEST(InferenceThreadUnits, AThreadBehindItsChunkPostsForAChunkOfAnotherSession) {
+    for (const bool held : {true, false}) {
+        const anira_test::StandIn first(90, 1, /*one_at_a_time=*/held);
+        const anira_test::StandIn second(80, 1, /*one_at_a_time=*/true);
+        scheduler::RunList list;
+        list.add(first.session());
+        list.add(second.session());
+        {
+            scheduler::InferenceThread thread(list, ANIRA_WAIT_BLOCKING);
+            ASSERT_TRUE(first.push(0, 100));
+            ASSERT_TRUE(second.push(0, 100));
+            list.add_units(1);
+            EXPECT_TRUE(thread.execute()) << "the first session's chunk";
+            EXPECT_TRUE(first.actor().empty());
+            EXPECT_FALSE(first.actor().held());
+            EXPECT_TRUE(thread.execute())
+                << (held ? "behind a hold" : "behind a chunk that took nothing")
+                << ": the second session's chunk got no unit";
+            EXPECT_TRUE(second.actor().empty());
+            thread.stop();
+        }
+        list.remove(first.session());
+        list.remove(second.session());
+    }
 }
 #endif

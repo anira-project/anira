@@ -706,20 +706,19 @@ void InferenceThread::run_taken(const Taken& taken, bool looping) noexcept {
             }
         }
     }
-    // Behind the done signal, what the pick took goes back, each release followed by its look
-    // (RunList.h: the posts): a chunk that may start behind the release gets a unit.
-    bool posts = false;
-    if (taken.m_model != nullptr) {
-        taken.m_model->release(taken.m_instance);
-        posts = m_run_list.any_startable(m_reader);
-    }
-    if (taken.m_held) {
-        session.m_actor.let_go();
-        posts = posts || !session.m_actor.empty();
-    }
-    // One chunk at most may start behind this thread's release or let-go; a thread in its loop
-    // looks again at once.
-    if (posts) { owe_unit(looping); }
+    // Behind the done signal, what the pick took goes back (the instance, the hold), and then the
+    // thread looks at the whole list (RunList.h: the posts): a chunk that may start now gets a
+    // unit. Not only the one its release or let-go made startable: the unit this pick consumed
+    // may have been posted for another chunk, one that a push put on its ring while a pick took
+    // the chunk the unit was posted for (the push found its session held by that pick and posted
+    // nothing), or one that a pick whose scan read its ring ahead of the push missed (that pick
+    // dropped its unit). Such a chunk waits for this look and for no later push (#337), so the
+    // thread looks behind every chunk it took, one that claimed neither an instance nor a hold
+    // too: what its pick consumed is what the look stands in for.
+    if (taken.m_model != nullptr) { taken.m_model->release(taken.m_instance); }
+    if (taken.m_held) { session.m_actor.let_go(); }
+    // One unit at most: a thread in its loop looks again at once and takes it itself.
+    if (m_run_list.any_startable(m_reader)) { owe_unit(looping); }
     if (slot != nullptr) { slot->release_chunk(); }
     if (taken.m_offer) {
         if (served) {
