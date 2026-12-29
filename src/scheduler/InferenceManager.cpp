@@ -576,7 +576,7 @@ bool InferenceManager::waits_by_ratio(const anira_tensor* inputs,
             // one of this call's an inference thread takes (Core::run_batch shares a call of two
             // chunks or more when the call shares). Anything else runs on this thread and reads no
             // clock.
-            if (!m_stream.m_time_stamps.empty()) { return true; }
+            if (!nothing_in_flight()) { return true; }
             if (!share) { return false; }
             return forms_several_chunks(inputs);
         case ANIRA_EXECUTION_WORKER: return requests_wait();
