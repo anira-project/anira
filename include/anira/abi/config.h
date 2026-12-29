@@ -2195,7 +2195,9 @@ ANIRA_API anira_status ANIRA_CALL anira_job_options_set_tail_flush(anira_job_opt
  * the window minimum or off the window quantum's grid
  * (anira_tensor_spec_set_window_quantum): ANIRA_PAD_REJECT (the default) refuses it at
  * submit, ANIRA_PAD_ZEROS pads it with zeros up to the next legal window (staged), its
- * outputs trimmed back by their ratios.
+ * outputs trimmed back by their ratios (anira_handler_submit refuses it,
+ * ANIRA_ERROR_CONFIG, over a data-dependent output with a Time axis the job sets, which
+ * the engine writes at the padded window).
  * @param options The options.
  * @param policy REJECT (default) or ZEROS.
  * @return ANIRA_OK, or ANIRA_ERROR_INVALID_ARGUMENT for an unknown policy.

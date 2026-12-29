@@ -236,12 +236,13 @@ typedef struct anira_job_counts {
  *         spec's, an extent other than the spec's or its window's (the message names the slot,
  *         the extent and the window), a follower whose run extent is no legal window of its
  *         own, a tensor that would be staged under the edge cost ANIRA_EDGE_ZERO_COPY or under
- *         an unbounded effective window (the message names window_max), an empty destination of
- *         a data-dependent output; ANIRA_ERROR_CAPACITY when every ticket is open
- *         (back-pressure, counted as refused), when the reader slots of the plan table are all
- *         held by other submits at once, or when the session's ring has no free position
- *         because an inference thread was preempted between the two steps of a pop (rare; each
- *         counted as refused: submit again).
+ *         an unbounded effective window (the message names window_max), an empty or a strided
+ *         destination of a data-dependent output, ANIRA_PAD_ZEROS padding a job over a
+ *         data-dependent output with a Time axis the job sets; ANIRA_ERROR_CAPACITY when every
+ *         ticket is open (back-pressure, counted as refused), when the reader slots of the plan
+ *         table are all held by other submits at once, or when the session's ring has no free
+ *         position because an inference thread was preempted between the two steps of a pop
+ *         (rare; each counted as refused: submit again).
  * @par Thread contract
  * [thread-safe] ANIRA_NONBLOCKING
  * @since ABI 0.5
