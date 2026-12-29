@@ -3890,30 +3890,35 @@ anira::scheduler::JobForm job_form(const anira_model_config& model,
                                                                slot.m_ratio_den);
                     const std::string ratio_text =
                         std::to_string(slot.m_ratio_num) + "/" + std::to_string(slot.m_ratio_den);
-                    // The smallest past int64: no anchor window gives the follower a count.
-                    if (!range.m_min.has_value()) {
-                        throw StatusError(ANIRA_ERROR_CONFIG,
-                                          "model: " + job_slot_text(is_input, i, spec) +
-                                              ": its smallest window, the anchor's smallest " +
-                                              std::to_string(anchor.m_min) + " by its time ratio " +
-                                              ratio_text +
-                                              ", passes int64: no job could run; set a smaller "
-                                              "window_min of the anchor or a smaller time ratio");
-                    }
-                    const int64_t follower_min = *range.m_min;
-                    const int64_t follower_max = range.m_max;
-                    // No anchor window in range a multiple of the denominator: no whole count.
-                    if (follower_max != ANIRA_UNBOUNDED && follower_max < follower_min) {
+                    // No count of the anchor's range a multiple of the denominator: no whole
+                    // count (a bounded largest beside a smallest past int64 is such a range too).
+                    if (range.m_max != ANIRA_UNBOUNDED &&
+                        (!range.m_min.has_value() || range.m_max < *range.m_min)) {
                         throw StatusError(
                             ANIRA_ERROR_CONFIG,
                             "model: " + job_slot_text(is_input, i, spec) +
-                                ": no window of the anchor's [" + std::to_string(anchor.m_min) +
-                                ", " + std::to_string(anchor.m_max) +
+                                ": no count of the anchor's range [" +
+                                std::to_string(anchor.m_min) + ", " + std::to_string(anchor.m_max) +
                                 "] is a multiple of its time ratio's denominator " +
                                 std::to_string(slot.m_ratio_den) + " (ratio " + ratio_text +
                                 "), the windows that give it a whole count: no job could run; "
                                 "widen the anchor's window or change the ratio");
                     }
+                    // The smallest past int64: no anchor window gives the follower a count.
+                    if (!range.m_min.has_value()) {
+                        throw StatusError(
+                            ANIRA_ERROR_CONFIG,
+                            "model: " + job_slot_text(is_input, i, spec) +
+                                ": its smallest window, the anchor's smallest " +
+                                std::to_string(anchor.m_min) +
+                                " rounded up to a multiple of its time ratio's denominator " +
+                                std::to_string(slot.m_ratio_den) + ", by its time ratio " +
+                                ratio_text +
+                                ", passes int64: no job could run; set a smaller window_min of "
+                                "the anchor or a smaller time ratio");
+                    }
+                    const int64_t follower_min = *range.m_min;
+                    const int64_t follower_max = range.m_max;
                     // A bounded anchor whose largest window by the ratio passes int64 leaves a
                     // follower without a window of its own no bound a job could reach: refused,
                     // where it would turn unbounded (its own window bounds it otherwise).

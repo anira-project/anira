@@ -1744,6 +1744,50 @@ TEST(AbiJobs, AFollowersRangeCountsWholeMultiplesOfItsDenominator) {
     EXPECT_EQ(handler.m_status, ANIRA_OK) << handler.m_handler.m_err.message;
 }
 
+// A follower of ratio 3/4 under an anchor of [1, 7] takes a whole count only at the anchor's
+// window 4 (k * 4 gives k * 3): its largest window, its storage and its report row are 3, and a
+// job at 4 writes 3 output samples; a job at 6 gives it no count and is refused at submit.
+TEST(AbiJobs, AFollowerOfAReducedRatioRunsOnlyOnMultiplesOfItsDenominator) {
+    const Context context;
+    ModelConfig model = custom_model();
+    model.input(buffer_tensor("in", 7));
+    TensorSpec out = buffer_tensor("out", k_window_max, /*window=*/false);
+    out.time_ratio(3, 4);
+    model.output(out);
+    const IdentityHandler handler(context, async_contract(), std::move(model));
+    ASSERT_EQ(handler.m_status, ANIRA_OK) << handler.m_handler.m_err.message;
+    const anira_plan_report* report = anira_handler_plan_report(handler.get());
+    ASSERT_NE(report, nullptr);
+    std::array<anira_plan_slot, 1> rows{};
+    uint32_t count = 1;
+    ASSERT_EQ(anira_plan_report_slots(report,
+                                      0,
+                                      /*inputs=*/0,
+                                      sizeof(anira_plan_slot),
+                                      &count,
+                                      rows.data()),
+              ANIRA_OK);
+    ASSERT_EQ(count, 1U);
+    EXPECT_EQ(rows[0].window, 3) << "the count the anchor's window 4 gives, not 7 * 3 / 4";
+
+    AlignedFloats source(8);
+    AlignedFloats made(8);
+    std::ranges::fill(made.span(), -1.0F);
+    anira_status status = ANIRA_OK;
+    const anira_ticket ticket =
+        submit_row(handler.get(), row(source.data(), 4), row(made.data(), 3), &status);
+    ASSERT_EQ(status, ANIRA_OK);
+    ASSERT_EQ(wait_ended(handler.get(), ticket), ANIRA_TICKET_DONE);
+    size_t extent = 0;
+    ASSERT_EQ(anira_handler_ticket_output_extent(handler.get(), ticket, 0, &extent), ANIRA_OK);
+    EXPECT_EQ(extent, 3U);
+    for (size_t i = 0; i < 3; ++i) { EXPECT_EQ(made[i], 0.0F) << i; }
+    EXPECT_EQ(made[3], -1.0F) << "three samples written, no more";
+    EXPECT_EQ(submit_row(handler.get(), row(source.data(), 6), row(made.data(), 4), &status),
+              ANIRA_TICKET_INVALID);
+    EXPECT_EQ(status, ANIRA_ERROR_CONFIG) << "6 is no multiple of 4";
+}
+
 // A padded job's window is counted without an addition past int64: a one-byte anchor of window
 // [1, INT64_MAX] on quantum 5 (its largest INT64_MAX - 2) and a job of INT64_MAX - 3 under
 // ANIRA_PAD_ZEROS pads to INT64_MAX - 2, which ANIRA_EDGE_ZERO_COPY cannot stage: refused at
@@ -1764,7 +1808,8 @@ TEST(AbiJobs, APaddedWindowNearInt64sEndIsCountedWithoutOverflow) {
     anira_error err = ANIRA_ERROR_INIT;
     ASSERT_EQ(anira_job_options_create(&options, &err), ANIRA_OK);
     ASSERT_EQ(anira_job_options_set_pad(options, ANIRA_PAD_ZEROS), ANIRA_OK);
-    std::array<int8_t, 8> bytes{};
+    // On the plan's boundary: a job bound in place would not be refused as misaligned.
+    alignas(64) std::array<int8_t, 64> bytes{};
     anira_tensor input{};
     const std::array<int64_t, 2> shape{1, INT64_MAX - 3};
     anira_tensor_init_host(&input, bytes.data(), ANIRA_DTYPE_I8, 2, shape.data());
@@ -2159,11 +2204,11 @@ TEST(AbiJobs, AStaticOnlyModelRunsUnderABeforeInferenceProcessorAndZeroCopy) {
 // ZERO_COPY over such a plan (no plan left), a processor's before_inference under the edge cost
 // ZERO_COPY over a Buffer input (every input staged), a slot without storage whose bytes at its
 // largest window pass the address space, an independent input, a slot without a Time axis or a
-// data-dependent output past it, a follower left no legal window (no anchor window a multiple of
-// its ratio's denominator, its own window against the anchor's range by its ratio, a first
-// multiple of its quantum past int64), a follower whose
-// smallest window passes int64 or, without a window of its own, whose largest does, and a chunk
-// whose slots fit the address space one by one but not together (with a Time axis or without).
+// data-dependent output past it, a follower left no legal window (no count of the anchor's range
+// a multiple of its ratio's denominator, its own window against the anchor's range by its ratio, a
+// first multiple of its quantum past int64), a follower whose smallest window passes int64 or,
+// without a window of its own, whose largest does, and a chunk whose slots fit the address space
+// one by one but not together (with a Time axis or without).
 TEST(AbiJobs, ThePrepareRefusesWhatNoJobCouldRun) {
     const Context context;
     const std::vector<anira_backend_id> candidates = custom_candidates();

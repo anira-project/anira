@@ -206,18 +206,14 @@ int64_t padded_window(const JobSlot& slot, int64_t extent) noexcept ANIRA_NONBLO
 }
 
 // a * num / den when it is a count; -1 otherwise, a negative anchor and a product past int64
-// included (the anchor's extent is the host's, read before its own check).
+// included (the anchor's extent is the host's, read before its own check). The ratio is in lowest
+// terms (job_form), so a count exists only on a multiple of den (as the prepare's follower range
+// counts it): (a / den) * num.
 int64_t follow(int64_t anchor, const JobSlot& slot) noexcept ANIRA_NONBLOCKING {
     if (anchor < 0 || slot.m_ratio_num <= 0 || slot.m_ratio_den <= 0) { return -1; }
-    if (slot.m_ratio_num == slot.m_ratio_den) { return anchor; }
-    const int64_t num = slot.m_ratio_num;
-    const int64_t whole = anchor / slot.m_ratio_den;
-    const int64_t rest = anchor % slot.m_ratio_den;
-    if (whole > INT64_MAX / num || rest > INT64_MAX / num) { return -1; }
-    if ((rest * num) % slot.m_ratio_den != 0) { return -1; }
-    const int64_t head = whole * num;
-    const int64_t tail = rest * num / slot.m_ratio_den;
-    return head > INT64_MAX - tail ? -1 : head + tail;
+    if (anchor % slot.m_ratio_den != 0) { return -1; }
+    const int64_t multiple = anchor / slot.m_ratio_den;
+    return multiple > INT64_MAX / slot.m_ratio_num ? -1 : multiple * slot.m_ratio_num;
 }
 
 // The extents of a job on its Time axes: the anchor's (the job's and the one its inference runs
@@ -283,6 +279,10 @@ anira_status time_extent_status(const JobSlot& slot,
             return ANIRA_ERROR_CONFIG;
         }
         run = is_anchor ? anchor.m_run : padded_window(slot, extent);
+        if (run <= 0 || !legal_window(slot, run)) {
+            why = "no legal window at or above the Time extent to pad it to (ANIRA_PAD_ZEROS)";
+            return ANIRA_ERROR_CONFIG;
+        }
         return ANIRA_OK;
     }
     if (follow(anchor.m_job, slot) != extent) {
