@@ -1969,8 +1969,10 @@ export class AniraBindings {
    * refused at submit. An unbounded effective maximum stages nothing of the job's size:
    * prepare refuses a slot that could need staging, naming this field. Read at
    * anira_handler_prepare, which refuses a window_max below the anchor's window_min, one
-   * that holds no legal window of it, and one at which a chunk's storage would not fit
-   * the address space (ANIRA_ERROR_CONFIG). A refusal leaves the limit as it was.
+   * that holds no legal window of it, one at which a tensor's template (its extents at
+   * the largest window) or the chunk's storage would not fit the address space, and one
+   * that a follower's time ratio carries past int64 where the follower has no window of
+   * its own (ANIRA_ERROR_CONFIG, naming the slot). A refusal leaves the limit as it was.
    *
    * @param contract An Async contract.
    * @param window_max The largest window one inference of a job takes, in Time-axis
@@ -6705,8 +6707,9 @@ export class AniraBindings {
    * ANIRA_EDGE_ZERO_COPY, or any input when the processor fills before_inference, which
    * stages every input), a slot or a chunk whose bytes at the largest window would not
    * fit the address space, ahead of any load (ANIRA_ERROR_CONFIG naming the slot and the
-   * window that bounds it), and a processor that fills before_inference under the edge
-   * cost ANIRA_EDGE_ZERO_COPY when the model has a Buffer input (ANIRA_ERROR_CONFIG:
+   * window that bounds it), a follower without a window of its own whose largest window
+   * by its time ratio passes int64, and a processor that fills before_inference under the
+   * edge cost ANIRA_EDGE_ZERO_COPY when the model has a Buffer input (ANIRA_ERROR_CONFIG:
    * every input is staged; a Static input a job leaves empty takes the store). Refused in
    * this pre-release: a MEASURED budget whose warm-up runs no inference
    * (ANIRA_WARMUP_NONE, FIXED 0; ANIRA_ERROR_CONFIG naming the warm-up),
