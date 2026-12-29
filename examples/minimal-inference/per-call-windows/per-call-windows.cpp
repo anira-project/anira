@@ -10,7 +10,7 @@
 // blocks the host passes.
 //
 // A flexible window promises that the engine runs any legal length per call
-// (ANIRA_ENGINE_FLAG_DYNAMIC_TIME). Inline execution runs those lengths on the audio thread, so
+// (ANIRA_ENGINE_FLAG_DYNAMIC_TIME). Inline execution runs those lengths on the driver thread, so
 // it also needs the engine's real-time promise (ANIRA_ENGINE_FLAG_REALTIME_SAFE), which no
 // built-in engine makes: this example brings its own engine, a gain of 2 that needs no model
 // file. On a built-in engine the same model runs under worker execution, at the latency the
