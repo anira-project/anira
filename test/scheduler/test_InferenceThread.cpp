@@ -565,6 +565,15 @@ bool eventually(Done&& done) {
     return true;
 }
 
+/// Waits until `sleepers` threads wait on the run list's semaphore, and then a little longer: a
+/// waiter counts itself before it enters the kernel, and one between the two would take a unit
+/// added without a wake. Whether they came.
+bool asleep(const scheduler::RunList& list, uint32_t sleepers) {
+    if (!eventually([&list, sleepers] { return list.sleepers() == sleepers; })) { return false; }
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    return true;
+}
+
 /// A thread of the test that waits on the run list's semaphore and picks nothing: asleep in the
 /// kernel until a unit is posted with a wake (a unit added without one stays unseen) or 10 s pass,
 /// when it counts as having taken nothing.
@@ -655,7 +664,7 @@ TEST(InferenceThreadUnits, AHostsExecuteWakesASleeperForTheChunkBehindIt) {
     {
         scheduler::InferenceThread host(list, ANIRA_WAIT_BLOCKING);
         Waiter waiter(list);
-        ASSERT_TRUE(eventually([&list] { return list.sleepers() == 1; }));
+        ASSERT_TRUE(asleep(list, 1));
         ASSERT_TRUE(session.push(0, 100, model.get()));
         ASSERT_TRUE(session.push(1, 200, model.get()));
         list.add_units(1);
@@ -678,7 +687,7 @@ TEST(InferenceThreadUnits, AHostsPickThatOwesAUnitWakesASleeper) {
     {
         scheduler::InferenceThread host(list, ANIRA_WAIT_BLOCKING);
         Waiter waiter(list);
-        ASSERT_TRUE(eventually([&list] { return list.sleepers() == 1; }));
+        ASSERT_TRUE(asleep(list, 1));
         ASSERT_TRUE(session.push(0, 100));
         ASSERT_TRUE(session.push(1, 200, model.get()));
         list.add_units(1);
@@ -691,9 +700,9 @@ TEST(InferenceThreadUnits, AHostsPickThatOwesAUnitWakesASleeper) {
 }
 
 // A pick in a thread's loop that takes a chunk and owes a unit posts it with a wake: the thread
-// runs that chunk now, so a thread asleep is woken for the unit (which the loop may still take at
-// its next look, should it come first), one system call. The loop takes a chunk without a model
-// and leaves a head on a model with a free instance behind it.
+// runs that chunk now, so a thread asleep is woken for the unit, one system call. The loop takes
+// a chunk without a model and leaves a head on a model with a free instance behind it. (Who then
+// takes the unit is a race: the test's waiter, which runs nothing, or the loop at its next look.)
 TEST(InferenceThreadUnits, ALoopsPickThatTakesAChunkAndOwesAUnitWakesASleeper) {
     auto model = anira_test::slots_only(1);
     const anira_test::StandIn session(80, 2);
@@ -703,16 +712,15 @@ TEST(InferenceThreadUnits, ALoopsPickThatTakesAChunkAndOwesAUnitWakesASleeper) {
         scheduler::InferenceThread looping(list, ANIRA_WAIT_BLOCKING);
         ASSERT_TRUE(looping.start());
         const Waiter waiter(list);
-        ASSERT_TRUE(eventually([&list] { return list.sleepers() == 2; }));
+        ASSERT_TRUE(asleep(list, 2));
         ASSERT_TRUE(session.push(0, 100));
         ASSERT_TRUE(session.push(1, 200, model.get()));
         const uint32_t wakes = list.wake_calls();
         // No wake: the loop finds the unit at the end of its slice; the waiter sleeps on.
         list.add_units(1);
-        EXPECT_TRUE(eventually([&session] {
-            return session.session().m_struct_pool[0]->m_completion.done() &&
-                   session.session().m_struct_pool[1]->m_completion.done();
-        }));
+        // The pick posts what it owes before it runs the chunk it took.
+        EXPECT_TRUE(eventually(
+            [&session] { return session.session().m_struct_pool[0]->m_completion.done(); }));
         EXPECT_EQ(list.wake_calls() - wakes, 1U)
             << "the owed unit went to the loop's own count, without a wake";
         looping.stop();
@@ -757,7 +765,7 @@ TEST(InferenceThreadUnits, ALoopRefusedByItsSlotsOtherUserWakesASleeper) {
     {
         scheduler::InferenceThread thread(list, ANIRA_WAIT_BLOCKING);
         Waiter waiter(list);
-        ASSERT_TRUE(eventually([&list] { return list.sleepers() == 1; }));
+        ASSERT_TRUE(asleep(list, 1));
         ASSERT_TRUE(session.push(0, 100, model.get()));
         LoopBesideTheHost beside{.m_thread = &thread, .m_list = &list, .m_waiter = &waiter};
         scheduler::RunList::set_pick_seam(&start_the_loop, &beside);
