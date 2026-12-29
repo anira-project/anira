@@ -583,6 +583,36 @@ TEST(AbiCallWindows, InlineRunsEachCallsWindowsInsideTheCall) {
     }
 }
 
+// D22's plugin case through a real inline handler: windows of 64 to 4096 under host blocks of 64 to
+// 512 on the quantum 64. Every block of the grid is a legal window, so each call runs one window of
+// exactly its block and nothing waits: the handler reports a latency of 0 and delivers every block
+// of a sequence of the grid's blocks in any order as the input itself, in the call that brings it.
+TEST(AbiCallWindows, InlineAddsNoLatencyWhereEveryBlockIsALegalWindow) {
+    const std::vector<size_t> blocks{512, 64, 128, 448, 64, 64, 320, 192, 512, 256, 384, 64};
+    const Legal legal{.m_first = 64, .m_step = 1, .m_last = 4096};
+    anira_custom_engine* engine = make_engine(Body::PassThrough);
+    {
+        Rig rig(custom_flexible_model(legal, 4096), custom_row(), engine);
+        anira::Hard hard{.host_block_min = 64.0,
+                         .host_block_max = 512.0,
+                         .host_block_quantum = 64.0,
+                         .host_rate = 1000.0,
+                         .budget = std::chrono::duration<double, std::milli>(0.001)};
+        hard.warmup = ANIRA_WARMUP_FIXED;
+        hard.warmup_iterations = 0;
+        hard.on_miss = ANIRA_MISS_ZEROS;
+        hard.execution = ANIRA_EXECUTION_INLINE;
+        ASSERT_NO_FATAL_FAILURE(rig.prepare(ContractHandle(hard)));
+        EXPECT_EQ(anira_handler_get_latency(rig.m_handler.m_handler, 0), 0U);
+        const std::vector<float> output = stream(rig.m_handler.m_handler, blocks, false);
+        EXPECT_EQ(rig.m_log.extents(), std::vector<int64_t>(blocks.begin(), blocks.end()))
+            << "every block its own window";
+        expect_delayed(output, 0, input_sample);
+        EXPECT_EQ(anira_handler_rt_error(rig.m_handler.m_handler), ANIRA_OK);
+    }
+    anira_custom_engine_destroy(engine);
+}
+
 // A generator (no Streamed input) runs the windows of its demand: the samples its pops ask for
 // accumulate and run by the same rule, a pop of 512 as two windows of 256, and the stream is the
 // engine's ones behind the latency's silence.
