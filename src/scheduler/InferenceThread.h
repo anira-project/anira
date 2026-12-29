@@ -311,6 +311,17 @@ public:
     static PassOverSeam pass_over_seam() noexcept;
 
     /**
+     * @brief A test seam of a thread's entry into its loop: `seam(context)` is called on the
+     * thread between its count in the loop count (any_loop_active()) and its in-loop mark, which
+     * start() waits for; nullptr removes it
+     *
+     * A test that holds a thread there sees what a thread taken off its CPU at that point leaves:
+     * start() still waiting, the count already taken. Only a build with tests (ANIRA_TEST_SEAMS)
+     * calls it; any other build stores nothing. Set and removed while no thread starts.
+     */
+    static void set_loop_entry_seam(void (*seam)(void* context) noexcept, void* context) noexcept;
+
+    /**
      * @brief The longest an idle inference thread takes to pick up a chunk posted for it, by the
      * wait strategy it runs: the pickup margin of every session on the inference threads
      *

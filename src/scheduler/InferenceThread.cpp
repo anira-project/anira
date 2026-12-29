@@ -63,6 +63,9 @@ std::atomic<uint64_t> s_num_spin_waits{0};
 /// The pass-over seam (InferenceThread::set_pass_over_seam) and its context.
 std::atomic<void (*)(void*)> s_pass_over_seam{nullptr};
 std::atomic<void*> s_pass_over_context{nullptr};
+/// The loop-entry seam (InferenceThread::set_loop_entry_seam) and its context.
+std::atomic<void (*)(void*) noexcept> s_loop_entry_seam{nullptr};
+std::atomic<void*> s_loop_entry_context{nullptr};
 #endif
 /// Counts a wait for work on `counter` once (`counted` says whether it was): the test seam above,
 /// in a build with tests alone.
@@ -313,6 +316,18 @@ void InferenceThread::set_pass_over_seam(void (*seam)(void* context), void* cont
 #endif
 }
 
+void InferenceThread::set_loop_entry_seam(void (*seam)(void* context) noexcept,
+                                          void* context) noexcept {
+#ifdef ANIRA_TEST_SEAMS
+    s_loop_entry_seam.store(nullptr, std::memory_order::release);
+    s_loop_entry_context.store(context, std::memory_order::release);
+    s_loop_entry_seam.store(seam, std::memory_order::release);
+#else
+    static_cast<void>(seam);
+    static_cast<void>(context);
+#endif
+}
+
 InferenceThread::PassOverSeam InferenceThread::pass_over_seam() noexcept {
 #ifdef ANIRA_TEST_SEAMS
     return {.m_seam = s_pass_over_seam.load(std::memory_order::acquire),
@@ -337,7 +352,9 @@ double InferenceThread::worst_pickup_ms(anira_wait_strategy wait) noexcept {
 
 bool InferenceThread::any_loop_active() noexcept {
     // A relaxed read: the waits re-check between poll iterations, so a thread leaving the
-    // loop is seen at the next check.
+    // loop is seen at the next check. A thread that start() started is counted by the time
+    // start() returns: it counts itself before the in-loop mark start() acquires (run_loop()),
+    // so a _wait twin that checks once, right after the prepare that started it, sees it.
 #ifdef __EMSCRIPTEN__
     // A Wasm Worker of start() enters its loop once its module is imported: it will run.
     if (s_num_active_threads.load(std::memory_order::relaxed) > 0) { return true; }
@@ -379,12 +396,23 @@ void InferenceThread::run_loop() {
     // platform: natively the active count, everywhere what release_core_if_idle() and
     // (on WebAssembly) the destroy of a user-driven thread consult. A thread that takes no
     // REALTIME work is marked on the object alone: no wait and no warm-up pass may count on it.
+    // The count first, the in-loop mark behind it (a release): start() returns once it reads the
+    // mark (an acquire), so a _wait twin or a warm-up called right after the prepare that started
+    // the thread finds it counted. Marked first, a thread taken off its CPU between the two left
+    // start() returned and the count at 0, and every _wait twin refused INVALID_STATE meanwhile.
     struct LoopGuard {
         LoopGuard(std::atomic<bool>& has_exited, std::atomic<bool>& in_loop, bool counted)
             : m_has_exited(has_exited), m_in_loop(in_loop), m_counted(counted) {
+            if (m_counted) { s_num_loop_active.fetch_add(1, std::memory_order::acq_rel); }
+#ifdef ANIRA_TEST_SEAMS
+            if (void (*const seam)(void*) noexcept =
+                    s_loop_entry_seam.load(std::memory_order::acquire);
+                seam != nullptr) {
+                seam(s_loop_entry_context.load(std::memory_order::acquire));
+            }
+#endif
             m_has_exited.store(false, std::memory_order::release);
             m_in_loop.store(true, std::memory_order::release);
-            if (m_counted) { s_num_loop_active.fetch_add(1, std::memory_order::acq_rel); }
         }
         ~LoopGuard() {
             if (m_counted) { s_num_loop_active.fetch_sub(1, std::memory_order::acq_rel); }

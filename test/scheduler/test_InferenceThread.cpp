@@ -838,3 +838,34 @@ TEST(InferenceThreadUnits, AThreadBehindItsChunkPostsForAChunkOfAnotherSession) 
     }
 }
 #endif
+
+namespace {
+
+/// Holds a starting thread between its count in the loop count and its in-loop mark for 20 ms,
+/// as the OS taking it off its CPU there would.
+void hold_the_loop_entry(void* /*context*/) noexcept {
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+}
+
+}  // namespace
+
+// start() returns once the thread is inside its loop, and by then the loop count the _wait twins
+// and the warm-up read counts it: a thread held between the two at its entry leaves start()
+// waiting, not returned with the count at 0. Marked in the loop before it was counted, such a
+// thread let every _wait twin called right after the prepare refuse ANIRA_ERROR_INVALID_STATE
+// (AbiCallWindows.TheOverlapIsRetainedAcrossWindowsOfEveryLength under ThreadSanitizer on a
+// loaded runner, its five calls in 40 ms).
+TEST(InferenceThreadStart, AStartedThreadIsCountedInItsLoopWhenStartReturns) {
+    ASSERT_FALSE(scheduler::InferenceThread::any_loop_active());
+    scheduler::RunList list;
+    scheduler::InferenceThread::set_loop_entry_seam(&hold_the_loop_entry, nullptr);
+    {
+        scheduler::InferenceThread thread(list, ANIRA_WAIT_BLOCKING);
+        ASSERT_TRUE(thread.start());
+        EXPECT_TRUE(scheduler::InferenceThread::any_loop_active())
+            << "start() returned before the loop count counted the thread";
+        thread.stop();
+    }
+    scheduler::InferenceThread::set_loop_entry_seam(nullptr, nullptr);
+    EXPECT_FALSE(scheduler::InferenceThread::any_loop_active());
+}
