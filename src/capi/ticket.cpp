@@ -309,6 +309,12 @@ anira_status tensor_status(const anira_tensor& tensor,
             const anira_status time =
                 time_extent_status(slot, is_anchor, extent, anchor, pad, run, why);
             if (time != ANIRA_OK) { return time; }
+            if (output && slot.m_data_dependent_axis.has_value() && run != extent) {
+                why =
+                    "a data-dependent output is written by the engine at the job's padded window, "
+                    "which ANIRA_PAD_ZEROS cannot trim back: submit a legal window";
+                return ANIRA_ERROR_CONFIG;
+            }
             continue;
         }
         if (slot.m_data_dependent_axis.has_value() && axis == *slot.m_data_dependent_axis) {
