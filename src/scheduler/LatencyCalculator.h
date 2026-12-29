@@ -1028,7 +1028,7 @@ private:
      * @f$\rho + D + 1/P@f$, at most @f$\lceil \rho + D + 1/P \rceil - 1@f$ windows, the most over
      * the Streamed outputs (a call that pops one of them alone waits for that one's block). That
      * equals @f$S@f$ for one Streamed output with @f$P \ge q@f$ (every whole block) and is
-     * @f$S + 1@f$ at some fractional blocks, and where synchronizing several outputs raises their
+     * @f$S + 1@f$ at some fractional blocks, more where synchronizing several outputs raises their
      * latencies (sync_latencies()); get_num_structs() takes it where it is more. Windows of one hop
      * only (the calls do not vary, so each window is one hop); a fixed contract's flexible windows
      * keep the closed form's count, and a range's sequences are size_for_block_sequences()'s.

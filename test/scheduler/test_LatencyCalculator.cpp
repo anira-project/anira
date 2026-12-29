@@ -471,6 +471,7 @@ TEST(LatencyCalculatorClosedForm, EqualsTheEventSimulationForSeveralStreamedOutp
     size_t checked = 0;
     size_t raised = 0;
     size_t off_whole_hops = 0;
+    size_t more_slots = 0;
     for (OracleCase const& timing : oracle_timings()) {
         for (std::vector<size_t> const& outputs : several_streamed_outputs(timing.m_reference)) {
             OracleCase c = timing;
@@ -491,18 +492,21 @@ TEST(LatencyCalculatorClosedForm, EqualsTheEventSimulationForSeveralStreamedOutp
             if (synced != oracle.m_latency) { ++raised; }
             if (!whole_hops) { ++off_whole_hops; }
             // Where the synchronization raised no latency and every output has at least q samples
-            // per hop, a call returning early leaves no more than S counts.
+            // per hop, a call returning early leaves no more than S counts; a raised latency lets
+            // it leave more.
             const auto q = static_cast<size_t>(calculator.get_block_hops().m_denominator);
             if (synced == oracle.m_latency &&
                 std::ranges::all_of(outputs, [q](size_t size) { return size == 0 || size >= q; })) {
                 EXPECT_EQ(calculator.get_num_structs(), oracle.m_num_structs) << describe(c);
             }
+            if (calculator.get_num_structs() > oracle.m_num_structs) { ++more_slots; }
             ++checked;
         }
     }
     EXPECT_GT(checked, 1000u);
     EXPECT_GT(raised, 100u) << "the cases must include outputs the synchronization raises";
     EXPECT_GT(off_whole_hops, 100u) << "and coherent figures below a whole number of hops";
+    EXPECT_GT(more_slots, 0u) << "and slots a call returning early raises";
 }
 
 TEST(LatencyCalculatorClosedForm, InfeasibleConfigIsFlagged) {
