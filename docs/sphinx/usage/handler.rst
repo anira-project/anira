@@ -157,10 +157,10 @@ is an inference as long as the audio it produces. For a flexible window it is th
 the largest estimated time of a legal window over the anchor elements it advances, usually the
 smallest window's, where an inference's overhead weighs most. ``rt_parallel`` is the plan's parallel inferences (1 for an exclusive handler
 and for an inline one, :math:`k` for a hybrid one, the driver thread beside the model's shared
-slots, :ref:`usage-hybrid`, else the model's ``max_instances`` as the pool resolves it, one value
+slots, :ref:`hybrid execution <usage-hybrid>`, else the model's ``max_instances`` as the pool resolves it, one value
 for every variant of the stage), and the **load** ``rt_factor / rt_parallel`` the share of that
 capacity one hop takes; a hybrid plan's verdict reads it as a worker's does, and takes the worse
-of that and the driver thread's share of a block against the driver ratio (:ref:`usage-hybrid`).
+of that and the driver thread's share of a block against the driver ratio (:ref:`hybrid execution <usage-hybrid>`).
 ``rt_verdict`` (``anira_rt_verdict``) applies anira's thresholds:
 
 .. list-table::

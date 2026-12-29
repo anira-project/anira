@@ -652,7 +652,7 @@ Driver ratio, ring dtypes, latencies, variant state, host domains, edge cost
   no key), is resolved by the prepare: to 0 under worker execution, to 0.5 under inline execution
   (:ref:`usage-execution`), where nothing waits and the ratio is the share of a block's period the
   inferences may take, and to 0.5 under hybrid execution, where it is the driver thread's wait and
-  the latency's wait share (:ref:`usage-hybrid`). ``get_driver_ratio()``
+  the latency's wait share (:ref:`hybrid execution <usage-hybrid>`). ``get_driver_ratio()``
   (``anira_handler_get_driver_ratio``) answers what the prepare resolved, the contract's getter what
   was set. Above 0 a worker handler's ordinary ``process`` and ``pop_data`` wait for a requested Streamed block up
   to that share of the call's own block's period, and the latency counts on that wait

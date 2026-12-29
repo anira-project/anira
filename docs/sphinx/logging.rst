@@ -307,7 +307,7 @@ ANIRA_ENGINE_FLAG_REALTIME_SAFE, plan 0 (onnxruntime): ...``), and so does an
 entry's name. Set the context's
 level to ``ANIRA_LOG_INFO`` to see the Info records; a default run (Warning) shows the problems alone.
 
-**A hybrid handler.** Under ``ANIRA_EXECUTION_HYBRID`` (:ref:`usage-hybrid`) a plan's record reads
+**A hybrid handler.** Under ``ANIRA_EXECUTION_HYBRID`` (:ref:`hybrid execution <usage-hybrid>`) a plan's record reads
 the two loads its verdict takes the worse of: the load of its ``k`` parallel inferences, as a
 worker plan's, and the driver thread's share of a block against the driver ratio. Beside them it
 prints the largest delay of a call's batch in calls, with the pickup margin it counts once per
