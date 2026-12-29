@@ -50,6 +50,8 @@ static_assert(std::is_same_v<std::underlying_type_t<anira_execution>, int32_t>,
               "anira_execution has the underlying type int32_t");
 static_assert(std::is_same_v<std::underlying_type_t<anira_late_policy>, int32_t>,
               "anira_late_policy has the underlying type int32_t");
+static_assert(std::is_same_v<std::underlying_type_t<anira_scheduling>, int32_t>,
+              "anira_scheduling has the underlying type int32_t");
 static_assert(std::is_same_v<std::underlying_type_t<anira_ownership>, int32_t>,
               "anira_ownership has the underlying type int32_t");
 static_assert(std::is_same_v<std::underlying_type_t<anira_exec_policy>, int32_t>,

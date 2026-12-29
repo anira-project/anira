@@ -20,6 +20,7 @@
 #include "../engines/Adapters.h"
 #include "../utils/Logger.h"
 #include "../utils/RtLatch.h"
+#include "ChunkDeadline.h"
 #include "Core.h"
 #include "HardStream.h"
 #include "InferenceThread.h"
@@ -79,6 +80,7 @@ void InferenceManager::prepare(const CustomLatencies& custom_latencies,
                                const RingDtypes& ring_dtypes) {
     m_last_missed = false;  // no block of the new stream has been processed
     m_reference_block = 0;  // no call of the new stream has carried the reference tensor
+    m_reference_request = 0;
     m_ratio_waits = 0;
 
     Core::prepare_session(m_session, custom_latencies, ring_dtypes);
@@ -368,7 +370,7 @@ void InferenceManager::load_call_counts(const anira_tensor* inputs,
 
 void InferenceManager::submit(const SessionElement::PlanTable* plans, bool share) {
     if (plans != nullptr) {
-        Core::new_data_submitted(m_session, *plans, share);
+        Core::new_data_submitted(m_session, *plans, share, reference_block_of_call());
         return;
     }
     // A caller without a lease: one for this submission.
@@ -376,7 +378,23 @@ void InferenceManager::submit(const SessionElement::PlanTable* plans, bool share
     // The reader slot is held: nothing is stamped in this call. What the call made ready stays
     // in the send rings, and the next call submits it.
     if (!lease.has_value()) { return; }
-    Core::new_data_submitted(m_session, lease->data(), share);
+    Core::new_data_submitted(m_session, lease->data(), share, reference_block_of_call());
+}
+
+double InferenceManager::reference_block_of_call() const noexcept {
+    const ChunkDeadline& rule = m_stream.m_deadline_rule;
+    if (m_session->reference_is_input()) {
+        return rule
+            .reference_range(static_cast<double>(m_input_counts[m_session->reference_slot()]))
+            .m_least;
+    }
+    // A generator's request, or the request on an output reference of a call that carries one.
+    if (!m_stream.m_input_driven || m_reference_request > 0) {
+        return rule.reference_range(static_cast<double>(m_reference_request)).m_least;
+    }
+    // An input-driven call that carries none (a push): the least its inputs' counts allow.
+    return m_stream.inputs_anchor_range([this](size_t slot) { return m_input_counts[slot]; })
+        .m_least;
 }
 
 const size_t* InferenceManager::process_nowait(const anira_tensor* inputs,
@@ -699,6 +717,8 @@ bool InferenceManager::rings_hold_block(const anira_tensor* outputs,
 void InferenceManager::push_data(const anira_tensor* inputs,
                                  const SessionElement::PlanTable* plans) {
     load_counts(inputs, m_input_slots, m_input_counts);
+    // A push carries no output: no request on an output reference (reference_block_of_call()).
+    m_reference_request = 0;
     process_input(inputs, m_input_counts.data());
     // Collect finished inferences before claiming a struct for this chunk (issue #99): a
     // push-only host -- an analyser reading its non-streamable outputs -- would otherwise
@@ -724,6 +744,9 @@ void InferenceManager::request_output(const size_t* num_output_samples) {
     if (!m_stream.m_input_driven) {
         m_stream.m_pending_pull_samples += num_output_samples[m_session->reference_slot()];
     }
+    // The call's request on an output reference, its block (reference_block_of_call()).
+    m_reference_request =
+        m_session->reference_is_input() ? 0 : num_output_samples[m_session->reference_slot()];
     // The reference block of an output-anchored session, for a later call that does not carry
     // it (ratio_budget()).
     if (!m_session->reference_is_input() && num_output_samples[m_session->reference_slot()] > 0) {

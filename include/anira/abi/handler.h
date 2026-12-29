@@ -1325,6 +1325,29 @@ ANIRA_API anira_execution ANIRA_CALL anira_handler_get_execution(const anira_han
                                                                  ANIRA_NOEXCEPT ANIRA_NONBLOCKING;
 
 /**
+ * @brief The scheduling class and value the last prepare resolved from its contract
+ * (anira_contract_set_scheduling): the pair the contract set, or what
+ * ANIRA_SCHEDULING_AUTO resolved to (a Hard handler: ANIRA_SCHEDULING_REALTIME, priority
+ * 80), never AUTO once prepared; the pair the prepare's Info record names.
+ * ANIRA_SCHEDULING_AUTO and 0, nothing resolved, while the handler is unprepared or
+ * NULL, as anira_handler_get_execution answers ANIRA_EXECUTION_AUTO. One relaxed load.
+ * Not while anira_handler_prepare runs.
+ * @param handler The handler.
+ * @param policy Receives the scheduling class the last prepare resolved:
+ *        ANIRA_SCHEDULING_REALTIME or ANIRA_SCHEDULING_NORMAL; ANIRA_SCHEDULING_AUTO
+ *        while unprepared.
+ * @param value Receives its value: the priority under REALTIME, the nice value under NORMAL; 0
+ *        while unprepared.
+ * @return ANIRA_OK; ANIRA_ERROR_INVALID_ARGUMENT for a NULL out-parameter (nothing written).
+ * @par Thread contract
+ * [thread-safe] ANIRA_NONBLOCKING
+ * @since ABI 0.5
+ */
+ANIRA_API anira_status ANIRA_CALL anira_handler_get_scheduling(const anira_handler* handler,
+                                                               anira_scheduling* policy,
+                                                               int32_t* value) ANIRA_NOEXCEPT ANIRA_NONBLOCKING;
+
+/**
  * @brief Selects the variant the next submitted chunk runs, on the backend that runs now: the
  * plan of that variant on the engine and the provider of the selected plan. One axis of
  * the selection moves, the other stays; anira_handler_set_backend moves the other one,

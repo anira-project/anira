@@ -804,17 +804,26 @@ public:
      * per full hop. Where no struct is free every hop of the smallest anchor hop the call made
      * ready is dropped and filled under the miss policy. A session on the driver thread (inline
      * or hybrid execution) runs the inferences of the chunks it formed behind the formation loop,
-     * on this thread, before the call collects (run_batch).
+     * on this thread, before the call collects (run_batch). Every chunk the inference threads may
+     * run carries its deadline after the call's start (HardStream::m_deadline_rule, D15): under
+     * worker execution the rule at the reference stream's elements waiting as the chunk forms
+     * (HardStream::waiting_anchor_elements) and the call's block, under hybrid execution the
+     * call's own share.
      *
      * @param session Shared pointer to the session that has new data available
      * @param plans The published plan table every chunk of this call is stamped from: the
      * version of the read lease the caller holds (SessionElement::claim_plans)
      * @param share Whether the call shares its chunks with the inference threads, as its entry
      * decided once for the whole call (InferenceManager::shares_call): run_batch's tickets
+     * @param call_block The least the call may carry on the reference stream, its block
+     * (InferenceManager::reference_block_of_call: its count or request less the grid's fraction,
+     * a push on an output reference the least its inputs' counts allow; 0 or less where it
+     * carries none)
      */
     static void new_data_submitted(const std::shared_ptr<SessionElement>& session,
                                    const SessionElement::PlanTable& plans,
-                                   bool share);
+                                   bool share,
+                                   double call_block);
 
     /// A deadline of a wait for a chunk: a point of steady_clock, or one of the two below.
     using Deadline = std::chrono::steady_clock::time_point;
@@ -1358,6 +1367,8 @@ private:
      * @param plans The published plan table the chunk is stamped from (new_data_submitted's)
      * @param anchor_hop The anchor hop the chunk runs (HardStream::next_anchor_hop()), which shapes
      * it (SessionElement::shape_chunk) ahead of its stamps and its pre_process
+     * @param deadline_after_call The chunk's deadline after its call's start (ChunkDeadline),
+     * stamped on it ahead of its dispatch (ThreadSafeStruct::m_deadline_after_call)
      * @param unwoken The jobs the call enqueued without a wake so far, which the chunk's job adds
      * to when it goes into the inference queue (enqueue_inference_or_drop): the call wakes the
      * threads asleep there once, for all of them, after its formation loop
@@ -1368,6 +1379,7 @@ private:
         const std::shared_ptr<SessionElement>& session,
         const SessionElement::PlanTable& plans,
         int64_t anchor_hop,
+        std::chrono::nanoseconds deadline_after_call,
         size_t& unwoken);
 
     /**

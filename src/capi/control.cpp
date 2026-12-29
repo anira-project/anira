@@ -3134,6 +3134,22 @@ struct ExecutionChoice {
     bool m_auto_inline = false;
 };
 
+// The Info record of the scheduling class and value a prepare resolved (D15): one per prepare,
+// naming the pair the handler runs with and whether the contract set it or AUTO resolved it.
+void log_scheduling([[maybe_unused]] anira::capi::Scheduling asked,
+                    [[maybe_unused]] anira::capi::Scheduling resolved) {
+    // A resolved class is never AUTO, so its value has a word.
+    [[maybe_unused]] const char* const value_word =
+        anira::capi::scheduling_value_word(resolved.m_policy);
+    ANIRA_LOG_INFO(anira::log_group::k_capi,
+                   "anira_handler_prepare: scheduling %s, %s %d (%s)",
+                   anira::capi::scheduling_word(resolved.m_policy),
+                   value_word != nullptr ? value_word : "value",
+                   static_cast<int>(resolved.m_value),
+                   asked.m_policy == ANIRA_SCHEDULING_AUTO ? "auto resolves the contract to it"
+                                                           : "as the contract sets it");
+}
+
 // The Info record of what ANIRA_EXECUTION_AUTO resolved to, and why (D14): one per prepare. When
 // auto's inline build did not stand, the record is worker's, and its reason names the plan whose
 // inline pass's figure did not fit and says the handler was built again as worker.
@@ -3523,6 +3539,12 @@ void prepare_handler(anira_handler& handler, const anira_contract& contract) {
                        "WebAssembly: the driver thread (the audio worklet, the page's main thread) "
                        "may not block, so its waits spin");
     }
+    // The scheduling class and value (D15), resolved once, from the contract alone: what the
+    // snapshot holds, anira_handler_get_scheduling answers and the inference threads order the
+    // handler's chunks by. One Info record names the pair.
+    const anira::capi::Scheduling asked_scheduling = snapshot.m_scheduling;
+    snapshot.m_scheduling = anira::capi::resolved_scheduling(snapshot);
+    log_scheduling(asked_scheduling, snapshot.m_scheduling);
     const anira::capi::HardContract& hard = *snapshot.hard();
     // The processor's promise for the phases the execution runs on the driver thread: under auto
     // those every Hard execution runs there, the inference hooks being auto's own question
@@ -3835,6 +3857,7 @@ BuildOutcome build_handler(anira_handler& handler,
     // selection by build_plans).
     handler.m_driver_ratio.store(prepared_hard.m_driver_ratio, std::memory_order_relaxed);
     handler.m_execution.store(prepared_hard.m_execution, std::memory_order_relaxed);
+    handler.m_scheduling.store(prepared_contract.m_scheduling, std::memory_order_relaxed);
     handler.m_published_report.store(&report, std::memory_order_release);
     handler.m_prepared.store(true, std::memory_order_release);
 

@@ -342,6 +342,15 @@ as worker, and the one record, worker's, says so:
     anira_handler_prepare: execution auto resolves to worker: models[1] of variants[1] on my.engine: inline load 2.40, not below the driver ratio 0.50 (the inline pass's figure, 0.050 ms per inference); built again as worker
     anira_handler_prepare: execution auto resolves to inline: every plan's engine and every filled inference hook promise real-time safety, and every plan's inline load is below the driver ratio 0.50 (0.47 at most)
 
+**The scheduling class.** Every prepare writes one Info record of the handler's scheduling class
+and value (:ref:`usage-contract-options`, ``scheduling``), ahead of the build's records: the pair
+the contract set, or what ``ANIRA_SCHEDULING_AUTO`` resolved it to, and which of the two:
+
+.. code-block:: text
+
+    anira_handler_prepare: scheduling realtime, priority 80 (auto resolves the contract to it)
+    anira_handler_prepare: scheduling realtime, priority 60 (as the contract sets it)
+
 **The hooks' times.** A plan whose row has hook times (``anira_plan_info.hook_source`` other than
 ``ANIRA_HOOK_SOURCE_NONE``: the pipeline's processor fills ``before_inference`` or
 ``after_inference``) names what the processor's two hooks took of the figure beside the median, as

@@ -879,6 +879,91 @@ TEST(AbiJsonContract, TheEdgeCostWordsNameTheFourClasses) {
     }
 }
 
+// A contract file's top-level "scheduling" (anira_contract_set_scheduling): a class and the one
+// value key it takes, read back as stored; no key is AUTO. Malformed or out of range is the file's
+// fault (ANIRA_ERROR_JSON); NORMAL under a Hard contract is the setter's refusal,
+// ANIRA_ERROR_CONFIG.
+TEST(AbiJsonContract, TheSchedulingKeyNamesAClassAndItsValue) {
+    struct Case {
+        const char* m_text;
+        anira_scheduling m_policy;
+        int32_t m_value;
+    };
+    const std::vector<Case> accepted{
+        {.m_text = R"({"hard": {}})", .m_policy = ANIRA_SCHEDULING_AUTO, .m_value = 0},
+        {.m_text = R"({"hard": {}, "scheduling": {"policy": "auto"}})",
+         .m_policy = ANIRA_SCHEDULING_AUTO,
+         .m_value = 0},
+        {.m_text = R"({"hard": {}, "scheduling": {"policy": "realtime", "priority": 60}})",
+         .m_policy = ANIRA_SCHEDULING_REALTIME,
+         .m_value = 60},
+        {.m_text = R"({"scheduling": {"priority": 99, "policy": "realtime"}, "hard": {}})",
+         .m_policy = ANIRA_SCHEDULING_REALTIME,
+         .m_value = 99},
+        {.m_text = R"({"async": {}, "scheduling": {"policy": "normal", "nice": -20}})",
+         .m_policy = ANIRA_SCHEDULING_NORMAL,
+         .m_value = -20},
+        {.m_text = R"({"async": {}, "scheduling": {"policy": "realtime", "priority": 1}})",
+         .m_policy = ANIRA_SCHEDULING_REALTIME,
+         .m_value = 1},
+    };
+    for (const Case& c : accepted) {
+        anira_contract* contract = nullptr;
+        anira_error err = ANIRA_ERROR_INIT;
+        ASSERT_EQ(anira_contract_from_json(c.m_text, std::strlen(c.m_text), &contract, &err),
+                  ANIRA_OK)
+            << c.m_text << ": " << err.message;
+        anira_scheduling policy = ANIRA_SCHEDULING_FORCE32;
+        int32_t value = -1;
+        ASSERT_EQ(anira_contract_scheduling(contract, &policy, &value), ANIRA_OK);
+        EXPECT_EQ(policy, c.m_policy) << c.m_text;
+        EXPECT_EQ(value, c.m_value) << c.m_text;
+        anira_contract_destroy(contract);
+    }
+
+    const std::vector<std::pair<const char*, const char*>> malformed{
+        {R"({"hard": {}, "scheduling": "realtime"})", "scheduling"},
+        {R"({"hard": {}, "scheduling": {"priority": 80}})", "scheduling is {"},
+        {R"({"hard": {}, "scheduling": {"policy": "fifo", "priority": 80}})",
+         R"("fifo" is not one of "realtime", "normal", "auto")"},
+        {R"({"hard": {}, "scheduling": {"policy": "realtime"}})", "scheduling is {"},
+        {R"({"hard": {}, "scheduling": {"policy": "realtime", "nice": 0}})", "scheduling.nice"},
+        {R"({"hard": {}, "scheduling": {"policy": "auto", "priority": 80}})",
+         "scheduling.priority"},
+        {R"({"hard": {}, "scheduling": {"policy": "realtime", "priority": 0}})",
+         "a priority from 1 to 99, got 0"},
+        {R"({"hard": {}, "scheduling": {"policy": "realtime", "priority": 100}})",
+         "a priority from 1 to 99, got 100"},
+        {R"({"async": {}, "scheduling": {"policy": "normal", "nice": 20}})",
+         "a nice value from -20 to 19, got 20"},
+        {R"({"async": {}, "scheduling": {"policy": "normal", "nice": 1.5}})", "scheduling.nice"},
+    };
+    for (const auto& [text, fragment] : malformed) {
+        anira_contract* contract = nullptr;
+        anira_error err = ANIRA_ERROR_INIT;
+        EXPECT_EQ(anira_contract_from_json(text, std::strlen(text), &contract, &err),
+                  ANIRA_ERROR_JSON)
+            << text;
+        EXPECT_EQ(contract, nullptr);
+        EXPECT_NE(std::strstr(err.message, fragment), nullptr) << text << ": " << err.message;
+    }
+
+    // A Hard handler is always REALTIME, whichever key the file names first, and whatever the nice
+    // value: the class is refused ahead of its range, as the setter refuses it.
+    for (const char* text : {R"({"hard": {}, "scheduling": {"policy": "normal", "nice": 0}})",
+                             R"({"scheduling": {"policy": "normal", "nice": 0}, "hard": {}})",
+                             R"({"hard": {}, "scheduling": {"policy": "normal", "nice": 50}})"}) {
+        anira_contract* contract = nullptr;
+        anira_error err = ANIRA_ERROR_INIT;
+        EXPECT_EQ(anira_contract_from_json(text, std::strlen(text), &contract, &err),
+                  ANIRA_ERROR_CONFIG)
+            << text;
+        EXPECT_EQ(contract, nullptr);
+        EXPECT_NE(std::strstr(err.message, "a Hard handler is always realtime"), nullptr)
+            << err.message;
+    }
+}
+
 // "callback" names the policy; a file cannot carry the function, so a parsed contract has
 // none and the host sets the pair afterwards (prepare refuses the policy without one).
 TEST(AbiJsonContract, OnMissCallbackNamesThePolicyOnly) {

@@ -18,6 +18,7 @@
 #include "capi/handles.h"
 #include "capi/validate.h"
 #include "gtest/gtest.h"
+#include "scheduler/ChunkDeadline.h"
 #include "scheduler/LatencyCalculator.h"
 #include "scheduler/TimeEstimate.h"
 #include "scheduler/Warmup.h"
@@ -3159,6 +3160,17 @@ struct TimedRun {
     size_t m_in_flight = 0;  // the most windows formed and not yet collected at a call
 };
 
+/// One window of a run, as the call that formed it saw it and as the first call that needed it
+/// collected it: ChunkDeadline's oracle (#336). Positions in the case's units, times in its time
+/// units.
+struct WindowNeed {
+    int64_t m_start = 0;       // the window's first element
+    int64_t m_formed_at = 0;   // the forming call's start
+    int64_t m_block = 0;       // the forming call's block
+    int64_t m_position = 0;    // the forming call's end
+    int64_t m_needed_at = -1;  // the deadline of the first call that needs it; -1: none in the run
+};
+
 /// The exact time-based event simulation of a session under a host whose device periods are
 /// `periods`. A burst host calls the blocks of a period at the period's start, each when the one
 /// before returned; a paced host (`burst` false) each block at its own start. A call brings its
@@ -3167,12 +3179,14 @@ struct TimedRun {
 /// idle; at once on the driver thread under `inline_execution`), and waits up to its block's share
 /// of the driver ratio for the outputs it pops at `latency` samples: it returns once the jobs
 /// those need are done, collecting in order what is done then; a block not deliverable at that
-/// deadline is a miss.
+/// deadline is a miss. With `needs`, every window formed, the call that formed it and the deadline
+/// of the first call that needed it (WindowNeed), in the order they formed.
 TimedRun simulate_timed(const TimedCase& c,
                         const Periods& periods,
                         int64_t latency,
                         bool burst,
-                        bool inline_execution = false) {
+                        bool inline_execution = false,
+                        std::vector<WindowNeed>* needs = nullptr) {
     TimedRun run;
     int64_t position = 0;
     int64_t formed = 0;
@@ -3181,6 +3195,7 @@ TimedRun simulate_timed(const TimedCase& c,
     std::vector<int64_t> free(static_cast<size_t>(c.m_n), std::numeric_limits<int64_t>::min());
     size_t collected = 0;
     int64_t delivered = 0;
+    size_t marked = 0;  // the windows whose first needing call is known (WindowNeed)
     for (const std::vector<int64_t>& period : periods) {
         int64_t time = position * c.m_time_scale;
         for (const int64_t block : period) {
@@ -3197,10 +3212,24 @@ TimedRun simulate_timed(const TimedCase& c,
                 }
                 windows.push_back(hop);
                 ends.push_back(end);
+                if (needs != nullptr) {
+                    needs->push_back(WindowNeed{.m_start = formed,
+                                                .m_formed_at = time,
+                                                .m_block = block,
+                                                .m_position = position});
+                }
                 formed += hop;
             }
             run.m_in_flight = std::max(run.m_in_flight, windows.size() - collected);
             const int64_t deadline = time + (block * c.m_time_scale * c.m_beta_num / c.m_beta_den);
+            // Every window this call pops a sample of is needed by it, collected or not: the first
+            // call to do so is the one whose deadline the window has.
+            if (needs != nullptr) {
+                while (marked < needs->size() && (*needs)[marked].m_start < elements - latency) {
+                    (*needs)[marked].m_needed_at = deadline;
+                    ++marked;
+                }
+            }
             size_t needed = collected;
             int64_t covered = delivered;
             int64_t done = time;
@@ -3729,4 +3758,257 @@ TEST(LatencyCalculatorSequences, ARangeNoPoolKeepsUpWithIsFlaggedAndOnePastTheUn
     EXPECT_NO_THROW(static_cast<void>(
         LatencyCalculator(streams({1}, {1}), hard_contract(1.0, 1000.0, 0.5, 0.0), 1, 0.5, past)))
         << "the one block has no sequences to refuse";
+}
+
+// =============================================================================
+// A chunk's deadline (#336, D15): ChunkDeadline against the time-based simulation
+// =============================================================================
+
+namespace {
+
+/// The session's rule at the simulation's latency: the oracle's one output follows the anchor, one
+/// sample per element and no latency of its own, so its ring holds the whole latency and the lead
+/// is the latency plus one element.
+ChunkDeadline rule_of(const TimedCase& c, int64_t latency) {
+    return ChunkDeadline::of(c.derived(), c.contract(), static_cast<double>(latency) + 1.0);
+}
+
+/// The rule's deadline of `need`'s window in the case's time units after its call's start, from the
+/// exact positions the simulation knows, in elements: the window's start behind the call's end and
+/// the call's block.
+double rule_units(const TimedCase& c, const ChunkDeadline& rule, const WindowNeed& need) {
+    const auto units = static_cast<double>(c.m_units);
+    const double waiting =
+        (static_cast<double>(need.m_position) / units) - static_cast<double>(need.m_start);
+    const double block = static_cast<double>(need.m_block) / units;
+    // Seconds at the host rate are elements; an element is m_units units of m_time_scale each.
+    return rule.after_call(waiting, block) * c.m_host_rate * units *
+           static_cast<double>(c.m_time_scale);
+}
+
+struct DeadlineCheck {
+    size_t m_windows = 0;  // windows a call needed
+    size_t m_exact = 0;    // whose deadline was the needing call's collection exactly
+};
+
+/// The windows of `periods` at the case's reported latency: the rule's deadline is never after the
+/// collection of the first call that needs the window, and equal to it where the forming call needs
+/// the window itself and, for a fixed contract, everywhere.
+void expect_deadlines(const TimedCase& c,
+                      const Periods& periods,
+                      bool burst,
+                      DeadlineCheck& check,
+                      const std::string& what) {
+    const auto latency = static_cast<int64_t>(c.calculator().get_synced_output_latencies()[0]);
+    const ChunkDeadline rule = rule_of(c, latency);
+    std::vector<WindowNeed> needs;
+    static_cast<void>(simulate_timed(c, periods, latency, burst, false, &needs));
+    const bool fixed = c.m_first == c.m_last;
+    for (const WindowNeed& need : needs) {
+        if (need.m_needed_at < 0) { continue; }
+        const double deadline = static_cast<double>(need.m_formed_at) + rule_units(c, rule, need);
+        const auto needed = static_cast<double>(need.m_needed_at);
+        const double tolerance = 1e-6 * std::max(1.0, needed);
+        // The forming call needs it itself where its block reaches the lead.
+        const bool own =
+            (need.m_position - (need.m_start * c.m_units)) >= (latency + 1) * c.m_units;
+        ++check.m_windows;
+        if (std::abs(deadline - needed) <= tolerance) { ++check.m_exact; }
+        const std::string where = c.describe() + ", " + what + (burst ? ", burst" : ", paced") +
+                                  ", window at " + std::to_string(need.m_start) + ", latency " +
+                                  std::to_string(latency);
+        EXPECT_LE(deadline, needed + tolerance) << where;
+        if (own || fixed) { EXPECT_NEAR(deadline, needed, tolerance) << where; }
+    }
+}
+
+}  // namespace
+
+// The rule is a lower bound of every collection the simulation of #330 makes, under a burst and a
+// paced host, random and worst-pattern sequences: fixed windows and windows that vary per call
+// (D22), whole and fractional blocks, quanta, driver ratios, pickups, one to three parallel
+// inferences. It is exact where the forming call needs its window itself and for every window of a
+// fixed contract, whose calls are each one block's period apart (the hop-4096 session due 85 ms
+// after its call at 48 kHz, the hop-64 one 1.3 ms after).
+TEST(ChunkDeadlineOracle, NeverLaterThanTheSimulatedCollection) {
+    std::mt19937 random(336);
+    const auto pick = [&random](int64_t low, int64_t high) {
+        return std::uniform_int_distribution<int64_t>(low, high)(random);
+    };
+    DeadlineCheck ranges;
+    DeadlineCheck fixed;
+    size_t cases = 0;
+    for (int i = 0; i < 140; ++i) {
+        TimedCase c;
+        c.m_varying = pick(0, 2) == 0;
+        if (c.m_varying) {
+            c.m_hops.m_first = std::array<int64_t, 4>{1, 2, 8, 16}.at(pick(0, 3));
+            c.m_hops.m_step = std::array<int64_t, 3>{1, 2, 5}.at(pick(0, 2));
+            c.m_hops.m_last = c.m_hops.m_first + (c.m_hops.m_step * pick(1, 6));
+        } else {
+            c.m_hops.m_first = std::array<int64_t, 4>{1, 4, 16, 64}.at(pick(0, 3));
+            c.m_hops.m_last = c.m_hops.m_first;
+        }
+        c.m_units = std::array<int64_t, 3>{1, 2, 4}.at(pick(0, 2));
+        const int64_t window_units = c.m_hops.m_first * c.m_units;
+        c.m_first = pick(1, 2 * window_units);
+        // A fifth of the cases a fixed contract.
+        c.m_last = pick(0, 4) == 0 ? c.m_first : c.m_first + pick(1, 4 * window_units);
+        c.m_quantum =
+            c.m_first == c.m_last ? c.m_first : pick(1, std::max<int64_t>(window_units, 1));
+        c.m_n = pick(1, 3);
+        c.m_beta_num = pick(0, 4);
+        c.m_time_scale = 4;
+        c.m_pickup = std::array<int64_t, 3>{0, 2, 12}.at(pick(0, 2));
+        c.m_overhead = pick(0, 8 * window_units);
+        c.m_per_element = pick(0, 3) * c.m_units;
+        // Keep up at every legal window with a margin, as the sequences' oracle does.
+        bool keeps_up = true;
+        for (int64_t hop = c.m_hops.m_first; hop <= c.m_hops.m_last; hop += c.m_hops.m_step) {
+            if (10 * c.time_of(hop) >= 9 * c.m_n * hop * 4 * c.m_units) { keeps_up = false; }
+            if (!c.m_varying) { break; }
+        }
+        if (!keeps_up || !c.calculator().is_feasible()) { continue; }
+        DeadlineCheck& check = c.m_first == c.m_last ? fixed : ranges;
+        for (const bool burst : {true, false}) {
+            for (int trial = 0; trial < 3; ++trial) {
+                expect_deadlines(c, random_periods(c, random, 120, burst), burst, check, "random");
+            }
+            for (int64_t tiny = 0; tiny <= 2; ++tiny) {
+                expect_deadlines(c,
+                                 adversarial_periods(c, tiny, burst, 6),
+                                 burst,
+                                 check,
+                                 "worst pattern, " + std::to_string(tiny) + " small periods");
+            }
+        }
+        ++cases;
+    }
+    EXPECT_GT(cases, 70U);
+    EXPECT_GT(fixed.m_windows, 1000U);
+    EXPECT_EQ(fixed.m_exact, fixed.m_windows) << "a fixed contract's rule is exact";
+    EXPECT_GT(ranges.m_windows, 10000U);
+    EXPECT_GT(ranges.m_exact, 0U);
+
+    // The digest's two sessions at 48 kHz, worker execution without a driver ratio: hop and block
+    // 4096 and 64, an inference of a fifth of the hop, one inference at a time. A window is due one
+    // block's period after its call, when the next call collects it: 85.3 ms and 1.33 ms.
+    for (const int64_t hop : {int64_t{4096}, int64_t{64}}) {
+        const TimedCase c{.m_hops = {.m_first = hop, .m_last = hop},
+                          .m_first = hop,
+                          .m_quantum = hop,
+                          .m_last = hop,
+                          .m_overhead = 4 * hop / 5,
+                          .m_host_rate = 48000.0};
+        const auto latency = static_cast<int64_t>(c.calculator().get_synced_output_latencies()[0]);
+        EXPECT_EQ(latency, hop) << "one block: the next call collects the window";
+        EXPECT_NEAR(
+            rule_of(c, latency).after_call(static_cast<double>(hop), static_cast<double>(hop)),
+            static_cast<double>(hop) / 48000.0,
+            1e-12);
+        DeadlineCheck check;
+        expect_deadlines(c, Periods(40, std::vector<int64_t>{hop}), false, check, "constant");
+        EXPECT_EQ(check.m_exact, check.m_windows);
+        EXPECT_GT(check.m_windows, 30U);
+    }
+}
+
+// The rule is the earliest any host of a range's grid may need a window: for a window formed by a
+// call that starts its device period, the host that needs it earliest (the needing call right
+// behind the forming one in its period where the period has room, else the first period that can
+// end past the window's lead, its needing call of the smallest block behind a block that brings it
+// there) collects it exactly at the rule's deadline. Inferences take no time, so no call before the
+// needing one waits; ranges whose every block of the grid is legal (a quantum of one unit), whole
+// and fractional elements, with and without a driver ratio, fixed windows and windows that vary
+// per call.
+TEST(ChunkDeadlineOracle, TheEarliestHostOfARangeNeedsTheWindowAtItsDeadline) {
+    std::mt19937 random(3360);
+    const auto pick = [&random](int64_t low, int64_t high) {
+        return std::uniform_int_distribution<int64_t>(low, high)(random);
+    };
+    size_t own = 0;
+    size_t same_period = 0;
+    size_t later_period = 0;
+    for (int i = 0; i < 800; ++i) {
+        TimedCase c;
+        c.m_varying = pick(0, 1) == 1;
+        c.m_hops = c.m_varying ? LegalHops{.m_first = 4, .m_step = 2, .m_last = 16}
+                               : LegalHops{.m_first = 8, .m_last = 8};
+        c.m_units = pick(1, 2);
+        c.m_first = 1;
+        c.m_quantum = 1;
+        c.m_last = c.m_units * pick(8, 40);
+        c.m_beta_num = pick(0, 4);
+        c.m_time_scale = 4;
+        // Every call before the needing one returns at once: without a driver ratio at any latency
+        // (a call that misses returns at its deadline, its start), with one at least the latency
+        // the chunking needs, so that no call misses; more moves the needing call later.
+        const auto chunking = static_cast<int64_t>(c.calculator().get_synced_output_latencies()[0]);
+        const int64_t latency = c.m_beta_num == 0 ? pick(0, chunking + (3 * c.m_last / c.m_units))
+                                                  : chunking + (pick(0, 3) * c.m_last / c.m_units);
+        const ChunkDeadline rule = rule_of(c, latency);
+        // A prefix of random periods, then the forming call alone at the start of its period.
+        Periods periods = random_periods(c, random, static_cast<size_t>(pick(0, 6)), true);
+        // Half of them small, which leaves room for later calls in the forming call's period.
+        const int64_t forming = pick(0, 1) == 0 ? pick(1, (c.m_last / 4) + 1) : pick(1, c.m_last);
+        int64_t before = 0;
+        for (const std::vector<int64_t>& period : periods) {
+            for (const int64_t block : period) { before += block; }
+        }
+        periods.push_back({forming});
+        std::vector<WindowNeed> needs;
+        static_cast<void>(simulate_timed(c, periods, latency, true, false, &needs));
+        const auto first = std::ranges::find_if(needs, [before](const WindowNeed& need) {
+            return need.m_position > before;
+        });
+        if (first == needs.end()) { continue; }
+        const size_t window = static_cast<size_t>(first - needs.begin());
+        const WindowNeed formed = *first;
+        // Where the needing call's block must end, in units, and how far past the forming call's.
+        const int64_t lead_end = (formed.m_start + latency + 1) * c.m_units;
+        const int64_t gap = lead_end - formed.m_position;
+        if (gap <= 0) {
+            ++own;
+        } else if (forming + std::max(gap, c.m_first) <= c.m_last) {
+            // Behind it in its period: a block that brings the stream just short of the lead, then
+            // the smallest block, which ends at the lead.
+            if (gap > c.m_first && gap < 2 * c.m_first) { continue; }
+            if (gap >= 2 * c.m_first) { periods.back().push_back(gap - c.m_first); }
+            periods.back().push_back(c.m_first);
+            ++same_period;
+        } else {
+            // Full periods up to one period short of the lead, then a period that ends there.
+            int64_t position = formed.m_position;
+            const int64_t start = position + std::max<int64_t>(0, gap - c.m_last);
+            while (position < start) {
+                const int64_t block = std::min(c.m_last, start - position);
+                periods.push_back({block});
+                position += block;
+            }
+            const int64_t rest = lead_end - position;
+            std::vector<int64_t> needing;
+            if (rest >= 2 * c.m_first) { needing.push_back(rest - c.m_first); }
+            needing.push_back(rest >= 2 * c.m_first ? c.m_first : rest);
+            if (rest > c.m_first && rest < 2 * c.m_first && c.m_beta_num > 0) { continue; }
+            periods.push_back(needing);
+            ++later_period;
+        }
+        needs.clear();
+        static_cast<void>(simulate_timed(c, periods, latency, true, false, &needs));
+        ASSERT_GT(needs.size(), window);
+        const WindowNeed& need = needs[window];
+        ASSERT_EQ(need.m_start, formed.m_start);
+        ASSERT_GE(need.m_needed_at, 0)
+            << c.describe() << ", latency " << latency << ", forming block " << forming << ", gap "
+            << gap << ", window at " << formed.m_start << ", position " << formed.m_position
+            << ", periods after it " << periods.size();
+        EXPECT_NEAR(static_cast<double>(need.m_formed_at) + rule_units(c, rule, need),
+                    static_cast<double>(need.m_needed_at),
+                    1e-6 * std::max(1.0, static_cast<double>(need.m_needed_at)))
+            << c.describe() << ", latency " << latency << ", forming block " << forming << ", gap "
+            << gap;
+    }
+    EXPECT_GT(own, 10U);
+    EXPECT_GT(same_period, 10U);
+    EXPECT_GT(later_period, 10U);
 }

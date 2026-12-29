@@ -348,6 +348,13 @@ struct anira_handler {
     /// ANIRA_EXECUTION_AUTO while the handler is unprepared, as the ratio's getter answers
     /// ANIRA_DRIVER_RATIO_AUTO.
     std::atomic<anira_execution> m_execution{ANIRA_EXECUTION_AUTO};
+    /// The scheduling class and value the last prepare resolved (the snapshot's m_scheduling,
+    /// anira::capi::resolved_scheduling), stored by prepare before m_prepared as one word:
+    /// anira_handler_get_scheduling loads it, and answers AUTO and 0 while the handler is
+    /// unprepared, as the execution's getter answers ANIRA_EXECUTION_AUTO.
+    std::atomic<anira::capi::Scheduling> m_scheduling{};
+    static_assert(std::atomic<anira::capi::Scheduling>::is_always_lock_free,
+                  "anira_handler_get_scheduling is nonblocking: one lock-free word");
     /// The latency of every output slot in samples, 0 for a tensor without a ring (Static,
     /// State): stored by prepare from the session's vector at every sizing of the session, so
     /// anira_handler_get_latency and anira_handler_get_latencies answer with plain loads and

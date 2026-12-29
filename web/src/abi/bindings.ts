@@ -68,6 +68,7 @@ export interface AbiModule {
   _anira_contract_async_set_policy(_0: number, _1: number, _2: number, _3: number): number
   _anira_contract_async_set_window_max(_0: number, _1: bigint): number
   _anira_contract_set_edge_cost(_0: number, _1: number): number
+  _anira_contract_set_scheduling(_0: number, _1: number, _2: number): number
   _anira_contract_set_host_domain(_0: number, _1: number, _2: number): number
   _anira_contract_set_ext(_0: number, _1: number, _2: number): number
   _anira_contract_set_ext_json(_0: number, _1: number, _2: number, _3: number, _4: number): number
@@ -173,6 +174,7 @@ export interface AbiModule {
   _anira_contract_async_policy(_0: number, _1: number, _2: number, _3: number): number
   _anira_contract_async_window_max(_0: number, _1: number): number
   _anira_contract_edge_cost(_0: number): number
+  _anira_contract_scheduling(_0: number, _1: number, _2: number): number
   _anira_context_config_realtime_threads(_0: number): number
   _anira_context_config_realtime_idle_wait(_0: number): number
   _anira_context_config_normal_threads(_0: number): number
@@ -251,6 +253,7 @@ export interface AbiModule {
   _anira_handler_get_plan(_0: number): number
   _anira_handler_get_driver_ratio(_0: number): number
   _anira_handler_get_execution(_0: number): number
+  _anira_handler_get_scheduling(_0: number, _1: number, _2: number): number
   _anira_handler_set_variant(_0: number, _1: number): number
   _anira_handler_set_backend(_0: number, _1: number): number
   _anira_handler_add_variant(_0: number, _1: number, _2: number, _3: number): number
@@ -2000,6 +2003,44 @@ export class AniraBindings {
       m,
       m._anira_contract_set_edge_cost(contract, worst_allowed),
       'anira_contract_set_edge_cost'
+    )
+  }
+
+  /**
+   * The handler's scheduling class and its value (anira_scheduling), common to both
+   * contract kinds like anira_contract_set_edge_cost: the order in which the inference
+   * threads take the chunks of the handlers of the process. Within one REALTIME priority
+   * a chunk's deadline orders it; a Hard chunk's is when the driver thread will collect
+   * it (docs/sphinx/latency.rst, "A chunk's deadline"). Two Hard handlers may differ: a
+   * main effect at 80, a meter at 60. The numbers order anira's own run list and never
+   * reach the kernel; the threads' OS priority is the context's thread policy
+   * (anira_context_config_set_realtime_thread_policy). AUTO resolves once, at
+   * anira_handler_prepare, from the contract alone (Hard: REALTIME 80), and the prepare's
+   * Info record and anira_handler_get_scheduling name the pair it runs with. In a
+   * contract file the key is a top-level "scheduling": {"policy": "realtime", "priority":
+   * 80}, {"policy": "normal", "nice": 0} or {"policy": "auto"}; without the key, AUTO. A
+   * refusal leaves the pair as it was. In this pre-release the pair is resolved, logged
+   * and answered, and every chunk carries its deadline, but nothing orders by them yet:
+   * the inference threads take Hard chunks in the inference queue's order.
+   *
+   * @param contract Either contract kind.
+   * @param policy ANIRA_SCHEDULING_AUTO (the default), ANIRA_SCHEDULING_REALTIME or
+   *   ANIRA_SCHEDULING_NORMAL (an Async contract's only).
+   * @param value Under REALTIME the priority, 1 to 99; under NORMAL the nice value, -20
+   *   to 19; under AUTO 0.
+   * @returns ANIRA_OK; ANIRA_ERROR_CONFIG for ANIRA_SCHEDULING_NORMAL on a Hard contract
+   *   (a Hard handler is always REALTIME); ANIRA_ERROR_INVALID_ARGUMENT for a NULL
+   *   contract, a policy anira_scheduling does not name, or a value outside the policy's
+   *   range (a priority outside 1 to 99, a nice value outside -20 to 19, anything but 0
+   *   under AUTO). A failed status throws an AniraError.
+   * Thread: [main-thread]
+   */
+  anira_contract_set_scheduling(contract: number, policy: number, value: number): number {
+    const m = this.module
+    return checkStatus(
+      m,
+      m._anira_contract_set_scheduling(contract, policy, value),
+      'anira_contract_set_scheduling'
     )
   }
 
@@ -4775,6 +4816,37 @@ export class AniraBindings {
   }
 
   /**
+   * The scheduling class and value as anira_contract_set_scheduling or the contract
+   * file's "scheduling" stored them: ANIRA_SCHEDULING_AUTO and 0 when never set. AUTO
+   * stays AUTO here; what a prepared handler runs with is anira_handler_get_scheduling's
+   * to say.
+   *
+   * @param contract Either contract kind.
+   * @returns What the entry writes to policy, value. A failed status throws an
+   *   AniraError.
+   * Thread: [main-thread]
+   */
+  anira_contract_scheduling(contract: number): { policy: number; value: number } {
+    const m = this.module
+    const sp = m.stackSave()
+    try {
+      const policy_ = stackSlot(m)
+      const value_ = stackSlot(m)
+      checkStatus(
+        m,
+        m._anira_contract_scheduling(contract, policy_, value_),
+        'anira_contract_scheduling'
+      )
+      return {
+        policy: heap(m).HEAPU32[policy_ >>> 2],
+        value: heap(m).HEAP32[value_ >>> 2],
+      }
+    } finally {
+      m.stackRestore(sp)
+    }
+  }
+
+  /**
    * The realtime threads' count as anira_context_config_set_realtime_threads (or a
    * context file's "realtime_threads") stored it, unresolved.
    *
@@ -6904,6 +6976,40 @@ export class AniraBindings {
   anira_handler_get_execution(handler: number): number {
     const m = this.module
     return m._anira_handler_get_execution(handler) >>> 0
+  }
+
+  /**
+   * The scheduling class and value the last prepare resolved from its contract
+   * (anira_contract_set_scheduling): the pair the contract set, or what
+   * ANIRA_SCHEDULING_AUTO resolved to (a Hard handler: ANIRA_SCHEDULING_REALTIME,
+   * priority 80), never AUTO once prepared; the pair the prepare's Info record names.
+   * ANIRA_SCHEDULING_AUTO and 0, nothing resolved, while the handler is unprepared or
+   * NULL, as anira_handler_get_execution answers ANIRA_EXECUTION_AUTO. One relaxed load.
+   * Not while anira_handler_prepare runs.
+   *
+   * @param handler The handler.
+   * @returns What the entry writes to policy, value. A failed status throws an
+   *   AniraError.
+   * Thread: [thread-safe] ANIRA_NONBLOCKING
+   */
+  anira_handler_get_scheduling(handler: number): { policy: number; value: number } {
+    const m = this.module
+    const sp = m.stackSave()
+    try {
+      const policy_ = stackSlot(m)
+      const value_ = stackSlot(m)
+      checkStatus(
+        m,
+        m._anira_handler_get_scheduling(handler, policy_, value_),
+        'anira_handler_get_scheduling'
+      )
+      return {
+        policy: heap(m).HEAPU32[policy_ >>> 2],
+        value: heap(m).HEAP32[value_ >>> 2],
+      }
+    } finally {
+      m.stackRestore(sp)
+    }
   }
 
   /**

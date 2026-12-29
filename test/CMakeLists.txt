@@ -150,6 +150,7 @@ endif()
 # the private headers.
 
 anira_add_test_binary(test_scheduler WHITE_BOX
+	scheduler/test_ChunkDeadline.cpp
 	scheduler/test_PlanSwitch.cpp
 	scheduler/test_PlanSlot.cpp
 	scheduler/test_ConcurrentLifecycle.cpp
@@ -248,6 +249,7 @@ anira_add_test_binary(test_abi WHITE_BOX
 	abi/test_HandlerWait.cpp
 	abi/test_DriverRatio.cpp
 	abi/test_Execution.cpp
+	abi/test_Scheduling.cpp
 	abi/test_Hybrid.cpp
 	abi/test_DriverWait.cpp
 	abi/test_InstanceDispatch.cpp

@@ -259,6 +259,14 @@ export const anira_late_policy = {
 /** @internal */
 export type anira_late_policy = (typeof anira_late_policy)[keyof typeof anira_late_policy]
 
+export const anira_scheduling = {
+  ANIRA_SCHEDULING_AUTO: 0,
+  ANIRA_SCHEDULING_REALTIME: 1,
+  ANIRA_SCHEDULING_NORMAL: 2,
+} as const
+/** @internal */
+export type anira_scheduling = (typeof anira_scheduling)[keyof typeof anira_scheduling]
+
 export const anira_ownership = {
   ANIRA_OWNERSHIP_BORROWED: 0,
   ANIRA_OWNERSHIP_OWNED: 1,

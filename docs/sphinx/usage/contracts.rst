@@ -596,8 +596,8 @@ policy without a function is ``ANIRA_ERROR_CONFIG`` at prepare, and a contract f
 
 .. _usage-contract-options:
 
-Driver ratio, ring dtypes, latencies, variant state, host domains, edge cost
-----------------------------------------------------------------------------
+Driver ratio, ring dtypes, latencies, variant state, host domains, edge cost, scheduling
+----------------------------------------------------------------------------------------
 
 .. code-block:: cpp
 
@@ -606,6 +606,7 @@ Driver ratio, ring dtypes, latencies, variant state, host domains, edge cost
     hard.latencies = {{"audio_out", 4096}};                // the reported latency of this output
     hard.variant_state = ANIRA_VARIANT_STATE_KEEP;         // a switch to another variant keeps the state
     hard.edge_cost = ANIRA_EDGE_COPY;                      // no plan that crosses a domain
+    hard.scheduling = {.policy = ANIRA_SCHEDULING_REALTIME, .value = 60};  // below another handler's 80
     contract.host_domain("audio_in", ANIRA_DOMAIN_HOST);   // where the host end lives (both kinds)
 
 - **Driver ratio** (``driver_ratio``, ``hard_driver_ratio``; ``"driver_ratio"`` in the file): the
@@ -667,6 +668,26 @@ Driver ratio, ring dtypes, latencies, variant state, host domains, edge cost
   the eligible plans alone; with none left prepare throws ``ANIRA_ERROR_EDGE_UNREACHABLE``. The
   session is then made again over the remaining plans, so no model loads twice (an exclusive
   session's own executor is made, and warmed up, a second time).
+- **Scheduling** (``scheduling``, both kinds; ``contract.scheduling(...)``, C
+  ``anira_contract_set_scheduling`` / ``anira_contract_scheduling``; a top-level ``"scheduling"`` in
+  the file: ``{"policy": "realtime", "priority": 60}``, ``{"policy": "normal", "nice": 0}`` or
+  ``{"policy": "auto"}``): the handler's scheduling class and its value, the order in which the
+  inference threads take the chunks of the handlers of a process. ``ANIRA_SCHEDULING_REALTIME``
+  with a priority from 1 to 99, the higher first and, within one priority, the chunk due first (a
+  Hard chunk is due when the driver thread will collect it, :ref:`latency-deadline`);
+  ``ANIRA_SCHEDULING_NORMAL`` with a nice value from -20 to 19, an Async contract's only: a Hard
+  handler is always realtime, and a Hard contract refuses it with ``ANIRA_ERROR_CONFIG`` (in C, in
+  the file and through both wrappers). ``ANIRA_SCHEDULING_AUTO`` with 0, the default, resolves once,
+  at prepare, from the contract alone: a Hard handler runs at REALTIME 80, so two Hard handlers may
+  differ (a main effect at 80, a meter at 60). One Info record of the prepare names the pair, and
+  ``get_scheduling()`` (``anira_handler_get_scheduling``) answers it once the handler is prepared,
+  AUTO and 0 before, as ``get_execution()`` does. The numbers order anira's own work only; neither
+  reaches the kernel, and the inference threads' OS priority is the context's thread policy
+  (:doc:`context`). A priority outside 1 to 99, a nice value outside -20 to 19 or a value other
+  than 0 under AUTO is ``ANIRA_ERROR_INVALID_ARGUMENT`` (``ANIRA_ERROR_JSON`` in a file), and a
+  refusal leaves the pair as it was. In this pre-release the pair is resolved, logged and answered,
+  and every chunk carries its deadline, but nothing orders by them yet: the inference threads take
+  Hard chunks in the inference queue's order.
 
 .. _usage-async:
 

@@ -261,6 +261,35 @@ inline constexpr const char* execution_word(anira_execution execution) noexcept 
     return "unnamed";
 }
 
+/// anira_scheduling, as the contract file spells it (the "policy" of "scheduling") and the
+/// prepare's record prints it (a prepared handler's is never "auto": its prepare resolved it).
+inline constexpr std::array<std::pair<const char*, anira_scheduling>, 3> k_scheduling_words{{
+    {"realtime", ANIRA_SCHEDULING_REALTIME},
+    {"normal", ANIRA_SCHEDULING_NORMAL},
+    {"auto", ANIRA_SCHEDULING_AUTO},
+}};
+
+/// The word of a scheduling class in a log line; "unnamed" for a value the enum does not name.
+inline constexpr const char* scheduling_word(anira_scheduling policy) noexcept {
+    for (const auto& [name, value] : k_scheduling_words) {
+        if (value == policy) { return name; }
+    }
+    return "unnamed";
+}
+
+/// The word of a scheduling class's value, the key of the contract file's "scheduling" that
+/// carries it and the word a log line prints it under: "priority" under REALTIME, "nice" under
+/// NORMAL; NULL under AUTO, which takes none, and for a value the enum does not name.
+inline constexpr const char* scheduling_value_word(anira_scheduling policy) noexcept {
+    switch (policy) {
+        case ANIRA_SCHEDULING_REALTIME: return "priority";
+        case ANIRA_SCHEDULING_NORMAL: return "nice";
+        case ANIRA_SCHEDULING_AUTO:
+        case ANIRA_SCHEDULING_FORCE32: break;
+    }
+    return nullptr;
+}
+
 /// Who moves an edge's bytes, an OR of anira_mover_flags bits, as the plan report's log lines and
 /// the messages about a dropped plan say it ("moved by the engine"); "unknown" for a bit
 /// anira_mover_flags does not name.

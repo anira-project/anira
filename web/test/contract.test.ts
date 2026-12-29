@@ -26,8 +26,10 @@
 // throws WRONG_CONTRACT. The host's limit on one inference, anira::Async::window_max's twin, the
 // same way: left out, no limit (the setter is never called), given, it reaches
 // anira_contract_async_set_window_max as a 64-bit integer, undefined restores ANIRA_UNBOUNDED,
-// and a fractional one throws INVALID_ARGUMENT before the C entry. A stand-in module with the few
-// exports the contract calls.
+// and a fractional one throws INVALID_ARGUMENT before the C entry. The scheduling class, common to
+// both kinds as the edge cost: left out, AUTO (the setter is never called), given, it reaches
+// anira_contract_set_scheduling, async() reads it back, and a Hard contract refuses NORMAL with
+// CONFIG. A stand-in module with the few exports the contract calls.
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { AniraBindings, type AbiModule } from '../src/abi/bindings'
@@ -36,6 +38,7 @@ import {
   anira_edge_class,
   anira_execution,
   anira_late_policy,
+  anira_scheduling,
   anira_status,
   anira_variant_state,
   anira_wait_strategy,
@@ -66,11 +69,17 @@ const fakes = () => {
     windowMax: -1n,
   }
   const edgeCosts = new Map<number, number>()
+  // The scheduling pair per handle, with the library's rule: AUTO takes 0, REALTIME a priority from
+  // 1 to 99, NORMAL a nice value from -20 to 19 and only on the Async handle (CONFIG on the Hard
+  // one); a refusal leaves the pair.
+  const schedulings = new Map<number, { policy: number; value: number }>()
+  const auto = { policy: anira_scheduling.ANIRA_SCHEDULING_AUTO, value: 0 }
   const buffer = new ArrayBuffer(1 << 16)
   const u8 = new Uint8Array(buffer)
   let sp = buffer.byteLength
   const module = {
     HEAPU8: u8,
+    HEAP32: new Int32Array(buffer),
     HEAPU32: new Uint32Array(buffer),
     HEAPF64: new Float64Array(buffer),
     HEAP64: new BigInt64Array(buffer),
@@ -100,6 +109,28 @@ const fakes = () => {
     },
     _anira_contract_edge_cost: (contract: number) =>
       edgeCosts.get(contract) ?? anira_edge_class.ANIRA_EDGE_UNKNOWN,
+    _anira_contract_set_scheduling: (contract: number, policy: number, value: number) => {
+      calls.push(`scheduling ${contract} ${policy} ${value}`)
+      const legal =
+        (policy === anira_scheduling.ANIRA_SCHEDULING_AUTO && value === 0) ||
+        (policy === anira_scheduling.ANIRA_SCHEDULING_REALTIME &&
+          value >= 1 &&
+          value <= 99) ||
+        (policy === anira_scheduling.ANIRA_SCHEDULING_NORMAL &&
+          value >= -20 &&
+          value <= 19)
+      if (policy === anira_scheduling.ANIRA_SCHEDULING_NORMAL && contract === HARD)
+        return anira_status.ANIRA_ERROR_CONFIG
+      if (!legal) return anira_status.ANIRA_ERROR_INVALID_ARGUMENT
+      schedulings.set(contract, { policy, value })
+      return anira_status.ANIRA_OK
+    },
+    _anira_contract_scheduling: (contract: number, policy: number, value: number) => {
+      const stored = schedulings.get(contract) ?? auto
+      module.HEAPU32[policy >>> 2] = stored.policy
+      module.HEAP32[value >>> 2] = stored.value
+      return anira_status.ANIRA_OK
+    },
     // Each create is a fresh contract on the one handle: the defaults again.
     _anira_contract_create_async: (out: number) => {
       Object.assign(asyncFields, {
@@ -110,6 +141,7 @@ const fakes = () => {
         windowMax: -1n,
       })
       edgeCosts.delete(ASYNC)
+      schedulings.delete(ASYNC)
       module.HEAPU32[out >>> 2] = ASYNC
       return anira_status.ANIRA_OK
     },
@@ -421,6 +453,7 @@ test('an Async contract reads back into its options, and minting them gives an e
     maxTickets: 3,
     windowMax: 4096,
     edgeCost: anira_edge_class.ANIRA_EDGE_ZERO_COPY,
+    scheduling: { policy: anira_scheduling.ANIRA_SCHEDULING_NORMAL, value: -5 },
   }
   const contract = ContractHandle.async({ abi }, options)
   const back = contract.async()
@@ -439,8 +472,74 @@ test('an Async contract reads back into its options, and minting them gives an e
     maxTickets: 0,
     windowMax: undefined,
     edgeCost: undefined,
+    scheduling: { policy: anira_scheduling.ANIRA_SCHEDULING_AUTO, value: 0 },
   })
   offline.destroy()
+})
+
+// The scheduling class, anira::Hard::scheduling's and anira::Async::scheduling's twin: left out
+// it stays AUTO (the setter is never called), given it reaches anira_contract_set_scheduling as
+// given, ContractHandle.scheduling sets it on a handle of either kind, and a Hard contract refuses
+// NORMAL with CONFIG (a Hard handler is always REALTIME), destroying the handle it made.
+test("a contract's scheduling reaches the setter; left out, AUTO stays; a Hard contract refuses NORMAL", () => {
+  const { abi, calls, destroyed, HARD, ASYNC } = fakes()
+  const options = { hostBlockMin: 128, hostRate: 48000, budgetMs: 2 }
+  ContractHandle.hard({ abi }, options).destroy()
+  assert.deepEqual(calls, [], 'no scheduling: the setter is not called')
+
+  const realtime = { policy: anira_scheduling.ANIRA_SCHEDULING_REALTIME, value: 60 }
+  const hard = ContractHandle.hard({ abi }, { ...options, scheduling: realtime })
+  assert.deepEqual(calls, [
+    `scheduling ${HARD} ${anira_scheduling.ANIRA_SCHEDULING_REALTIME} 60`,
+  ])
+  assert.equal(
+    hard.scheduling({ policy: anira_scheduling.ANIRA_SCHEDULING_AUTO, value: 0 }),
+    hard
+  )
+  const config = (call: () => unknown) =>
+    assert.throws(
+      call,
+      (error: unknown) =>
+        error instanceof AniraError && error.status === anira_status.ANIRA_ERROR_CONFIG
+    )
+  config(() =>
+    hard.scheduling({ policy: anira_scheduling.ANIRA_SCHEDULING_NORMAL, value: 0 })
+  )
+  hard.destroy()
+  const before = destroyed.length
+  config(() =>
+    ContractHandle.hard(
+      { abi },
+      {
+        ...options,
+        scheduling: { policy: anira_scheduling.ANIRA_SCHEDULING_NORMAL, value: 0 },
+      }
+    )
+  )
+  assert.deepEqual(
+    destroyed.slice(before),
+    [HARD],
+    'no handle leaks from a refused field'
+  )
+  assert.throws(
+    () =>
+      ContractHandle.hard(
+        { abi },
+        { ...options, scheduling: { ...realtime, value: 100 } }
+      ),
+    (error: unknown) =>
+      error instanceof AniraError &&
+      error.status === anira_status.ANIRA_ERROR_INVALID_ARGUMENT,
+    'a priority above 99'
+  )
+
+  const normal = { policy: anira_scheduling.ANIRA_SCHEDULING_NORMAL, value: 5 }
+  const async = ContractHandle.async({ abi }, { scheduling: normal })
+  assert.deepEqual(async.async().scheduling, normal)
+  assert.equal(async.scheduling(realtime), async)
+  assert.deepEqual(async.async().scheduling, realtime)
+  assert.equal(calls[calls.length - 1], `scheduling ${ASYNC} ${realtime.policy} 60`)
+  async.destroy()
 })
 
 test("an Async contract's read-back and setters on a Hard contract throw WRONG_CONTRACT", () => {

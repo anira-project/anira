@@ -4,15 +4,18 @@
 #include <anira/abi/enums.h>
 #include <concurrentqueue.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <vector>
 
 #include "../capi/validate.h"
 #include "../utils/RealtimeSanitizer.h"
 #include "../utils/RingBuffer.h"
+#include "ChunkDeadline.h"
 #include "LatencyCalculator.h"
 #include "SessionElement.h"
 #include "TimeEstimate.h"
@@ -163,6 +166,72 @@ public:
     /// (m_dropped_hops; without one, the fill is silence). Driver thread only.
     void drop_hop();
 
+    /**
+     * @brief The anchor elements of the reference stream waiting for the next chunks, the next
+     * window's first among them: ChunkDeadline's @f$A@f$
+     *
+     * The reference stream's own count, so that a slot the host feeds at another rate or on
+     * another call moves nothing: an input reference's send ring (its first channel; every channel
+     * of a slot moves by the same count), a generator's demand no chunk covers yet
+     * (m_pending_pull_samples), each within the fraction of an element a position on a fractional
+     * grid may hold either way (ChunkDeadline::reference_range). An input-driven stream whose
+     * reference is an output has no ring of its own: the range its Streamed inputs' send rings
+     * allow (inputs_anchor_range(), their first channels). No allocation, no lock: the driver
+     * thread's, as ready_anchor_elements().
+     *
+     * @return The anchor elements, {0, 0} without a Streamed input
+     */
+    ElementRange waiting_anchor_elements() const;
+
+    /**
+     * @brief `elements` of input `slot` as the anchor elements they allow, at the smallest legal
+     * anchor hop
+     *
+     * @f$x = @f$ elements * anchor hop / the slot's hop at it (SessionElement::input_hop_at),
+     * within ChunkDeadline::floor_shortfall() either way: one figure where the lattice's positions
+     * are whole elements of the slot. Nothing for a slot without a ring.
+     */
+    std::optional<ElementRange> input_anchor_range(size_t slot, double elements) const noexcept;
+
+    /**
+     * @brief The anchor elements every Streamed input's `elements_of(slot)` allows: the reading of
+     * a reference stream that is an output (waiting_anchor_elements(), InferenceManager::
+     * reference_block_of_call())
+     *
+     * Each slot's range (input_anchor_range()), intersected over the slots, as the latency's model
+     * of the host has every Streamed input at the call's position: an input whose count shows
+     * every position pins it. Where they do not meet, the host has fed some slot ahead of or
+     * behind the others, outside that model: every position any of them allows (the least of
+     * their least, the most of their most), whose earliest is no later than any one slot's
+     * reading. {0, 0} without a Streamed input. `elements_of` is called for a slot with a ring
+     * only.
+     */
+    template <typename ElementsOf>
+    ElementRange inputs_anchor_range(ElementsOf elements_of) const {
+        bool any = false;
+        ElementRange common;
+        ElementRange every;
+        for (size_t slot = 0; slot < m_session.num_inputs(); ++slot) {
+            if (m_session.input_hop(slot) == 0) { continue; }
+            const std::optional<ElementRange> range =
+                input_anchor_range(slot, static_cast<double>(elements_of(slot)));
+            if (!range.has_value()) { continue; }
+            if (!any) {
+                common = *range;
+                every = *range;
+                any = true;
+                continue;
+            }
+            common.m_least = std::max(common.m_least, range->m_least);
+            common.m_most = std::min(common.m_most, range->m_most);
+            every.m_least = std::min(every.m_least, range->m_least);
+            every.m_most = std::max(every.m_most, range->m_most);
+        }
+        const ElementRange& read = common.m_least <= common.m_most ? common : every;
+        return ElementRange{.m_least = std::max(read.m_least, 0.0),
+                            .m_most = std::max(read.m_most, 0.0)};
+    }
+
     /// Whether every Streamed send ring holds one hop of its slot (SessionElement::input_hop) in
     /// every channel: the per-hop rule where the calls run one anchor hop, and what a drop
     /// consumes (drop_hop). Driver thread only.
@@ -269,6 +338,13 @@ public:
     /// late and one that is busy starts its next at once, and it moves no real-time verdict of the
     /// stream and no feasibility. Control thread only, as m_budget.
     double m_pickup_margin_ms = 0.0;
+
+    /// The rule of when the driver thread will collect each chunk of the stream, counted from the
+    /// start of the call that forms it (ChunkDeadline, D15): derived by prepare() from the latency
+    /// the receive rings are primed with and the contract's grid, read on the driver thread when a
+    /// call forms a chunk for the inference threads (Core::new_data_submitted), which stamps the
+    /// chunk's deadline (ThreadSafeStruct::m_deadline_after_call).
+    ChunkDeadline m_deadline_rule;
 
     unsigned long m_current_queue = 0;         ///< The time stamp of the next submitted chunk
     std::vector<unsigned long> m_time_stamps;  ///< Vector of timestamps for performance monitoring
@@ -439,6 +515,20 @@ private:
      * @return True if at least one input has a non-zero preprocess_input_size
      */
     bool has_streamable_input() const;
+
+    /**
+     * @brief ChunkDeadline's lead @f$\Lambda^+@f$, from what prepare() primed the receive rings
+     * with
+     *
+     * Of each Streamed output, the zeros its ring is primed with (its latency less the model's
+     * own) plus one sample, over its samples per anchor element at the smallest legal anchor hop:
+     * the anchor elements past a window's first one at which a call pops that window's first
+     * sample; the least over the outputs. A session without a Streamed output (a sink) has no ring
+     * to pop: its latency in anchor elements plus one, as the slots are sized.
+     *
+     * @param calculator The latency of this prepare
+     */
+    double deadline_lead(const LatencyCalculator& calculator) const;
 };
 
 }  // namespace anira

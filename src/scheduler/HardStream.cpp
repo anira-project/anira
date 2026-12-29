@@ -8,9 +8,11 @@
 #include <atomic>
 #include <cassert>
 #include <chrono>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <limits>
 #include <memory>
 #include <new>
 #include <optional>
@@ -27,6 +29,7 @@
 #include "../utils/Logger.h"
 #include "../utils/RingBuffer.h"
 #include "../utils/RtLatch.h"
+#include "ChunkDeadline.h"
 #include "LatencyCalculator.h"
 #include "QueueCapacity.h"
 #include "SessionElement.h"
@@ -361,6 +364,11 @@ size_t HardStream::prepare(const CustomLatencies& custom_latencies, const RingDt
         if (session.output_hop(i) == 0) { m_latency[i] = 0; }
     }
 
+    // When the driver thread will collect a chunk (D15): from the latency the receive rings are
+    // primed with, final from here on, and the contract's grid.
+    m_deadline_rule =
+        ChunkDeadline::of(session.m_derived, m_contract, deadline_lead(latency_calculator));
+
     // Send rings: one host block plus the adaptation leftover (LatencyCalculator).
     // Receive rings: every inference slot's result plus the latency priming, a result at the
     // largest window a call runs.
@@ -442,6 +450,52 @@ size_t HardStream::prepare(const CustomLatencies& custom_latencies, const RingDt
 bool HardStream::has_streamable_input() const {
     return std::ranges::any_of(m_session.m_derived.m_inputs,
                                [](const capi::DerivedSpec& spec) { return spec.m_hop > 0; });
+}
+
+double HardStream::deadline_lead(const LatencyCalculator& calculator) const {
+    const SessionElement& session = m_session;
+    const int64_t smallest = m_call_hops.m_smallest;
+    double lead = std::numeric_limits<double>::infinity();
+    for (size_t i = 0; i < session.num_outputs(); ++i) {
+        const size_t hop = session.output_hop_at(i, smallest);
+        if (session.output_hop(i) == 0 || hop == 0 || smallest <= 0) { continue; }
+        // The zeros prepare() primed the ring with; a ring of no latency has none.
+        const size_t zeros = m_latency[i] > 0 ? m_latency[i] - session.output_model_latency(i) : 0;
+        const double per_element = static_cast<double>(hop) / static_cast<double>(smallest);
+        lead = std::min(lead, (static_cast<double>(zeros) + 1.0) / per_element);
+    }
+    if (std::isinf(lead)) {
+        // A sink: the latency the slots are sized for, in anchor elements.
+        const capi::DerivedSpec* anchor = capi::anchor_spec(session.m_derived);
+        const double anchor_hop = anchor != nullptr ? static_cast<double>(anchor->m_hop) : 0.0;
+        lead = (calculator.get_latency_hops_over_sequences() * anchor_hop) + 1.0;
+    }
+    return lead;
+}
+
+ElementRange HardStream::waiting_anchor_elements() const {
+    if (!m_input_driven) {
+        return m_deadline_rule.reference_range(static_cast<double>(m_pending_pull_samples));
+    }
+    const SessionElement& session = m_session;
+    // The reference stream is the anchor: its elements are anchor elements.
+    if (session.reference_is_input()) {
+        return m_deadline_rule.reference_range(
+            static_cast<double>(send_ring(session.reference_slot()).available(0)));
+    }
+    // An output reference: what the Streamed inputs' rings allow.
+    return inputs_anchor_range([this](size_t slot) { return send_ring(slot).available(0); });
+}
+
+std::optional<ElementRange> HardStream::input_anchor_range(size_t slot,
+                                                           double elements) const noexcept {
+    const SessionElement& session = m_session;
+    const int64_t smallest = m_call_hops.m_smallest;
+    const size_t hop = session.input_hop_at(slot, smallest);
+    if (session.input_hop(slot) == 0 || hop == 0 || smallest <= 0) { return std::nullopt; }
+    return ElementRange::around(
+        elements * static_cast<double>(smallest) / static_cast<double>(hop),
+        m_deadline_rule.floor_shortfall(static_cast<int64_t>(hop), smallest));
 }
 
 void HardStream::drop_hop() {

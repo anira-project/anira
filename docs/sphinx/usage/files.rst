@@ -90,7 +90,8 @@ variants spell the same ``max_instances``, or all leave it out (:ref:`usage-vari
 The contract file
 -----------------
 
-One root, ``"hard"`` or ``"async"``; ``edge_cost`` and ``host_domains`` stand beside either. The
+One root, ``"hard"`` or ``"async"``; ``edge_cost``, ``scheduling`` and ``host_domains`` stand beside
+either. The
 defaults, spelled out (the bundled files spell the budget and the warm-up; the RAVE encoder and
 decoder files add ``"on_miss": "zeros"``):
 
@@ -151,6 +152,12 @@ decoder files add ``"on_miss": "zeros"``):
    * - ``edge_cost``
      - ``"zero_copy"``, ``"copy"``, ``"unified_transfer"`` or ``"dedicated_transfer"``; no key: no
        limit
+   * - ``scheduling``
+     - ``{ "policy": "realtime", "priority": 60 }`` (a priority from 1 to 99),
+       ``{ "policy": "normal", "nice": 0 }`` (a nice value from -20 to 19; an Async contract's
+       only: beside ``"hard"`` it is ``ANIRA_ERROR_CONFIG``) or ``{ "policy": "auto" }`` (the
+       default, also without the key): the handler's scheduling class and value
+       (:ref:`usage-contract-options`)
    * - ``host_domains``
      - ``{ "audio_in": "host" }``, the lower-case words of ``anira_domain``
 

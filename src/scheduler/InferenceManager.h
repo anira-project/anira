@@ -1009,6 +1009,20 @@ private:
      */
     void submit(const SessionElement::PlanTable* plans, bool share);
 
+    /**
+     * @brief The least the call may carry on the reference stream, its block: what the deadlines
+     * of the chunks it forms count from (ChunkDeadline::after_call_of_elements)
+     *
+     * From the call's loaded counts: an input reference's count, a generator's request on its
+     * reference output (m_reference_request), an output reference's request where the call
+     * carries one, each less the fraction of an element a position on a fractional grid may hold
+     * (ChunkDeadline::reference_range); a call of an input-driven session that carries no request
+     * on its output reference (a push) takes the least its Streamed inputs' counts allow
+     * (HardStream::inputs_anchor_range). The least gives the earliest deadline. 0 or less where
+     * the call carries none. A plain read, the driver thread's.
+     */
+    double reference_block_of_call() const noexcept;
+
 private:
     std::shared_ptr<SessionElement> m_session;  ///< Shared pointer to the current inference session
     /// The session's Hard stream: what the stems drive (the rings, the time stamps, the
@@ -1040,6 +1054,10 @@ private:
     /// for a call that does not carry it; 0 before the first such call of a prepare. Driver
     /// thread only.
     size_t m_reference_block = 0;
+    /// The running call's request on an output reference (request_output(); 0 for an input
+    /// reference and for a push, which carries no output): its block where the reference is an
+    /// output (reference_block_of_call()). Driver thread only.
+    size_t m_reference_request = 0;
     /// The calls process() and pop_data() sent to the driver ratio's wait (ratio_waits()).
     uint64_t m_ratio_waits = 0;
     std::vector<size_t> m_input_counts;        ///< Per input slot: the request of the running call

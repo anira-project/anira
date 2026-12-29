@@ -965,6 +965,20 @@ private:
     std::chrono::nanoseconds m_value;
 };
 
+/// A handler's scheduling class and its value (anira_contract_set_scheduling, the contract file's
+/// "scheduling"): the order in which the inference threads take the chunks of the handlers of the
+/// process, never an OS priority (the threads' OS priority is ContextConfig's thread policy).
+/// ANIRA_SCHEDULING_REALTIME with a priority from 1 to 99 (the higher first; within one priority
+/// the chunk whose deadline comes first), ANIRA_SCHEDULING_NORMAL with a nice value from -20 to 19
+/// (an Async contract's only: a Hard contract refuses it, Error{ANIRA_ERROR_CONFIG}), or
+/// ANIRA_SCHEDULING_AUTO with 0, the default, which prepare resolves (a Hard handler: REALTIME 80;
+/// InferenceHandler::get_scheduling answers the pair).
+struct Scheduling {
+    anira_scheduling policy = ANIRA_SCHEDULING_AUTO;
+    int32_t value = 0;
+    bool operator==(const Scheduling& other) const noexcept = default;
+};
+
 /// The real-time stream: host blocks, budget, warmup, miss policy, driver ratio.
 struct Hard {
     /// The host blocks: the smallest and largest block the host passes per call, in elements of
@@ -1061,6 +1075,12 @@ struct Hard {
     /// all, and every limit refuses an ANIRA_EDGE_UNKNOWN edge. std::nullopt, the default, is no
     /// limit: every edge, an unknown one included (the C value ANIRA_EDGE_UNKNOWN).
     std::optional<anira_edge_class> edge_cost{};
+    /// The handler's scheduling class and value (anira_contract_set_scheduling, the contract
+    /// file's "scheduling"; see Scheduling): AUTO, the default, which prepare resolves to
+    /// ANIRA_SCHEDULING_REALTIME at priority 80, or REALTIME with a priority from 1 to 99, so that
+    /// two Hard handlers may differ (a main effect at 80, a meter at 60). A Hard handler is always
+    /// REALTIME: ANIRA_SCHEDULING_NORMAL is Error{ANIRA_ERROR_CONFIG}.
+    Scheduling scheduling{};
 };
 
 /// Jobs without a real-time deadline: the offline posture. An Async contract is refused at
@@ -1094,6 +1114,10 @@ struct Async {
     /// The worst edge class a plan may take for any slot, as Hard::edge_cost (std::nullopt: no
     /// limit).
     std::optional<anira_edge_class> edge_cost{};
+    /// The handler's scheduling class and value (see Scheduling): AUTO, the default, which
+    /// prepare resolves to ANIRA_SCHEDULING_REALTIME at priority 50 under a deadline and to
+    /// ANIRA_SCHEDULING_NORMAL at nice 0 without one; or a class with its value.
+    Scheduling scheduling{};
 };
 
 using Contract = std::variant<Hard, Async>;
@@ -1183,6 +1207,9 @@ inline anira_contract* mint(const Hard& hard) {
               "anira_contract_hard_set_variant_state");
         check(anira_contract_set_edge_cost(contract, hard.edge_cost.value_or(ANIRA_EDGE_UNKNOWN)),
               "anira_contract_set_edge_cost");
+        check(
+            anira_contract_set_scheduling(contract, hard.scheduling.policy, hard.scheduling.value),
+            "anira_contract_set_scheduling");
     } catch (...) {
         anira_contract_destroy(contract);
         throw;
@@ -1209,6 +1236,10 @@ inline anira_contract* mint(const Async& async) {
               "anira_contract_async_set_window_max");
         check(anira_contract_set_edge_cost(contract, async.edge_cost.value_or(ANIRA_EDGE_UNKNOWN)),
               "anira_contract_set_edge_cost");
+        check(anira_contract_set_scheduling(contract,
+                                            async.scheduling.policy,
+                                            async.scheduling.value),
+              "anira_contract_set_scheduling");
     } catch (...) {
         anira_contract_destroy(contract);
         throw;
@@ -1452,6 +1483,18 @@ public:
             "anira_contract_set_edge_cost");
         return *this;
     }
+    /// The handler's scheduling class and value, on either contract kind
+    /// (anira_contract_set_scheduling; see Scheduling, Hard::scheduling): Scheduling{} restores
+    /// AUTO. In a contract file: the top-level "scheduling". A refusal leaves the pair as it was.
+    /// @throws Error{ANIRA_ERROR_CONFIG} for ANIRA_SCHEDULING_NORMAL on a Hard handle,
+    /// Error{ANIRA_ERROR_INVALID_ARGUMENT} for a value outside the policy's range.
+    ContractHandle& scheduling(const Scheduling& scheduling_value) {
+        detail::check(anira_contract_set_scheduling(m_contract,
+                                                    scheduling_value.policy,
+                                                    scheduling_value.value),
+                      "anira_contract_set_scheduling");
+        return *this;
+    }
     /// The host-end domain of one tensor, by canonical name, on either contract kind
     /// (anira_contract_set_host_domain): the domain anira allocates the ring, the model
     /// tensor, the Static store and the state buffers of the slot in, and the domain every
@@ -1543,6 +1586,9 @@ public:
         detail::check(anira_contract_hard_variant_state(m_contract, &out.variant_state),
                       "anira_contract_hard_variant_state");
         out.edge_cost = detail::edge_cost_of(m_contract);
+        detail::check(
+            anira_contract_scheduling(m_contract, &out.scheduling.policy, &out.scheduling.value),
+            "anira_contract_scheduling");
         return out;
     }
 
@@ -1570,6 +1616,9 @@ public:
                       "anira_contract_async_window_max");
         if (window_max != ANIRA_UNBOUNDED) { out.window_max = window_max; }
         out.edge_cost = detail::edge_cost_of(m_contract);
+        detail::check(
+            anira_contract_scheduling(m_contract, &out.scheduling.policy, &out.scheduling.value),
+            "anira_contract_scheduling");
         return out;
     }
 
@@ -4375,17 +4424,17 @@ private:
  *
  * Every member is [main-thread] except: the Hard entries, the Static pair, reset and
  * get_available_samples, which are the driver thread's ([driver-thread], nonblocking); rt_error,
- * set_plan, set_variant, set_backend, get_plan, get_driver_ratio, get_execution, get_latency and
- * get_latencies, which are [thread-safe] (the three setters, get_plan, get_driver_ratio and
- * get_execution nonblocking); the _wait twins ([any-thread, blocking]). prepare, add_variant,
- * remove_variant and the destructor are the handler's control entries: each blocks its caller, they
- * take turns on one handler, and none is called from the driver thread or from inside a callback of
- * another (an engine's load or prepare, a processor's prepare: ANIRA_ERROR_INVALID_STATE). One
- * called from inside a driver-thread entry of the handler (a processor's phase or hook, the miss
- * callback), or on an inference thread inside a chunk of the handler's session (a processor's
- * inference hook, an engine's process), is refused the same way (the destructor cannot be, so do
- * not destroy there). prepare and the destructor need the driver thread to have stopped calling;
- * add_variant and remove_variant are made to run beside it.
+ * set_plan, set_variant, set_backend, get_plan, get_driver_ratio, get_execution, get_scheduling,
+ * get_latency and get_latencies, which are [thread-safe] (the three setters, get_plan,
+ * get_driver_ratio, get_execution and get_scheduling nonblocking); the _wait twins ([any-thread,
+ * blocking]). prepare, add_variant, remove_variant and the destructor are the handler's control
+ * entries: each blocks its caller, they take turns on one handler, and none is called from the
+ * driver thread or from inside a callback of another (an engine's load or prepare, a processor's
+ * prepare: ANIRA_ERROR_INVALID_STATE). One called from inside a driver-thread entry of the handler
+ * (a processor's phase or hook, the miss callback), or on an inference thread inside a chunk of the
+ * handler's session (a processor's inference hook, an engine's process), is refused the same way
+ * (the destructor cannot be, so do not destroy there). prepare and the destructor need the driver
+ * thread to have stopped calling; add_variant and remove_variant are made to run beside it.
  */
 class InferenceHandler {
 public:
@@ -4581,6 +4630,15 @@ public:
     /// while unprepared, as get_driver_ratio() answers ANIRA_DRIVER_RATIO_AUTO.
     anira_execution get_execution() const noexcept ANIRA_NONBLOCKING {
         return anira_handler_get_execution(m_handler);
+    }
+    /// anira_handler_get_scheduling: the scheduling class and value the last prepare resolved
+    /// (Hard::scheduling): the pair the contract set, or what AUTO resolved to (a Hard handler:
+    /// ANIRA_SCHEDULING_REALTIME, priority 80), never AUTO once prepared; AUTO and 0, nothing
+    /// resolved, while unprepared, as get_execution() answers ANIRA_EXECUTION_AUTO.
+    Scheduling get_scheduling() const noexcept ANIRA_NONBLOCKING {
+        Scheduling out{};
+        static_cast<void>(anira_handler_get_scheduling(m_handler, &out.policy, &out.value));
+        return out;
     }
     /// anira_handler_set_variant: the variant the next chunk runs, on the backend that runs now:
     /// the plan of `variant` (its position in the list Pipeline::add_inference took) on the
