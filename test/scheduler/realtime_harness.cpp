@@ -14,7 +14,8 @@
  * --spike-factor times as long: a transient overload of a known size, on the same blocks on both
  * sides of a comparison. The handlers run under worker execution (the engine makes no real-time
  * promise) on --threads realtime threads of one context, which idle under --wait (and run at
- * SCHED_FIFO --thread-fifo where the release sets it), with the latency their prepare computes.
+ * SCHED_FIFO --thread-fifo where the release lets a host set it), with the latency their prepare
+ * computes.
  *
  * Each block's samples are its call's index plus one, so that a block delivered on time carries
  * the index of the call its latency names: a block whose samples are anything else (zeros of a
@@ -71,7 +72,8 @@ using std::chrono::nanoseconds;
 constexpr const char* k_engine_id = "org.anira.harness.busy";
 constexpr double k_ns_per_s = 1e9;
 constexpr double k_ns_per_us = 1e3;
-/// A block's sample value is its call's index plus one, modulo this (a float holds it exactly).
+/// A block's sample value is its call's index modulo this less one, plus one: 1 to 2^24 - 1, which
+/// a float holds exactly.
 constexpr int64_t k_index_modulo = 1 << 24;
 
 /// The value of every sample of the block of call `index`.
@@ -399,9 +401,14 @@ void run_host(Host& host,
     const Clock::time_point counted_from =
         start + nanoseconds(static_cast<int64_t>(options.m_warmup * k_ns_per_s));
     const auto periods = static_cast<size_t>((end - start) / period) + 2;
-    host.m_call_us.reserve(periods * options.m_sessions);
-    host.m_callback_us.reserve(periods);
-    host.m_wake_us.reserve(periods);
+    // Sized and touched here, then emptied: no allocation and no first touch of a page inside
+    // the paced loop.
+    host.m_call_us.resize(periods * options.m_sessions);
+    host.m_callback_us.resize(periods);
+    host.m_wake_us.resize(periods);
+    host.m_call_us.clear();
+    host.m_callback_us.clear();
+    host.m_wake_us.clear();
     const std::array<int64_t, 2> shape = {1, static_cast<int64_t>(options.m_block)};
     const anira::Tensor in = anira::Tensor::from_host(host.m_in.data(), ANIRA_DTYPE_F32, shape);
     const anira::Tensor out = anira::Tensor::from_host(host.m_out.data(), ANIRA_DTYPE_F32, shape);
@@ -413,6 +420,8 @@ void run_host(Host& host,
         const bool counted = next >= counted_from;
         std::ranges::fill(host.m_in, value_of(index));
         for (const std::unique_ptr<anira::InferenceHandler>& handler : host.m_handlers) {
+            // Zeros first: a call that wrote nothing fails the check.
+            std::ranges::fill(host.m_out, 0.0F);
             const Clock::time_point before = Clock::now();
             size_t delivered = 0;
             const anira_status status = handler->process(in, 0, out, 0, &delivered);
