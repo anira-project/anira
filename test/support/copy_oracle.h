@@ -494,6 +494,7 @@ inline anira::ContractHandle recording_contract(anira_miss_policy policy,
 /// inference thread passes over waits at the gate, inside it as an inference in the engine is
 /// (m_in_process), and is counted once the gate lets it through.
 inline void pass_over_at_the_gate(void* gate) noexcept {
+    if (gate == nullptr) { return; }
     GateEngine& held = *static_cast<GateEngine*>(gate);
     held.m_in_process.fetch_add(1);
     while (!held.m_open.load()) { std::this_thread::sleep_for(std::chrono::microseconds(100)); }
@@ -514,6 +515,9 @@ public:
                    std::span<const anira_processor_desc> processors = {})
         : m_gate(make_gate(engine))
         , m_handler(m_context, model, m_candidates, processors, m_gate->engine()) {
+        // The session that is set last holds the passed-over chunks; the one before gets the
+        // seam back when this one is destroyed (sessions of a test live nested).
+        m_previous_seam = anira::scheduler::InferenceThread::pass_over_seam();
         anira::scheduler::InferenceThread::set_pass_over_seam(&pass_over_at_the_gate, m_gate.get());
         const anira_status prepared = m_handler.prepare(contract);
         EXPECT_EQ(prepared, ANIRA_OK) << m_handler.m_err.message;
@@ -523,7 +527,8 @@ public:
     ~HandlerSession() {
         m_gate->m_open.store(true);
         m_handler.destroy();
-        anira::scheduler::InferenceThread::set_pass_over_seam(nullptr, nullptr);
+        anira::scheduler::InferenceThread::set_pass_over_seam(m_previous_seam.m_seam,
+                                                              m_previous_seam.m_context);
     }
     HandlerSession(const HandlerSession&) = delete;
     HandlerSession& operator=(const HandlerSession&) = delete;
@@ -542,6 +547,8 @@ public:
 
 private:
     Context m_context;
+    /// The pass-over seam set before this session's, given back at its destruction.
+    anira::scheduler::InferenceThread::PassOverSeam m_previous_seam;
     /// The custom rows only: the models name no engine.
     std::vector<anira_backend_id> m_candidates{{.struct_size = sizeof(anira_backend_id),
                                                 .engine = ANIRA_ENGINE_CUSTOM,

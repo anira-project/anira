@@ -302,11 +302,23 @@ uint64_t InferenceThread::num_spin_waits() noexcept {
 
 void InferenceThread::set_pass_over_seam(void (*seam)(void* context), void* context) noexcept {
 #ifdef ANIRA_TEST_SEAMS
+    // The seam off first, then the context, then the seam: a thread that loads a seam loads the
+    // context stored with it, or no seam.
+    s_pass_over_seam.store(nullptr, std::memory_order::release);
     s_pass_over_context.store(context, std::memory_order::release);
     s_pass_over_seam.store(seam, std::memory_order::release);
 #else
     static_cast<void>(seam);
     static_cast<void>(context);
+#endif
+}
+
+InferenceThread::PassOverSeam InferenceThread::pass_over_seam() noexcept {
+#ifdef ANIRA_TEST_SEAMS
+    return {.m_seam = s_pass_over_seam.load(std::memory_order::acquire),
+            .m_context = s_pass_over_context.load(std::memory_order::acquire)};
+#else
+    return {};
 #endif
 }
 

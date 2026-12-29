@@ -302,6 +302,14 @@ public:
      */
     static void set_pass_over_seam(void (*seam)(void* context), void* context) noexcept;
 
+    /// The pass-over seam set now and its context (both null in a build without tests), for a
+    /// test that sets its own to give the previous one back.
+    struct PassOverSeam {
+        void (*m_seam)(void* context) = nullptr;
+        void* m_context = nullptr;
+    };
+    static PassOverSeam pass_over_seam() noexcept;
+
     /**
      * @brief The longest an idle inference thread takes to pick up a chunk posted for it, by the
      * wait strategy it runs: the pickup margin of every session on the inference threads
