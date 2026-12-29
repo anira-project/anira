@@ -359,6 +359,10 @@ TEST(AbiEstimate, EachShapeGetsItsEstimateAndTheRowReportsItsPoints) {
         ("plan 2 (" + std::string(k_convex_id) + ", cpu): estimate:").c_str(),
         "native");
     EXPECT_NE(convex.m_message.find("on or below it"), std::string::npos) << convex.m_message;
+    // The session's record names the estimate it is sized for, whose peak may lie above every
+    // plan's own figure, not the slowest plan's.
+    EXPECT_EQ(records("measured (the peak of an estimate covering 3 plans at each window)"), 1U);
+    EXPECT_EQ(records("measured (the slowest of"), 0U);
 #endif
 }
 
