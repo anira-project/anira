@@ -264,7 +264,8 @@ constexpr int64_t k_most_blocks_walked = int64_t{1} << 20;
 /// them): every block of the grid brings whole anchor elements (block * R / G, R the smallest
 /// anchor hop), and from nothing waiting the windows a call forms of them one after the other
 /// (CallAnchorHops::next_hop: the largest window a call holds while that many remain, then the
-/// largest legal one at or below the rest) consume them exactly. Then every call starts with
+/// largest legal one at or below the rest, then windows of the smallest over what that leaves)
+/// consume them exactly. Then every call starts with
 /// nothing waiting, by induction over the calls, whatever the order of the blocks, and each window
 /// is formed by the call that brings its first element. Each of the grid's blocks is checked: its
 /// two ends and its multiples, at most k_most_blocks_walked of them (false beyond).
@@ -277,16 +278,12 @@ bool grid_leaves_nothing_waiting(const capi::CallAnchorHops& calls,
     const int64_t hop_mod = hop % grid.m_hop;
     const auto consumed_exactly = [&](int64_t block) {
         if ((block % grid.m_hop) * hop_mod % grid.m_hop != 0) { return false; }
-        // The windows over `left` elements: the largest a call holds while that many remain (a
-        // legal one), then over the rest the largest legal one at or below it, each leaving less
-        // than the step; a handful of windows at most, bounded all the same.
-        int64_t left = elements_brought(block, grid.m_hop, hop) % calls.m_largest;
-        for (int windows = 0; windows < 64; ++windows) {
-            const int64_t window = calls.next_hop(left);
-            if (window == 0) { return left == 0; }
-            left -= window;
-        }
-        return false;
+        // The windows over the block's elements, in closed form: the largest a call holds (a legal
+        // one) while that many remain, then the largest legal one at or below the rest, which
+        // leaves less than the step, where only windows of the smallest fit (the next legal one
+        // is the smallest plus the step): exact where that remainder is a multiple of R.
+        const int64_t left = elements_brought(block, grid.m_hop, hop) % calls.m_largest;
+        return (left - calls.next_hop(left)) % hop == 0;
     };
     if (!consumed_exactly(grid.m_first) || !consumed_exactly(grid.m_last)) { return false; }
     if (!grid.has_multiples()) { return true; }

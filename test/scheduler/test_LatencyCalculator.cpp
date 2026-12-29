@@ -2690,6 +2690,32 @@ TEST(LatencyCalculatorVarying, NothingWaitsWhereEveryBlockOfTheGridIsConsumedExa
     EXPECT_EQ(inline_latency({.m_first = 64, .m_step = 1, .m_last = 200}, 64.0),
               std::pair(false, 63U))
         << "256 runs 200 and leaves 56";
+    // A step past 64 smallest windows: hops 2, 130, 258, ... under blocks of 128 and 256 elements.
+    // A block of 128 runs 64 windows of 2 and 256 runs 130 and 63 of 2: nothing waits (1 sample
+    // without the rule).
+    capi::HardContract wide = hard_contract(256.0, 8000.0, 0.0, 0.0);
+    wide.m_host_block_min = 128.0;
+    wide.m_host_block_quantum = 128.0;
+    const LatencyCalculator stepped(varying_streams({.m_first = 2, .m_step = 128, .m_last = 1026}),
+                                    wide,
+                                    1,
+                                    0.0,
+                                    0.0);
+    EXPECT_TRUE(stepped.nothing_waits());
+    EXPECT_EQ(stepped.get_synced_output_latencies()[0], 0U);
+    // A grid of more than 2^20 multiples is not walked and keeps the adaptation, though every
+    // block of it (2 to 2^22 elements on the quantum 2, every even length a legal window) would
+    // be consumed exactly.
+    capi::HardContract long_range = hard_contract(std::ldexp(1.0, 22), 8000.0, 0.0, 0.0);
+    long_range.m_host_block_min = 2.0;
+    long_range.m_host_block_quantum = 2.0;
+    const LatencyCalculator unwalked(varying_streams({.m_first = 2, .m_step = 2, .m_last = 0}),
+                                     long_range,
+                                     1,
+                                     0.0,
+                                     0.0);
+    EXPECT_FALSE(unwalked.nothing_waits());
+    EXPECT_EQ(unwalked.get_synced_output_latencies()[0], 1U);
     // Fractional blocks: half an element never runs as a window of its own.
     capi::HardContract half = hard_contract(512.0, 8000.0, 0.0, 0.0);
     half.m_host_block_min = 64.0;
@@ -3759,11 +3785,13 @@ TEST(LatencyCalculatorSequences, WhereNothingWaitsInlineAddsNothingAndWorkerNeve
     size_t waiting_needed = 0;
     size_t raised = 0;
     size_t raised_reached = 0;
+    size_t wide_steps = 0;
     for (int i = 0; i < 400; ++i) {
         TimedCase c;
         c.m_varying = true;
         c.m_hops.m_first = std::array<int64_t, 5>{2, 3, 8, 16, 64}.at(pick(0, 4));
-        c.m_hops.m_step = std::array<int64_t, 4>{1, 1, 2, 4}.at(pick(0, 3));
+        // A step of 160 leaves room for more than 64 windows of a smallest of 2 in some cases.
+        c.m_hops.m_step = std::array<int64_t, 5>{1, 1, 2, 4, 160}.at(pick(0, 4));
         c.m_hops.m_last = c.m_hops.m_first + (c.m_hops.m_step * pick(1, 16));
         c.m_units = std::array<int64_t, 3>{1, 1, 2}.at(pick(0, 2));
         // Grids that are often, not always, consumed exactly: a quantum of whole elements on the
@@ -3791,7 +3819,10 @@ TEST(LatencyCalculatorSequences, WhereNothingWaitsInlineAddsNothingAndWorkerNeve
             }
         }
         const LatencyCalculator inline_sized(c.derived(), c.contract(), 1, 0.0, 0.0);
-        ASSERT_EQ(inline_sized.nothing_waits(), exact) << c.describe();
+        // Where the calls hold one legal window only (a step past the largest block), they do not
+        // vary, and the closed forms' adaptation decides (0 where every block is whole hops).
+        const bool varies = capi::call_anchor_hops(c.derived(), c.contract()).varies();
+        ASSERT_EQ(inline_sized.nothing_waits(), varies && exact) << c.describe();
         const auto inline_latency =
             static_cast<int64_t>(inline_sized.get_synced_output_latencies()[0]);
         if (!exact) {
@@ -3814,7 +3845,14 @@ TEST(LatencyCalculatorSequences, WhereNothingWaitsInlineAddsNothingAndWorkerNeve
                         .m_missed)
                     << c.describe() << (burst ? ", burst" : ", paced");
             }
+            for (int64_t tiny = 0; tiny <= 2; ++tiny) {
+                EXPECT_FALSE(
+                    simulate_timed(c, adversarial_periods(c, tiny, burst, 6), 0, burst, true)
+                        .m_missed)
+                    << c.describe() << (burst ? ", burst" : ", paced") << ", worst pattern";
+            }
         }
+        if (varies && c.m_hops.m_step > 64 * c.m_hops.m_first) { ++wide_steps; }
         ++exact_grids;
         // Worker execution: a line that keeps up at every legal window with a margin (below 0.9 n
         // of the window's time), a pickup and a driver ratio.
@@ -3831,7 +3869,7 @@ TEST(LatencyCalculatorSequences, WhereNothingWaitsInlineAddsNothingAndWorkerNeve
         }
         if (!keeps_up || !c.calculator().is_feasible()) { continue; }
         const LatencyCalculator worker = c.calculator();
-        ASSERT_TRUE(worker.nothing_waits()) << c.describe();
+        ASSERT_EQ(worker.nothing_waits(), varies) << c.describe();
         const SequenceCheck check = check_sequences(c, random, 3);
         // The sequences' bound, without the adaptation, raises the figure above every block held.
         const auto reported = static_cast<int64_t>(worker.get_synced_output_latencies()[0]);
@@ -3843,6 +3881,7 @@ TEST(LatencyCalculatorSequences, WhereNothingWaitsInlineAddsNothingAndWorkerNeve
         ++workers;
     }
     EXPECT_GT(exact_grids, 40U) << "the grids must include many consumed exactly";
+    EXPECT_GT(wide_steps, 2U) << "some with more than 64 windows of the smallest in a block";
     EXPECT_GT(workers, 25U);
     EXPECT_GT(raised, 5U) << "the sequences' bound must be at work on such grids";
     EXPECT_GT(raised_reached, 0U) << "and the worst sequences found reach it in some cases";
