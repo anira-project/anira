@@ -229,8 +229,9 @@ bool RunList::take(Reader reader, Taken& out) noexcept {
         const size_t start = m_turn.fetch_add(1, std::memory_order::relaxed) % count;
         BusyModels busy;
         // Every attempt below that does not take a chunk either finds a model busy (noted, at
-        // most once per model), or lost a race to another thread, which took the chunk, or
-        // dropped a stale offer: the bound only keeps a pick finite under a storm of them.
+        // most once per model), or lost a race to another thread, which took the chunk, or let
+        // a session go whose chunk another thread took, or dropped a stale offer: the bound only
+        // keeps a pick finite under a storm of them.
         const size_t attempts = (2 * count) + 16;
         for (size_t attempt = 0; attempt < attempts; ++attempt) {
             SessionElement* chosen = nullptr;
@@ -317,6 +318,11 @@ bool RunList::take(Reader reader, Taken& out) noexcept {
                         .m_instance = instance};
             return true;
         }
+        // Out of attempts with a chunk perhaps startable: this pick's unit goes back to the
+        // count (no wake: the thread looks again at its next turn), so that a chunk whose post
+        // this pick consumed is not left without one; a let-go above, after which this pick's
+        // own look is its only one, needs it.
+        add_units(1);
         return false;
     }
 }
