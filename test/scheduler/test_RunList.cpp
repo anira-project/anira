@@ -2,7 +2,8 @@
 // deadline, then in turn), its hold of a session whose chunks run one at a time, its claim of an
 // instance before a chunk, the look a release owes, what a pick gives back, the reader slots and
 // their sections, the units, a thread's own unit and the wake behind its loop, and the protocol
-// under several picking threads and pushing threads at once. The ring itself: test_Actor.cpp.
+// under several picking threads and pushing threads at once; an Async session's jobs, each on a
+// chunk of its session's pool (#341). The ring itself: test_Actor.cpp.
 
 #include <gtest/gtest.h>
 
@@ -16,8 +17,12 @@
 #include <thread>
 #include <vector>
 
+#include "capi/port.h"
+#include "capi/processor.h"
+#include "capi/validate.h"
 #include "run_list_support.h"
 #include "scheduler/Actor.h"
+#include "scheduler/JobTable.h"
 #include "scheduler/RunList.h"
 #include "scheduler/SessionElement.h"
 
@@ -287,12 +292,14 @@ namespace {
 struct InsideThePick {
     RunList* m_list = nullptr;
     RunList::Reader m_reader;
+    RunList::Reader m_watcher;  ///< a slot of the test's own, which sees the removal's clear
     SessionElement* m_removed = nullptr;
     bool m_second_took = true;
     bool m_second_owes = false;
     bool m_second_looked = false;
     std::atomic<bool> m_removal_done{false};
     bool m_removal_done_inside = true;
+    bool m_entry_cleared = false;
     std::thread m_remover;
 };
 
@@ -307,6 +314,18 @@ void inside_the_pick(void* context, RunList::PickSeamPoint point) {
         inside.m_list->remove(*inside.m_removed);
         inside.m_removal_done.store(true);
     });
+    // The removal clears the other session's entry ahead of its grace period. The first pick's
+    // next scan must read it cleared, so wait until the test's own slot sees no chunk that may
+    // start (the other session's was the one left), not a fixed time: a 50 ms sleep did not cover a
+    // Windows runner's thread start, and that scan took the chunk.
+    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (inside.m_list->any_startable(inside.m_watcher) &&
+           std::chrono::steady_clock::now() < until) {
+        std::this_thread::sleep_for(std::chrono::microseconds(50));
+    }
+    inside.m_entry_cleared = !inside.m_list->any_startable(inside.m_watcher);
+    // The grace period waits for this section, however long it lasts: a removal done by now
+    // missed it.
     std::this_thread::sleep_for(std::chrono::milliseconds(50));
     inside.m_removal_done_inside = inside.m_removal_done.load();
 }
@@ -330,14 +349,19 @@ TEST(RunList, ASecondUserOfOneSlotReadsNothingAndTheGracePeriodWaitsForTheFirst)
     ASSERT_TRUE(other.push(0, 900));
     RunList list;
     const RunList::Reader reader = list.acquire_reader();
+    const RunList::Reader watcher = list.acquire_reader();
     list.add(offering.session());
     list.add(other.session());
-    InsideThePick inside{.m_list = &list, .m_reader = reader, .m_removed = &other.session()};
+    InsideThePick inside{.m_list = &list,
+                         .m_reader = reader,
+                         .m_watcher = watcher,
+                         .m_removed = &other.session()};
     RunList::set_pick_seam(&inside_the_pick, &inside);
     Taken taken;
     const bool took = list.take(reader, taken);
     RunList::set_pick_seam(nullptr, nullptr);
     inside.m_remover.join();
+    EXPECT_TRUE(inside.m_entry_cleared) << "the removal never cleared the other session's entry";
     EXPECT_FALSE(inside.m_second_took) << "the second user took the other session's chunk";
     EXPECT_TRUE(inside.m_second_looked);
     EXPECT_FALSE(inside.m_removal_done_inside) << "the grace period missed the first user";
@@ -539,6 +563,123 @@ TEST(RunList, APopThatLeavesAHeadOnAnotherFreeModelOwesAUnit) {
         << "the new head is on another model, free";
     give_back(taken);
     list.remove(session.session());
+}
+
+// ---- an Async session's jobs ------------------------------------------------------------------
+
+namespace {
+
+/// An Async stand-in: a session of no tensors with a job table of `parallel` chunks and a
+/// multi-producer ring of `tickets` job references, prepared as the core prepares one.
+class JobStandIn {
+public:
+    JobStandIn(int32_t priority, uint32_t parallel, uint32_t tickets)
+        : m_session(std::make_shared<anira::SessionElement>(0,
+                                                            nullptr,
+                                                            m_runner,
+                                                            std::vector<size_t>{},
+                                                            m_derived,
+                                                            nullptr,
+                                                            1)) {
+        m_session->install_jobs(
+            std::make_unique<anira::scheduler::JobTable>(anira::scheduler::JobForm{},
+                                                         parallel,
+                                                         tickets,
+                                                         1));
+        m_session->prepare();
+        m_session->m_priority = priority;
+        m_session->m_actor.prepare(tickets, priority, false, /*multi_producer=*/true);
+    }
+
+    anira::SessionElement& session() const { return *m_session; }
+
+    /// A job reference onto the ring, as a submit pushes one.
+    bool push(uint32_t ticket_slot, int64_t deadline_ns, anira::engine::Loaded* model) const {
+        return m_session->m_actor.push_shared(ChunkRef{.m_entry = ticket_slot,
+                                                       .m_offer = ChunkRef::k_job | 1U,
+                                                       .m_model = model,
+                                                       .m_deadline_ns = deadline_ns});
+    }
+
+private:
+    anira::capi::Ports m_inputs{0};
+    anira::capi::Ports m_outputs{0};
+    anira::capi::ProcessorRunner m_runner{nullptr, m_inputs, m_outputs};
+    anira::capi::Derived m_derived;
+    std::shared_ptr<anira::SessionElement> m_session;
+};
+
+/// What InferenceThread::run_job gives back behind a job, without the run: the chunk of the pool,
+/// then what give_back() gives.
+void give_back_job(const Taken& taken) {
+    taken.m_session->release_job_chunk(taken.m_entry);
+    give_back(taken);
+}
+
+}  // namespace
+
+// A job runs on a chunk of its session's pool: with every chunk running one, the next job waits
+// (the pick passes it over), though an instance of its model is free; the chunk given back lets it
+// start. The pick claims the chunk before the instance and reports the ticket's slot and
+// generation beside it.
+TEST(RunList, AJobWaitsForAChunkOfItsSessionsPool) {
+    auto model = slots_only(2);
+    const JobStandIn jobs(50, 1, 4);
+    RunList list;
+    const RunList::Reader reader = list.acquire_reader();
+    list.add(jobs.session());
+    ASSERT_TRUE(jobs.push(3, INT64_MAX, model.get()));
+    ASSERT_TRUE(jobs.push(1, INT64_MAX, model.get()));
+    EXPECT_EQ(jobs.session().free_job_chunks(), 1U);
+
+    Taken first;
+    ASSERT_TRUE(list.take(reader, first));
+    EXPECT_TRUE(first.m_job);
+    EXPECT_EQ(first.m_ticket_slot, 3U);
+    EXPECT_EQ(first.m_job_generation, 1U);
+    EXPECT_EQ(first.m_model, model.get());
+    EXPECT_EQ(jobs.session().free_job_chunks(), 0U);
+    EXPECT_EQ(model->free_instances(), 1U);
+    Taken none;
+    EXPECT_FALSE(list.take(reader, none)) << "the pool is busy, an instance free";
+    EXPECT_FALSE(list.any_startable(reader));
+
+    give_back_job(first);
+    EXPECT_TRUE(list.any_startable(reader)) << "the chunk given back: the look finds the job";
+    Taken second;
+    ASSERT_TRUE(list.take(reader, second));
+    EXPECT_EQ(second.m_ticket_slot, 1U);
+    give_back_job(second);
+    EXPECT_EQ(jobs.session().free_job_chunks(), 1U);
+    list.remove(jobs.session());
+}
+
+// A pop that leaves another job of the session at the head, startable, owes a unit whatever the
+// job's model: the ring has several producers, and that job's push may have posted for a pick
+// that found the head claimed but not yet published. A job that cannot start owes nothing.
+TEST(RunList, APopThatLeavesAStartableJobOwesAUnit) {
+    auto model = slots_only(2);
+    const JobStandIn jobs(50, 2, 4);
+    RunList list;
+    const RunList::Reader reader = list.acquire_reader();
+    list.add(jobs.session());
+    for (uint32_t slot = 0; slot < 3; ++slot) {
+        ASSERT_TRUE(jobs.push(slot, INT64_MAX, model.get()));
+    }
+    Taken first;
+    ASSERT_TRUE(list.take(reader, first));
+    EXPECT_EQ(first.m_owed, anira::scheduler::Owed::Unit)
+        << "the next job, on the same model, may start: a chunk and an instance free";
+    Taken second;
+    ASSERT_TRUE(list.take(reader, second));
+    EXPECT_EQ(second.m_owed, anira::scheduler::Owed::Nothing)
+        << "the third job cannot start: the pool and the instances are busy";
+    give_back_job(first);
+    give_back_job(second);
+    Taken third;
+    ASSERT_TRUE(list.take(reader, third));
+    give_back_job(third);
+    list.remove(jobs.session());
 }
 
 // ---- units ------------------------------------------------------------------------------------

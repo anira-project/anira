@@ -158,14 +158,14 @@ typedef enum anira_dtype_code {
  * quantum above 1 on a data-dependent Time axis. Under an Async contract the
  * destination's extent on that axis is the job's capacity, every other axis checked at
  * submit: the runtime allocates the output, anira copies the produced elements into the
- * destination's front (packed in the produced shape, the rest untouched) and records the
+ * destination pitched (element [i, j] of the result is the destination's element [i, j],
+ * each row's produced elements at its front, the rest untouched) and records the
  * produced extent, and a result past the capacity fails the job with
  * ANIRA_ERROR_CAPACITY, the needed extent in the message, nothing truncated. ONNX
  * Runtime and LibTorch return such an output (the plan row's slot: ANIRA_EDGE_COPY,
  * ANIRA_MOVER_ANIRA); TensorFlow Lite, LiteRT, ExecuTorch and a registered engine refuse
- * the marker at prepare, ANIRA_ERROR_NOT_SUPPORTED naming the engine. In this
- * pre-release an Async contract is refused at prepare, and a Hard contract refuses every
- * Buffer spec.
+ * the marker at prepare, ANIRA_ERROR_NOT_SUPPORTED naming the engine. A Hard contract
+ * refuses every Buffer spec at prepare.
  */
 #define ANIRA_DATA_DEPENDENT ((int64_t)-2)
 

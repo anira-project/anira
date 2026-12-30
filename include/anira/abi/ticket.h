@@ -1,0 +1,557 @@
+/*
+ * anira/abi/ticket.h -- generated from abi/anira.yml by tools/abi/gen.py.
+ * Do not edit: change the registry and run `python3 tools/abi/gen.py --repo . --write`.
+ */
+#ifndef ANIRA_ABI_TICKET_H
+#define ANIRA_ABI_TICKET_H
+
+/**
+ * @file ticket.h
+ * @brief The Async contract's jobs and tickets: submit, the ticket accessors, cancel, close, the job counts and anira's own tensors (section 6, M3).
+ *
+ * A handler prepared under an Async contract (anira_contract_create_async) takes jobs instead
+ * of a stream of host blocks. A job is one anira_handler_submit: one tensor per slot of each of
+ * the model config's two lists, as the _multi forms of anira/abi/handler.h take them, the role
+ * of each slot's spec deciding what the job does with its tensor. A Buffer input is the whole
+ * tensor of the job's one inference (required; its Time extent, where the spec has a Time axis
+ * the job sets, a legal window of the spec's window and window quantum, within the contract's
+ * window_max); a Buffer output is its destination, or the empty tensor (a rank of 1 or more
+ * with an extent of 0, as the _multi forms take it), which discards it; a Static input is the
+ * job's value, or the empty tensor, which takes the value the handler stores
+ * (anira_handler_set_static_input); a Static output receives the job's value, or is the empty
+ * tensor; a State slot is the empty tensor (the declared state is the handler's: a job starts
+ * it from zeros). In this pre-release a job without a Streamed slot is one inference, and an
+ * Async contract over a model with a Streamed tensor is refused at prepare (jobs that are cut
+ * into windows arrive later in M3). Every job carries its outputs: there is no output anira
+ * allocates and hands back. submit returns a ticket, a value (anira_ticket: the slot in the low
+ * 16 bits, the generation in the high 16) that names the job until the host closes it
+ * (anira_handler_ticket_close). The handler holds at most max_tickets open tickets
+ * (anira_contract_async_set_policy), from the submit to the close, and one closed while its job
+ * is pending counts until the job ends: a submit with none free is ANIRA_ERROR_CAPACITY,
+ * back-pressure, counted as refused and not recorded in anira_handler_rt_error. A ticket's job
+ * is pending (ANIRA_TICKET_PENDING) until anira ends it: its status is final (DONE, LATE,
+ * CANCELLED or FAILED), its outputs are written and anira no longer touches the host's memory.
+ * A slot's generation skips 0, so no ticket ever equals ANIRA_TICKET_INVALID; a ticket the host
+ * closed, whose slot a later job took, is stale: an accessor that returns a status answers
+ * ANIRA_ERROR_TICKET_STALE, anira_handler_ticket_status answers ANIRA_TICKET_FAILED. A ticket
+ * kept across 65535 reuses of its slot names the slot's job again (the generation wraps). The
+ * tickets do not outlive the handler's session in this pre-release: a prepare or a destroy
+ * cancels the queued jobs, waits for the running ones and drops the table, and a ticket of it
+ * answers stale from then on (the next prepare's table starts past every generation the dropped
+ * one handed out). The jobs run on the inference threads, from the run list every prepared
+ * session is on: a REALTIME Async handler's jobs by its priority, then by their deadlines
+ * (earliest first, a job without one last), a handler's own jobs starting in submit order; at
+ * most parallel of them at once (anira_contract_async_set_policy), each on a chunk of the
+ * handler's pool of parallel chunks (anira_handler_num_entries) and an instance of the plan's
+ * model. In this pre-release a NORMAL Async handler's jobs run on the realtime threads too,
+ * behind every REALTIME handler's, in submit order (under NORMAL a deadline orders nothing). A
+ * tensor of a job is bound in place, the chunk's descriptor pointing at the host's memory,
+ * where the plan binds the slot in place (its slot row ANIRA_EDGE_ZERO_COPY, moved by nobody)
+ * and the tensor conforms: host memory, packed (all-zero strides, or the packed strides), its
+ * data on the plan's buffer alignment (64 bytes for every built-in engine), not
+ * ANIRA_TENSOR_PLANAR. Every other tensor is staged, copied by anira into the chunk's own
+ * storage (an input ahead of the inference, an output back behind it) and counted
+ * (anira_ticket_info.input_copies, output_copies); under the contract's edge cost
+ * ANIRA_EDGE_ZERO_COPY a tensor that would be staged is refused at submit. When the pipeline's
+ * processor fills before_inference, which sees the model inputs and may write them, every input
+ * of a job is staged: the host's memory is never handed to it. A tensor of a job is borrowed:
+ * the host keeps its memory valid, and an input unchanged, until the job has ended, and calls
+ * its release itself (anira_tensor_release_proc), never anira. The tensors of one job do not
+ * overlap (an output over an input reads or writes what the other holds, in no order anira
+ * states).
+ */
+
+#include <stddef.h>
+#include <stdint.h>
+#include <anira/abi/export.h>
+#include <anira/abi/status.h>
+#include <anira/abi/enums.h>
+#include <anira/abi/tensor.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+// NOLINTBEGIN(readability-identifier-naming, modernize-use-using, bugprone-macro-parentheses)
+
+/**
+ * @brief What anira_handler_ticket_info reports of one job: its status, its plan, its progress,
+ * its staged copies and its times. Tier 2, struct_size first, filled within the caller's
+ * struct_size. The times are anira_now_ms; a time not reached yet, or no deadline, is
+ * negative.
+ */
+typedef struct anira_ticket_info {
+    uint32_t struct_size;  /**< sizeof(anira_ticket_info) of the caller's header. */
+    uint32_t status;  /**< anira_ticket_status, as anira_handler_ticket_status answers it. */
+    /**
+     * The dense index of the plan the job runs on: the plan selected at its submit
+     * (anira_handler_set_plan, _set_variant, _set_backend).
+     */
+    uint32_t plan;
+    uint32_t chunks;  /**< The inferences the job makes: 1 for a job without a Streamed slot. */
+    uint32_t chunks_done;  /**< The job's inferences that have completed. */
+    /**
+     * The done prefix: every inference up to this count has completed, so its region of every
+     * destination is final.
+     */
+    uint32_t chunks_in_order;
+    /**
+     * The input tensors anira staged for the job's inferences, counted per inference and slot
+     * (0 for a job whose every input was bound in place or empty).
+     */
+    uint32_t input_copies;
+    /**
+     * The output tensors anira staged, counted the same way: copied back from the chunk's
+     * storage into their destination.
+     */
+    uint32_t output_copies;
+    double submit_ms;  /**< When anira_handler_submit took the job. */
+    /**
+     * When an inference thread started the job's first inference; negative before.
+     */
+    double start_ms;
+    double end_ms;  /**< When anira ended the job; negative while it is pending. */
+    /**
+     * The job's deadline: the submit's deadline_ms when it is not negative, else the submit
+     * time plus the contract's relative deadline (anira_contract_async_set_deadline), else
+     * negative (none).
+     */
+    double deadline_ms;
+    /**
+     * The index of the job's first window in its stream; 0 in this pre-release (every job is a
+     * stream of its own).
+     */
+    uint32_t sequence;
+    /**
+     * 1 where the stream broke before this job; 0 in this pre-release.
+     */
+    uint32_t discontinuity;
+} anira_ticket_info;
+/**
+ * @brief A record with its struct_size set, for anira_handler_ticket_info to fill.
+ */
+#define ANIRA_TICKET_INFO_INIT ANIRA_INIT(anira_ticket_info, sizeof(anira_ticket_info), ANIRA_TICKET_PENDING, 0u, 0u, 0u, 0u, 0u, 0u, -1.0, -1.0, -1.0, -1.0, 0u, 0u)
+
+/**
+ * @brief What anira_handler_job_counts reports of a handler's jobs since its prepare: every
+ * submit that took a job, every one refused, the tickets open now and the jobs pending
+ * now, and the ended jobs by status. Tier 2, struct_size first, filled within the
+ * caller's struct_size.
+ */
+typedef struct anira_job_counts {
+    uint32_t struct_size;  /**< sizeof(anira_job_counts) of the caller's header. */
+    uint32_t submitted;  /**< The submits that returned a ticket. */
+    /**
+     * The submits refused with ANIRA_ERROR_CAPACITY: no free ticket (back-pressure), or,
+     * rarely, no free reader slot of the plan table or ring position (anira_handler_submit).
+     */
+    uint32_t refused;
+    /**
+     * The tickets open now: submitted and not closed, and closed while pending whose job has
+     * not ended; at most max_tickets.
+     */
+    uint32_t open;
+    uint32_t pending;  /**< The jobs not ended yet. */
+    uint32_t done;  /**< The jobs ended ANIRA_TICKET_DONE. */
+    uint32_t late;  /**< The jobs ended ANIRA_TICKET_LATE. */
+    uint32_t cancelled;  /**< The jobs ended ANIRA_TICKET_CANCELLED. */
+    uint32_t failed;  /**< The jobs ended ANIRA_TICKET_FAILED. */
+} anira_job_counts;
+/**
+ * @brief A record with its struct_size set, for anira_handler_job_counts to fill.
+ */
+#define ANIRA_JOB_COUNTS_INIT ANIRA_INIT(anira_job_counts, sizeof(anira_job_counts), 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u)
+
+/**
+ * @brief Submits a job and hands out its ticket, from any thread, a host's audio thread
+ * included: the tensors are checked against their slots (domain, rank, extents, dtype,
+ * flags, the window), a free ticket is claimed, the descriptors are copied into the
+ * job's record with the plan selected now, and the job joins the end of its handler's
+ * queue on the run list; one inference thread asleep on the run list is woken when the
+ * job may start now (one system call, outside RealtimeSanitizer's scope for that call
+ * alone). Nothing is allocated and no lock is taken. A Buffer input whose Time axis the
+ * job sets must hold a legal window: its extent within [window_min, the effective
+ * maximum], the effective maximum being the smaller of the spec's window_max and the
+ * contract's window_max (counted in the anchor's elements; a tensor that follows the
+ * anchor by a time ratio in its own elements by that ratio), on the window quantum's
+ * grid; a job below window_min or off the grid is refused (ANIRA_PAD_REJECT, the
+ * default) or padded with zeros up to the next legal window and its outputs trimmed back
+ * (ANIRA_PAD_ZEROS, staged; ANIRA_ERROR_CONFIG over a data-dependent output with a Time
+ * axis the job sets, which the engine writes at the padded window and nothing trims
+ * back); a job above the effective maximum is refused: a Buffer is one inference, never
+ * cut. Every other Buffer tensor follows the anchor by its time ratio, exactly, or, an
+ * input without a ratio, is a legal window of its own; the extent a follower's inference
+ * runs at (the anchor's run extent by the ratio, a discarded output's too) must be a
+ * legal window of the follower's own spec, else the job is refused. A tensor that
+ * conforms binds in place where the plan binds the slot in place, every other one is
+ * staged (see the header); under an unbounded effective maximum anira stages nothing of
+ * the job's size, and a tensor that would be staged, or a job off the grid, is refused.
+ * A refusal returns at once and leaves no ticket; every one but ANIRA_ERROR_CAPACITY is
+ * recorded in anira_handler_rt_error and logged once through the real-time queue, naming
+ * the slot, while ANIRA_ERROR_CAPACITY is back-pressure, counted as refused
+ * (anira_handler_job_counts) and not recorded.
+ * @param handler A handler prepared under an Async contract.
+ * @param inputs One tensor per slot of the model config's input list (see the header): a Buffer
+ *        input's whole tensor, a Static input's value or the empty tensor, the empty
+ *        tensor for a State input. Host memory (ANIRA_DOMAIN_HOST or
+ *        ANIRA_DOMAIN_HOST_PINNED), the spec's dtype (nothing converts) and rank, every
+ *        extent the spec's but a Time axis the job sets; read by its strides in elements
+ *        (all-zero strides being packed row-major), or ANIRA_TENSOR_PLANAR (one pointer
+ *        per index of the first axis, the strides of the other axes applied inside
+ *        each). The descriptors are copied; the memory is borrowed until the job has
+ *        ended, and so is a planar tensor's array of plane pointers
+ *        (anira_tensor_init_host_planar).
+ * @param num_inputs The length of inputs: the number of tensors of the model config's input
+ *        list, State tensors included.
+ * @param outputs One tensor per slot of the output list: a Buffer output's destination, its
+ *        Time extent the job's anchor extent by the output's time ratio (1:1 without
+ *        one), a data-dependent axis (ANIRA_DATA_DEPENDENT) at the capacity the host
+ *        gives it; a Static output's destination; or the empty tensor, which discards
+ *        the output (not for a data-dependent output, whose destination is its
+ *        capacity). Never ANIRA_TENSOR_READ_ONLY. The descriptors are copied; the
+ *        memory is borrowed and written until the job has ended.
+ * @param num_outputs The length of outputs: the number of tensors of the model config's output
+ *        list, State tensors included.
+ * @param options The job's options, or NULL for the defaults (ANIRA_PAD_REJECT); read during
+ *        the call. An extension on them that nothing consumes fails the job
+ *        (anira_job_options_set_ext).
+ * @param deadline_ms The job's absolute deadline in anira_now_ms; negative for the contract's
+ *        relative deadline from now (anira_contract_async_set_deadline), or none
+ *        without one. It orders the job among its handler's priority's jobs
+ *        (earliest first) under REALTIME, and nothing under NORMAL (submit order);
+ *        one past the clock's range (about 292 years) is none; not finite is
+ *        refused. In this pre-release a job past it still ends ANIRA_TICKET_DONE.
+ * @param job_user_data The host's pointer for the job, read back by
+ *        anira_handler_ticket_user_data; never dereferenced.
+ * @param out Receives the ticket; ANIRA_TICKET_INVALID on every failure.
+ * @return ANIRA_OK and the ticket; ANIRA_ERROR_INVALID_ARGUMENT for a NULL handler, NULL out, a
+ *         NULL array with a length above 0, a length other than the list's, a deadline_ms that
+ *         is not finite, a non-empty tensor of a State slot, an empty Buffer input, NULL
+ *         memory, a negative extent, a planar tensor whose plane count is not its shape[0], a
+ *         negative stride, or a stride of 0 on an axis longer than 1 unless every stride is 0
+ *         (in both, a planar tensor's strides[0] is ignored), extents or strides that address
+ *         past int64 or whose largest offset in bytes passes the platform's pointer-difference
+ *         range (ptrdiff_t: 2 GiB on 32-bit targets), a byte_offset that, added to the largest
+ *         offset in bytes, passes that range, memory or a plane that does not start on a
+ *         multiple of the element size, or ANIRA_TENSOR_READ_ONLY on an output;
+ *         ANIRA_ERROR_NOT_PREPARED before a successful prepare; ANIRA_ERROR_WRONG_CONTRACT on a
+ *         handler prepared under a Hard contract; ANIRA_ERROR_NOT_SUPPORTED for a domain other
+ *         than host memory, an acquire token of any kind but ANIRA_SYNC_NONE, or a flag bit
+ *         this library does not know; ANIRA_ERROR_CONFIG for a dtype or a rank other than the
+ *         spec's, an extent other than the spec's or its window's (the message names the slot,
+ *         the extent and the window), a follower whose run extent is no legal window of its
+ *         own, a tensor that would be staged under the edge cost ANIRA_EDGE_ZERO_COPY or under
+ *         an unbounded effective window (the message names window_max), an empty or a strided
+ *         destination of a data-dependent output, ANIRA_PAD_ZEROS padding a job over a
+ *         data-dependent output with a Time axis the job sets; ANIRA_ERROR_CAPACITY when every
+ *         ticket is open (back-pressure, counted as refused), when the reader slots of the plan
+ *         table are all held by other submits at once, or when the session's ring has no free
+ *         position because an inference thread was preempted between the two steps of a pop
+ *         (rare; each counted as refused: submit again).
+ * @par Thread contract
+ * [thread-safe] ANIRA_NONBLOCKING
+ * @since ABI 0.5
+ */
+ANIRA_API anira_status ANIRA_CALL anira_handler_submit(anira_handler* handler,
+                                                       const anira_tensor* inputs,
+                                                       uint32_t num_inputs,
+                                                       const anira_tensor* outputs,
+                                                       uint32_t num_outputs,
+                                                       const anira_job_options* options,
+                                                       double deadline_ms,
+                                                       void* job_user_data,
+                                                       anira_ticket* out) ANIRA_NOEXCEPT ANIRA_NONBLOCKING;
+
+/**
+ * @brief The status of a ticket's job: ANIRA_TICKET_PENDING until anira ends it, then its final
+ * status (DONE, LATE, CANCELLED, FAILED), which stays until the host closes the ticket.
+ * One atomic load, no allocation, no lock.
+ * @param handler A handler prepared under an Async contract.
+ * @param ticket A ticket anira_handler_submit handed out.
+ * @return The status; ANIRA_TICKET_FAILED for a NULL or unprepared handler, a Hard handler,
+ *         ANIRA_TICKET_INVALID, and a stale ticket (closed, its slot taken by a later job).
+ * @par Thread contract
+ * [thread-safe] [callback-safe] ANIRA_NONBLOCKING
+ * @since ABI 0.5
+ */
+ANIRA_API anira_ticket_status ANIRA_CALL anira_handler_ticket_status(const anira_handler* handler,
+                                                                     anira_ticket ticket) ANIRA_NOEXCEPT ANIRA_NONBLOCKING;
+
+/**
+ * @brief What anira_ticket_info reports of a ticket's job, at any point of its life: the
+ * status, the plan, the progress, the staged copies and the times. No allocation, no
+ * lock.
+ * @param handler A handler prepared under an Async contract.
+ * @param ticket A ticket anira_handler_submit handed out.
+ * @param out The record to fill, its struct_size set (ANIRA_TICKET_INFO_INIT); filled within
+ *        that size.
+ * @return ANIRA_OK; ANIRA_ERROR_INVALID_ARGUMENT for a NULL handler or out, or a struct_size
+ *         below the record's head (its first four fields); ANIRA_ERROR_NOT_PREPARED;
+ *         ANIRA_ERROR_WRONG_CONTRACT; ANIRA_ERROR_TICKET_STALE for ANIRA_TICKET_INVALID and a
+ *         stale ticket (nothing written).
+ * @par Thread contract
+ * [thread-safe] [callback-safe] ANIRA_NONBLOCKING
+ * @since ABI 0.5
+ */
+ANIRA_API anira_status ANIRA_CALL anira_handler_ticket_info(const anira_handler* handler,
+                                                            anira_ticket ticket,
+                                                            anira_ticket_info* out) ANIRA_NOEXCEPT ANIRA_NONBLOCKING;
+
+/**
+ * @brief Why a ticket's job ended CANCELLED or FAILED. CANCELLED: ANIRA_OK with "cancelled" for
+ * the host's anira_handler_ticket_cancel (a job a prepare or a destroy of the handler
+ * cancelled goes with the handler's ticket table in this pre-release: its ticket answers
+ * ANIRA_ERROR_TICKET_STALE). FAILED: the status of what failed with a message naming it:
+ * an engine's status (ANIRA_ERROR_ENGINE and the like, naming the plan), a processor's
+ * inference hook's, ANIRA_ERROR_CAPACITY for a data-dependent output the model made past
+ * its destination's capacity (the message names the slot, the axis, the capacity and the
+ * extent it needs), ANIRA_ERROR_EXTENSION_UNCONSUMED for an extension of the job's
+ * options that nothing consumes. The message is composed on the call, into the caller's
+ * record: no allocation, no lock.
+ * @param handler A handler prepared under an Async contract.
+ * @param ticket A ticket anira_handler_submit handed out.
+ * @param out Receives why the job ended CANCELLED or FAILED: the status and the message;
+ *        ANIRA_OK and an empty message for a job that is pending or ended DONE or LATE. The
+ *        record is the result, not a failure of this call.
+ * @return ANIRA_OK; ANIRA_ERROR_INVALID_ARGUMENT for a NULL handler or out;
+ *         ANIRA_ERROR_NOT_PREPARED; ANIRA_ERROR_WRONG_CONTRACT; ANIRA_ERROR_TICKET_STALE for
+ *         ANIRA_TICKET_INVALID and a stale ticket (out untouched).
+ * @par Thread contract
+ * [thread-safe] [callback-safe] ANIRA_NONBLOCKING
+ * @since ABI 0.5
+ */
+ANIRA_API anira_status ANIRA_CALL anira_handler_ticket_error(const anira_handler* handler,
+                                                             anira_ticket ticket,
+                                                             anira_error* out) ANIRA_NOEXCEPT ANIRA_NONBLOCKING;
+
+/**
+ * @brief The host's pointer of a ticket's job, as anira_handler_submit took it.
+ * @param handler A handler prepared under an Async contract.
+ * @param ticket A ticket anira_handler_submit handed out.
+ * @param out Receives the job_user_data the submit took.
+ * @return ANIRA_OK; ANIRA_ERROR_INVALID_ARGUMENT for a NULL handler or out;
+ *         ANIRA_ERROR_NOT_PREPARED; ANIRA_ERROR_WRONG_CONTRACT; ANIRA_ERROR_TICKET_STALE for
+ *         ANIRA_TICKET_INVALID and a stale ticket.
+ * @par Thread contract
+ * [thread-safe] [callback-safe] ANIRA_NONBLOCKING
+ * @since ABI 0.5
+ */
+ANIRA_API anira_status ANIRA_CALL anira_handler_ticket_user_data(const anira_handler* handler,
+                                                                 anira_ticket ticket,
+                                                                 void** out) ANIRA_NOEXCEPT ANIRA_NONBLOCKING;
+
+/**
+ * @brief Whether anira reads a job's input no more, before the job ends: a staged input once
+ * anira copied it into the chunk's storage, one bound in place once the job's inference
+ * returned, an empty one at once, every input of an ended job. A host that reuses an
+ * input's buffer early asks here.
+ * @param handler A handler prepared under an Async contract.
+ * @param ticket A ticket anira_handler_submit handed out.
+ * @param slot The input slot: the tensor's position in the model config's input list.
+ * @param out Receives the token that says when the input's memory is free for its owner:
+ *        ANIRA_SYNC_NONE for host memory (free now); written on ANIRA_OK alone.
+ * @return ANIRA_OK and the token once anira reads the input no more; ANIRA_PENDING before;
+ *         ANIRA_ERROR_INVALID_ARGUMENT for a NULL handler or out, or a slot out of range;
+ *         ANIRA_ERROR_NOT_PREPARED; ANIRA_ERROR_WRONG_CONTRACT; ANIRA_ERROR_TICKET_STALE for
+ *         ANIRA_TICKET_INVALID and a stale ticket.
+ * @par Thread contract
+ * [thread-safe] [callback-safe] ANIRA_NONBLOCKING
+ * @since ABI 0.5
+ */
+ANIRA_API anira_status ANIRA_CALL anira_handler_ticket_input_released(const anira_handler* handler,
+                                                                      anira_ticket ticket,
+                                                                      uint32_t slot,
+                                                                      anira_sync_token* out) ANIRA_NOEXCEPT ANIRA_NONBLOCKING;
+
+/**
+ * @brief Whether a job's output is written: once the job's inference wrote it into its
+ * destination (a staged output once anira copied it back). An output of a job that ended
+ * CANCELLED or FAILED is never ready; its destination holds whatever anira wrote before
+ * the job ended.
+ * @param handler A handler prepared under an Async contract.
+ * @param ticket A ticket anira_handler_submit handed out.
+ * @param slot The output slot: the tensor's position in the model config's output list.
+ * @param out Receives the token that says when the output's bytes are visible to their
+ *        consumer: ANIRA_SYNC_NONE for host memory (visible now); written on ANIRA_OK
+ *        alone.
+ * @return ANIRA_OK and the token once the output is written; ANIRA_PENDING before, and for an
+ *         output of a job that ended without writing it; ANIRA_ERROR_INVALID_ARGUMENT for a
+ *         NULL handler or out, or a slot out of range; ANIRA_ERROR_NOT_PREPARED;
+ *         ANIRA_ERROR_WRONG_CONTRACT; ANIRA_ERROR_TICKET_STALE for ANIRA_TICKET_INVALID and a
+ *         stale ticket.
+ * @par Thread contract
+ * [thread-safe] [callback-safe] ANIRA_NONBLOCKING
+ * @since ABI 0.5
+ */
+ANIRA_API anira_status ANIRA_CALL anira_handler_ticket_output_ready(const anira_handler* handler,
+                                                                    anira_ticket ticket,
+                                                                    uint32_t slot,
+                                                                    anira_sync_token* out) ANIRA_NOEXCEPT ANIRA_NONBLOCKING;
+
+/**
+ * @brief How much a job's output holds, once it is written: what a data-dependent output's
+ * destination got (the capacity is the destination's extent on that axis; a model that
+ * makes more fails the job with ANIRA_ERROR_CAPACITY, nothing truncated), the Time
+ * extent of every other output.
+ * @param handler A handler prepared under an Async contract.
+ * @param ticket A ticket anira_handler_submit handed out.
+ * @param slot The output slot: the tensor's position in the model config's output list.
+ * @param extent Receives the produced extent: on a data-dependent output (ANIRA_DATA_DEPENDENT)
+ *        the extent the model made along that axis, written into the front of the
+ *        destination on that axis at the destination's own strides (pitched: element [i,
+ *        j] of what the model made is the destination's element [i, j], the rest of the
+ *        destination untouched); on any other output the extent of its Time axis, or of
+ *        its first axis without one.
+ * @return ANIRA_OK and the extent once the output is written; ANIRA_PENDING before, and for an
+ *         output the job's end left unwritten; ANIRA_ERROR_INVALID_ARGUMENT for a NULL handler
+ *         or extent, or a slot out of range; ANIRA_ERROR_NOT_PREPARED;
+ *         ANIRA_ERROR_WRONG_CONTRACT; ANIRA_ERROR_TICKET_STALE for ANIRA_TICKET_INVALID and a
+ *         stale ticket.
+ * @par Thread contract
+ * [thread-safe] [callback-safe] ANIRA_NONBLOCKING
+ * @since ABI 0.5
+ */
+ANIRA_API anira_status ANIRA_CALL anira_handler_ticket_output_extent(const anira_handler* handler,
+                                                                     anira_ticket ticket,
+                                                                     uint32_t slot,
+                                                                     size_t* extent) ANIRA_NOEXCEPT ANIRA_NONBLOCKING;
+
+/**
+ * @brief Stops a job at its next chunk boundary: a job that has not started ends
+ * ANIRA_TICKET_CANCELLED (its error ANIRA_OK, "cancelled") when an inference thread
+ * reaches it, without an inference; a running inference finishes, and a job whose every
+ * inference completed ends ANIRA_TICKET_DONE all the same, its outputs written; an ended
+ * ticket is untouched. Never waits, and never closes the ticket: the host closes it once
+ * it has ended.
+ * @param handler A handler prepared under an Async contract.
+ * @param ticket A ticket anira_handler_submit handed out.
+ * @return ANIRA_OK (also for an ended ticket); ANIRA_ERROR_INVALID_ARGUMENT for a NULL handler;
+ *         ANIRA_ERROR_NOT_PREPARED; ANIRA_ERROR_WRONG_CONTRACT; ANIRA_ERROR_TICKET_STALE for
+ *         ANIRA_TICKET_INVALID and a stale ticket.
+ * @par Thread contract
+ * [thread-safe] [callback-safe] ANIRA_NONBLOCKING
+ * @since ABI 0.5
+ */
+ANIRA_API anira_status ANIRA_CALL anira_handler_ticket_cancel(anira_handler* handler,
+                                                              anira_ticket ticket) ANIRA_NOEXCEPT ANIRA_NONBLOCKING;
+
+/**
+ * @brief The host is done with a ticket: from the call on the value names no job for the
+ * caller, and the next close of it answers ANIRA_ERROR_TICKET_STALE. Closing never
+ * cancels. An ended ticket's slot is free for the next submit at once. A pending ticket
+ * whose job still borrows host memory (a non-empty tensor) is not closed: cancel it,
+ * then close it once it has ended (a wrapper of a language with references, anira.hpp's,
+ * detaches on top of that); a pending job without any tensor of the host's is detached,
+ * and its slot frees when the job ends.
+ * @param handler A handler prepared under an Async contract.
+ * @param ticket A ticket anira_handler_submit handed out.
+ * @return ANIRA_OK; ANIRA_ERROR_INVALID_ARGUMENT for a NULL handler; ANIRA_ERROR_NOT_PREPARED;
+ *         ANIRA_ERROR_WRONG_CONTRACT; ANIRA_ERROR_INVALID_STATE for a pending ticket whose job
+ *         borrows host memory (nothing changed); ANIRA_ERROR_TICKET_STALE for
+ *         ANIRA_TICKET_INVALID, a stale ticket and one closed before.
+ * @par Thread contract
+ * [thread-safe] [callback-safe] ANIRA_NONBLOCKING
+ * @since ABI 0.5
+ */
+ANIRA_API anira_status ANIRA_CALL anira_handler_ticket_close(anira_handler* handler,
+                                                             anira_ticket ticket) ANIRA_NOEXCEPT ANIRA_NONBLOCKING;
+
+/**
+ * @brief The handler's job counts since its prepare (anira_job_counts): each field one relaxed
+ * load, so fields read while jobs end may disagree with each other by those jobs.
+ * @param handler A handler prepared under an Async contract.
+ * @param out The record to fill, its struct_size set (ANIRA_JOB_COUNTS_INIT); filled within
+ *        that size.
+ * @return ANIRA_OK; ANIRA_ERROR_INVALID_ARGUMENT for a NULL handler or out, or a struct_size
+ *         below the record's head (struct_size and submitted); ANIRA_ERROR_NOT_PREPARED;
+ *         ANIRA_ERROR_WRONG_CONTRACT.
+ * @par Thread contract
+ * [thread-safe] ANIRA_NONBLOCKING
+ * @since ABI 0.5
+ */
+ANIRA_API anira_status ANIRA_CALL anira_handler_job_counts(const anira_handler* handler,
+                                                           anira_job_counts* out) ANIRA_NOEXCEPT ANIRA_NONBLOCKING;
+
+/**
+ * @brief A tensor of anira's for one input slot, one that every plan of the handler binds in
+ * place where it binds the slot in place: a job that carries it stages nothing of it
+ * (unless the processor fills before_inference, which stages every input). The handler
+ * keeps it until anira_handler_free_tensor, the next prepare or the handler's destroy,
+ * which free what is left (anira never calls a tensor's release: the descriptor's is
+ * empty).
+ * @param handler A handler prepared under an Async contract.
+ * @param slot The input slot: a Buffer or a Static tensor.
+ * @param domain Where the memory lives: ANIRA_DOMAIN_HOST in this pre-release.
+ * @param ndim The rank of shape; 0 with a NULL shape.
+ * @param shape The extents, or NULL for the spec's own; a slot whose Time axis the job sets
+ *        needs one (its Time extent at most the slot's effective maximum, unbounded
+ *        taking any).
+ * @param out Receives the tensor: host memory of anira's, zeroed, packed, on the largest buffer
+ *        alignment of the handler's plans, the spec's dtype, the shape; its release,
+ *        manager_ctx and acquire empty.
+ * @param err Nullable.
+ * @return ANIRA_OK; ANIRA_ERROR_INVALID_ARGUMENT for a NULL handler or out, a slot out of
+ *         range, a NULL shape with ndim above 0; ANIRA_ERROR_NOT_PREPARED;
+ *         ANIRA_ERROR_WRONG_CONTRACT; ANIRA_ERROR_NOT_SUPPORTED for a domain other than
+ *         ANIRA_DOMAIN_HOST; ANIRA_ERROR_CONFIG for a Streamed or State slot, a rank or an
+ *         extent the slot does not take (the message names it), a NULL shape for a slot whose
+ *         Time axis the job sets; ANIRA_ERROR_OUT_OF_MEMORY.
+ * @par Thread contract
+ * [main-thread & prepared]
+ * @since ABI 0.5
+ */
+ANIRA_API anira_status ANIRA_CALL anira_handler_allocate_input(anira_handler* handler,
+                                                               uint32_t slot,
+                                                               anira_domain domain,
+                                                               uint32_t ndim,
+                                                               const int64_t* shape,
+                                                               anira_tensor* out,
+                                                               anira_error* err) ANIRA_NOEXCEPT;
+
+/**
+ * @brief anira_handler_allocate_input for an output slot: a destination every plan of the
+ * handler writes in place where it binds the slot in place.
+ * @param handler A handler prepared under an Async contract.
+ * @param slot The output slot: a Buffer or a Static tensor.
+ * @param domain As in anira_handler_allocate_input.
+ * @param ndim As in anira_handler_allocate_input.
+ * @param shape As in anira_handler_allocate_input; a data-dependent output
+ *        (ANIRA_DATA_DEPENDENT) needs one, its extent on that axis the capacity.
+ * @param out As in anira_handler_allocate_input.
+ * @param err Nullable.
+ * @return As anira_handler_allocate_input, and ANIRA_ERROR_CONFIG for a NULL shape of a
+ *         data-dependent output.
+ * @par Thread contract
+ * [main-thread & prepared]
+ * @since ABI 0.5
+ */
+ANIRA_API anira_status ANIRA_CALL anira_handler_allocate_output(anira_handler* handler,
+                                                                uint32_t slot,
+                                                                anira_domain domain,
+                                                                uint32_t ndim,
+                                                                const int64_t* shape,
+                                                                anira_tensor* out,
+                                                                anira_error* err) ANIRA_NOEXCEPT;
+
+/**
+ * @brief Gives back a tensor anira_handler_allocate_input or _output made. The host frees it
+ * only once every job that carries it has ended: anira does not check.
+ * @param handler The handler whose anira_handler_allocate_input or _output made the tensor.
+ * @param tensor The tensor; zeroed (an empty descriptor) on ANIRA_OK.
+ * @return ANIRA_OK; ANIRA_ERROR_INVALID_ARGUMENT for a NULL handler or tensor, or a tensor the
+ *         handler did not allocate (or freed before); ANIRA_ERROR_NOT_PREPARED;
+ *         ANIRA_ERROR_WRONG_CONTRACT.
+ * @par Thread contract
+ * [main-thread & prepared]
+ * @since ABI 0.5
+ */
+ANIRA_API anira_status ANIRA_CALL anira_handler_free_tensor(anira_handler* handler,
+                                                            anira_tensor* tensor) ANIRA_NOEXCEPT;
+
+// NOLINTEND(readability-identifier-naming, modernize-use-using, bugprone-macro-parentheses)
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* ANIRA_ABI_TICKET_H */

@@ -31,7 +31,9 @@
  * the first). A session's own chunks start in the order it formed them (its ring).
  *
  * What may start. Within the session's `parallel`: a session whose chunks run one at a time is
- * held by the thread that runs its chunk (Actor::try_hold) and passed over while held. With an
+ * held by the thread that runs its chunk (Actor::try_hold) and passed over while held; an Async
+ * session's job needs a free chunk of the session's pool of parallel chunks, claimed
+ * (SessionElement::claim_job_chunk) before the instance. With an
  * instance of the chunk's model: claimed (engine::Loaded::try_claim) before the chunk is taken,
  * so no chunk ever waits for one in a thread's hand. A hybrid call's offer only while the
  * driver thread has not claimed its chunk: a taken offer claims it for the inference threads
@@ -47,19 +49,34 @@
  * - by the submitting call, for each chunk it pushed that may start now as the look behind that
  *   push reads it (each push its own look: an earlier push's says nothing of a let-go or a
  *   release since): a session not held, and a free instance of the chunk's model;
- * - by a thread that lets a held session go, when its ring is not empty;
- * - by a thread that gives an instance back, when a chunk may start now that it finds behind
- *   the release (release-then-look).
- * One release or let-go makes one chunk startable at most, so its thread posts one unit, which a
- * thread inside its loop takes itself at its next look: it adds the unit and wakes nobody; a
- * thread outside its loop (a host's execute()) wakes one. A pick owes a unit too where it gave
- * one back or made a chunk startable that it did not take (Taken::m_owed); a chunk whose
- * ring holds an earlier one gets no unit from its push when its session's chunks run one at a
- * time (the holder of the earlier one looks behind its let-go).
+ * - by a submit, for its job, when the job may start as the look behind its push reads it
+ *   (Core::push_job: the session not held, a free chunk of its pool, a free instance);
+ * - by a thread behind every chunk it took, once it gave back what the pick took (the instance,
+ *   the hold), when a chunk may start now that it finds anywhere on the list (any_startable(),
+ *   release-then-look): the chunk its release or let-go made startable, and one whose unit its
+ *   own pick consumed, which a push put on a ring while the pick held its session (the push's
+ *   look found it held and posted nothing) or which another pick's scan missed (it read that
+ *   ring ahead of the push, and the chunk it was posted for was taken: it dropped its unit;
+ *   #337). Behind a job likewise: it gives back its session's chunk of the pool and the hold,
+ *   then looks; then the instance, and looks again (InferenceThread::run_job).
+ * A look posts one unit even when it finds two chunks (the one its release made startable and
+ * the one whose unit its pick consumed): the thread that takes it looks behind its own chunk in
+ * turn, so the chain reaches every chunk. A thread inside its loop takes the unit itself at its
+ * next look: it adds the unit and wakes nobody; a thread outside its loop (a host's execute())
+ * wakes one. A job's taker gives back two things, each followed by a look: its session's chunk
+ * of the pool with the hold, and an instance (another handler's chunk may start on it), so it
+ * may post two units, the second with a wake. A pick owes a unit too where it gave one back or
+ * made a chunk startable that it did not take (Taken::m_owed); a Hard chunk whose ring holds an
+ * earlier one gets no unit from its push when its session's chunks run one at a time (the
+ * holder of the earlier one looks behind its let-go); a job's push posts whenever its session is
+ * not held.
  * Each pair is a store and a load on either side, all sequentially consistent: a push and the
  * pusher's look at the hold or the instances against a let-go or a release and that thread's
- * look at the ring. Either the pusher sees the session free or the instance given back and
- * posts, or the releaser sees the chunk and posts.
+ * look at the list. Either the pusher sees the session free or the instance given back and
+ * posts, or the releaser sees the chunk and posts. A scan is no snapshot: it reads one ring after
+ * the other, so a pick may miss a chunk pushed behind its read of that ring and find nothing,
+ * while the chunk's unit went into a pick that took another; that taker's look behind its chunk
+ * posts for it.
  *
  * WebAssembly: no count. An idle Worker parks on the wake word (InferenceThread::notify_work)
  * and looks at the list each time it wakes.
@@ -107,10 +124,16 @@ struct Taken {
     /// The session: alive until the taker gives the session's in-flight count back, which the
     /// pick took inside its read section (SessionElement::m_active_inferences).
     SessionElement* m_session = nullptr;
-    /// The chunk's struct (its index in the session's pool).
+    /// The chunk's struct (its index in the session's pool); for an Async job the chunk the pick
+    /// claimed for it (SessionElement::claim_job_chunk), which the taker gives back.
     uint32_t m_entry = 0;
     /// A hybrid call's offer: the chunk is claimed for the inference threads (claim_for_pool).
     bool m_offer = false;
+    /// An Async job (ChunkRef::job): its ticket's slot and generation in the session's job
+    /// table (scheduler::JobTable), which the taker runs on the chunk m_entry.
+    bool m_job = false;
+    uint32_t m_ticket_slot = 0;
+    uint32_t m_job_generation = 0;
     /// The model whose instance the pick claimed (null: none claimed) and the instance.
     engine::Loaded* m_model = nullptr;
     uint32_t m_instance = 0;
@@ -282,6 +305,7 @@ public:
 
     /// Where take()'s pick seam is called (set_pick_seam()).
     enum class PickSeamPoint : uint8_t {
+        Chosen,       ///< the pick's scan chose a session, before any hold or claim
         Held,         ///< the pick took the hold of a session its scan found a chunk on
         FoundEmpty,   ///< ... and then found its ring empty, before it lets go
         Claimed,      ///< the pick claimed an instance of the chunk's model, before its pop

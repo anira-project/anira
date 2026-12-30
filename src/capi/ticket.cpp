@@ -1,2 +1,1189 @@
-// The Async contract's ticket entries, reserved for M3-C (#340): see ticket.h.
+// The Async contract's ticket entries of anira/abi/ticket.h (see ticket.h): submit, the ticket
+// accessors, cancel, close, the job counts and anira's own tensors.
 #include "ticket.h"
+
+#include <anira/abi/core.h>
+#include <anira/abi/enums.h>
+#include <anira/abi/export.h>
+#include <anira/abi/status.h>
+#include <anira/abi/tensor.h>
+#include <anira/abi/ticket.h>
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <memory>
+#include <optional>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "../engines/Adapter.h"  // IWYU pragma: keep (engine::Loaded::k_default_buffer_alignment)
+#include "../scheduler/Actor.h"
+#include "../scheduler/ChunkStorage.h"
+#include "../scheduler/Core.h"
+#include "../scheduler/JobTable.h"
+#include "../scheduler/SessionElement.h"
+#include "../scheduler/TensorRun.h"
+#include "../utils/Logger.h"
+#include "capi_internal.h"
+#include "entry.h"
+#include "handler.h"
+
+using anira::scheduler::JobBinding;
+using anira::scheduler::JobError;
+using anira::scheduler::JobForm;
+using anira::scheduler::JobRecord;
+using anira::scheduler::JobSlot;
+using anira::scheduler::JobState;
+using anira::scheduler::JobTable;
+
+namespace anira::capi {
+
+JobSession::~JobSession() {
+    static_cast<void>(release());
+}
+
+std::optional<uint16_t> JobSession::release() noexcept {
+    if (!m_released) {
+        // Off the run list, the queued jobs ended CANCELLED, the running ones waited for, the
+        // prepared handles given back, the loaded models released.
+        Core::release_session(m_session);
+        m_released = true;
+    }
+    // A session a refused prepare dropped before its table was installed handed out nothing.
+    if (!m_session->has_jobs()) { return std::nullopt; }
+    return m_session->jobs().first_generation_after();
+}
+
+}  // namespace anira::capi
+
+namespace {
+
+// ==== the handler of a ticket entry ===========================================================
+
+// The job table of a handler prepared under an Async contract, or the status that refuses the
+// call: ANIRA_ERROR_INVALID_ARGUMENT for NULL, ANIRA_ERROR_NOT_PREPARED, ANIRA_ERROR_WRONG_CONTRACT
+// for a Hard handler. The acquire of m_runnable orders what the prepare built.
+struct JobsOf {
+    anira::SessionElement* m_session = nullptr;
+    anira_status m_status = ANIRA_OK;
+};
+
+JobsOf jobs_of(const anira_handler* handler) noexcept ANIRA_NONBLOCKING {
+    if (handler == nullptr) { return {.m_status = ANIRA_ERROR_INVALID_ARGUMENT}; }
+    if (!handler->m_runnable.load(std::memory_order_acquire)) {
+        return {.m_status = ANIRA_ERROR_NOT_PREPARED};
+    }
+    if (!handler->m_async.load(std::memory_order_relaxed)) {
+        return {.m_status = ANIRA_ERROR_WRONG_CONTRACT};
+    }
+    return {.m_session = &handler->m_jobs->session()};
+}
+
+// ==== submit's checks =========================================================================
+
+// A refusal of submit: recorded last-wins in the handler's rt_error and logged on the kind's first
+// occurrence since the latch's re-arm, naming the slot and what is wrong (static text).
+anira_status refuse(anira_handler& handler,
+                    anira_status status,
+                    bool input,
+                    uint32_t slot,
+                    const char* why) noexcept ANIRA_NONBLOCKING {
+    if (!handler.m_rt.record(status)) { return status; }
+    [[maybe_unused]] const std::string& name = handler.m_signature.side(input).m_names[slot];
+    ANIRA_LOG_RT_VIOLATION(anira::log_group::k_capi,
+                           "anira_handler_submit: %s slot %u '%s': %s; no ticket",
+                           input ? "input" : "output",
+                           slot,
+                           name.c_str(),
+                           why);
+    return status;
+}
+
+// Whether memory at `base` plus `byte_offset` starts off a multiple of `element_size`, in unsigned
+// arithmetic: no pointer is formed (host_tensor_status checks the offset against the address
+// space, before or after this).
+bool misaligned_to_element(const void* base,
+                           uint64_t byte_offset,
+                           int64_t element_size) noexcept ANIRA_NONBLOCKING {
+    if (element_size <= 1) { return false; }
+    const uint64_t first =
+        static_cast<uint64_t>(reinterpret_cast<uintptr_t>(base)) + byte_offset;  // NOLINT
+    return first % static_cast<uint64_t>(element_size) != 0;
+}
+
+// What a host tensor's description is, against its slot's dtype and rank (not its extents): the
+// checks every non-empty tensor of a job passes, in the order domain, acquire, flags, rank,
+// extents' signs, dtype, memory (a planar tensor's plane count, its planes and their alignment),
+// strides, the reach of its offsets (every product over the descriptor within int64, its largest
+// offset in bytes and its byte_offset within ptrdiff_t) and the alignment of its first element.
+anira_status host_tensor_status(const anira_tensor& tensor,
+                                const JobSlot& slot,
+                                bool output,
+                                const char*& why) noexcept ANIRA_NONBLOCKING {
+    if (tensor.domain != static_cast<uint32_t>(ANIRA_DOMAIN_HOST) &&
+        tensor.domain != static_cast<uint32_t>(ANIRA_DOMAIN_HOST_PINNED)) {
+        why = "the tensor is not host memory (device data is refused until M4)";
+        return ANIRA_ERROR_NOT_SUPPORTED;
+    }
+    if (tensor.acquire.kind != static_cast<uint32_t>(ANIRA_SYNC_NONE)) {
+        why = "the tensor carries an acquire token (refused until M4)";
+        return ANIRA_ERROR_NOT_SUPPORTED;
+    }
+    constexpr uint32_t k_accepted_flags = static_cast<uint32_t>(ANIRA_TENSOR_READ_ONLY) |
+                                          static_cast<uint32_t>(ANIRA_TENSOR_DISCARD_CONTENTS) |
+                                          static_cast<uint32_t>(ANIRA_TENSOR_HOST_COHERENT) |
+                                          static_cast<uint32_t>(ANIRA_TENSOR_PLANAR);
+    if ((tensor.flags & ~k_accepted_flags) != 0U) {
+        why = "the tensor carries a flag this library does not know";
+        return ANIRA_ERROR_NOT_SUPPORTED;
+    }
+    if (output && (tensor.flags & static_cast<uint32_t>(ANIRA_TENSOR_READ_ONLY)) != 0U) {
+        why = "an output is ANIRA_TENSOR_READ_ONLY";
+        return ANIRA_ERROR_INVALID_ARGUMENT;
+    }
+    if (static_cast<size_t>(tensor.ndim) != slot.m_dims.size()) {
+        why = "the tensor's rank is not the spec's";
+        return ANIRA_ERROR_CONFIG;
+    }
+    for (uint32_t axis = 0; axis < tensor.ndim; ++axis) {
+        if (tensor.shape[axis] < 0) {
+            why = "an extent of the tensor is negative";
+            return ANIRA_ERROR_INVALID_ARGUMENT;
+        }
+    }
+    if (tensor.dtype != slot.m_dtype) {
+        why = "the tensor's dtype is not the spec's (nothing converts)";
+        return ANIRA_ERROR_CONFIG;
+    }
+    const bool planar = anira::tensor_run::is_planar(tensor);
+    if (planar ? tensor.handle.planes.ptrs == nullptr : tensor.handle.host.ptr == nullptr) {
+        why = "the tensor names no memory";
+        return ANIRA_ERROR_INVALID_ARGUMENT;
+    }
+    if (planar &&
+        (tensor.ndim == 0 || !std::cmp_equal(tensor.handle.planes.count, tensor.shape[0]))) {
+        why = "the tensor's plane count is not its shape[0]";
+        return ANIRA_ERROR_INVALID_ARGUMENT;
+    }
+    const auto element_size = static_cast<int64_t>(anira::tensor_run::dtype_size(slot.m_dtype));
+    if (planar) {
+        for (int64_t plane = 0; plane < tensor.shape[0]; ++plane) {
+            if (tensor.handle.planes.ptrs[plane] == nullptr) {
+                why = "a plane of the tensor names no memory";
+                return ANIRA_ERROR_INVALID_ARGUMENT;
+            }
+            if (misaligned_to_element(tensor.handle.planes.ptrs[plane],
+                                      tensor.byte_offset,
+                                      element_size)) {
+                why = "a plane of the tensor does not start on a multiple of its element size";
+                return ANIRA_ERROR_INVALID_ARGUMENT;
+            }
+        }
+    }
+    const bool any_stride = anira::scheduler::job_tensor::has_strides(tensor);
+    if (any_stride) {
+        for (uint32_t axis = planar ? 1U : 0U; axis < tensor.ndim; ++axis) {
+            if (tensor.strides[axis] < 0 || (tensor.strides[axis] == 0 && tensor.shape[axis] > 1)) {
+                why =
+                    "the tensor's strides cannot address it (negative, or 0 on an axis longer "
+                    "than 1)";
+                return ANIRA_ERROR_INVALID_ARGUMENT;
+            }
+        }
+    }
+    // Every product and offset the conformance check and the copies form over the descriptor
+    // fits: the extents' within int64 (zero extents aside, as a packed stride steps over them),
+    // the largest element offset within int64 and in bytes within ptrdiff_t (a copy's steps; an
+    // axis of one element is never stepped, strides_of), and the byte_offset beside it within
+    // ptrdiff_t. A descriptor past it describes no memory a host has.
+    int64_t product = 1;
+    int64_t reach = 0;
+    for (uint32_t axis = planar ? 1U : 0U; axis < tensor.ndim; ++axis) {
+        const int64_t extent = tensor.shape[axis];
+        if (extent == 0) { continue; }
+        const int64_t stride = any_stride ? tensor.strides[axis] : 0;
+        if (product > INT64_MAX / extent ||
+            (stride > 0 && extent - 1 > (INT64_MAX - reach) / stride)) {
+            why = "the tensor's extents or strides address past int64";
+            return ANIRA_ERROR_INVALID_ARGUMENT;
+        }
+        product *= extent;
+        reach += (extent - 1) * stride;
+    }
+    if (!any_stride) { reach = product - 1; }
+    if (element_size > 0 && reach > static_cast<int64_t>(PTRDIFF_MAX) / element_size) {
+        why =
+            "the tensor's largest element offset in bytes passes the platform's "
+            "pointer-difference range (ptrdiff_t)";
+        return ANIRA_ERROR_INVALID_ARGUMENT;
+    }
+    if (std::cmp_greater(tensor.byte_offset,
+                         static_cast<int64_t>(PTRDIFF_MAX) - (reach * element_size))) {
+        why =
+            "the tensor's byte_offset with its largest element offset passes the platform's "
+            "pointer-difference range (ptrdiff_t)";
+        return ANIRA_ERROR_INVALID_ARGUMENT;
+    }
+    if (!planar &&
+        misaligned_to_element(tensor.handle.host.ptr, tensor.byte_offset, element_size)) {
+        why = "the tensor's memory does not start on a multiple of its element size";
+        return ANIRA_ERROR_INVALID_ARGUMENT;
+    }
+    return ANIRA_OK;
+}
+
+// Whether `extent` is a legal window of `slot` (its Time axis the job sets).
+bool legal_window(const JobSlot& slot, int64_t extent) noexcept ANIRA_NONBLOCKING {
+    if (extent < slot.m_window_min) { return false; }
+    if (slot.m_window_max != ANIRA_UNBOUNDED && extent > slot.m_window_max) { return false; }
+    return slot.m_quantum <= 1 || extent % slot.m_quantum == 0;
+}
+
+// The window a job of extent `extent` runs at on `slot` under ANIRA_PAD_ZEROS: the next legal
+// one at or above it; 0 where none is (above the effective maximum).
+int64_t padded_window(const JobSlot& slot, int64_t extent) noexcept ANIRA_NONBLOCKING {
+    int64_t window = std::max(extent, slot.m_window_min);
+    if (slot.m_quantum > 1) {
+        const std::optional<int64_t> next =
+            anira::tensor_run::next_multiple(window, slot.m_quantum);
+        if (!next.has_value()) { return 0; }
+        window = *next;
+    }
+    if (slot.m_window_max != ANIRA_UNBOUNDED && window > slot.m_window_max) { return 0; }
+    return window;
+}
+
+// a * num / den when it is a count; -1 otherwise, a negative anchor and a product past int64
+// included (the anchor's extent is the host's, read before its own check). The ratio is in lowest
+// terms (job_form), so a count exists only on a multiple of den (as the prepare's follower range
+// counts it): (a / den) * num.
+int64_t follow(int64_t anchor, const JobSlot& slot) noexcept ANIRA_NONBLOCKING {
+    if (anchor < 0 || slot.m_ratio_num <= 0 || slot.m_ratio_den <= 0) { return -1; }
+    if (anchor % slot.m_ratio_den != 0) { return -1; }
+    const int64_t multiple = anchor / slot.m_ratio_den;
+    return multiple > INT64_MAX / slot.m_ratio_num ? -1 : multiple * slot.m_ratio_num;
+}
+
+// The extents of a job on its Time axes: the anchor's (the job's and the one its inference runs
+// at), computed by submit's first pass.
+struct AnchorExtent {
+    int64_t m_job = 0;
+    int64_t m_run = 0;
+};
+
+// The Time extent a follower (a tensor whose Time extent is the anchor's by its ratio) runs at:
+// the anchor's run extent by the ratio, which must be a legal window of the follower's own (its
+// spec's window and quantum within the anchor's by the ratio), since the follower's storage is
+// sized at the largest of them. Refused otherwise, its own extent having passed.
+anira_status follower_run_status(const JobSlot& slot,
+                                 const AnchorExtent& anchor,
+                                 int64_t& run,
+                                 const char*& why) noexcept ANIRA_NONBLOCKING {
+    run = follow(anchor.m_run, slot);
+    if (run < 0) {
+        why = "the anchor's run window is no whole count by the tensor's time ratio";
+        return ANIRA_ERROR_CONFIG;
+    }
+    if (!legal_window(slot, run)) {
+        why =
+            "the anchor's window gives the tensor a Time extent (by its time ratio) that is no "
+            "legal window of its own (its spec's window and window quantum)";
+        return ANIRA_ERROR_CONFIG;
+    }
+    return ANIRA_OK;
+}
+
+// The Time extent a non-anchor slot runs at, and its job extent's check: a follower's is the
+// anchor's by its ratio, exactly; an input of its own window is a legal window of its own (or
+// padded). `run` receives the extent the inference runs at; the status refuses the job.
+anira_status time_extent_status(const JobSlot& slot,
+                                bool is_anchor,
+                                int64_t extent,
+                                const AnchorExtent& anchor,
+                                anira_pad_policy pad,
+                                int64_t& run,
+                                const char*& why) noexcept ANIRA_NONBLOCKING {
+    if (is_anchor || !slot.m_follows_anchor) {
+        if (slot.m_window_max != ANIRA_UNBOUNDED && extent > slot.m_window_max) {
+            why =
+                "the Time extent is above the effective maximum window (the smaller of the spec's "
+                "window_max and the contract's): a Buffer is one inference, never cut";
+            return ANIRA_ERROR_CONFIG;
+        }
+        if (legal_window(slot, extent)) {
+            run = is_anchor ? anchor.m_run : extent;
+            return ANIRA_OK;
+        }
+        if (pad != ANIRA_PAD_ZEROS) {
+            why =
+                "the Time extent is no legal window (below window_min, or off the window "
+                "quantum's grid); ANIRA_PAD_ZEROS pads it";
+            return ANIRA_ERROR_CONFIG;
+        }
+        if (slot.unbounded()) {
+            why =
+                "the Time extent is off the grid under an unbounded effective window, which stages "
+                "nothing (contract window_max)";
+            return ANIRA_ERROR_CONFIG;
+        }
+        run = is_anchor ? anchor.m_run : padded_window(slot, extent);
+        if (run <= 0 || !legal_window(slot, run)) {
+            why = "no legal window at or above the Time extent to pad it to (ANIRA_PAD_ZEROS)";
+            return ANIRA_ERROR_CONFIG;
+        }
+        return ANIRA_OK;
+    }
+    if (follow(anchor.m_job, slot) != extent) {
+        why = "the Time extent is not the anchor's by the tensor's time ratio";
+        return ANIRA_ERROR_CONFIG;
+    }
+    return follower_run_status(slot, anchor, run, why);
+}
+
+// One tensor of a job against its slot, beside the plan: its shape (every extent the spec's but a
+// Time axis the job sets and a data-dependent axis, whose extent is the capacity) and its Time
+// extent. `run` receives the Time extent its inference runs at (0 without a Time axis).
+anira_status tensor_status(const anira_tensor& tensor,
+                           const JobSlot& slot,
+                           bool output,
+                           bool is_anchor,
+                           const AnchorExtent& anchor,
+                           anira_pad_policy pad,
+                           int64_t& run,
+                           const char*& why) noexcept ANIRA_NONBLOCKING {
+    run = 0;
+    const anira_status described = host_tensor_status(tensor, slot, output, why);
+    if (described != ANIRA_OK) { return described; }
+    for (size_t axis = 0; axis < slot.m_dims.size(); ++axis) {
+        const int64_t extent = tensor.shape[axis];
+        if (slot.m_time_axis.has_value() && axis == *slot.m_time_axis) {
+            const anira_status time =
+                time_extent_status(slot, is_anchor, extent, anchor, pad, run, why);
+            if (time != ANIRA_OK) { return time; }
+            if (output && slot.m_data_dependent_axis.has_value() && run != extent) {
+                why =
+                    "a data-dependent output is written by the engine at the job's padded window, "
+                    "which ANIRA_PAD_ZEROS cannot trim back: submit a legal window";
+                return ANIRA_ERROR_CONFIG;
+            }
+            continue;
+        }
+        if (slot.m_data_dependent_axis.has_value() && axis == *slot.m_data_dependent_axis) {
+            if (extent <= 0) {
+                why = "the destination's capacity on the data-dependent axis is not positive";
+                return ANIRA_ERROR_CONFIG;
+            }
+            continue;
+        }
+        if (extent != slot.m_dims[axis]) {
+            why = "an extent is not the spec's";
+            return ANIRA_ERROR_CONFIG;
+        }
+    }
+    return ANIRA_OK;
+}
+
+// The anchor's extents of a job (submit's first look): the anchor input's Time extent, and the
+// window its inference runs at (the extent, or under ANIRA_PAD_ZEROS the next legal window). A
+// tensor that cannot be the anchor's leaves them 0: the anchor slot's own check refuses it.
+AnchorExtent anchor_extent(const JobForm& form,
+                           const anira_tensor* inputs,
+                           anira_pad_policy pad) noexcept ANIRA_NONBLOCKING {
+    AnchorExtent out;
+    if (!form.m_anchor.has_value()) { return out; }
+    const auto index = static_cast<uint32_t>(*form.m_anchor);
+    const JobSlot& slot = form.m_inputs[index];
+    const anira_tensor& tensor = inputs[index];
+    if (anira::scheduler::job_tensor::is_empty(tensor) || tensor.ndim != slot.m_dims.size() ||
+        !slot.m_time_axis.has_value()) {
+        return out;
+    }
+    out.m_job = tensor.shape[*slot.m_time_axis];
+    out.m_run = out.m_job;
+    if (legal_window(slot, out.m_job)) { return out; }
+    if (pad == ANIRA_PAD_ZEROS && !slot.unbounded() &&
+        (slot.m_window_max == ANIRA_UNBOUNDED || out.m_job <= slot.m_window_max)) {
+        const int64_t padded = padded_window(slot, out.m_job);
+        if (padded > 0) { out.m_run = padded; }
+    }
+    return out;
+}
+
+// Submit's first pass over one side: every tensor against its slot, beside the plan. Nothing is
+// written.
+anira_status side_status(anira_handler& handler,
+                         const JobForm& form,
+                         const anira_tensor* tensors,
+                         bool input,
+                         const AnchorExtent& anchor,
+                         anira_pad_policy pad) noexcept ANIRA_NONBLOCKING {
+    const std::vector<JobSlot>& slots = input ? form.m_inputs : form.m_outputs;
+    for (uint32_t i = 0; i < slots.size(); ++i) {
+        const JobSlot& slot = slots[i];
+        const anira_tensor& tensor = tensors[i];
+        const bool empty = anira::scheduler::job_tensor::is_empty(tensor);
+        const char* why = "";
+        if (slot.m_role == ANIRA_ROLE_STATE) {
+            if (!empty) {
+                return refuse(handler,
+                              ANIRA_ERROR_INVALID_ARGUMENT,
+                              input,
+                              i,
+                              "a State slot takes the empty tensor (the declared state is the "
+                              "handler's)");
+            }
+            continue;
+        }
+        if (empty) {
+            if (input && slot.m_role == ANIRA_ROLE_BUFFER) {
+                return refuse(handler,
+                              ANIRA_ERROR_INVALID_ARGUMENT,
+                              input,
+                              i,
+                              "a Buffer input is the job's whole tensor, never empty");
+            }
+            if (!input && slot.m_data_dependent_axis.has_value()) {
+                return refuse(handler,
+                              ANIRA_ERROR_CONFIG,
+                              input,
+                              i,
+                              "a data-dependent output needs a destination: its extent there is "
+                              "the capacity");
+            }
+            if (!input && !slot.has_storage()) {
+                return refuse(handler,
+                              ANIRA_ERROR_CONFIG,
+                              input,
+                              i,
+                              "under an unbounded effective window (contract window_max) every "
+                              "output is the job's: anira holds nothing of its size");
+            }
+            // A discarded output that follows the anchor lands in its storage at its run extent.
+            if (!input && slot.m_follows_anchor && slot.m_time_axis.has_value()) {
+                int64_t run = 0;
+                const anira_status status = follower_run_status(slot, anchor, run, why);
+                if (status != ANIRA_OK) { return refuse(handler, status, input, i, why); }
+            }
+            continue;
+        }
+        const bool is_anchor = input && form.m_anchor.has_value() && *form.m_anchor == i;
+        int64_t run = 0;
+        const anira_status status =
+            tensor_status(tensor, slot, !input, is_anchor, anchor, pad, run, why);
+        if (status != ANIRA_OK) { return refuse(handler, status, input, i, why); }
+    }
+    return ANIRA_OK;
+}
+
+// Submit's second pass over one side, on the claimed record, under the plan the submit stamped:
+// each tensor's copy, its binding (D10: in place where the plan binds the slot in place and the
+// tensor conforms; else staged, which a slot without storage and the edge cost ANIRA_EDGE_ZERO_COPY
+// refuse) and the Time extent its inference runs at.
+anira_status bind_side(anira_handler& handler,
+                       const JobForm& form,
+                       const anira::SessionElement::PlanSlot& plan,
+                       const anira_tensor* tensors,
+                       bool input,
+                       const AnchorExtent& anchor,
+                       anira_pad_policy pad,
+                       JobRecord& record) noexcept ANIRA_NONBLOCKING {
+    const std::vector<JobSlot>& slots = input ? form.m_inputs : form.m_outputs;
+    const std::vector<uint8_t>& in_place = input ? plan.m_in_place_inputs : plan.m_in_place_outputs;
+    anira_tensor* copies = input ? record.m_inputs.get() : record.m_outputs.get();
+    JobBinding* bindings = input ? record.m_input_binding.get() : record.m_output_binding.get();
+    int64_t* runs = input ? record.m_input_run.get() : record.m_output_run.get();
+    for (uint32_t i = 0; i < slots.size(); ++i) {
+        const JobSlot& slot = slots[i];
+        const anira_tensor& tensor = tensors[i];
+        copies[i] = tensor;
+        bindings[i] = JobBinding::Empty;
+        runs[i] = 0;
+        if (input) {
+            record.m_input_released[i].store(0, std::memory_order::relaxed);
+        } else {
+            record.m_output_extent[i].store(-1, std::memory_order::relaxed);
+        }
+        if (slot.m_role == ANIRA_ROLE_STATE || anira::scheduler::job_tensor::is_empty(tensor)) {
+            // No host memory: an empty input reads released at once; an empty output lands in
+            // the chunk's storage at the run's extents (side_status checked them).
+            if (input) {
+                record.m_input_released[i].store(1, std::memory_order::relaxed);
+            } else if (slot.m_time_axis.has_value()) {
+                runs[i] = slot.m_follows_anchor ? follow(anchor.m_run, slot) : 0;
+            }
+            continue;
+        }
+        record.m_borrows.store(true, std::memory_order::relaxed);
+        const bool is_anchor = input && form.m_anchor.has_value() && *form.m_anchor == i;
+        const char* why = "";
+        const anira_status status =
+            tensor_status(tensor, slot, !input, is_anchor, anchor, pad, runs[i], why);
+        if (status != ANIRA_OK) { return refuse(handler, status, input, i, why); }
+        if (!input && slot.m_data_dependent_axis.has_value()) {
+            // The adapter writes the destination at its own extents: packed host memory.
+            if (!anira::scheduler::job_tensor::conforms(tensor, 0)) {
+                return refuse(handler,
+                              ANIRA_ERROR_CONFIG,
+                              input,
+                              i,
+                              "a data-dependent output's destination is packed host memory (the "
+                              "engine writes it; anira holds nothing of its size)");
+            }
+            bindings[i] = JobBinding::Delivered;
+            continue;
+        }
+        const bool padded =
+            slot.m_time_axis.has_value() && runs[i] != tensor.shape[*slot.m_time_axis];
+        // A processor's before_inference may write the inputs it sees: none is the host's.
+        const bool hooked = input && form.m_stage_inputs;
+        const bool binds = i < in_place.size() && in_place[i] != 0 && !hooked;
+        if (binds && !padded &&
+            anira::scheduler::job_tensor::conforms(tensor, plan.m_buffer_alignment)) {
+            bindings[i] = JobBinding::InPlace;
+            continue;
+        }
+        if (form.m_edge_cost == ANIRA_EDGE_ZERO_COPY) {
+            return refuse(handler,
+                          ANIRA_ERROR_CONFIG,
+                          input,
+                          i,
+                          hooked  ? "the processor's before_inference sees the inputs, so every "
+                                    "input is staged, and the contract's edge cost is "
+                                    "ANIRA_EDGE_ZERO_COPY"
+                          : binds ? "the tensor would be staged (strided, misaligned, planar or "
+                                    "padded), and the contract's edge cost is ANIRA_EDGE_ZERO_COPY"
+                                  : "the plan copies the slot, and the contract's edge cost is "
+                                    "ANIRA_EDGE_ZERO_COPY");
+        }
+        if (!slot.has_storage()) {
+            return refuse(
+                handler,
+                ANIRA_ERROR_CONFIG,
+                input,
+                i,
+                "the tensor would be staged (strided, misaligned or planar), and under an "
+                "unbounded effective window (contract window_max) anira stages nothing "
+                "of a job's size");
+        }
+        bindings[i] = JobBinding::Staged;
+    }
+    return ANIRA_OK;
+}
+
+// The plan a submit stamps its job with, out of the table its lease holds: the selected one, or
+// the first the table has when that one is gone (no ticket of an Async handler outlives its
+// plans in this pre-release: a variant changes while the handler is unprepared alone).
+anira::SessionElement::PlanSlot* job_plan(const anira_handler& handler,
+                                          const anira::SessionElement::PlanTable& table,
+                                          uint32_t& plan) noexcept ANIRA_NONBLOCKING {
+    plan = handler.m_selected_plan.load(std::memory_order_relaxed);
+    if (plan < table.m_slots.size() && table.m_slots[plan] != nullptr) {
+        return table.m_slots[plan];
+    }
+    for (uint32_t first = 0; first < table.m_slots.size(); ++first) {
+        if (table.m_slots[first] != nullptr) {
+            plan = first;
+            return table.m_slots[first];
+        }
+    }
+    return nullptr;
+}
+
+// ==== the accessors ===========================================================================
+
+// The word of an open ticket's slot, or nothing (stale): the first look of every accessor.
+struct OpenTicket {
+    JobTable* m_table = nullptr;
+    JobRecord* m_record = nullptr;
+    uint32_t m_word = 0;
+    anira_status m_status = ANIRA_OK;
+};
+
+OpenTicket open_ticket(const anira_handler* handler,
+                       anira_ticket ticket) noexcept ANIRA_NONBLOCKING {
+    const JobsOf jobs = jobs_of(handler);
+    if (jobs.m_session == nullptr) { return {.m_status = jobs.m_status}; }
+    JobTable& table = jobs.m_session->jobs();
+    const std::optional<uint32_t> word = table.open_word(ticket);
+    if (!word.has_value()) { return {.m_status = ANIRA_ERROR_TICKET_STALE}; }
+    return {.m_table = &table,
+            .m_record = &table.record(JobTable::slot_of(ticket)),
+            .m_word = *word};
+}
+
+bool ended(uint32_t word) noexcept ANIRA_NONBLOCKING {
+    return JobTable::state_of(word) == static_cast<uint32_t>(JobState::Ended);
+}
+
+// The second look of an accessor that read the record between: the ticket still names its job.
+bool still(const OpenTicket& open, anira_ticket ticket) noexcept ANIRA_NONBLOCKING {
+    std::atomic_thread_fence(std::memory_order::acquire);
+    const uint32_t word = open.m_record->m_word.load(std::memory_order::relaxed);
+    return open.m_table->still_open(ticket, word);
+}
+
+// The words of a phase in a ticket's error.
+const char* failed_phase(uint32_t phase) noexcept ANIRA_NONBLOCKING {
+    switch (static_cast<anira_phase>(phase)) {
+        case ANIRA_PHASE_BEFORE_INFERENCE: return "the processor's before_inference";
+        case ANIRA_PHASE_AFTER_INFERENCE: return "the processor's after_inference";
+        default: return "the engine";
+    }
+}
+
+}  // namespace
+
+// ==== the entries =============================================================================
+
+anira_status ANIRA_CALL anira_handler_submit(anira_handler* handler,
+                                             const anira_tensor* inputs,
+                                             uint32_t num_inputs,
+                                             const anira_tensor* outputs,
+                                             uint32_t num_outputs,
+                                             const anira_job_options* options,
+                                             double deadline_ms,
+                                             void* job_user_data,
+                                             anira_ticket* out) ANIRA_NOEXCEPT ANIRA_NONBLOCKING {
+    if (out != nullptr) { *out = ANIRA_TICKET_INVALID; }
+    if (handler == nullptr || out == nullptr) { return ANIRA_ERROR_INVALID_ARGUMENT; }
+    const JobsOf jobs = jobs_of(handler);
+    if (jobs.m_session == nullptr) {
+        anira::capi::rt_refuse(*handler, jobs.m_status, __func__);
+        return jobs.m_status;
+    }
+    if (num_inputs != handler->m_num_inputs || num_outputs != handler->m_num_outputs ||
+        (num_inputs > 0 && inputs == nullptr) || (num_outputs > 0 && outputs == nullptr)) {
+        anira::capi::rt_refuse(*handler, ANIRA_ERROR_INVALID_ARGUMENT, __func__);
+        return ANIRA_ERROR_INVALID_ARGUMENT;
+    }
+    anira::SessionElement& session = *jobs.m_session;
+    JobTable& table = session.jobs();
+    const JobForm& form = table.form();
+    const anira_pad_policy pad = options != nullptr ? options->m_pad : ANIRA_PAD_REJECT;
+
+    // The job's deadline (D17): the submit's, else the contract's relative one from now, else
+    // none. Not finite is refused; one past the clock's range (about 292 years) is none.
+    if (!std::isfinite(deadline_ms)) {
+        anira::capi::rt_refuse(*handler, ANIRA_ERROR_INVALID_ARGUMENT, __func__);
+        return ANIRA_ERROR_INVALID_ARGUMENT;
+    }
+    const double now = anira_now_ms();
+    double deadline = -1.0;
+    if (deadline_ms >= 0.0) {
+        deadline = deadline_ms;
+    } else if (form.m_deadline_ms >= 0.0) {
+        deadline = now + form.m_deadline_ms;
+    }
+    // Its order on the run list in nanoseconds of the clock: INT64_MAX (last) for none, past the
+    // range, and for every job of a NORMAL handler (submit order).
+    constexpr double k_ns_per_ms = 1.0e6;
+    constexpr double k_max_ms = 9.2e12;  // below INT64_MAX nanoseconds
+    const int64_t order_ns = deadline >= 0.0 && deadline < k_max_ms && form.m_deadline_orders
+                                 ? static_cast<int64_t>(deadline * k_ns_per_ms)
+                                 : INT64_MAX;
+
+    // First pass, beside the plan: every tensor against its slot.
+    const AnchorExtent anchor = anchor_extent(form, inputs, pad);
+    anira_status status = side_status(*handler, form, inputs, true, anchor, pad);
+    if (status == ANIRA_OK) { status = side_status(*handler, form, outputs, false, anchor, pad); }
+    if (status != ANIRA_OK) { return status; }
+    const bool unconsumed =
+        options != nullptr && (!options->m_borrowed_ext.empty() || !options->m_json_ext.empty());
+
+    // Under a read lease on the plan table: the plan, a ticket and the record. The publication
+    // and the push come behind the lease: the job's count on its plan slot keeps the slot.
+    anira_status result = ANIRA_OK;
+    std::optional<uint32_t> claimed;
+    const bool leased = table.with_plans([&](const anira::SessionElement::PlanTable& plans) {
+        uint32_t plan_index = 0;
+        anira::SessionElement::PlanSlot* plan = job_plan(*handler, plans, plan_index);
+        if (plan == nullptr) {
+            result = ANIRA_ERROR_INTERNAL;
+            return;
+        }
+        claimed = table.claim();
+        if (!claimed.has_value()) {
+            table.refuse();
+            result = ANIRA_ERROR_CAPACITY;
+            return;
+        }
+        JobRecord& record = table.record(*claimed);
+        record.m_borrows.store(false, std::memory_order::relaxed);
+        result = bind_side(*handler, form, *plan, inputs, true, anchor, pad, record);
+        if (result == ANIRA_OK) {
+            result = bind_side(*handler, form, *plan, outputs, false, anchor, pad, record);
+        }
+        if (result != ANIRA_OK) {
+            table.give_back(*claimed);
+            claimed.reset();
+            return;
+        }
+        // The job counts on its plan slot from here, inside the lease (a removal that waits for
+        // the leases reads a count that has it), until its run, or its end without one, gives it
+        // back.
+        plan->retain_chunk();
+        record.m_plan = plan_index;
+        record.m_plan_slot = plan;
+        record.m_model =
+            session.inference_threads_run_own_executor() ? nullptr : plan->shared_model();
+        record.m_stream = table.next_stream();
+        record.m_user_data.store(job_user_data, std::memory_order::relaxed);
+        record.m_status.store(ANIRA_TICKET_PENDING, std::memory_order::relaxed);
+        record.m_plan_index.store(plan_index, std::memory_order::relaxed);
+        record.m_chunks_done.store(0, std::memory_order::relaxed);
+        record.m_input_copies.store(0, std::memory_order::relaxed);
+        record.m_output_copies.store(0, std::memory_order::relaxed);
+        record.m_submit_ms.store(now, std::memory_order::relaxed);
+        record.m_start_ms.store(-1.0, std::memory_order::relaxed);
+        record.m_end_ms.store(-1.0, std::memory_order::relaxed);
+        record.m_deadline_ms.store(deadline, std::memory_order::relaxed);
+        record.m_error_status.store(ANIRA_OK, std::memory_order::relaxed);
+        record.m_error.store(static_cast<uint32_t>(JobError::None), std::memory_order::relaxed);
+    });
+    if (!leased) {
+        // Every reader slot of the plan table is held by a submit at once: call again.
+        table.refuse();
+        return ANIRA_ERROR_CAPACITY;
+    }
+    if (result != ANIRA_OK) { return result; }
+    if (!claimed.has_value()) { return ANIRA_ERROR_INTERNAL; }  // a lease that claimed nothing
+
+    const uint32_t slot = *claimed;
+    const anira_ticket ticket = table.ticket_of_claimed(slot);
+    table.publish(slot);
+    if (unconsumed) {
+        // Consumed-or-fail: nothing consumes a job's extension in this pre-release, and the check
+        // fails the ticket, never the handler.
+        table.fail_published(slot, JobError::ExtensionUnconsumed, ANIRA_ERROR_EXTENSION_UNCONSUMED);
+        *out = ticket;
+        return ANIRA_OK;
+    }
+    const anira::scheduler::ChunkRef ref{
+        .m_entry = slot,
+        .m_offer = anira::scheduler::ChunkRef::k_job | JobTable::generation_of(ticket),
+        .m_model = table.record(slot).m_model,
+        .m_deadline_ns = order_ns};
+    if (!anira::Core::push_job(session, ref)) {
+        // The ring's position is held back by a pop preempted between its two steps (its size is
+        // twice the table's, so this is rare): back-pressure, as a full table is.
+        table.unpublish(slot);
+        return ANIRA_ERROR_CAPACITY;
+    }
+    *out = ticket;
+    return ANIRA_OK;
+}
+
+anira_ticket_status ANIRA_CALL anira_handler_ticket_status(const anira_handler* handler,
+                                                           anira_ticket ticket)
+    ANIRA_NOEXCEPT ANIRA_NONBLOCKING {
+    const OpenTicket open = open_ticket(handler, ticket);
+    if (open.m_record == nullptr) { return ANIRA_TICKET_FAILED; }
+    if (!ended(open.m_word)) { return ANIRA_TICKET_PENDING; }
+    const auto status =
+        static_cast<anira_ticket_status>(open.m_record->m_status.load(std::memory_order::relaxed));
+    return still(open, ticket) ? status : ANIRA_TICKET_FAILED;
+}
+
+anira_status ANIRA_CALL anira_handler_ticket_info(const anira_handler* handler,
+                                                  anira_ticket ticket,
+                                                  anira_ticket_info* out)
+    ANIRA_NOEXCEPT ANIRA_NONBLOCKING {
+    constexpr uint32_t k_head = 4 * sizeof(uint32_t);
+    if (out == nullptr || out->struct_size < k_head) { return ANIRA_ERROR_INVALID_ARGUMENT; }
+    // One state's snapshot: the fields are read between two looks at the word, and read again
+    // when the job moved on meanwhile (QUEUED, RUNNING, ENDED: at most two more reads).
+    anira_ticket_info info = ANIRA_TICKET_INFO_INIT;
+    for (;;) {
+        const OpenTicket open = open_ticket(handler, ticket);
+        if (open.m_record == nullptr) { return open.m_status; }
+        const JobRecord& record = *open.m_record;
+        info.status = ended(open.m_word) ? record.m_status.load(std::memory_order::relaxed)
+                                         : static_cast<uint32_t>(ANIRA_TICKET_PENDING);
+        info.plan = record.m_plan_index.load(std::memory_order::relaxed);
+        info.chunks = 1;
+        info.chunks_done =
+            ended(open.m_word) ? record.m_chunks_done.load(std::memory_order::relaxed) : 0U;
+        info.chunks_in_order = info.chunks_done;
+        info.input_copies = record.m_input_copies.load(std::memory_order::relaxed);
+        info.output_copies = record.m_output_copies.load(std::memory_order::relaxed);
+        // The times by the state the first look read: a time written ahead of the state's change
+        // (the end's, the start's) is not reported before it.
+        const uint32_t state = JobTable::state_of(open.m_word);
+        info.submit_ms = record.m_submit_ms.load(std::memory_order::relaxed);
+        info.start_ms = state == static_cast<uint32_t>(JobState::Queued)
+                            ? -1.0
+                            : record.m_start_ms.load(std::memory_order::relaxed);
+        info.end_ms = ended(open.m_word) ? record.m_end_ms.load(std::memory_order::relaxed) : -1.0;
+        info.deadline_ms = record.m_deadline_ms.load(std::memory_order::relaxed);
+        std::atomic_thread_fence(std::memory_order::acquire);
+        const uint32_t again = record.m_word.load(std::memory_order::relaxed);
+        if (!open.m_table->still_open(ticket, again)) { return ANIRA_ERROR_TICKET_STALE; }
+        if (JobTable::state_of(again) == JobTable::state_of(open.m_word)) { break; }
+    }
+    const uint32_t size = std::min<uint32_t>(out->struct_size, sizeof(anira_ticket_info));
+    info.struct_size = out->struct_size;
+    std::memcpy(out, &info, size);
+    return ANIRA_OK;
+}
+
+anira_status ANIRA_CALL anira_handler_ticket_error(const anira_handler* handler,
+                                                   anira_ticket ticket,
+                                                   anira_error* out)
+    ANIRA_NOEXCEPT ANIRA_NONBLOCKING {
+    if (out == nullptr) { return ANIRA_ERROR_INVALID_ARGUMENT; }
+    const OpenTicket open = open_ticket(handler, ticket);
+    if (open.m_record == nullptr) { return open.m_status; }
+    const JobRecord& record = *open.m_record;
+    anira_status status = ANIRA_OK;
+    std::array<char, ANIRA_ERROR_MESSAGE_CAPACITY> message{};
+    if (ended(open.m_word)) {
+        status = static_cast<anira_status>(record.m_error_status.load(std::memory_order::relaxed));
+        const auto error = static_cast<JobError>(record.m_error.load(std::memory_order::relaxed));
+        const uint32_t plan = record.m_plan_index.load(std::memory_order::relaxed);
+        const uint32_t phase = record.m_error_phase.load(std::memory_order::relaxed);
+        const uint32_t slot = record.m_error_slot.load(std::memory_order::relaxed);
+        const uint32_t axis = record.m_error_axis.load(std::memory_order::relaxed);
+        const auto capacity =
+            static_cast<long long>(record.m_error_capacity.load(std::memory_order::relaxed));
+        const auto needed =
+            static_cast<long long>(record.m_error_needed.load(std::memory_order::relaxed));
+        // NOLINTBEGIN(cppcoreguidelines-pro-type-vararg) the message is composed on the call
+        switch (error) {
+            case JobError::None: status = ANIRA_OK; break;
+            case JobError::Cancelled:
+                std::snprintf(message.data(), message.size(), "cancelled");
+                break;
+            case JobError::Quiesced:
+                std::snprintf(message.data(),
+                              message.size(),
+                              "cancelled: the handler was prepared again or destroyed while the "
+                              "job was queued");
+                break;
+            case JobError::Phase:
+                std::snprintf(message.data(),
+                              message.size(),
+                              "%s of plan %u returned %d (%s); the job's outputs are not written",
+                              failed_phase(phase),
+                              plan,
+                              static_cast<int>(status),
+                              anira_status_string(status));
+                break;
+            case JobError::Capacity:
+                std::snprintf(message.data(),
+                              message.size(),
+                              "output slot %u: the model made %lld along the data-dependent axis "
+                              "%u, past the destination's capacity of %lld (it needs %lld); "
+                              "nothing was copied",
+                              slot,
+                              needed,
+                              axis,
+                              capacity,
+                              needed);
+                break;
+            case JobError::ExtensionUnconsumed:
+                std::snprintf(message.data(),
+                              message.size(),
+                              "the job's options carry an extension that nothing consumes (no "
+                              "job extension is consumed in this pre-release)");
+                break;
+            case JobError::NoPlan:
+                std::snprintf(message.data(),
+                              message.size(),
+                              "the job's plan %u could not run it (anira's own bug)",
+                              plan);
+                break;
+        }
+        // NOLINTEND(cppcoreguidelines-pro-type-vararg)
+    }
+    if (!still(open, ticket)) { return ANIRA_ERROR_TICKET_STALE; }
+    out->status = status;
+    out->reserved = 0;
+    std::memcpy(out->message, message.data(), message.size());
+    return ANIRA_OK;
+}
+
+anira_status ANIRA_CALL anira_handler_ticket_user_data(const anira_handler* handler,
+                                                       anira_ticket ticket,
+                                                       void** out)
+    ANIRA_NOEXCEPT ANIRA_NONBLOCKING {
+    if (out == nullptr) { return ANIRA_ERROR_INVALID_ARGUMENT; }
+    const OpenTicket open = open_ticket(handler, ticket);
+    if (open.m_record == nullptr) { return open.m_status; }
+    void* user_data = open.m_record->m_user_data.load(std::memory_order::relaxed);
+    if (!still(open, ticket)) { return ANIRA_ERROR_TICKET_STALE; }
+    *out = user_data;
+    return ANIRA_OK;
+}
+
+anira_status ANIRA_CALL anira_handler_ticket_input_released(const anira_handler* handler,
+                                                            anira_ticket ticket,
+                                                            uint32_t slot,
+                                                            anira_sync_token* out)
+    ANIRA_NOEXCEPT ANIRA_NONBLOCKING {
+    if (out == nullptr || (handler != nullptr && slot >= handler->m_num_inputs)) {
+        return ANIRA_ERROR_INVALID_ARGUMENT;
+    }
+    const OpenTicket open = open_ticket(handler, ticket);
+    if (open.m_record == nullptr) { return open.m_status; }
+    // Acquire: the thread's reads of the host's memory happen before the host's reuse of it.
+    const bool released = ended(open.m_word) || open.m_record->m_input_released[slot].load(
+                                                    std::memory_order::acquire) != 0;
+    if (!still(open, ticket)) { return ANIRA_ERROR_TICKET_STALE; }
+    if (!released) { return ANIRA_PENDING; }
+    *out = anira_sync_token{};
+    out->kind = static_cast<uint32_t>(ANIRA_SYNC_NONE);
+    return ANIRA_OK;
+}
+
+anira_status ANIRA_CALL anira_handler_ticket_output_ready(const anira_handler* handler,
+                                                          anira_ticket ticket,
+                                                          uint32_t slot,
+                                                          anira_sync_token* out)
+    ANIRA_NOEXCEPT ANIRA_NONBLOCKING {
+    if (out == nullptr || (handler != nullptr && slot >= handler->m_num_outputs)) {
+        return ANIRA_ERROR_INVALID_ARGUMENT;
+    }
+    const OpenTicket open = open_ticket(handler, ticket);
+    if (open.m_record == nullptr) { return open.m_status; }
+    // An output is written when the job ended with it written (its extent recorded).
+    const bool ready = ended(open.m_word) &&
+                       open.m_record->m_output_extent[slot].load(std::memory_order::relaxed) >= 0;
+    if (!still(open, ticket)) { return ANIRA_ERROR_TICKET_STALE; }
+    if (!ready) { return ANIRA_PENDING; }
+    *out = anira_sync_token{};
+    out->kind = static_cast<uint32_t>(ANIRA_SYNC_NONE);
+    return ANIRA_OK;
+}
+
+anira_status ANIRA_CALL anira_handler_ticket_output_extent(const anira_handler* handler,
+                                                           anira_ticket ticket,
+                                                           uint32_t slot,
+                                                           size_t* extent)
+    ANIRA_NOEXCEPT ANIRA_NONBLOCKING {
+    if (extent == nullptr || (handler != nullptr && slot >= handler->m_num_outputs)) {
+        return ANIRA_ERROR_INVALID_ARGUMENT;
+    }
+    const OpenTicket open = open_ticket(handler, ticket);
+    if (open.m_record == nullptr) { return open.m_status; }
+    const int64_t written =
+        ended(open.m_word) ? open.m_record->m_output_extent[slot].load(std::memory_order::relaxed)
+                           : -1;
+    if (!still(open, ticket)) { return ANIRA_ERROR_TICKET_STALE; }
+    if (written < 0) { return ANIRA_PENDING; }
+    *extent = static_cast<size_t>(written);
+    return ANIRA_OK;
+}
+
+anira_status ANIRA_CALL anira_handler_ticket_cancel(anira_handler* handler, anira_ticket ticket)
+    ANIRA_NOEXCEPT ANIRA_NONBLOCKING {
+    const JobsOf jobs = jobs_of(handler);
+    if (jobs.m_session == nullptr) { return jobs.m_status; }
+    return jobs.m_session->jobs().cancel(ticket);
+}
+
+anira_status ANIRA_CALL anira_handler_ticket_close(anira_handler* handler, anira_ticket ticket)
+    ANIRA_NOEXCEPT ANIRA_NONBLOCKING {
+    const JobsOf jobs = jobs_of(handler);
+    if (jobs.m_session == nullptr) { return jobs.m_status; }
+    return jobs.m_session->jobs().close(ticket);
+}
+
+anira_status ANIRA_CALL anira_handler_job_counts(const anira_handler* handler,
+                                                 anira_job_counts* out)
+    ANIRA_NOEXCEPT ANIRA_NONBLOCKING {
+    constexpr uint32_t k_head = 2 * sizeof(uint32_t);
+    if (out == nullptr || out->struct_size < k_head) { return ANIRA_ERROR_INVALID_ARGUMENT; }
+    const JobsOf jobs = jobs_of(handler);
+    if (jobs.m_session == nullptr) { return jobs.m_status; }
+    const JobTable::Counts counts = jobs.m_session->jobs().counts();
+    anira_job_counts record = ANIRA_JOB_COUNTS_INIT;
+    record.struct_size = out->struct_size;
+    record.submitted = counts.m_submitted;
+    record.refused = counts.m_refused;
+    record.open = counts.m_open;
+    record.pending = counts.m_pending;
+    record.done = counts.m_done;
+    record.late = counts.m_late;
+    record.cancelled = counts.m_cancelled;
+    record.failed = counts.m_failed;
+    std::memcpy(out, &record, std::min<uint32_t>(out->struct_size, sizeof(anira_job_counts)));
+    return ANIRA_OK;
+}
+
+namespace {
+
+// anira_handler_allocate_input and _output: a tensor of anira's for one slot (see the
+// registry's doc). The shape is the spec's, or the caller's where a Time axis the job sets (any
+// extent up to its effective maximum) or a data-dependent axis (its capacity) is free; zeroed
+// aligned host memory, packed, on the handler's largest buffer alignment.
+anira_status allocate_tensor(anira_handler* handler,
+                             bool input,
+                             uint32_t slot,
+                             anira_domain domain,
+                             uint32_t ndim,
+                             const int64_t* shape,
+                             anira_tensor* out,
+                             anira_error* err,
+                             const char* entry) {
+    ANIRA_CAPI_REQUIRE_AT(entry,
+                          handler != nullptr && out != nullptr,
+                          err,
+                          ANIRA_ERROR_INVALID_ARGUMENT,
+                          "NULL handler or out");
+    const JobsOf jobs = jobs_of(handler);
+    ANIRA_CAPI_REQUIRE_AT(entry,
+                          jobs.m_session != nullptr,
+                          err,
+                          jobs.m_status,
+                          "no handler prepared under an Async contract");
+    const JobForm& form = jobs.m_session->jobs().form();
+    const std::vector<JobSlot>& slots = input ? form.m_inputs : form.m_outputs;
+    ANIRA_CAPI_REQUIRE_AT(entry,
+                          slot < slots.size(),
+                          err,
+                          ANIRA_ERROR_INVALID_ARGUMENT,
+                          "slot %u is out of range (%zu slots)",
+                          slot,
+                          slots.size());
+    ANIRA_CAPI_REQUIRE_AT(entry,
+                          shape != nullptr || ndim == 0,
+                          err,
+                          ANIRA_ERROR_INVALID_ARGUMENT,
+                          "a NULL shape with ndim %u",
+                          ndim);
+    ANIRA_CAPI_REQUIRE_AT(entry,
+                          domain == ANIRA_DOMAIN_HOST,
+                          err,
+                          ANIRA_ERROR_NOT_SUPPORTED,
+                          "domain %u: anira allocates host memory (ANIRA_DOMAIN_HOST) in this "
+                          "pre-release",
+                          static_cast<unsigned int>(domain));
+    const JobSlot& spec = slots[slot];
+    ANIRA_CAPI_REQUIRE_AT(entry,
+                          spec.m_role == ANIRA_ROLE_BUFFER || spec.m_role == ANIRA_ROLE_STATIC,
+                          err,
+                          ANIRA_ERROR_CONFIG,
+                          "slot %u is no Buffer or Static tensor: a job carries no tensor there",
+                          slot);
+    const bool free_axis = spec.m_time_axis.has_value() || spec.m_data_dependent_axis.has_value();
+    std::vector<int64_t> dims = spec.m_dims;
+    if (shape == nullptr) {
+        ANIRA_CAPI_REQUIRE_AT(entry,
+                              !free_axis,
+                              err,
+                              ANIRA_ERROR_CONFIG,
+                              "slot %u has an extent the job sets (a Time axis or a data-dependent "
+                              "axis): give the shape",
+                              slot);
+    } else {
+        ANIRA_CAPI_REQUIRE_AT(entry,
+                              ndim == dims.size(),
+                              err,
+                              ANIRA_ERROR_CONFIG,
+                              "rank %u, the spec's is %zu",
+                              ndim,
+                              dims.size());
+        for (uint32_t axis = 0; axis < ndim; ++axis) {
+            const bool time = spec.m_time_axis.has_value() && axis == *spec.m_time_axis;
+            const bool marked =
+                spec.m_data_dependent_axis.has_value() && axis == *spec.m_data_dependent_axis;
+            if (time) {
+                ANIRA_CAPI_REQUIRE_AT(entry,
+                                      shape[axis] > 0 && (spec.m_window_max == ANIRA_UNBOUNDED ||
+                                                          shape[axis] <= spec.m_window_max),
+                                      err,
+                                      ANIRA_ERROR_CONFIG,
+                                      "axis %u: extent %lld, the slot's Time extents run to %lld",
+                                      axis,
+                                      static_cast<long long>(shape[axis]),
+                                      static_cast<long long>(spec.m_window_max));
+            } else if (marked) {
+                ANIRA_CAPI_REQUIRE_AT(entry,
+                                      shape[axis] > 0,
+                                      err,
+                                      ANIRA_ERROR_CONFIG,
+                                      "axis %u: a capacity of %lld",
+                                      axis,
+                                      static_cast<long long>(shape[axis]));
+            } else {
+                ANIRA_CAPI_REQUIRE_AT(entry,
+                                      shape[axis] == dims[axis],
+                                      err,
+                                      ANIRA_ERROR_CONFIG,
+                                      "axis %u: extent %lld, the spec's is %lld",
+                                      axis,
+                                      static_cast<long long>(shape[axis]),
+                                      static_cast<long long>(dims[axis]));
+            }
+            dims[axis] = shape[axis];
+        }
+    }
+    const std::optional<size_t> bytes = anira::tensor_run::bytes_of(dims, spec.m_dtype);
+    ANIRA_CAPI_REQUIRE_AT(entry,
+                          bytes.has_value(),
+                          err,
+                          ANIRA_ERROR_OUT_OF_MEMORY,
+                          "the tensor's bytes do not fit in this address space");
+    // The largest boundary any plan's engine binds a buffer on.
+    size_t alignment = anira::engine::Loaded::k_default_buffer_alignment;
+    for (const std::shared_ptr<anira::SessionElement::PlanSlot>& plan : jobs.m_session->m_plans) {
+        if (plan != nullptr) { alignment = std::max(alignment, plan->m_buffer_alignment); }
+    }
+    auto block =
+        std::make_unique<anira::ChunkBlock>(anira::host_chunk_storage(), *bytes, alignment);
+    *out = anira_tensor{};
+    anira_tensor_init_host(out,
+                           block->data(),
+                           spec.m_dtype,
+                           static_cast<uint32_t>(dims.size()),
+                           dims.data());
+    handler->m_allocated.push_back(std::move(block));
+    return ANIRA_OK;
+}
+
+}  // namespace
+
+anira_status ANIRA_CALL anira_handler_allocate_input(anira_handler* handler,
+                                                     uint32_t slot,
+                                                     anira_domain domain,
+                                                     uint32_t ndim,
+                                                     const int64_t* shape,
+                                                     anira_tensor* out,
+                                                     anira_error* err) ANIRA_NOEXCEPT try {
+    return allocate_tensor(handler, true, slot, domain, ndim, shape, out, err, __func__);
+} catch (...) { return anira::capi::translate_exception(err, __func__); }
+
+anira_status ANIRA_CALL anira_handler_allocate_output(anira_handler* handler,
+                                                      uint32_t slot,
+                                                      anira_domain domain,
+                                                      uint32_t ndim,
+                                                      const int64_t* shape,
+                                                      anira_tensor* out,
+                                                      anira_error* err) ANIRA_NOEXCEPT try {
+    return allocate_tensor(handler, false, slot, domain, ndim, shape, out, err, __func__);
+} catch (...) { return anira::capi::translate_exception(err, __func__); }
+
+anira_status ANIRA_CALL anira_handler_free_tensor(anira_handler* handler,
+                                                  anira_tensor* tensor) ANIRA_NOEXCEPT try {
+    if (handler == nullptr || tensor == nullptr) { return ANIRA_ERROR_INVALID_ARGUMENT; }
+    const JobsOf jobs = jobs_of(handler);
+    if (jobs.m_session == nullptr) { return jobs.m_status; }
+    const auto found =
+        std::ranges::find_if(handler->m_allocated,
+                             [tensor](const std::unique_ptr<anira::ChunkBlock>& block) {
+                                 return block->data() == tensor->handle.host.ptr;
+                             });
+    if (found == handler->m_allocated.end() || tensor->domain != ANIRA_DOMAIN_HOST) {
+        return ANIRA_ERROR_INVALID_ARGUMENT;
+    }
+    handler->m_allocated.erase(found);
+    *tensor = anira_tensor{};
+    return ANIRA_OK;
+} catch (...) { return anira::capi::translate_exception(nullptr, __func__); }

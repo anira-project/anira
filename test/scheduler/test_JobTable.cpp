@@ -1,0 +1,490 @@
+// An Async session's ticket table (src/scheduler/JobTable.h, #341), white-box: the host tensors of
+// a job (job_tensor: empty, strides, conforming, the first element, the copy of a box), the states
+// of a slot and the ticket that names it, the free stack, cancel and close against the run, the
+// generations within a table and across the handler's next one, the counts, the claim of a
+// Static store, and the table under several submitting, running and closing threads at once.
+// The C entries over it: test/abi/test_Jobs.cpp.
+
+#include <anira/abi/enums.h>
+#include <anira/abi/status.h>
+#include <anira/abi/tensor.h>
+#include <gtest/gtest.h>
+
+#include <array>
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <optional>
+#include <set>
+#include <thread>
+#include <utility>
+#include <vector>
+
+#include "scheduler/JobTable.h"
+
+namespace {
+
+using anira::scheduler::JobForm;
+using anira::scheduler::JobState;
+using anira::scheduler::JobTable;
+
+/// A table of jobs of no tensors: the states, the tickets and the counts alone.
+JobTable table_of(uint32_t max_tickets, uint16_t first_generation = 1) {
+    return JobTable(JobForm{}, 1, max_tickets, first_generation);
+}
+
+/// Claims a slot and publishes its job; its ticket.
+anira_ticket submit(JobTable& table) {
+    const std::optional<uint32_t> slot = table.claim();
+    EXPECT_TRUE(slot.has_value());
+    if (!slot.has_value()) { return ANIRA_TICKET_INVALID; }
+    const anira_ticket ticket = table.ticket_of_claimed(slot.value());
+    table.publish(slot.value());
+    return ticket;
+}
+
+/// Starts and ends the job of `ticket` as an inference thread does, with `status`.
+void run(JobTable& table, anira_ticket ticket, anira_ticket_status status = ANIRA_TICKET_DONE) {
+    ASSERT_EQ(table.start(JobTable::slot_of(ticket), JobTable::generation_of(ticket)),
+              JobTable::Start::Run);
+    table.end(JobTable::slot_of(ticket), status);
+}
+
+uint32_t state_of(const JobTable& table, anira_ticket ticket) {
+    return JobTable::state_of(
+        table.record(JobTable::slot_of(ticket)).m_word.load(std::memory_order::relaxed));
+}
+
+}  // namespace
+
+// ---- the host tensors of a job --------------------------------------------------------------
+
+namespace job_tensor = anira::scheduler::job_tensor;
+
+// A tensor is empty with a rank of 1 or more and an extent of 0 on any axis, never at rank 0 (one
+// element); all-zero strides read as packed, a planar tensor's axis 0 picks the plane.
+TEST(JobTensor, EmptyAndStrides) {
+    std::array<float, 8> data{};
+    anira_tensor packed{};
+    const std::array<int64_t, 2> shape{2, 4};
+    anira_tensor_init_host(&packed, data.data(), ANIRA_DTYPE_F32, 2, shape.data());
+    EXPECT_FALSE(job_tensor::is_empty(packed));
+    EXPECT_FALSE(job_tensor::is_empty(anira_tensor{}))
+        << "rank 0 is one element, a zeroed record's too (the _multi forms' empty tensor has a "
+           "rank of 1 or more)";
+    anira_tensor none = packed;
+    none.shape[1] = 0;
+    EXPECT_TRUE(job_tensor::is_empty(none));
+    anira_tensor scalar{};
+    anira_tensor_init_host(&scalar, data.data(), ANIRA_DTYPE_F32, 0, nullptr);
+    EXPECT_FALSE(job_tensor::is_empty(scalar)) << "rank 0 holds one element";
+
+    const std::array<int64_t, ANIRA_MAX_RANK> strides = job_tensor::strides_of(packed);
+    EXPECT_EQ(strides[0], 4);
+    EXPECT_EQ(strides[1], 1);
+    anira_tensor strided = packed;
+    strided.strides[0] = 1;
+    strided.strides[1] = 2;
+    EXPECT_EQ(job_tensor::strides_of(strided)[0], 1);
+    EXPECT_EQ(job_tensor::strides_of(strided)[1], 2);
+    const std::array<const void*, 2> planes{data.data(), data.data() + 4};
+    anira_tensor planar{};
+    anira_tensor_init_host_planar(&planar,
+                                  static_cast<const void*>(planes.data()),
+                                  2,
+                                  ANIRA_DTYPE_F32,
+                                  2,
+                                  shape.data());
+    EXPECT_EQ(job_tensor::strides_of(planar)[0], 0) << "axis 0 picks the plane";
+    EXPECT_EQ(job_tensor::strides_of(planar)[1], 1);
+
+    // An axis of one element is never stepped: a stride of 1, whatever the descriptor says.
+    anira_tensor single{};
+    const std::array<int64_t, 2> one_by_one{1, 1};
+    anira_tensor_init_host(&single, data.data(), ANIRA_DTYPE_F32, 2, one_by_one.data());
+    single.strides[1] = int64_t{1} << 62;
+    EXPECT_TRUE(job_tensor::has_strides(single));
+    EXPECT_EQ(job_tensor::strides_of(single)[0], 1);
+    EXPECT_EQ(job_tensor::strides_of(single)[1], 1);
+    anira_tensor column{};
+    const std::array<int64_t, 2> four_by_one{4, 1};
+    anira_tensor_init_host(&column, data.data(), ANIRA_DTYPE_F32, 2, four_by_one.data());
+    column.strides[0] = 1;
+    column.strides[1] = int64_t{1} << 62;
+    EXPECT_EQ(job_tensor::strides_of(column)[0], 1);
+    EXPECT_EQ(job_tensor::strides_of(column)[1], 1);
+    EXPECT_TRUE(job_tensor::conforms(column, 0)) << "a column of one sample is packed";
+    // Under ANIRA_TENSOR_PLANAR strides[0] is ignored, also when deciding whether strides are
+    // given: {16, 0} are packed planes.
+    anira_tensor planar_packed = planar;
+    planar_packed.strides[0] = 16;
+    planar_packed.strides[1] = 0;
+    EXPECT_FALSE(job_tensor::has_strides(planar_packed));
+    EXPECT_EQ(job_tensor::strides_of(planar_packed)[0], 0);
+    EXPECT_EQ(job_tensor::strides_of(planar_packed)[1], 1);
+}
+
+// A tensor conforms (binds in place) when it is packed, not planar and its first element (memory
+// plus byte_offset) sits on the alignment.
+TEST(JobTensor, ConformingAndTheFirstElement) {
+    alignas(64) std::array<float, 32> data{};
+    const std::array<int64_t, 2> shape{1, 16};
+    anira_tensor packed{};
+    anira_tensor_init_host(&packed, data.data(), ANIRA_DTYPE_F32, 2, shape.data());
+    EXPECT_TRUE(job_tensor::conforms(packed, 64));
+    EXPECT_EQ(job_tensor::first_element(packed), data.data());
+    anira_tensor explicit_packed = packed;
+    explicit_packed.strides[0] = 16;
+    explicit_packed.strides[1] = 1;
+    EXPECT_TRUE(job_tensor::conforms(explicit_packed, 64)) << "the packed strides, spelled out";
+    anira_tensor offset = packed;
+    offset.byte_offset = sizeof(float);
+    EXPECT_EQ(job_tensor::first_element(offset), data.data() + 1);
+    EXPECT_FALSE(job_tensor::conforms(offset, 64)) << "off the boundary";
+    EXPECT_TRUE(job_tensor::conforms(offset, 0)) << "no boundary asked";
+    anira_tensor strided = packed;
+    strided.strides[0] = 32;
+    strided.strides[1] = 2;
+    EXPECT_FALSE(job_tensor::conforms(strided, 64));
+    const std::array<const void*, 1> planes{data.data()};
+    anira_tensor planar{};
+    anira_tensor_init_host_planar(&planar,
+                                  static_cast<const void*>(planes.data()),
+                                  1,
+                                  ANIRA_DTYPE_F32,
+                                  2,
+                                  shape.data());
+    EXPECT_FALSE(job_tensor::conforms(planar, 64));
+}
+
+// copy_box copies a box element by element between any two descriptions: strided into packed,
+// planar into packed, packed into strided, and a box smaller than either tensor.
+TEST(JobTensor, CopyBoxBetweenTheThreeDescriptions) {
+    // Source [2, 3]: rows 0 1 2 / 10 11 12, as an interleaved buffer (strides {1, 2}).
+    std::array<float, 6> interleaved{0, 10, 1, 11, 2, 12};
+    const std::array<int64_t, 2> shape{2, 3};
+    anira_tensor from{};
+    anira_tensor_init_host(&from, interleaved.data(), ANIRA_DTYPE_F32, 2, shape.data());
+    from.strides[0] = 1;
+    from.strides[1] = 2;
+    std::array<float, 6> packed_data{};
+    anira_tensor packed{};
+    anira_tensor_init_host(&packed, packed_data.data(), ANIRA_DTYPE_F32, 2, shape.data());
+    job_tensor::copy_box(from, packed, shape.data(), sizeof(float));
+    EXPECT_EQ(packed_data, (std::array<float, 6>{0, 1, 2, 10, 11, 12}));
+
+    const std::array<float, 3> row0{5, 6, 7};
+    const std::array<float, 3> row1{8, 9, 4};
+    const std::array<const void*, 2> planes{row0.data(), row1.data()};
+    anira_tensor planar{};
+    anira_tensor_init_host_planar(&planar,
+                                  static_cast<const void*>(planes.data()),
+                                  2,
+                                  ANIRA_DTYPE_F32,
+                                  2,
+                                  shape.data());
+    job_tensor::copy_box(planar, packed, shape.data(), sizeof(float));
+    EXPECT_EQ(packed_data, (std::array<float, 6>{5, 6, 7, 8, 9, 4}));
+
+    std::array<float, 6> out{};
+    anira_tensor to_strided{};
+    anira_tensor_init_host(&to_strided, out.data(), ANIRA_DTYPE_F32, 2, shape.data());
+    to_strided.strides[0] = 1;
+    to_strided.strides[1] = 2;
+    const std::array<int64_t, 2> box{2, 2};
+    job_tensor::copy_box(packed, to_strided, box.data(), sizeof(float));
+    EXPECT_EQ(out, (std::array<float, 6>{5, 8, 6, 9, 0, 0})) << "the box alone, the rest untouched";
+}
+
+// ---- a slot and its ticket --------------------------------------------------------------------
+
+// A submit's slot goes CLAIMED, then QUEUED; a thread starts it RUNNING and ends it ENDED; the
+// close frees it with the next generation, and its ticket is stale from then on. The counts follow
+// every step.
+TEST(JobTable, ATicketNamesItsJobFromSubmitToClose) {
+    JobTable table = table_of(4);
+    const std::optional<uint32_t> slot = table.claim();
+    if (!slot.has_value()) { FAIL() << "no free slot"; }
+    const anira_ticket ticket = table.ticket_of_claimed(slot.value());
+    EXPECT_NE(ticket, ANIRA_TICKET_INVALID);
+    EXPECT_EQ(JobTable::slot_of(ticket), slot.value());
+    EXPECT_EQ(JobTable::generation_of(ticket), 1U);
+    EXPECT_FALSE(table.open_word(ticket).has_value()) << "a claimed slot is no open job yet";
+    table.publish(slot.value());
+    EXPECT_EQ(state_of(table, ticket), static_cast<uint32_t>(JobState::Queued));
+    ASSERT_TRUE(table.open_word(ticket).has_value());
+    JobTable::Counts counts = table.counts();
+    EXPECT_EQ(counts.m_submitted, 1U);
+    EXPECT_EQ(counts.m_open, 1U);
+    EXPECT_EQ(counts.m_pending, 1U);
+
+    ASSERT_EQ(table.start(slot.value(), 1), JobTable::Start::Run);
+    EXPECT_EQ(state_of(table, ticket), static_cast<uint32_t>(JobState::Running));
+    EXPECT_EQ(table.start(slot.value(), 1), JobTable::Start::Gone) << "started once";
+    table.end(slot.value(), ANIRA_TICKET_DONE);
+    EXPECT_EQ(state_of(table, ticket), static_cast<uint32_t>(JobState::Ended));
+    counts = table.counts();
+    EXPECT_EQ(counts.m_pending, 0U);
+    EXPECT_EQ(counts.m_done, 1U);
+    EXPECT_EQ(counts.m_open, 1U) << "open until the close";
+
+    EXPECT_EQ(table.close(ticket), ANIRA_OK);
+    EXPECT_FALSE(table.open_word(ticket).has_value());
+    EXPECT_EQ(table.close(ticket), ANIRA_ERROR_TICKET_STALE) << "a second close";
+    EXPECT_EQ(table.cancel(ticket), ANIRA_ERROR_TICKET_STALE);
+    EXPECT_EQ(table.counts().m_open, 0U);
+    // The free stack hands the slot out again, at the next generation.
+    const anira_ticket next = submit(table);
+    EXPECT_EQ(JobTable::slot_of(next), slot.value());
+    EXPECT_EQ(JobTable::generation_of(next), 2U);
+    EXPECT_FALSE(table.open_word(ticket).has_value()) << "the old ticket names nothing";
+}
+
+// A full table answers nothing; a slot that frees serves the next claim.
+TEST(JobTable, AFullTableHandsOutNoSlot) {
+    JobTable table = table_of(3);
+    std::vector<anira_ticket> tickets;
+    tickets.reserve(3);
+    for (int i = 0; i < 3; ++i) { tickets.push_back(submit(table)); }
+    EXPECT_FALSE(table.claim().has_value());
+    std::set<uint32_t> slots;
+    for (const anira_ticket ticket : tickets) { slots.insert(JobTable::slot_of(ticket)); }
+    EXPECT_EQ(slots.size(), 3U) << "three slots";
+    run(table, tickets[1]);
+    EXPECT_FALSE(table.claim().has_value()) << "an ended ticket holds its slot until its close";
+    ASSERT_EQ(table.close(tickets[1]), ANIRA_OK);
+    const std::optional<uint32_t> slot = table.claim();
+    if (!slot.has_value()) { FAIL() << "no free slot"; }
+    EXPECT_EQ(slot.value(), JobTable::slot_of(tickets[1]));
+}
+
+// A claimed slot given back keeps its generation (no ticket of it was handed out); a published job
+// taken back (its push failed) does too, and undoes the submit's counts, counted refused.
+TEST(JobTable, ASlotGivenBackOrTakenBackKeepsItsGeneration) {
+    JobTable table = table_of(1);
+    std::optional<uint32_t> slot = table.claim();
+    if (!slot.has_value()) { FAIL() << "no free slot"; }
+    const anira_ticket first = table.ticket_of_claimed(slot.value());
+    table.give_back(slot.value());
+    slot = table.claim();
+    if (!slot.has_value()) { FAIL() << "no free slot"; }
+    EXPECT_EQ(table.ticket_of_claimed(slot.value()), first);
+    table.publish(slot.value());
+    EXPECT_EQ(table.counts().m_submitted, 1U);
+    table.unpublish(slot.value());
+    const JobTable::Counts counts = table.counts();
+    EXPECT_EQ(counts.m_submitted, 0U);
+    EXPECT_EQ(counts.m_open, 0U);
+    EXPECT_EQ(counts.m_pending, 0U);
+    EXPECT_EQ(counts.m_refused, 1U);
+    EXPECT_FALSE(table.open_word(first).has_value());
+    EXPECT_EQ(submit(table), first) << "the same ticket, never handed out before";
+}
+
+// ---- cancel and close against the run ---------------------------------------------------------
+
+// A cancel before the start ends the job CANCELLED without a run; a cancel of a running job
+// leaves it to end; a cancel of an ended one changes nothing.
+TEST(JobTable, CancelStopsAJobOnlyBeforeItStarts) {
+    JobTable table = table_of(3);
+    const anira_ticket queued = submit(table);
+    const anira_ticket running = submit(table);
+    const anira_ticket ended = submit(table);
+    run(table, ended);
+    ASSERT_EQ(table.start(JobTable::slot_of(running), JobTable::generation_of(running)),
+              JobTable::Start::Run);
+
+    EXPECT_EQ(table.cancel(queued), ANIRA_OK);
+    EXPECT_EQ(table.cancel(queued), ANIRA_OK) << "twice is once";
+    EXPECT_EQ(table.start(JobTable::slot_of(queued), JobTable::generation_of(queued)),
+              JobTable::Start::Cancelled);
+    EXPECT_EQ(table.cancel(running), ANIRA_OK);
+    EXPECT_EQ(state_of(table, running), static_cast<uint32_t>(JobState::Running));
+    table.end(JobTable::slot_of(running), ANIRA_TICKET_DONE);
+    EXPECT_EQ(table.cancel(ended), ANIRA_OK);
+    EXPECT_EQ(table.record(JobTable::slot_of(ended)).m_status.load(), ANIRA_TICKET_DONE);
+    EXPECT_EQ(table.cancel(ANIRA_TICKET_INVALID), ANIRA_ERROR_TICKET_STALE);
+}
+
+// A pending ticket closes as a detached one when its job borrows nothing: its end frees the slot.
+// One whose job borrows host memory does not close until it has ended (D29).
+TEST(JobTable, APendingTicketClosesOnlyWithoutHostMemory) {
+    JobTable table = table_of(2);
+    const anira_ticket borrowing = submit(table);
+    table.record(JobTable::slot_of(borrowing)).m_borrows.store(true);
+    EXPECT_EQ(table.close(borrowing), ANIRA_ERROR_INVALID_STATE);
+    ASSERT_TRUE(table.open_word(borrowing).has_value());
+
+    const anira_ticket detached = submit(table);
+    EXPECT_EQ(table.close(detached), ANIRA_OK);
+    EXPECT_FALSE(table.open_word(detached).has_value()) << "closed: stale for the host";
+    EXPECT_FALSE(table.claim().has_value()) << "its slot counts until the job ends";
+    run(table, detached);
+    EXPECT_EQ(table.counts().m_open, 1U) << "the end freed the detached slot";
+    const std::optional<uint32_t> slot = table.claim();
+    if (!slot.has_value()) { FAIL() << "no free slot"; }
+    EXPECT_EQ(slot.value(), JobTable::slot_of(detached));
+    EXPECT_EQ(JobTable::generation_of(table.ticket_of_claimed(slot.value())), 2U);
+}
+
+// ---- the generations --------------------------------------------------------------------------
+
+// A slot's generation wraps from 0xffff to 1, never 0, so no ticket is ANIRA_TICKET_INVALID.
+TEST(JobTable, TheGenerationWrapsPastZero) {
+    JobTable table = table_of(1, 0xfffe);
+    for (const uint32_t expected : {0xfffeU, 0xffffU, 1U, 2U}) {
+        const anira_ticket ticket = submit(table);
+        EXPECT_NE(ticket, ANIRA_TICKET_INVALID);
+        EXPECT_EQ(JobTable::generation_of(ticket), expected);
+        run(table, ticket);
+        ASSERT_EQ(table.close(ticket), ANIRA_OK);
+    }
+    EXPECT_EQ(JobTable::next_generation(0xffff), 1U);
+    EXPECT_EQ(table_of(1, 0).ticket_of_claimed(0) >> 16, 1U) << "0 reads 1";
+}
+
+// The handler's next table starts past every generation this one handed out: the slot moved on
+// farthest decides, the cycle skipping 0.
+TEST(JobTable, TheNextTableStartsPastEveryGenerationHandedOut) {
+    const JobTable fresh = table_of(4, 7);
+    EXPECT_EQ(fresh.first_generation_after(), 8U) << "nothing moved: one past the first";
+
+    JobTable table = table_of(4, 7);
+    // The lowest slot moves on three times, the next once.
+    for (int i = 0; i < 3; ++i) {
+        const anira_ticket ticket = submit(table);
+        run(table, ticket);
+        ASSERT_EQ(table.close(ticket), ANIRA_OK);
+    }
+    const anira_ticket held = submit(table);  // slot 0 at generation 10, open
+    const anira_ticket other = submit(table);
+    run(table, other);
+    ASSERT_EQ(table.close(other), ANIRA_OK);
+    EXPECT_EQ(JobTable::generation_of(held), 10U);
+    EXPECT_EQ(table.first_generation_after(), 11U);
+
+    JobTable wrapping = table_of(2, 0xffff);
+    const anira_ticket last = submit(wrapping);
+    run(wrapping, last);
+    ASSERT_EQ(wrapping.close(last), ANIRA_OK);  // slot 0 at generation 1
+    EXPECT_EQ(wrapping.first_generation_after(), 2U);
+}
+
+// ---- the Static store's claim -----------------------------------------------------------------
+
+// One thread at a time holds a slot's claim; the claims of two slots are apart.
+TEST(JobTable, AStoreClaimIsOneThreadsAtATime) {
+    JobForm form;
+    form.m_inputs.resize(2);
+    JobTable table(std::move(form), 2, 4, 1);
+    std::atomic<int> inside{0};
+    std::atomic<bool> overlap{false};
+    std::vector<std::thread> threads;
+    threads.reserve(4);
+    for (int t = 0; t < 4; ++t) {
+        threads.emplace_back([&] {
+            for (int i = 0; i < 2000; ++i) {
+                const JobTable::StoreClaim claim(table, 0);
+                if (inside.fetch_add(1) != 0) { overlap.store(true); }
+                const JobTable::StoreClaim other(table, 1);  // another slot's: no wait on ours
+                inside.fetch_sub(1);
+            }
+        });
+    }
+    for (std::thread& thread : threads) { thread.join(); }
+    EXPECT_FALSE(overlap.load());
+}
+
+// ---- under several threads --------------------------------------------------------------------
+
+// Submitters claim and publish, runners start and end, closers close, pollers read the open words,
+// all at once: every job ends exactly once, every slot comes back, and the counts add up.
+TEST(JobTable, TheTableHoldsUnderSeveralThreads) {
+    constexpr uint32_t k_slots = 8;
+    constexpr int k_jobs_per_submitter = 3000;
+    constexpr int k_submitters = 3;
+    JobTable table = table_of(k_slots);
+    std::atomic<int> submitted{0};
+    std::atomic<int> ended{0};
+    std::atomic<bool> done{false};
+    // The submitted tickets, handed to the runners in a ring of their own.
+    std::vector<std::atomic<anira_ticket>> queue(static_cast<size_t>(k_slots) * 2);
+    for (std::atomic<anira_ticket>& entry : queue) { entry.store(ANIRA_TICKET_INVALID); }
+    std::vector<std::atomic<anira_ticket>> ended_queue(static_cast<size_t>(k_slots) * 2);
+    for (std::atomic<anira_ticket>& entry : ended_queue) { entry.store(ANIRA_TICKET_INVALID); }
+
+    std::vector<std::thread> threads;
+    threads.reserve(k_submitters + 3);
+    for (int s = 0; s < k_submitters; ++s) {
+        threads.emplace_back([&] {
+            for (int i = 0; i < k_jobs_per_submitter;) {
+                const std::optional<uint32_t> slot = table.claim();
+                if (!slot.has_value()) {
+                    std::this_thread::yield();
+                    continue;
+                }
+                const anira_ticket ticket = table.ticket_of_claimed(slot.value());
+                table.publish(slot.value());
+                // Each slot's ticket goes to the slot's own place: one open ticket per slot.
+                queue[slot.value()].store(ticket, std::memory_order::release);
+                submitted.fetch_add(1);
+                ++i;
+            }
+        });
+    }
+    // The runner: starts and ends whatever is queued, a cancelled one too.
+    threads.emplace_back([&] {
+        while (ended.load() < k_submitters * k_jobs_per_submitter) {
+            for (uint32_t slot = 0; slot < k_slots; ++slot) {
+                const anira_ticket ticket = queue[slot].exchange(ANIRA_TICKET_INVALID);
+                if (ticket == ANIRA_TICKET_INVALID) { continue; }
+                switch (table.start(slot, JobTable::generation_of(ticket))) {
+                    case JobTable::Start::Run: table.end(slot, ANIRA_TICKET_DONE); break;
+                    case JobTable::Start::Cancelled: table.end(slot, ANIRA_TICKET_CANCELLED); break;
+                    case JobTable::Start::Gone: ADD_FAILURE() << "a queued job gone"; break;
+                }
+                ended_queue[slot].store(ticket, std::memory_order::release);
+                ended.fetch_add(1);
+            }
+        }
+    });
+    // The closer: closes every ended ticket, cancels now and then before.
+    threads.emplace_back([&] {
+        int closed = 0;
+        while (closed < k_submitters * k_jobs_per_submitter) {
+            for (uint32_t slot = 0; slot < k_slots; ++slot) {
+                const anira_ticket ticket = ended_queue[slot].exchange(ANIRA_TICKET_INVALID);
+                if (ticket == ANIRA_TICKET_INVALID) { continue; }
+                EXPECT_EQ(table.cancel(ticket), ANIRA_OK);
+                EXPECT_EQ(table.close(ticket), ANIRA_OK);
+                EXPECT_EQ(table.close(ticket), ANIRA_ERROR_TICKET_STALE);
+                ++closed;
+            }
+        }
+        done.store(true);
+    });
+    // The poller: an open word it reads always names a state past CLAIMED.
+    threads.emplace_back([&] {
+        while (!done.load()) {
+            for (uint32_t slot = 0; slot < k_slots; ++slot) {
+                const uint32_t word = table.record(slot).m_word.load(std::memory_order::acquire);
+                const anira_ticket ticket = (JobTable::generation_of_word(word) << 16) | slot;
+                if (const std::optional<uint32_t> open = table.open_word(ticket)) {
+                    const uint32_t state = JobTable::state_of(*open);
+                    EXPECT_GE(state, static_cast<uint32_t>(JobState::Queued));
+                    EXPECT_LE(state, static_cast<uint32_t>(JobState::Ended));
+                }
+            }
+        }
+    });
+    for (std::thread& thread : threads) { thread.join(); }
+    const JobTable::Counts counts = table.counts();
+    const auto total = static_cast<uint32_t>(k_submitters * k_jobs_per_submitter);
+    EXPECT_EQ(counts.m_submitted, total);
+    EXPECT_EQ(counts.m_open, 0U);
+    EXPECT_EQ(counts.m_pending, 0U);
+    EXPECT_EQ(counts.m_done + counts.m_cancelled, total);
+    for (uint32_t i = 0; i < k_slots; ++i) {
+        EXPECT_TRUE(table.claim().has_value()) << "every slot came back";
+    }
+}

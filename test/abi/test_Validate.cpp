@@ -1326,7 +1326,8 @@ TEST(AbiValidate, TheWindowQuantumNeedsAMultipleInsideTheWindow) {
         model.output(streamed("out"));
         return derive_structural(model);
     };
-    // [100, 1000] admits 128 to 896; an unbounded window always has a multiple; 1 is no quantum.
+    // [100, 1000] admits 128 to 896; an unbounded window has a multiple unless its first one
+    // passes int64; 1 is no quantum.
     Outcome outcome = with_input(flexible("in", 100, 1000).window_quantum(128));
     ASSERT_EQ(outcome.m_status, ANIRA_OK) << outcome.m_message;
     EXPECT_EQ(outcome.m_derived.m_inputs[0].m_window_quantum, 128);
@@ -1335,6 +1336,12 @@ TEST(AbiValidate, TheWindowQuantumNeedsAMultipleInsideTheWindow) {
     EXPECT_EQ(with_input(streamed("in", 512).window_quantum(128)).m_status, ANIRA_OK);
     EXPECT_EQ(with_input(flexible("in", 1000, 1024).window_quantum(1024)).m_status, ANIRA_OK)
         << "the upper end itself is a multiple";
+
+    outcome = with_input(flexible("in", INT64_MAX - 1).window_quantum(int64_t{1} << 62));
+    EXPECT_EQ(outcome.m_status, ANIRA_ERROR_CONFIG);
+    expect_contains(outcome.m_message,
+                    "holds no multiple of its window_quantum 4611686018427387904 "
+                    "within int64");
 
     outcome = with_input(flexible("in", 100, 120).window_quantum(128));
     EXPECT_EQ(outcome.m_status, ANIRA_ERROR_CONFIG);
@@ -2030,10 +2037,11 @@ TEST(AbiValidate, ContractRules) {
     outcome = derive(model, hold_last);
     EXPECT_EQ(outcome.m_status, ANIRA_OK) << outcome.m_message;
 
+    // An Async contract derives: its own rules (a Streamed tensor refused in this pre-release,
+    // the effective window) are the prepare's.
     const ContractHandle async_contract{anira::Async{}};
     outcome = derive(model, async_contract);
-    EXPECT_EQ(outcome.m_status, ANIRA_ERROR_NOT_SUPPORTED);
-    expect_contains(outcome.m_message, "contract: an Async contract");
+    EXPECT_EQ(outcome.m_status, ANIRA_OK) << outcome.m_message;
 
     ContractHandle dtype(explicit_hard());
     dtype.hard_ring_dtype("in", ANIRA_DTYPE_I16);

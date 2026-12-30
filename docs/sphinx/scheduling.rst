@@ -50,8 +50,10 @@ A handler's contract carries a scheduling class and a value (``contract.scheduli
      - ``NORMAL`` 0
      - the same
 
-An Async contract is refused at prepare in this pre-release, so every handler that runs today is a
-Hard one, at ``REALTIME``. ``AUTO``, the default, resolves once, at prepare, from the contract
+An Async handler's jobs join the same list: a ``REALTIME`` one by its priority, its jobs by their
+deadlines within it (a job without one last), its own jobs in submit order. In this pre-release a
+``NORMAL`` Async handler's jobs run on the realtime threads too, behind every ``REALTIME``
+priority; the normal threads and their fair share take them later in M3. ``AUTO``, the default, resolves once, at prepare, from the contract
 alone. The prepare's Info record names the pair (``scheduling realtime, priority 80 (auto resolves
 the contract to it)``), and ``get_scheduling()`` (``anira_handler_get_scheduling``) answers it once
 the handler is prepared.

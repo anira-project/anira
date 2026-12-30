@@ -1,6 +1,7 @@
 // A session's ring of chunk references on the run list (src/scheduler/Actor.h, #337), white-box:
 // bounded and first in first out, a prepare that starts over, and every reference popped exactly
-// once under several popping threads.
+// once under several popping threads; the multi-producer ring of an Async session (#341) alike,
+// under several pushing threads too.
 
 #include <gtest/gtest.h>
 
@@ -143,4 +144,84 @@ TEST(Actor, HoldsOneAtMostSaysWhetherAnythingIsAheadOfTheNewest) {
     ASSERT_TRUE(actor.peek(head, ref));
     ASSERT_TRUE(actor.pop(head));
     EXPECT_TRUE(actor.holds_one_at_most());
+}
+
+// ---- the multi-producer ring (an Async session's) ---------------------------------------------
+
+// A multi-producer ring is bounded and first in first out as the single-producer one, past its
+// wrap, and a job reference carries its ticket's slot and generation.
+TEST(Actor, AMultiProducerRingIsBoundedAndFirstInFirstOut) {
+    Actor actor;
+    actor.prepare(2, 50, false, /*multi_producer=*/true);
+    EXPECT_EQ(actor.capacity(), 2U);
+    for (int lap = 0; lap < 3; ++lap) {
+        for (uint32_t slot = 0; slot < 2; ++slot) {
+            EXPECT_TRUE(actor.push_shared(ChunkRef{.m_entry = slot,
+                                                   .m_offer = ChunkRef::k_job | (7U + slot),
+                                                   .m_deadline_ns = INT64_MAX}));
+        }
+        EXPECT_FALSE(actor.push_shared(ChunkRef{.m_entry = 9})) << "a full ring refuses";
+        for (uint32_t slot = 0; slot < 2; ++slot) {
+            uint64_t head = 0;
+            ChunkRef ref;
+            ASSERT_TRUE(actor.peek(head, ref));
+            EXPECT_TRUE(ref.job());
+            EXPECT_FALSE(ref.offer());
+            EXPECT_EQ(ref.m_entry, slot);
+            EXPECT_EQ(ref.generation(), 7U + slot);
+            EXPECT_EQ(ref.m_deadline_ns, INT64_MAX);
+            EXPECT_TRUE(actor.pop(head));
+        }
+        EXPECT_TRUE(actor.empty());
+    }
+}
+
+// Several pushing threads and several popping ones at once: every reference comes out exactly
+// once, and each producer's references come out in the order it pushed them.
+TEST(Actor, EveryReferenceIsPoppedOnceUnderSeveralProducersAndPoppers) {
+    constexpr uint32_t k_producers = 3;
+    constexpr uint32_t k_per_producer = 50000;
+    constexpr uint32_t k_count = k_producers * k_per_producer;
+    constexpr size_t k_poppers = 3;
+    Actor actor;
+    actor.prepare(16, 50, false, /*multi_producer=*/true);
+    std::vector<std::atomic<uint32_t>> seen(k_count);
+    std::atomic<uint32_t> popped{0};
+    std::atomic<bool> out_of_order{false};
+    std::vector<std::thread> threads;
+    threads.reserve(k_producers + k_poppers);
+    for (size_t p = 0; p < k_poppers; ++p) {
+        threads.emplace_back([&] {
+            std::vector<int64_t> last(k_producers, -1);
+            while (popped.load(std::memory_order::relaxed) < k_count) {
+                uint64_t head = 0;
+                ChunkRef ref;
+                if (!actor.peek(head, ref)) { continue; }
+                if (!actor.pop(head)) { continue; }
+                // m_entry is the producer, m_deadline_ns its sequence.
+                if (ref.m_deadline_ns <= last[ref.m_entry]) { out_of_order.store(true); }
+                last[ref.m_entry] = ref.m_deadline_ns;
+                const size_t index = (static_cast<size_t>(ref.m_entry) * k_per_producer) +
+                                     static_cast<size_t>(ref.m_deadline_ns);
+                seen[index].fetch_add(1, std::memory_order::relaxed);
+                popped.fetch_add(1, std::memory_order::relaxed);
+            }
+        });
+    }
+    for (uint32_t producer = 0; producer < k_producers; ++producer) {
+        threads.emplace_back([&actor, producer] {
+            for (uint32_t i = 0; i < k_per_producer; ++i) {
+                while (!actor.push_shared(ChunkRef{.m_entry = producer,
+                                                   .m_offer = ChunkRef::k_job,
+                                                   .m_deadline_ns = i})) {
+                    std::this_thread::yield();
+                }
+            }
+        });
+    }
+    for (std::thread& thread : threads) { thread.join(); }
+    EXPECT_FALSE(out_of_order.load()) << "a producer's references out of its order";
+    EXPECT_TRUE(std::ranges::all_of(seen, [](const std::atomic<uint32_t>& count) {
+        return count.load() == 1;
+    })) << "a reference lost or taken twice";
 }

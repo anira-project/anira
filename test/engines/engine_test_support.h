@@ -685,9 +685,9 @@ struct ZeroPositionsCall {
 /// destination has a capacity of 8 (int64 [1, 8], a guard past it): an input with 4 zeros fills
 /// the front 4 with their positions, leaves the rest untouched, writes 4 into the descriptor's
 /// extent and counts one copy out; one without a zero writes 0 there and nothing else; 8 fill
-/// the capacity; 9 fail with ANIRA_ERROR_CAPACITY, nothing copied, the descriptor's extent kept,
-/// and the record the failing call logs names the extent it needs. The plan row says the adapter
-/// copies (COPY, ANIRA_MOVER_ANIRA, the reason naming the model's decision).
+/// the capacity; 9 fail with ANIRA_ERROR_CAPACITY, nothing copied, the descriptor's extent the 9 it
+/// needs, and the record the failing call logs names the extent it needs. The plan row says the
+/// adapter copies (COPY, ANIRA_MOVER_ANIRA, the reason naming the model's decision).
 inline void expect_a_data_dependent_output_fills_the_front_of_its_capacity(
     anira_engine engine,
     const unsigned char* bytes,
@@ -721,7 +721,8 @@ inline void expect_a_data_dependent_output_fills_the_front_of_its_capacity(
 
     copies = session.own()->copies_out();
     EXPECT_EQ(call(session, {0, 1, 2, 3, 4, 5, 6, 7, 8}), ANIRA_ERROR_CAPACITY);
-    EXPECT_EQ(call.extent, ZeroPositionsCall::k_capacity) << "the descriptor's extent kept";
+    EXPECT_EQ(call.extent, ZeroPositionsCall::k_capacity + 1)
+        << "the descriptor carries the extent the model needs";
     EXPECT_EQ(session.own()->copies_out(), copies) << "nothing copied";
     call.expect_front({});
 #ifdef ENABLE_LOGGING

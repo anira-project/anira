@@ -31,6 +31,7 @@
 #include <anira/abi/processor.h>  // IWYU pragma: export
 #include <anira/abi/engine.h>  // IWYU pragma: export
 #include <anira/abi/handler.h>  // IWYU pragma: export
+#include <anira/abi/ticket.h>  // IWYU pragma: export
 
 #endif /* ANIRA_H */
 // clang-format on

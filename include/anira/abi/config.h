@@ -996,8 +996,11 @@ ANIRA_API anira_status ANIRA_CALL anira_contract_async_set_deadline(anira_contra
  * @brief The scheduling policy of an Async contract: what a job past its deadline does, how
  * many of the handler's inferences run at once, and how many tickets it holds open (the
  * contract file's "on_late", "parallel" and "max_tickets" of the async object). Read at
- * anira_handler_prepare, which refuses an Async contract in this pre-release
- * (ANIRA_ERROR_NOT_SUPPORTED). A refusal leaves the policy as it was.
+ * anira_handler_prepare, which resolves the two autos and refuses a parallel above 1 for
+ * a stateful model (ANIRA_ERROR_NOT_SUPPORTED) and a max_tickets above 65536, the slots
+ * a ticket's 16 bits number (ANIRA_ERROR_CONFIG). In this pre-release a job past its
+ * deadline ends ANIRA_TICKET_DONE whatever on_late says. A refusal leaves the policy as
+ * it was.
  * @param contract An Async contract.
  * @param on_late FINISH (default) or DROP (cancels at chunk boundaries, enables admission
  *        control).
@@ -1037,8 +1040,13 @@ ANIRA_API anira_status ANIRA_CALL anira_contract_async_set_policy(anira_contract
  * effective maximum is cut into windows of at most that size; a Buffer job above it is
  * refused at submit. An unbounded effective maximum stages nothing of the job's size:
  * prepare refuses a slot that could need staging, naming this field. Read at
- * anira_handler_prepare, which refuses an Async contract in this pre-release
- * (ANIRA_ERROR_NOT_SUPPORTED). A refusal leaves the limit as it was.
+ * anira_handler_prepare, which refuses a window_max below the anchor's window_min, one
+ * that holds no legal window of it, one at which a tensor's extents at the largest
+ * window or the chunk's storage would not fit the address space, one that leaves a
+ * follower none of its own windows, one at which no count of the anchor's range is a
+ * multiple of a follower's time ratio's denominator, and one that a follower's time
+ * ratio carries past int64 where the follower has no window of its own
+ * (ANIRA_ERROR_CONFIG, naming the slot). A refusal leaves the limit as it was.
  * @param contract An Async contract.
  * @param window_max The largest window one inference of a job takes, in Time-axis elements of
  *        the model's anchor tensor (anira_model_config_set_anchor), from 1 to
@@ -2188,7 +2196,9 @@ ANIRA_API anira_status ANIRA_CALL anira_job_options_set_tail_flush(anira_job_opt
  * the window minimum or off the window quantum's grid
  * (anira_tensor_spec_set_window_quantum): ANIRA_PAD_REJECT (the default) refuses it at
  * submit, ANIRA_PAD_ZEROS pads it with zeros up to the next legal window (staged), its
- * outputs trimmed back by their ratios.
+ * outputs trimmed back by their ratios (anira_handler_submit refuses it,
+ * ANIRA_ERROR_CONFIG, over a data-dependent output with a Time axis the job sets, which
+ * the engine writes at the padded window).
  * @param options The options.
  * @param policy REJECT (default) or ZEROS.
  * @return ANIRA_OK, or ANIRA_ERROR_INVALID_ARGUMENT for an unknown policy.

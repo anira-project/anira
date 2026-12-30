@@ -291,6 +291,37 @@ public:
     static uint64_t num_spin_waits() noexcept;
 
     /**
+     * @brief A test seam of the pass-over: `seam(context)` is called on the inference thread that
+     * passes a chunk over (its block missed, ThreadSafeStruct::m_undeliverable), ahead of the
+     * chunk's completion as zeros; nullptr removes it
+     *
+     * A test whose engine holds every inference at a gate (the copy oracle's) holds a
+     * passed-over chunk at the same gate, so that the chunk completes no sooner than one that
+     * runs. Only a build with tests (ANIRA_TEST_SEAMS) calls it; any other build stores nothing.
+     * Set and removed while no thread passes a chunk over.
+     */
+    static void set_pass_over_seam(void (*seam)(void* context), void* context) noexcept;
+
+    /// The pass-over seam set now and its context (both null in a build without tests), for a
+    /// test that sets its own to give the previous one back.
+    struct PassOverSeam {
+        void (*m_seam)(void* context) = nullptr;
+        void* m_context = nullptr;
+    };
+    static PassOverSeam pass_over_seam() noexcept;
+
+    /**
+     * @brief A test seam of a thread's entry into its loop: `seam(context)` is called on the
+     * thread between its count in the loop count (any_loop_active()) and its in-loop mark, which
+     * start() waits for; nullptr removes it
+     *
+     * A test that holds a thread there sees what a thread taken off its CPU at that point leaves:
+     * start() still waiting, the count already taken. Only a build with tests (ANIRA_TEST_SEAMS)
+     * calls it; any other build stores nothing. Set and removed while no thread starts.
+     */
+    static void set_loop_entry_seam(void (*seam)(void* context) noexcept, void* context) noexcept;
+
+    /**
      * @brief The longest an idle inference thread takes to pick up a chunk posted for it, by the
      * wait strategy it runs: the pickup margin of every session on the inference threads
      *
@@ -445,9 +476,9 @@ private:
      * otherwise runs its inference (Core::run_inference) on the executor the pick chose: the
      * instance it claimed, the session's own (a session whose chunks run one at a time), or the
      * engine room's claim loop. Then publishes the struct's done signal, and behind it gives back
-     * what the pick took and posts for what may start then: the instance (release-then-look,
-     * RunList::any_startable), the session's hold (a unit when its ring is not empty), the
-     * chunk's count on its plan slot, and last the session's in-flight count. A hybrid call's
+     * what the pick took (the instance, the session's hold) and looks at the whole list
+     * (RunList::any_startable: a unit when a chunk may start anywhere, #337), then the chunk's
+     * count on its plan slot, and last the session's in-flight count. A hybrid call's
      * offer whose chunk turned out formed under another plan (its 24-bit claim sequence wrapped)
      * never gets here: the pick completed it (SessionElement::claim_offer). The post behind a
      * release or a let-go is added alone in the thread's own loop (`looping`), which takes it
@@ -456,6 +487,23 @@ private:
      * ANIRA_ERROR_ENGINE on the session's latch.
      */
     void run_taken(const Taken& taken, bool looping) noexcept;
+
+    /**
+     * @brief Runs an Async job the pick took (Taken::m_job), then gives back what it took
+     *
+     * Inside the session's chunk mark (ChunkMark), the job runs on the chunk the pick claimed for
+     * it (scheduler::JobTable::run: the job's tensors bound or staged, the inference, the outputs,
+     * the job's end), on the instance the pick claimed, the session's own executor (its jobs run
+     * one at a time) or the claim loop. Behind the job's end it gives back what the pick took and
+     * looks at the whole list behind it, as run_taken does behind a chunk (#337): the chunk back
+     * to the session's pool and the session's hold, then a look (RunList::any_startable); then the
+     * instance back to its model and a look again (another handler's job may start on it: a unit
+     * of its own, posted with a wake when it is the second).
+     * Then the job's count on its plan slot (behind the instance, which the slot keeps loaded),
+     * and last the session's in-flight count. No struct's done signal: nobody collects a job's
+     * chunk.
+     */
+    void run_job(const Taken& taken, bool looping) noexcept;
 
     /// A unit the thread owes the run list (a pick's Taken::m_owed, the post behind a
     /// release or a let-go): added alone when the thread's own next look comes at once

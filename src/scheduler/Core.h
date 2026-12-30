@@ -54,6 +54,14 @@ struct UnloadHook;
 /// The real-time latch a session records its failures into (include/anira/utils/RtLatch.h).
 struct RtLatch;
 
+/// What one inference of a chunk came to (Core::run_inference): ANIRA_OK, or the status of what
+/// failed and the phase it failed in (ANIRA_PHASE_BEFORE_INFERENCE or ANIRA_PHASE_AFTER_INFERENCE
+/// for a processor's hook, ANIRA_PHASE_INFERENCE for the engine or a throw).
+struct InferenceOutcome {
+    anira_status m_status = ANIRA_OK;
+    anira_phase m_phase = ANIRA_PHASE_INFERENCE;
+};
+
 /**
  * @brief Process-wide inference core: session registry, inference thread pool, the pool of
  * loaded models and the run list
@@ -572,6 +580,10 @@ public:
      * @param ring_dtypes The element type of every send and receive ring, per slot (see
      * RingDtypes; float32 for every slot not named)
      *
+     * @throws What SessionElement::prepare throws (StatusError ANIRA_ERROR_CONFIG for a chunk past
+     * the address space, std::invalid_argument, std::bad_alloc): the session is then off the run
+     * list, not initialised and only fit to be released (release_session), which every caller does
+     *
      * @note Thread-safe with respect to other sessions' lifecycle calls. Not
      *       safe against concurrent processing calls on the *same* session —
      *       the host must not process a session it is currently preparing.
@@ -677,7 +689,8 @@ public:
      *
      * The engine call builds the anira_engine_ctx of the chunk on this stack (instance 0 until
      * the adapter claims one, the chunk's entry, the two descriptor arrays of the struct in slot
-     * order, ANIRA_TICKET_INVALID under the Hard contract, no flags) and runs exactly one plan's
+     * order, the chunk's ticket: an Async job's, ANIRA_TICKET_INVALID under the Hard contract, no
+     * flags) and runs exactly one plan's
      * prepared handle on it, the one of @p slot, the slot the chunk was stamped with in
      * pre_process(); neither the session's selection nor its plan table is read. The caller
      * names where the call runs, never the prepared handle: a claimed shared instance through
@@ -707,12 +720,31 @@ public:
      * session's own executor; k_unclaimed for a call through the claim loop on the shared slots
      * @param stop Whether the calling thread was told to stop: what the claim loop of a
      * k_unclaimed call gives up on, and what the record of a call given up that way says
+     * @return ANIRA_OK, or the failure with the phase it failed in (a hook's status, the engine's;
+     * ANIRA_ERROR_ENGINE for a throw): what an Async job's ticket reports (scheduler::JobTable)
      */
-    static void run_inference(SessionElement& session,
-                              SessionElement::ThreadSafeStruct& chunk,
-                              SessionElement::PlanSlot* slot,
-                              uint32_t instance,
-                              engine::StopSignal stop) noexcept;
+    static InferenceOutcome run_inference(SessionElement& session,
+                                          SessionElement::ThreadSafeStruct& chunk,
+                                          SessionElement::PlanSlot* slot,
+                                          uint32_t instance,
+                                          engine::StopSignal stop) noexcept;
+
+    /**
+     * @brief Puts an Async job on its session's ring of the run list and posts its unit when it
+     * may start now
+     *
+     * A submit's step behind its publication (scheduler::JobTable::publish), on any thread: the
+     * push (scheduler::Actor::push_shared), then the push's own look whether the job may start now
+     * (the session not held, a free chunk of its pool, a free instance of its model), and when it
+     * may, one unit and the wake of one thread asleep on the run list (one system call while one
+     * sleeps, outside RealtimeSanitizer's scope for that call alone). No allocation, no lock.
+     *
+     * @return Whether the ring took the job: a refusal means a position a pop preempted between
+     * its two steps holds back (the ring is twice the ticket table, so this is rare), and the
+     * submit takes the job back and answers ANIRA_ERROR_CAPACITY (scheduler::JobTable::unpublish)
+     */
+    static bool push_job(SessionElement& session,
+                         const scheduler::ChunkRef& ref) noexcept ANIRA_NONBLOCKING;
 
     /**
      * @brief The figure the index holds for a key, when it answers a warm-up

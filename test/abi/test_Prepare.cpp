@@ -172,14 +172,17 @@ void expect_unprepared(anira_handler* handler) {
 // The contract rules through prepare
 // ============================================================================================
 
-TEST(AbiPrepare, AnAsyncContractIsNotSupported) {
+// An Async job of this pre-release is one inference over Buffer, Static and State tensors: a
+// model with a Streamed tensor is refused at prepare, naming the tensor (jobs cut into windows
+// come later in M3).
+TEST(AbiPrepare, AnAsyncContractOverAStreamedModelIsNotSupported) {
     const Context context;
     const ModelConfig model = gain_with_custom();
     const std::vector<anira_backend_id> candidates = custom_candidates();
     Handler handler(context, model, candidates);
     anira_error err = ANIRA_ERROR_INIT;
     EXPECT_EQ(handler.prepare(ContractHandle(anira::Async{}), &err), ANIRA_ERROR_NOT_SUPPORTED);
-    expect_contains(err.message, "contract: an Async contract");
+    expect_contains(err.message, "is Streamed; in this pre-release an Async job carries Buffer");
     expect_unprepared(handler.m_handler);
 }
 

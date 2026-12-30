@@ -147,8 +147,7 @@ TEST(AbiScheduling, TheCxxHandlerAnswersTheScheduling) {
 
 // AUTO resolves once, from the contract alone (D15): a Hard contract to REALTIME 80, an Async one
 // to REALTIME 50 under a deadline and to NORMAL 0 without one; a pair the contract sets stays as it
-// is. An Async contract is refused at prepare in this pre-release, so its resolution is the rule's
-// alone here.
+// is. The Async contracts are resolved here without a prepare; test_Jobs.cpp prepares them.
 TEST(AbiScheduling, AutoResolvesFromTheContractAlone) {
     const auto resolved = [](const anira::ContractHandle& contract) {
         const anira::capi::Scheduling scheduling =

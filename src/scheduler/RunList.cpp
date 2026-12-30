@@ -37,14 +37,36 @@ bool offer_is_open(const SessionElement& session, const ChunkRef& ref) noexcept 
 }
 
 /// The ring head of `session` that a thread could start now, read into `head` and `ref`: none
-/// while a thread holds a session whose chunks run one at a time, none for an empty ring, and
-/// none while every instance of the head's model is busy (the thread that gives one back looks
-/// at the list behind its release). An offer's own check (offer_is_open) is the caller's.
+/// while a thread holds a session whose chunks run one at a time, none for an empty ring, none
+/// for an Async job while every chunk of its session's pool runs one (the thread that gives one
+/// back looks at the list behind its release), and none while every instance of the head's model
+/// is busy (likewise). An offer's own check (offer_is_open) is the caller's.
 bool head_may_start(const SessionElement& session, uint64_t& head, ChunkRef& ref) noexcept {
     const Actor& actor = session.m_actor;
     if (actor.one_at_a_time() && actor.held()) { return false; }
     if (!actor.peek(head, ref)) { return false; }
+    if (ref.job() && session.free_job_chunks() == 0) { return false; }
     return ref.m_model == nullptr || ref.m_model->free_instances() > 0;
+}
+
+/// What a pick took for an Async job (ChunkRef::job): the ticket's slot and generation beside the
+/// chunk the pick claimed for it.
+Taken taken_job(SessionElement* session,
+                const ChunkRef& ref,
+                uint32_t chunk,
+                engine::Loaded* model,
+                uint32_t instance,
+                bool held,
+                Owed owed) noexcept {
+    return Taken{.m_session = session,
+                 .m_entry = chunk,
+                 .m_job = true,
+                 .m_ticket_slot = ref.m_entry,
+                 .m_job_generation = ref.generation(),
+                 .m_model = model,
+                 .m_instance = instance,
+                 .m_held = held,
+                 .m_owed = owed};
 }
 
 #ifdef ANIRA_TEST_SEAMS
@@ -292,6 +314,9 @@ bool RunList::take(Reader reader, Taken& out) noexcept {
             out.m_owed = owed();
             return false;
         }
+#ifdef ANIRA_TEST_SEAMS
+        pick_seam(PickSeamPoint::Chosen);
+#endif
         Actor& actor = chosen->m_actor;
         if (actor.one_at_a_time()) {
             // The hold first: from it on this thread alone pops the session's ring, so its head
@@ -310,9 +335,21 @@ bool RunList::take(Reader reader, Taken& out) noexcept {
                 owes = owes || !actor.empty();
                 continue;
             }
+            // An Async job runs on a chunk of its session's pool: the holder before this one gave
+            // its chunk back ahead of its let-go, so one is free.
+            uint32_t job_chunk = 0;
+            if (chosen_ref.job() && !chosen->claim_job_chunk(job_chunk)) {
+                actor.let_go();
+                owes = owes || !actor.empty();
+                continue;
+            }
             chosen->m_active_inferences->fetch_add(1, std::memory_order::seq_cst);
             static_cast<void>(actor.pop(chosen_head));
             owes = owes || owed_for_released(nullptr);
+            if (chosen_ref.job()) {
+                out = taken_job(chosen, chosen_ref, job_chunk, nullptr, 0, true, owed());
+                return true;
+            }
             out = Taken{.m_session = chosen,
                         .m_entry = chosen_ref.m_entry,
                         .m_held = true,
@@ -325,11 +362,27 @@ bool RunList::take(Reader reader, Taken& out) noexcept {
             if (actor.pop(chosen_head)) { note_offer_dropped(); }
             continue;
         }
-        // An instance of the chunk's model before the chunk: never a chunk in hand without one.
+        // An Async job's chunk of its session's pool first (within its parallel), then an
+        // instance of the chunk's model before the chunk: never a chunk in hand without one.
+        uint32_t job_chunk = 0;
+        if (chosen_ref.job() && !chosen->claim_job_chunk(job_chunk)) {
+            // Another thread claimed the last free one since the scan: the next scan reads the
+            // session's pool busy.
+            continue;
+        }
+        // A chunk of the pool given back inside this pick, after a race it lost: the pick owes
+        // a unit for it whatever it takes next (a spurious unit at worst), since a scan that read
+        // the pool busy meanwhile passed a job over.
+        const auto give_back_job_chunk = [&]() noexcept {
+            if (!chosen_ref.job()) { return; }
+            chosen->release_job_chunk(job_chunk);
+            owes = true;
+        };
         uint32_t instance = 0;
         if (chosen_ref.m_model != nullptr && !chosen_ref.m_model->try_claim(instance)) {
             // Another thread claimed the last free one since the scan: the next scan reads the
             // model busy.
+            give_back_job_chunk();
             continue;
         }
 #ifdef ANIRA_TEST_SEAMS
@@ -354,6 +407,7 @@ bool RunList::take(Reader reader, Taken& out) noexcept {
         }
         if (!taken) {
             chosen->m_active_inferences->fetch_sub(1, std::memory_order::release);
+            give_back_job_chunk();
             // An instance given back inside this pick: its look is the scan below.
             if (chosen_ref.m_model != nullptr) {
                 chosen_ref.m_model->release(instance);
@@ -362,16 +416,29 @@ bool RunList::take(Reader reader, Taken& out) noexcept {
             }
             continue;
         }
-        // The new head behind the pop, on another model with a free instance (a plan switched
-        // between the two pushes): its push's unit may have gone to a pick that found the old
-        // head blocked, so this pick owes one.
+        // The new head behind the pop, when it may start: on another model with a free instance
+        // (a plan switched between the two pushes), its push's unit may have gone to a pick that
+        // found the old head blocked; an Async job, whatever its model, since its ring has
+        // several producers and its push's unit may have gone to a pick that found this head
+        // claimed but not yet published (Actor::peek). Either way this pick owes one.
         uint64_t next_head = 0;
         ChunkRef next;
-        if (actor.peek(next_head, next) && next.m_model != chosen_ref.m_model &&
-            (next.m_model == nullptr || next.m_model->free_instances() > 0)) {
+        if (actor.peek(next_head, next) && (next.job() || next.m_model != chosen_ref.m_model) &&
+            (next.m_model == nullptr || next.m_model->free_instances() > 0) &&
+            (!next.job() || chosen->free_job_chunks() > 0)) {
             owes = true;
         }
         owes = owes || owed_for_released(chosen_ref.m_model);
+        if (chosen_ref.job()) {
+            out = taken_job(chosen,
+                            chosen_ref,
+                            job_chunk,
+                            chosen_ref.m_model,
+                            instance,
+                            false,
+                            owed());
+            return true;
+        }
         out = Taken{.m_session = chosen,
                     .m_entry = chosen_ref.m_entry,
                     .m_offer = chosen_ref.offer(),

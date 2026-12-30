@@ -164,6 +164,7 @@ anira_add_test_binary(test_scheduler WHITE_BOX
 	scheduler/test_RunListSessions.cpp
 	scheduler/test_InferenceThread.cpp
 	scheduler/test_Actor.cpp
+	scheduler/test_JobTable.cpp
 	scheduler/test_RunList.cpp
 	scheduler/test_LatencyCalculator.cpp
 	scheduler/test_OneSidedStreamingInternals.cpp
@@ -172,6 +173,7 @@ anira_add_test_binary(test_scheduler WHITE_BOX
 	scheduler/test_SessionElement.cpp
 	scheduler/test_StatefulOrdering.cpp
 	scheduler/test_TensorStems.cpp
+	scheduler/test_TensorRun.cpp
 	scheduler/test_TimeEstimate.cpp
 	scheduler/test_Wait.cpp
 	scheduler/test_Warmup.cpp
@@ -278,6 +280,7 @@ anira_add_test_binary(test_abi WHITE_BOX
 	abi/test_Dtypes.cpp
 	abi/test_Tensor.cpp
 	abi/test_Compat.cpp
+	abi/test_Jobs.cpp
 )
 # capi_internal.h (the firewall probe), the generated tables under src/capi/ and the C handler's
 # body (handler_support.h).

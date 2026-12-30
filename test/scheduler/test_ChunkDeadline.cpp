@@ -307,6 +307,7 @@ struct Rig {
         : m_context(threads)
         , m_model(std::move(model))
         , m_engine(engine_flags)
+        , m_pass_overs(m_engine)
         , m_handler(m_context,
                     m_model,
                     std::span<const anira_backend_id>{},
@@ -316,6 +317,9 @@ struct Rig {
     anira_test::Context m_context;
     anira::ModelConfig m_model;
     FlaggedGateEngine m_engine;
+    /// A chunk passed over while the gate is closed stays in flight, as one that runs would: the
+    /// stamps the tests read do not depend on when a thread took it (#338).
+    anira_test::PassOversAtTheGate m_pass_overs;
     anira_test::Handler m_handler;
 };
 

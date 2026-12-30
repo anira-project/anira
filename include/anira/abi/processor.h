@@ -112,8 +112,8 @@
  * accessors, the eight context accessors and the two default bodies are ANIRA_NONBLOCKING, so a
  * real-time processor body is composed of nonblocking calls, and an author who wants the
  * compiler's check declares the callback [[clang::nonblocking]] (ANIRA_NONBLOCKING) themselves.
- * In this pre-release the contract is Hard, so ticket is ANIRA_TICKET_INVALID. variant is the
- * variant of the chunk's plan: its index in the inference stage's list.
+ * ticket is the job's anira_ticket under an Async contract, ANIRA_TICKET_INVALID under a Hard
+ * one. variant is the variant of the chunk's plan: its index in the inference stage's list.
  */
 
 #include <stddef.h>
@@ -372,13 +372,13 @@ typedef struct anira_processor_ctx {
     /**
      * The chunk's position in the handler's chunk pool: 0 .. anira_handler_num_entries() - 1
      * (anira_prepare_info.num_entries), the same value in every phase of the chunk, its reset
-     * included, reused by a later chunk once this one has completed (under an Async contract
-     * the slot part of the ticket). Chunks of one handler may be in flight on several inference
-     * threads at once, and one entry holds one chunk at a time: the index of a per-chunk
-     * scratch the processor sized at prepare with anira_handler_num_entries, so that what
-     * pre_process pops or computes for a chunk is found again by before_inference, and what
-     * before_inference keeps is found again by after_inference (the two halves of an
-     * overlap-add, for one), without an allocation.
+     * included, reused by a later chunk once this one has completed (under an Async contract a
+     * chunk of the pool of parallel chunks, which a later job reuses; the job is the ticket).
+     * Chunks of one handler may be in flight on several inference threads at once, and one
+     * entry holds one chunk at a time: the index of a per-chunk scratch the processor sized at
+     * prepare with anira_handler_num_entries, so that what pre_process pops or computes for a
+     * chunk is found again by before_inference, and what before_inference keeps is found again
+     * by after_inference (the two halves of an overlap-add, for one), without an allocation.
      */
     uint32_t entry;
     /**

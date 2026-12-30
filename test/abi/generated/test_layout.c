@@ -21,6 +21,7 @@
 #include <anira/abi/processor.h>
 #include <anira/abi/engine.h>
 #include <anira/abi/handler.h>
+#include <anira/abi/ticket.h>
 #include <anira/abi/draft/tensor_platform.h>
 
 _Static_assert(sizeof(anira_status) == 4, "anira_status is a 32-bit enum");
@@ -502,6 +503,37 @@ _Static_assert(offsetof(anira_plan_ext, struct_size) == 0, "anira_plan_ext.struc
 _Static_assert(offsetof(anira_plan_info, struct_size) == 0, "anira_plan_info.struct_size first");
 
 _Static_assert(offsetof(anira_plan_query, struct_size) == 0, "anira_plan_query.struct_size first");
+
+_Static_assert(offsetof(anira_ticket_info, struct_size) == 0, "anira_ticket_info.struct_size first");
+_Static_assert(sizeof(anira_ticket_info) ==
+                   sizeof(((const anira_ticket_info*)0)->struct_size) +
+                   sizeof(((const anira_ticket_info*)0)->status) +
+                   sizeof(((const anira_ticket_info*)0)->plan) +
+                   sizeof(((const anira_ticket_info*)0)->chunks) +
+                   sizeof(((const anira_ticket_info*)0)->chunks_done) +
+                   sizeof(((const anira_ticket_info*)0)->chunks_in_order) +
+                   sizeof(((const anira_ticket_info*)0)->input_copies) +
+                   sizeof(((const anira_ticket_info*)0)->output_copies) +
+                   sizeof(((const anira_ticket_info*)0)->submit_ms) +
+                   sizeof(((const anira_ticket_info*)0)->start_ms) +
+                   sizeof(((const anira_ticket_info*)0)->end_ms) +
+                   sizeof(((const anira_ticket_info*)0)->deadline_ms) +
+                   sizeof(((const anira_ticket_info*)0)->sequence) +
+                   sizeof(((const anira_ticket_info*)0)->discontinuity),
+               "anira_ticket_info has no implicit padding");
+
+_Static_assert(offsetof(anira_job_counts, struct_size) == 0, "anira_job_counts.struct_size first");
+_Static_assert(sizeof(anira_job_counts) ==
+                   sizeof(((const anira_job_counts*)0)->struct_size) +
+                   sizeof(((const anira_job_counts*)0)->submitted) +
+                   sizeof(((const anira_job_counts*)0)->refused) +
+                   sizeof(((const anira_job_counts*)0)->open) +
+                   sizeof(((const anira_job_counts*)0)->pending) +
+                   sizeof(((const anira_job_counts*)0)->done) +
+                   sizeof(((const anira_job_counts*)0)->late) +
+                   sizeof(((const anira_job_counts*)0)->cancelled) +
+                   sizeof(((const anira_job_counts*)0)->failed),
+               "anira_job_counts has no implicit padding");
 
 int main(void) {
     printf("struct anira_error size %u align %u\n", (unsigned)sizeof(anira_error), (unsigned)_Alignof(anira_error));

@@ -48,8 +48,9 @@ the State pair. Its life, under a Hard contract:
 
 The pool of chunks is sized at prepare from the latency's closed form (twice the chunks the stream
 keeps in flight, so a wait-free ``reset`` never runs short; :doc:`latency`, *Inference slots*).
-Under an Async contract, refused at prepare in this pre-release, every phase runs on an inference
-thread.
+Under an Async contract every phase of a job runs on an inference thread, on a chunk of a pool
+of ``parallel`` chunks that the job claims when a thread takes it; its tensors are bound in place
+or staged into the chunk's storage (:ref:`usage-async`).
 
 The plan table
 --------------
@@ -177,7 +178,10 @@ session's work is touched.
 A stateful model (``ANIRA_MODEL_STATEFUL``, or a declared State pair) has no shared instance: each
 of its handlers is *exclusive*, its inferences run one at a time and in submission order on what
 the handler's own prepare built. On the inference threads the run list holds such a session while
-one of its chunks runs, and a pick passes over it until the thread that holds it lets go.
+one of its chunks runs, and a pick passes over it until the thread that holds it lets go. That
+thread then looks at the whole run list, as one that gives an instance back does, and wakes a
+thread for any chunk that may start: also for one whose wake-up its own pick used up, when a
+chunk was pushed while the pick held its session, or while another pick read the list.
 
 What one load shares
 --------------------

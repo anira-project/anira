@@ -16,7 +16,7 @@ include_guard(GLOBAL)
 set(ANIRA_PUBLIC_UMBRELLAS anira anira_all)
 set(ANIRA_PUBLIC_PLATFORM anira_em)
 set(ANIRA_PUBLIC_ABI export status version enums log tensor config context core thread lifecycle
-    processor engine handler draft/tensor_platform)
+    processor engine handler ticket draft/tensor_platform)
 set(ANIRA_PUBLIC_CXX anira.hpp compat/v2.hpp)
 
 # Every header file under include/anira must be one of the above.

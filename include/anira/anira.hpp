@@ -1084,8 +1084,9 @@ struct Hard {
     Scheduling scheduling{};
 };
 
-/// Jobs without a real-time deadline: the offline posture. An Async contract is refused at
-/// prepare in this pre-release; ContractHandle::async() reads one back.
+/// Jobs without a real-time deadline: the offline posture. A handler prepares under an Async
+/// contract and runs its jobs through the C entries of anira/abi/ticket.h in this pre-release (the
+/// C++ Ticket comes later in M3); ContractHandle::async() reads one back.
 struct Async {
     /// The per-job deadline, the clock starting at submit (anira_contract_async_set_deadline,
     /// the contract file's "deadline_ms"); std::nullopt, the default, is none. At most
