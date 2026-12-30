@@ -814,7 +814,9 @@ latency was sized for); Async handlers of one model share their load.
 - **Parallel** (``parallel``; ``"parallel"``): the most inferences of the handler that run at once.
   0, the default, is auto: the instance count of the load the handler runs on, so a stateless job's
   chunks fill every instance; a stateful handler runs one at a time. A value below auto leaves
-  threads to everything else, an offline render beside a stream.
+  threads to everything else, an offline render beside a stream. On the threads that serve
+  ``REALTIME`` work the Hard reserve bounds every Async handler's inferences together as well
+  (:ref:`scheduling-reserve`).
 - **Max tickets** (``max_tickets``; ``"max_tickets"``): the most tickets the handler holds open,
   from a job's submit to its ticket's close; a submit beyond it is ``ANIRA_ERROR_CAPACITY``. 0, the
   default, is auto: ``parallel + 1`` under a deadline, 64 without.

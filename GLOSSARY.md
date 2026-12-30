@@ -37,10 +37,19 @@ _Avoid_: thread priority, OS priority (the thread policy's)
 
 **Fair share**:
 The NORMAL run list's order: each NORMAL Async handler gets the normal threads' time in proportion to
-its weight, the kernel's weight of its nice value (nice 0 1024, nice 5 335, about a third). The
-handler furthest behind in run time over weight goes next; one back from idle starts level with the
-others.
+its weight, the kernel's weight of its nice value (nice 0 1024, nice 5 335, about a third). Its
+session's **virtual time** is the run time its jobs took over that weight; the session furthest
+behind in virtual time goes next. The list's **floor** is the least virtual time of the sessions
+with work, never lowered: a session back from idle starts there, level with the others.
 _Avoid_: round robin, CFS (the kernel's), quota
+
+**Semaphore rule**:
+Which semaphore a chunk's unit is posted on, so that a thread that holds a unit finds work it may
+run: REALTIME work's on the REALTIME list's, where every thread that serves REALTIME work sleeps;
+NORMAL work's on the NORMAL list's while a thread serves NORMAL work alone, else, beside a thread of
+both classes, on the REALTIME list's, whose every thread then takes NORMAL work behind REALTIME work,
+within the Hard reserve.
+_Avoid_: wake rule, routing table
 
 **Hard reserve**:
 The threads that serve REALTIME work which the prepared Hard handlers' parallel inferences keep from
@@ -75,10 +84,11 @@ _Avoid_: ticket (the Async contract's handle of a submitted job), shared chunk
 **Run list**:
 The core's list of the sessions of one scheduling class whose inferences run on the inference
 threads, each with a ring of the chunks it handed them. On the REALTIME list (every Hard handler's,
-the REALTIME Async handlers') an inference thread takes the chunk of the highest priority first, then
-the one due first, then the sessions in turn; on the NORMAL list the session of the fair share's. A chunk whose block was already missed, of a stateless
-session under worker execution whose outputs all stream and whose processor fills no phase after
-pre_process, is passed over: zeros, unrun.
+the REALTIME Async handlers') an inference thread takes the chunk of the highest priority first,
+then the one due first, then the sessions in turn; on the NORMAL list the session the fair share
+names. A chunk whose block was already missed, of a stateless session under worker execution whose
+outputs all stream and whose processor fills no phase after pre_process, is passed over: zeros,
+unrun.
 _Avoid_: job queue, inference queue, dispatch gate
 
 **Actor**:

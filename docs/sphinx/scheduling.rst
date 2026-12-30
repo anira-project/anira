@@ -135,9 +135,14 @@ Async load.
 
 When the Hard handlers reserve every realtime thread, the Async jobs still take one, so that they
 run at all. The prepare that makes it so, whichever handler's it is, logs a Warning naming the
-sessions: ``Hard sessions reserve all 2 realtime threads (sessions 0, 2 parallel inferences); Async
-work takes one anyway (sessions 1) and a Hard latency may miss while it runs: raise the realtime
-thread count ...``. Raise the realtime threads, or run the Async work as ``NORMAL``.
+handlers by their handles: ``Hard sessions reserve all 2 realtime threads (handlers 0x5571a0
+(session 0), 2 parallel inferences); Async work takes one anyway (handlers 0x5572f0 (session 1))
+and a Hard latency may miss while it runs: raise the realtime thread count ...``. Raise the
+realtime threads, or run the Async work as ``NORMAL``.
+
+The threads counted are the ones that serve ``REALTIME`` work: anira's from their start, a host's
+thread object from its making (``anira_inference_thread_create``; it may be pumped without a
+start).
 
 .. _scheduling-threads:
 
