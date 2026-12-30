@@ -131,6 +131,11 @@ public:
     /// valid only if pop(head) succeeds afterwards.
     bool peek(uint64_t& head, ChunkRef& ref) const noexcept ANIRA_NONBLOCKING;
 
+    /// peek(), with the tail it read beside the head (sequentially consistent): `tail` > `head` + 1
+    /// when an entry was pushed behind the head before the read (RunList::take: the single
+    /// producer pushed it behind the head's push and that push's look).
+    bool peek(uint64_t& head, uint64_t& tail, ChunkRef& ref) const noexcept ANIRA_NONBLOCKING;
+
     /// Consumer: takes the entry at `head` (peek()'s); false when another consumer took it.
     bool pop(uint64_t head) noexcept ANIRA_NONBLOCKING;
 

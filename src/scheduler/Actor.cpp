@@ -95,8 +95,14 @@ bool Actor::push_shared(const ChunkRef& ref) noexcept ANIRA_NONBLOCKING {
 }
 
 bool Actor::peek(uint64_t& head, ChunkRef& ref) const noexcept ANIRA_NONBLOCKING {
+    uint64_t tail = 0;
+    return peek(head, tail, ref);
+}
+
+bool Actor::peek(uint64_t& head, uint64_t& tail, ChunkRef& ref) const noexcept ANIRA_NONBLOCKING {
     head = m_head.load(std::memory_order::seq_cst);
-    if (head == m_tail.load(std::memory_order::seq_cst)) { return false; }
+    tail = m_tail.load(std::memory_order::seq_cst);
+    if (head == tail) { return false; }
     const Slot& slot = m_slots[head % m_capacity];
     // Several producers: the position may be claimed and its entry not yet published.
     if (m_multi_producer && slot.m_sequence.load(std::memory_order::seq_cst) != head + 1) {

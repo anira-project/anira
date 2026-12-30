@@ -83,11 +83,12 @@
  * of the pool with the hold, and an instance (another handler's chunk may start on it), so it
  * may post two units, the second with a wake. A pick owes a unit too where it gave one back or
  * made a chunk startable that it did not take (Taken::m_owed), and where it took a chunk whose
- * push's look reads what it claimed (the hold, an instance: Taken::m_push_looks_at_claim) while
- * its scan saw another session whose chunk may start, or NORMAL work riding on its semaphore may
- * start (InferenceThread::pick): the unit it came with may have stood for that chunk, and the
- * push's look, behind the claim, posted none for the chunk taken (#337's follow-up; spurious
- * when the look came first). A Hard chunk whose ring holds an earlier one gets no unit from its
+ * push's look reads what it claimed (the hold, an instance) and may still be ahead of it (the
+ * last on its ring at its read: Taken::m_push_looks_at_claim) while its scan saw another session
+ * whose chunk may start, or NORMAL work riding on its semaphore may start
+ * (InferenceThread::pick): the unit it came with may have stood for that chunk, and the push's
+ * look, behind the claim, posted none for the chunk taken (#337's follow-up; spurious when the
+ * look came first). A Hard chunk whose ring holds an earlier one gets no unit from its
  * push when its session's chunks run one at a time (the holder of the earlier one looks behind
  * its let-go); a job's push posts always.
  * Each pair is a store and a load on either side, all sequentially consistent: a push and the
@@ -174,12 +175,15 @@ struct Taken {
     /// with).
     bool m_owed_across = false;
     /// The chunk's push posts its unit only by a look at what this pick claimed
-    /// (RunLists::post_for_chunk): a Hard chunk or an offer that took the hold of its session
-    /// (one at a time) or an instance of its model, never a job (whose push posts always). Taken
-    /// between its push and that look, the look reads the claim and posts nothing, and the unit
-    /// this pick came with, which may have stood for another chunk, is spent on this one: the pick
-    /// owes it when its scan saw another session whose chunk may start (m_owed), and its caller
-    /// when NORMAL work that rides on the REALTIME semaphore may start (InferenceThread::pick).
+    /// (RunLists::post_for_chunk), and that look may still be ahead of the pick: a Hard chunk or
+    /// an offer that took the hold of its session (one at a time) or an instance of its model,
+    /// never a job (whose push posts always), and the last on its ring at the pick's read (a
+    /// driver pushes the next chunk behind the look, so one with another behind it had its look
+    /// first). Taken between its push and that look, the look reads the claim and posts nothing,
+    /// and the unit this pick came with, which may have stood for another chunk, is spent on this
+    /// one: the pick owes it when its scan saw another session whose chunk may start (m_owed), and
+    /// its caller when NORMAL work that rides on the REALTIME semaphore may start
+    /// (InferenceThread::pick).
     bool m_push_looks_at_claim = false;
 };
 

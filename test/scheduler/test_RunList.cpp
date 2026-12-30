@@ -627,13 +627,15 @@ TEST(RunList, APushsLookPostsOnlyForAChunkThatMayStart) {
 // last instance of its model, the hold of a session whose chunks run one at a time) owes a unit
 // when its scan saw another session whose chunk may start: taken between its push and that look,
 // the look posts nothing, and the unit the pick came with may have stood for that other chunk.
-// Not alone on the list; not for a chunk whose push posts whatever the pick claims (no instance to
-// claim), nor for a job (a submit posts always).
+// Not alone on the list; not for a chunk with another behind it on its ring at the pick's read
+// (the driver pushed that one behind this one's look); not for a chunk whose push posts whatever
+// the pick claims (no instance to claim), nor for a job (a submit posts always).
 TEST(RunList, APickThatTakesAChunkItsPushsLookReadsOwesWhenAnotherMayStart) {
     struct Case {
         const char* m_what = "";
-        bool m_held = false;   ///< the chunk's session runs one chunk at a time
-        bool m_model = false;  ///< the chunk claims an instance
+        bool m_held = false;    ///< the chunk's session runs one chunk at a time
+        bool m_model = false;   ///< the chunk claims an instance
+        bool m_behind = false;  ///< a second chunk of its session pushed behind it
         bool m_job = false;    ///< the other session's head is a job (else a chunk without a model)
         bool m_other = false;  ///< the other session has work
         bool m_looks = false;  ///< Taken::m_push_looks_at_claim
@@ -657,12 +659,20 @@ TEST(RunList, APickThatTakesAChunkItsPushsLookReadsOwesWhenAnotherMayStart) {
                   .m_other = true,
                   .m_looks = true,
                   .m_owes = true},
+             Case{.m_what = "an instance, a chunk behind it",
+                  .m_model = true,
+                  .m_behind = true,
+                  .m_other = true},
+             Case{.m_what = "a hold, a chunk behind it",
+                  .m_held = true,
+                  .m_behind = true,
+                  .m_other = true},
              Case{.m_what = "no claim the look reads", .m_other = true},
          }) {
         SCOPED_TRACE(c.m_what);
         auto model = slots_only(1);
         auto other_model = slots_only(2);
-        const StandIn hard(90, 1, c.m_held);
+        const StandIn hard(90, 2, c.m_held);
         const StandIn other(50, 1);
         const JobStandIn jobs(50, 1, 4);
         RunList list;
@@ -670,6 +680,7 @@ TEST(RunList, APickThatTakesAChunkItsPushsLookReadsOwesWhenAnotherMayStart) {
         list.add(hard.session());
         list.add(c.m_job ? jobs.session() : other.session());
         ASSERT_TRUE(hard.push(0, 100, c.m_model ? model.get() : nullptr));
+        if (c.m_behind) { ASSERT_TRUE(hard.push(1, 200, c.m_model ? model.get() : nullptr)); }
         if (c.m_other) {
             ASSERT_TRUE(c.m_job ? jobs.push(0, INT64_MAX, other_model.get()) : other.push(0, 900));
         }
@@ -680,10 +691,8 @@ TEST(RunList, APickThatTakesAChunkItsPushsLookReadsOwesWhenAnotherMayStart) {
         EXPECT_EQ(taken.m_owed,
                   c.m_owes ? anira::scheduler::Owed::Unit : anira::scheduler::Owed::Nothing);
         give_back(taken);
-        if (c.m_other) {
-            ASSERT_TRUE(list.take(reader, taken));
-            EXPECT_FALSE(taken.m_push_looks_at_claim) << "a job, or a chunk without a model";
-            if (c.m_job) {
+        while (list.take(reader, taken)) {
+            if (taken.m_job) {
                 give_back_job(taken);
             } else {
                 give_back(taken);
