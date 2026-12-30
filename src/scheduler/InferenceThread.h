@@ -182,10 +182,13 @@ public:
      * @brief The pick of a step, without its run: takes what may start now (RunList::take on the
      * lists the thread serves) and settles the units the pick owes, as pick_and_run() does
      *
+     * Beside what RunList::take owes, a REALTIME pick that took a chunk whose push's look reads
+     * its claim (Taken::m_push_looks_at_claim) owes the unit it came with while NORMAL work rides
+     * on its semaphore and may start (one look at the NORMAL list, RunList::any_startable).
      * pick_and_run() is this and then run_taken(); a white-box test calls the two halves of a
-     * job's step apart (pick() and finish_job()), with no thread and nothing run between them,
-     * to drive the units' protocol deterministically. The caller holds a unit of the thread's
-     * semaphore (sleep_list()), or none: a pick that takes nothing drops it.
+     * step apart (pick(), then finish_job() or finish_chunk()), with no thread and nothing run
+     * between them, to drive the units' protocol deterministically. The caller holds a unit of
+     * the thread's semaphore (sleep_list()), or none: a pick that takes nothing drops it.
      *
      * @param taken What the pick took, valid when it returns true
      * @param looping Called from the object's own loop, whose next look comes at once
@@ -201,6 +204,18 @@ public:
      * session's in-flight count
      */
     void finish_job(const Taken& taken, bool looping, SessionElement::PlanSlot* counted) noexcept;
+
+    /**
+     * @brief The end of a chunk a pick took, behind its done signal (run_taken() after the chunk
+     * ran, was passed over or completed as zeros): gives back the instance and the hold and looks
+     * at the lists its semaphore counts (look_and_post), then `slot` (the chunk's count on its
+     * plan slot, null for none), counts a hybrid offer as served (`served`) or dropped, and last
+     * gives back the session's in-flight count
+     */
+    void finish_chunk(const Taken& taken,
+                      bool looping,
+                      SessionElement::PlanSlot* slot,
+                      bool served) noexcept;
 
     /**
      * @brief Run the main processing loop.

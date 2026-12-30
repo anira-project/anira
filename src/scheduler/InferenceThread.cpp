@@ -619,6 +619,15 @@ bool InferenceThread::pick(Taken& taken, bool looping) {
         took = m_lists.m_realtime.take(m_realtime_reader.get(), taken, &m_lists.m_reserve);
         realtime_owed = taken.m_owed;
         realtime_across = taken.m_owed_across;
+        // A chunk whose push's look reads this pick's claim, taken while the REALTIME list showed
+        // nothing else that may start (Taken::m_push_looks_at_claim): the unit this pick came
+        // with may have stood for NORMAL work that rides on this semaphore, and is owed while
+        // such work may start.
+        if (took && taken.m_push_looks_at_claim && realtime_owed == Owed::Nothing &&
+            m_lists.normal_on_realtime() &&
+            m_lists.m_normal.any_startable(m_normal_reader.get(), &m_lists.m_reserve)) {
+            realtime_owed = Owed::Unit;
+        }
         if (!took && realtime_owed != Owed::UnitToASleeper && m_lists.normal_on_realtime()) {
             took = m_lists.m_normal.take(m_normal_reader.get(), taken, &m_lists.m_reserve);
             normal_owed = taken.m_owed;
@@ -811,10 +820,9 @@ void InferenceThread::run_taken(const Taken& taken, bool looping) noexcept {
     // last).
     const InFlight in_flight;
     // The session lives while its in-flight count holds this chunk (the pick took it): the count
-    // goes back last, below, and nothing of the session is touched behind it (its release waits
-    // for the count and frees it on the control thread).
+    // goes back last (finish_chunk), and nothing of the session is touched behind it (its release
+    // waits for the count and frees it on the control thread).
     SessionElement& session = *taken.m_session;
-    std::atomic<int>& active = *session.m_active_inferences;
     const std::shared_ptr<SessionElement::ThreadSafeStruct>& chunk_ptr =
         session.m_struct_pool[taken.m_entry];
     SessionElement::ThreadSafeStruct& chunk = *chunk_ptr;
@@ -889,6 +897,15 @@ void InferenceThread::run_taken(const Taken& taken, bool looping) noexcept {
             }
         }
     }
+    finish_chunk(taken, looping, slot, served);
+}
+
+void InferenceThread::finish_chunk(const Taken& taken,
+                                   bool looping,
+                                   SessionElement::PlanSlot* slot,
+                                   bool served) noexcept {
+    SessionElement& session = *taken.m_session;
+    std::atomic<int>& active = *session.m_active_inferences;
     // Behind the done signal, what the pick took goes back (the instance, the hold), and then the
     // thread looks at the whole list (RunList.h: the posts): a chunk that may start now gets a
     // unit. Not only the one its release or let-go made startable: the unit this pick consumed

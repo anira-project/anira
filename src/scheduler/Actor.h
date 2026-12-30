@@ -4,6 +4,7 @@
 #include <anira/abi/export.h>
 
 #include <atomic>
+#include <cassert>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -131,6 +132,26 @@ public:
     /// valid only if pop(head) succeeds afterwards.
     bool peek(uint64_t& head, ChunkRef& ref) const noexcept ANIRA_NONBLOCKING;
 
+    /**
+     * @brief The single producer, behind its look at the entry it pushed last and that look's
+     * unit (RunLists::post_for_chunk): marks every entry pushed so far as looked at
+     *
+     * A release store of the tail, behind the look's loads: a pick that reads the mark (looked(),
+     * acquire) before its claim knows that the look of every entry below it read nothing the
+     * claim wrote (RunList::take, Taken::m_push_looks_at_claim). Wait-free; never on a ring of
+     * several producers (an Async job's push posts always).
+     */
+    void mark_looked() noexcept ANIRA_NONBLOCKING {
+        assert(!m_multi_producer && "a ring of several producers has no look to mark");
+        m_looked.store(m_tail.load(std::memory_order::relaxed), std::memory_order::release);
+    }
+
+    /// The entries whose push's look is marked (mark_looked()): an entry at an index below it had
+    /// its look before this read (acquire).
+    uint64_t looked() const noexcept ANIRA_NONBLOCKING {
+        return m_looked.load(std::memory_order::acquire);
+    }
+
     /// Consumer: takes the entry at `head` (peek()'s); false when another consumer took it.
     bool pop(uint64_t head) noexcept ANIRA_NONBLOCKING;
 
@@ -240,7 +261,8 @@ private:
                   "lock-free 64-bit atomics");
 
     /// The next entry to pop: the consumers' (compare-and-swap). On the consumers' line, beside
-    /// what a pick reads with it and the hold it takes; the producer's tail on a line of its own.
+    /// what a pick reads with it and the hold it takes; the producer's tail and the look's mark on
+    /// a line of their own.
     alignas(k_false_sharing_span) std::atomic<uint64_t> m_head{0};
     std::unique_ptr<Slot[]> m_slots;  // NOLINT(modernize-avoid-c-arrays) sized at prepare
     size_t m_capacity = 0;
@@ -253,6 +275,9 @@ private:
     /// The next entry to push: the single producer's alone, or claimed by a compare-and-swap of
     /// the producers of a multi-producer ring.
     alignas(k_false_sharing_span) std::atomic<uint64_t> m_tail{0};
+    /// The entries below it had their push's look (mark_looked()): on the producer's line, which
+    /// a pick's peek reads already.
+    std::atomic<uint64_t> m_looked{0};
 };
 
 }  // namespace scheduler

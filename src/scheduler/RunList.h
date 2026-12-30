@@ -53,13 +53,11 @@
  * that needed no unit, or two posts stood for one chunk: then the unit is dropped (a spurious
  * wake, never a lost one). A unit is posted:
  * - by the submitting call, for each chunk it pushed that may start now as the look behind that
- *   push reads it (each push its own look: an earlier push's says nothing of a let-go or a
- *   release since): a session not held, and a free instance of the chunk's model. A known gap,
- *   outside the exhaustive search of the units (test/scheduler/test_UnitProtocol.cpp, which
- *   searches Async jobs) and to be closed before #340 merges: a pick that takes the chunk
- *   between its push and that look, holding a unit that stood for another chunk, claims the hold
- *   or the last instance, the look posts nothing, and the other chunk waits for the taker's look
- *   behind its own chunk (the Async submit posts always for this reason);
+ *   push reads it (RunLists::post_for_chunk; each push its own look: an earlier push's says
+ *   nothing of a let-go or a release since): a session not held, and a free instance of the
+ *   chunk's model. The driver posts nothing more: a pick that takes the chunk between its push
+ *   and that look, holding a unit that stood for another chunk, claims the hold or the last
+ *   instance, and the look posts nothing; that pick owes its unit instead (below);
  * - by a submit, for its job, always (RunLists::post_for_job): a pick may take the job between
  *   its push and this post, holding a unit that stood for another chunk, which this unit then
  *   stands for; a job that may not start now makes it a spurious one;
@@ -84,9 +82,15 @@
  * wakes one. A job's taker gives back two things, each followed by a look: its session's chunk
  * of the pool with the hold, and an instance (another handler's chunk may start on it), so it
  * may post two units, the second with a wake. A pick owes a unit too where it gave one back or
- * made a chunk startable that it did not take (Taken::m_owed); a Hard chunk whose ring holds an
- * earlier one gets no unit from its push when its session's chunks run one at a time (the
- * holder of the earlier one looks behind its let-go); a job's push posts always.
+ * made a chunk startable that it did not take (Taken::m_owed), and where it took a chunk whose
+ * push's look reads what it claimed (the hold, an instance) and may still be ahead of it (its
+ * mark, Actor::mark_looked, not read before the claim: Taken::m_push_looks_at_claim) while its
+ * scan saw another session whose chunk may start, or NORMAL work riding on its semaphore may start
+ * (InferenceThread::pick): the unit it came with may have stood for that chunk, and the push's
+ * look, behind the claim, posted none for the chunk taken (#337's follow-up; spurious when the
+ * look came first). A Hard chunk whose ring holds an earlier one gets no unit from its
+ * push when its session's chunks run one at a time (the holder of the earlier one looks behind
+ * its let-go); a job's push posts always.
  * Each pair is a store and a load on either side, all sequentially consistent: a push and the
  * pusher's look at the hold or the instances against a let-go or a release and that thread's
  * look at the list. Either the pusher sees the session free or the instance given back and
@@ -123,9 +127,11 @@ namespace scheduler {
 enum class Owed : uint8_t {
     /// Nothing.
     Nothing,
-    /// A unit: one it gave back (out of attempts), or one for a chunk it made startable that its
+    /// A unit: one it gave back (out of attempts), one for a chunk it made startable that its
     /// own scan did not take (a let-go with chunks behind it, an instance given back after a lost
-    /// race unless the chunk it took runs on it, a new head on another model behind its pop). Its
+    /// race unless the chunk it took runs on it, a new head on another model behind its pop), or
+    /// the one it came with, spent on a chunk whose push's look reads its claim, while its scan
+    /// saw another chunk that may start (Taken::m_push_looks_at_claim). Its
     /// caller adds it alone when its own next look comes at once, and posts it with a wake
     /// otherwise (InferenceThread::pick_and_run).
     Unit,
@@ -168,6 +174,16 @@ struct Taken {
     /// stands for the list's own work (the picked session's next chunk, the unit the pick came
     /// with).
     bool m_owed_across = false;
+    /// The chunk's push posts its unit only by a look at what this pick claimed
+    /// (RunLists::post_for_chunk), and that look may still be ahead of the pick: a Hard chunk or
+    /// an offer that took the hold of its session (one at a time) or an instance of its model,
+    /// never a job (whose push posts always), whose look's mark (Actor::mark_looked) the pick did
+    /// not read before its claim. Taken between its push and that look, the look reads the claim
+    /// and posts nothing, and the unit this pick came with, which may have stood for another
+    /// chunk, is spent on this one: the pick owes it when its scan saw another session whose chunk
+    /// may start (m_owed), and its caller when NORMAL work that rides on the REALTIME semaphore may
+    /// start (InferenceThread::pick).
+    bool m_push_looks_at_claim = false;
 };
 
 /**

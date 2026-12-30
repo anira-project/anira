@@ -322,6 +322,23 @@ bool RunList::take(Reader reader, Taken& out, Reserve* reserve) noexcept {
         owes_across = owes_across || released_async;
     };
     const auto owed = [&owes]() noexcept { return owes ? Owed::Unit : Owed::Nothing; };
+    // A chunk whose push's look reads what this pick claims and may still be ahead of it
+    // (Taken::m_push_looks_at_claim): the unit this pick came with may be spent on it, and is owed
+    // when the scan saw another session whose chunk may start (a spurious unit when the look came
+    // first, or when that chunk had a unit of its own; a stale offer's session counts too).
+    const auto owe_for_push_look = [&owes](size_t startable) noexcept {
+        if (startable > 1) { owes = true; }
+    };
+    // Whether the push's look of the chunk at `head` was not marked (Actor::mark_looked) at the
+    // read of `looked`, before this pick's claim: the look may still be ahead of the claim. A
+    // mark read there (release, acquire) puts the look's loads before the claim, so they read
+    // nothing it wrote. A mark read behind the claim proves nothing: the look may have read the
+    // claim and marked behind it. The hold path compares the value read before the claim with the
+    // head it finds behind the hold (a holder ran the scan's): the value covers that head only
+    // when it lies above it.
+    const auto look_pending = [](uint64_t head, uint64_t looked) noexcept {
+        return looked <= head;
+    };
     const auto owed_across = [&owes, &owes_across]() noexcept { return owes && owes_across; };
     // Every attempt below that does not take a chunk lost a race to another thread: the last
     // free instance of a model the scan read free, the chunk, or the hold of a session whose
@@ -338,6 +355,8 @@ bool RunList::take(Reader reader, Taken& out, Reserve* reserve) noexcept {
             m_order == Order::FairShare ? m_floor.load(std::memory_order::relaxed) : 0;
         uint64_t chosen_vtime = 0;
         uint64_t active_min = UINT64_MAX;
+        // The sessions whose chunk may start at this scan, the chosen one among them.
+        size_t startable = 0;
         for (size_t i = 0; i < count; ++i) {
             SessionElement* const session =
                 Section::session_of(table.m_entries[(start + i) % count]);
@@ -348,6 +367,7 @@ bool RunList::take(Reader reader, Taken& out, Reserve* reserve) noexcept {
             uint64_t head = 0;
             ChunkRef ref;
             if (!head_may_start(*session, head, ref, reserve)) { continue; }
+            ++startable;
             if (m_order == Order::FairShare) {
                 // The session furthest behind in virtual time, one below the floor counted at
                 // the floor; a tie keeps the first in turn.
@@ -385,6 +405,9 @@ bool RunList::take(Reader reader, Taken& out, Reserve* reserve) noexcept {
         pick_seam(PickSeamPoint::Chosen);
 #endif
         Actor& actor = chosen->m_actor;
+        // The look's mark, read before the claims below (look_pending); none for a job, whose push
+        // posts always (its ring of several producers is never marked).
+        const uint64_t chosen_looked = chosen_ref.job() ? 0 : actor.looked();
         // The chosen session, counted at the floor when it was below (back from idle), is
         // charged from there; the floor rises to the least virtual time of the sessions with
         // work, never lowered (the kernel's minimum virtual time): a session's own running chunk
@@ -435,11 +458,15 @@ bool RunList::take(Reader reader, Taken& out, Reserve* reserve) noexcept {
                 out.m_owed_across = owed_across();
                 return true;
             }
+            // A Hard chunk: its push's look reads the hold.
+            const bool looks_at_claim = look_pending(chosen_head, chosen_looked);
+            if (looks_at_claim) { owe_for_push_look(startable); }
             out = Taken{.m_session = chosen,
                         .m_entry = chosen_ref.m_entry,
                         .m_held = true,
                         .m_owed = owed(),
-                        .m_owed_across = owed_across()};
+                        .m_owed_across = owed_across(),
+                        .m_push_looks_at_claim = looks_at_claim};
             return true;
         }
         // A stale offer (its chunk claimed by the driver thread, or its session not running) is
@@ -547,13 +574,18 @@ bool RunList::take(Reader reader, Taken& out, Reserve* reserve) noexcept {
             out.m_owed_across = owed_across();
             return true;
         }
+        // A Hard chunk or an offer that claimed an instance: its push's look reads the instances.
+        const bool looks_at_claim =
+            chosen_ref.m_model != nullptr && look_pending(chosen_head, chosen_looked);
+        if (looks_at_claim) { owe_for_push_look(startable); }
         out = Taken{.m_session = chosen,
                     .m_entry = chosen_ref.m_entry,
                     .m_offer = chosen_ref.offer(),
                     .m_model = chosen_ref.m_model,
                     .m_instance = instance,
                     .m_owed = owed(),
-                    .m_owed_across = owed_across()};
+                    .m_owed_across = owed_across(),
+                    .m_push_looks_at_claim = looks_at_claim};
         return true;
     }
     // Out of attempts with a chunk perhaps startable: the pick owes the unit it came with, so

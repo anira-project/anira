@@ -25,6 +25,7 @@ void Actor::prepare(size_t capacity, int32_t priority, bool one_at_a_time, bool 
     m_held.store(0, std::memory_order::relaxed);
     m_head.store(0, std::memory_order::relaxed);
     m_tail.store(0, std::memory_order::relaxed);
+    m_looked.store(0, std::memory_order::relaxed);
 }
 
 uint32_t Actor::weight_of_nice(int32_t nice) noexcept {
