@@ -1940,7 +1940,8 @@ export class AniraBindings {
    *   places: a handler's first, a re-prepare to more parallel inferences,
    *   anira_handler_add_variant's warm-up pass while it runs; a thread that serves REALTIME
    *   work destroyed) runs to its end (no job is interrupted). A re-prepare keeps its
-   *   previous session's places counted until the new session takes them over.
+   *   previous session's places counted until the new session takes them over, or, for an
+   *   inline or an Async session, gives them back by its end.
    * @param max_tickets The most tickets the handler holds open: a ticket is open from its
    *   submit to its close (anira_handler_ticket_close), and one closed while its job is
    *   pending counts until the job ends; a submit with none free is ANIRA_ERROR_CAPACITY. 0

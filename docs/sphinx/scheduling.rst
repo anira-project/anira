@@ -144,7 +144,7 @@ until they end, as long as an Async job lasts. Prepare the Hard handlers before 
 starts, or keep Async jobs short. A re-prepare (a new block range, a new contract) keeps its
 previous session's places counted until the new session takes them over, under
 ``ANIRA_EXECUTION_AUTO`` through an inline build that a worker build follows, so no Async job starts
-on them in between.
+on them in between; a re-prepare to an inline or an Async session gives them back by its end.
 
 When the Hard handlers reserve every realtime thread, the Async jobs still take one, so that they
 run at all. The change that makes it so (a prepare, whichever handler's it is, a group's start, or a
@@ -155,7 +155,9 @@ threads that serve REALTIME work ...``. Add threads that serve ``REALTIME`` work
 count, the normal count when the realtime threads are ``ANIRA_THREADS_SHARED``, or a host thread of
 ``ANIRA_THREAD_REALTIME``), or run the Async work as ``NORMAL`` on threads of its own (the normal
 count, or a host thread of ``ANIRA_THREAD_NORMAL``; not under a realtime ``ANIRA_THREADS_SHARED``,
-where every thread that serves ``NORMAL`` work serves ``REALTIME`` work too).
+where every thread that serves ``NORMAL`` work serves ``REALTIME`` work too). A handler whose
+re-prepare holds its places at that moment is named among the Hard ones as ``0x5571a0
+(re-preparing)``, and a list too long for the record ends in ``...``.
 
 The threads counted are the ones that serve ``REALTIME`` work: anira's from their start, a host's
 thread object from its making (``anira_inference_thread_create``; it may be pumped without a
