@@ -54,7 +54,12 @@
  * wake, never a lost one). A unit is posted:
  * - by the submitting call, for each chunk it pushed that may start now as the look behind that
  *   push reads it (each push its own look: an earlier push's says nothing of a let-go or a
- *   release since): a session not held, and a free instance of the chunk's model;
+ *   release since): a session not held, and a free instance of the chunk's model. A known gap,
+ *   outside the exhaustive search of the units (test/scheduler/test_UnitProtocol.cpp, which
+ *   searches Async jobs) and to be closed before #340 merges: a pick that takes the chunk
+ *   between its push and that look, holding a unit that stood for another chunk, claims the hold
+ *   or the last instance, the look posts nothing, and the other chunk waits for the taker's look
+ *   behind its own chunk (the Async submit posts always for this reason);
  * - by a submit, for its job, always (RunLists::post_for_job): a pick may take the job between
  *   its push and this post, holding a unit that stood for another chunk, which this unit then
  *   stands for; a job that may not start now makes it a spurious one;

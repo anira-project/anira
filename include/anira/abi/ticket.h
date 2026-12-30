@@ -170,13 +170,14 @@ typedef struct anira_job_counts {
  * included: the tensors are checked against their slots (domain, rank, extents, dtype,
  * flags, the window), a free ticket is claimed, the descriptors are copied into the
  * job's record with the plan selected now, and the job joins the end of its handler's
- * queue on the run list; one inference thread asleep on the run list is woken when the
- * job may start now (one system call, outside RealtimeSanitizer's scope for that call
- * alone). Nothing is allocated and no lock is taken. A Buffer input whose Time axis the
- * job sets must hold a legal window: its extent within [window_min, the effective
- * maximum], the effective maximum being the smaller of the spec's window_max and the
- * contract's window_max (counted in the anchor's elements; a tensor that follows the
- * anchor by a time ratio in its own elements by that ratio), on the window quantum's
+ * queue on the run list; one inference thread asleep on the run list is woken, whether
+ * the job may start now or not (one system call while one sleeps, outside
+ * RealtimeSanitizer's scope for that call alone; a job that may not start yet makes it a
+ * spurious wake). Nothing is allocated and no lock is taken. A Buffer input whose Time
+ * axis the job sets must hold a legal window: its extent within [window_min, the
+ * effective maximum], the effective maximum being the smaller of the spec's window_max
+ * and the contract's window_max (counted in the anchor's elements; a tensor that follows
+ * the anchor by a time ratio in its own elements by that ratio), on the window quantum's
  * grid; a job below window_min or off the grid is refused (ANIRA_PAD_REJECT, the
  * default) or padded with zeros up to the next legal window and its outputs trimmed back
  * (ANIRA_PAD_ZEROS, staged; ANIRA_ERROR_CONFIG over a data-dependent output with a Time

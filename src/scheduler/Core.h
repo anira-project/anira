@@ -758,14 +758,13 @@ public:
                                           engine::StopSignal stop) noexcept;
 
     /**
-     * @brief Puts an Async job on its session's ring of the run list and posts its unit when it
-     * may start now
+     * @brief Puts an Async job on its session's ring of the run list and posts its unit
      *
      * A submit's step behind its publication (scheduler::JobTable::publish), on any thread: the
-     * push (scheduler::Actor::push_shared), then the push's own look whether the job may start now
-     * (the session not held, a free chunk of its pool, a free instance of its model), and when it
-     * may, one unit and the wake of one thread asleep on the run list (one system call while one
-     * sleeps, outside RealtimeSanitizer's scope for that call alone). No allocation, no lock.
+     * push (scheduler::Actor::push_shared), then one unit on the semaphore of the threads that take
+     * the session's class and the wake of one thread asleep there, whether the job may start now or
+     * not (scheduler::RunLists::post_for_job: one system call while one sleeps, outside
+     * RealtimeSanitizer's scope for that call alone). No allocation, no lock.
      *
      * @return Whether the ring took the job: a refusal means a position a pop preempted between
      * its two steps holds back (the ring is twice the ticket table, so this is rare), and the
