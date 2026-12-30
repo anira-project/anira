@@ -1792,10 +1792,12 @@ TEST(AbiJobs, AFollowerOfAReducedRatioRunsOnlyOnMultiplesOfItsDenominator) {
     EXPECT_EQ(status, ANIRA_ERROR_CONFIG) << "5 is no multiple of 4";
 }
 
-// A host descriptor whose extents address past int64 is refused at submit before any product over
-// it (the packed strides, the conformance check): under an unbounded window a [2, 2^62] float
-// tensor counts 2^63 elements.
-TEST(AbiJobs, ADescriptorAddressingPastInt64IsRefused) {
+// A host descriptor that reaches past anira's bounds is refused at submit before any product or
+// address over it (the packed strides, the conformance check, the copies), under an unbounded
+// window that bounds no extent: extents whose count passes int64 ([2, 2^62] floats), a stride
+// whose largest offset passes ptrdiff_t in bytes, strides whose sum passes int64, and a
+// byte_offset that with the largest offset passes ptrdiff_t (alone, or beside 12 bytes).
+TEST(AbiJobs, ADescriptorReachingPastItsBoundsIsRefused) {
     const Context context;
     ModelConfig model = custom_model();
     for (const bool is_input : {true, false}) {
@@ -1852,6 +1854,12 @@ TEST(AbiJobs, ADescriptorAddressingPastInt64IsRefused) {
         ANIRA_ERROR_INVALID_ARGUMENT)
         << "a byte_offset of 2^63";
     EXPECT_EQ(ticket, ANIRA_TICKET_INVALID);
+    input.byte_offset = (uint64_t{1} << 63) - 8;
+    EXPECT_EQ(
+        anira_handler_submit(handler.get(), &input, 1, &output, 1, nullptr, -1.0, nullptr, &ticket),
+        ANIRA_ERROR_INVALID_ARGUMENT)
+        << "2^63 - 8 bytes in, beside a largest offset of 12 bytes";
+    EXPECT_EQ(ticket, ANIRA_TICKET_INVALID);
 }
 
 // A planar tensor as tensor.h describes it: its plane count is its shape[0] (a count that differs
@@ -1901,6 +1909,18 @@ TEST(AbiJobs, APlanarTensorIsReadAsTensorHDescribesIt) {
                                       shape.data());
         EXPECT_EQ(submit(in, 8, status), ANIRA_TICKET_INVALID);
         EXPECT_EQ(status, ANIRA_ERROR_INVALID_ARGUMENT) << "a plane one byte off";
+        // An aligned plane two bytes in by the byte_offset.
+        const std::array<int64_t, 2> eight{1, 8};
+        anira_tensor offset{};
+        anira_tensor_init_host_planar(&offset,
+                                      static_cast<const void*>(planes.data()),
+                                      1,
+                                      ANIRA_DTYPE_F32,
+                                      2,
+                                      eight.data());
+        offset.byte_offset = 2;
+        EXPECT_EQ(submit(offset, 8, status), ANIRA_TICKET_INVALID);
+        EXPECT_EQ(status, ANIRA_ERROR_INVALID_ARGUMENT) << "the byte_offset counts per plane";
     }
     {
         const std::array<int64_t, 2> shape{1, 16};

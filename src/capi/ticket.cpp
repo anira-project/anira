@@ -106,6 +106,17 @@ anira_status refuse(anira_handler& handler,
     return status;
 }
 
+// Whether memory at `base` plus `byte_offset` starts off a multiple of `element_size`, in unsigned
+// arithmetic: no pointer is formed (the offset is checked against the address space after).
+bool off_element_size(const void* base,
+                      uint64_t byte_offset,
+                      int64_t element_size) noexcept ANIRA_NONBLOCKING {
+    if (element_size <= 1) { return false; }
+    const uint64_t first =
+        static_cast<uint64_t>(reinterpret_cast<uintptr_t>(base)) + byte_offset;  // NOLINT
+    return first % static_cast<uint64_t>(element_size) != 0;
+}
+
 // What a host tensor's description is, against its slot's dtype and rank (not its extents): the
 // checks every non-empty tensor of a job passes, in the order domain, acquire, flags, rank,
 // extents' signs, dtype, memory (a planar tensor's plane count, its planes and their alignment),
@@ -167,12 +178,9 @@ anira_status host_tensor_status(const anira_tensor& tensor,
                 why = "a plane of the tensor names no memory";
                 return ANIRA_ERROR_INVALID_ARGUMENT;
             }
-            // Its first element on a multiple of the element size (unsigned arithmetic: no
-            // pointer is formed).
-            const uint64_t first = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(
-                                       tensor.handle.planes.ptrs[plane])) +  // NOLINT
-                                   tensor.byte_offset;
-            if (element_size > 1 && first % static_cast<uint64_t>(element_size) != 0) {
+            if (off_element_size(tensor.handle.planes.ptrs[plane],
+                                 tensor.byte_offset,
+                                 element_size)) {
                 why = "a plane of the tensor does not start on a multiple of its element size";
                 return ANIRA_ERROR_INVALID_ARGUMENT;
             }
@@ -182,7 +190,9 @@ anira_status host_tensor_status(const anira_tensor& tensor,
     if (any_stride) {
         for (uint32_t axis = planar ? 1U : 0U; axis < tensor.ndim; ++axis) {
             if (tensor.strides[axis] < 0 || (tensor.strides[axis] == 0 && tensor.shape[axis] > 1)) {
-                why = "the tensor's strides cannot address it (negative, or 0 on an axis above 1)";
+                why =
+                    "the tensor's strides cannot address it (negative, or 0 on an axis longer "
+                    "than 1)";
                 return ANIRA_ERROR_INVALID_ARGUMENT;
             }
         }
@@ -213,13 +223,10 @@ anira_status host_tensor_status(const anira_tensor& tensor,
     }
     if (std::cmp_greater(tensor.byte_offset,
                          static_cast<int64_t>(PTRDIFF_MAX) - (reach * element_size))) {
-        why = "the tensor's byte_offset addresses past ptrdiff_t";
+        why = "the tensor's byte_offset with its largest element offset passes ptrdiff_t";
         return ANIRA_ERROR_INVALID_ARGUMENT;
     }
-    if (!planar && element_size > 1 &&
-        (reinterpret_cast<uintptr_t>(
-             anira::scheduler::job_tensor::first_element(tensor)) %  // NOLINT
-         static_cast<size_t>(element_size)) != 0) {
+    if (!planar && off_element_size(tensor.handle.host.ptr, tensor.byte_offset, element_size)) {
         why = "the tensor's memory does not start on a multiple of its element size";
         return ANIRA_ERROR_INVALID_ARGUMENT;
     }
