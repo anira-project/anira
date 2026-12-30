@@ -48,15 +48,18 @@ directory decides the binary (``test/CMakeLists.txt``).
   objects with ``src/`` on the include path and ``ANIRA_STATIC``; every other binary links
   ``anira::anira`` and sees only what a consumer sees.
 - ``test_allocation`` (``test/abi/test_VariantSetAllocation.cpp``,
-  ``test/abi/test_HardEntryAllocation.cpp``, ``test/scheduler/test_RunListAllocation.cpp``) is a
-  binary of its own because it replaces the global
-  ``operator new`` and ``operator delete`` (``test/support/allocation_probe.h``): it counts what a
-  thread allocates and makes the n-th request fail, so that a suite fails each allocation of a
-  control entry in turn, and checks that the Hard entries of an inline handler, of a
-  worker handler under a driver ratio above 0 and of a hybrid handler, ask for nothing on the
-  driver thread, and that the run list's removal of a session allocates nothing. It is built
-  on Linux and macOS, and not under ThreadSanitizer or LeakSanitizer, whose runtimes define these
-  operators themselves (``test/CMakeLists.txt`` has the reasons).
+  ``test/abi/test_HardEntryAllocation.cpp``, ``test/abi/test_ReserveAllocation.cpp``,
+  ``test/scheduler/test_RunListAllocation.cpp``, ``test/utils/test_LogSinkAllocation.cpp``) is a
+  binary of its own because it replaces the global ``operator new`` and ``operator delete``
+  (``test/support/allocation_probe.h``): it counts what a thread allocates and makes the n-th
+  request fail, so that a suite fails each allocation of a control entry in turn, and checks that
+  the Hard entries of an inline handler, of a worker handler under a driver ratio above 0 and of a
+  hybrid handler, ask for nothing on the driver thread, that the run list's removal of a session
+  allocates nothing, that a re-prepare whose hold of the Hard reserve's places cannot allocate fails
+  whole, that a host thread's destroy that raises the reserve's Warning completes whatever request
+  fails, and that a log record whose dispatch cannot allocate leaves no sink counted in flight. It
+  is built on Linux and macOS, and not under ThreadSanitizer or LeakSanitizer, whose runtimes define
+  these operators themselves (``test/CMakeLists.txt`` has the reasons).
 - ``test_clock`` (``test/abi/test_DriverClock.cpp``) is a binary of its own because it defines
   ``clock_gettime`` and ``gettimeofday`` (``test/support/clock_probe.h``): ELF symbol interposition
   binds every clock read of the process to them, the C++ runtime's included, and they count the
