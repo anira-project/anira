@@ -357,10 +357,10 @@ ANIRA_API anira_ticket_status ANIRA_CALL anira_handler_ticket_status(const anira
  * them polls). On WebAssembly it polls, as the driver thread's wait does, and a page's
  * main thread must not wait. Any number of threads may wait at once, for one ticket or
  * for several. Refused from inside a chunk of the handler (an on_end wake, an engine's
- * call, a processor's hook, which hold what the job may wait for); never from a thread
- * that pumps the inference (anira_inference_thread_execute), which would wait for
- * itself, nor beside a prepare or destroy of the handler, which are control entries. It
- * neither closes nor cancels.
+ * call, a processor's hook, which hold what the job may wait for); never from another
+ * callback of anira, from a thread that pumps the inference
+ * (anira_inference_thread_execute), which would wait for itself, nor beside a prepare or
+ * destroy of the handler, which are control entries. It neither closes nor cancels.
  * @param handler A handler prepared under an Async contract.
  * @param ticket A ticket anira_handler_submit handed out.
  * @param timeout_ms How long to wait for the job's end, counted from the start of the call: 0
@@ -596,9 +596,9 @@ ANIRA_API anira_status ANIRA_CALL anira_handler_ended(const anira_handler* handl
  * Any number of threads may wait at once; one end wakes them all. A reaper that must
  * stop while no job is pending waits with a finite timeout and looks at its own stop
  * between two waits: only an end or the timeout ends a wait. Refused from inside a chunk
- * of the handler (an on_end wake, an engine's call, a processor's hook); never from a
- * thread that pumps the inference (anira_inference_thread_execute), or beside a prepare
- * or destroy of the handler.
+ * of the handler (an on_end wake, an engine's call, a processor's hook); never from
+ * another callback of anira, from a thread that pumps the inference
+ * (anira_inference_thread_execute), or beside a prepare or destroy of the handler.
  * @param handler A handler prepared under an Async contract.
  * @param timeout_ms How long to wait for an end, counted from the start of the call: 0 or more
  *        milliseconds (0 looks once; a value at or above 1e12 is without limit), or

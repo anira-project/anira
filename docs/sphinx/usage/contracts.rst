@@ -824,8 +824,8 @@ learns of an end by looking, by waiting, or by an optional wake:
   on a semaphore of its own, which every end of the handler's jobs posts while it sleeps (up to 64
   threads sleep on one handler at once, more poll); on WebAssembly it polls, and a page's main
   thread must not wait. Refused from inside a chunk of the handler (an on_end wake, an engine's
-  call, a processor's hook); never from a thread that pumps ``anira_inference_thread_execute``, or
-  beside a prepare or a destroy of the handler.
+  call, a processor's hook); never from another callback of anira, from a thread that pumps
+  ``anira_inference_thread_execute``, or beside a prepare or a destroy of the handler.
 - **Wake** (natively): ``anira_job_options_set_on_end(options, fn, user_data)`` calls ``fn(handler,
   ticket, status, user_data)`` once per job, behind its end, on the inference thread that ended it,
   one of the group that runs the handler's class (a job cancelled before it started, and one whose

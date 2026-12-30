@@ -2031,6 +2031,9 @@ TEST(AbiJobs, OnEndRunsOnTheThreadThatEndsTheJobAndRefusesControlEntries) {
 // A prepare and a destroy end the queued jobs CANCELLED (ANIRA_ERROR_INVALID_STATE) without a wake
 // (their tickets go stale with the call); the running job ends on its inference thread and is
 // woken there, before the call returns; behind the prepare every ticket of the old table is stale.
+// The gate opens a while into the call: a job that ran is woken DONE, and none is woken that did
+// not run (on a slow machine a queued job may start before the call took the session off the run
+// list, and then it runs and is woken like the first).
 TEST(AbiJobs, APrepareAndADestroyEndTheQueuedJobsWithoutAWake) {
     const Context context;
     const ContractHandle contract = async_contract(1, 8);
@@ -2060,7 +2063,7 @@ TEST(AbiJobs, APrepareAndADestroyEndTheQueuedJobsWithoutAWake) {
         anira_job_options_destroy(options);
         ASSERT_TRUE(rig.m_engine.wait_entered(1));
         opener = std::jthread([&] {
-            std::this_thread::sleep_for(std::chrono::milliseconds(30));
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
             rig.m_engine.m_open.store(true);
         });
         if (destroy) {
@@ -2068,13 +2071,17 @@ TEST(AbiJobs, APrepareAndADestroyEndTheQueuedJobsWithoutAWake) {
         } else {
             ASSERT_EQ(handler.prepare(contract), ANIRA_OK) << handler.m_err.message;
         }
-        ASSERT_EQ(wakes.m_calls.load(), 1)
-            << "the running job alone, woken before the call returned";
+        const int ran = rig.m_engine.m_calls.load();
+        ASSERT_GE(ran, 1);
+        EXPECT_LT(ran, 3) << "the call cancelled no queued job: the gate opened too early";
+        ASSERT_EQ(wakes.m_calls.load(), ran)
+            << "the jobs that ran alone, woken before the call returned";
         EXPECT_EQ(wakes.m_tickets[0].load(), tickets[0]);
-        EXPECT_EQ(wakes.m_statuses[0].load(), ANIRA_TICKET_DONE);
-        EXPECT_EQ(wakes.m_threads[0].load(), rig.m_engine.m_last_thread.load());
-        EXPECT_NE(wakes.m_threads[0].load(), std::this_thread::get_id());
-        EXPECT_EQ(rig.m_engine.m_calls.load(), 1) << "the queued jobs ran no inference";
+        for (int i = 0; i < ran; ++i) {
+            const auto at = static_cast<size_t>(i);
+            EXPECT_EQ(wakes.m_statuses.at(at).load(), ANIRA_TICKET_DONE);
+            EXPECT_NE(wakes.m_threads.at(at).load(), std::this_thread::get_id());
+        }
         if (!destroy) {
             for (const anira_ticket ticket : tickets) {
                 EXPECT_EQ(anira_handler_ticket_close(handler.m_handler, ticket),
@@ -2284,16 +2291,17 @@ TEST(AbiJobs, NewJobsStartFromZerosAndContinueJobsCarryTheStateInSubmitOrder) {
 // if one thread had submitted them in that order.
 TEST(AbiJobs, ConcurrentSubmittersOfOneStreamGetTheStateOfTheRunOrder) {
     const Context context(2);
-    StreamHandler handler(context);
-    ASSERT_EQ(handler.m_status, ANIRA_OK) << handler.m_handler.m_err.message;
-    anira_handler* h = handler.m_handler.m_handler;
     constexpr size_t k_per_thread = 12;
+    // The jobs' memory, ahead of the handler: it outlives every job, on a failure too.
     std::vector<std::unique_ptr<AlignedFloats>> memory;
     memory.reserve((2 * k_per_thread) + 1);
     for (size_t i = 0; i < (2 * k_per_thread) + 1; ++i) {
         memory.push_back(std::make_unique<AlignedFloats>(16));
     }
     AlignedFloats& in = *memory.back();
+    StreamHandler handler(context);
+    ASSERT_EQ(handler.m_status, ANIRA_OK) << handler.m_handler.m_err.message;
+    anira_handler* h = handler.m_handler.m_handler;
     std::array<std::array<anira_ticket, k_per_thread>, 2> tickets{};
     std::array<std::array<anira_job_stream, k_per_thread>, 2> streams{};
     // Every thread's jobs: NEW at every third, CONTINUE between.

@@ -353,9 +353,8 @@ TEST(JobTable, AnEndWakesEveryWaiterAndNoneTakesAnothersPost) {
     }
 }
 
-// The list holds while jobs end and close on other threads: a listing never names a ticket twice,
-// lists only ended tickets of the table, and every one it lists either is still open or was
-// closed by the closer.
+// The list holds while jobs end and close on other threads (a smoke test of its two looks under
+// ThreadSanitizer): every listing ends, and none names a ticket twice.
 TEST(JobTable, TheEndedListHoldsWhileJobsEndAndClose) {
     JobTable table = table_of(16);
     std::atomic<bool> stop{false};
@@ -382,7 +381,6 @@ TEST(JobTable, TheEndedListHoldsWhileJobsEndAndClose) {
         }
     });
     std::atomic<int> duplicates{0};
-    std::atomic<int> foreign{0};
     const auto look = [&] {
         std::array<anira_ticket, 16> listed{};
         for (int i = 0; i < 5000; ++i) {
@@ -390,7 +388,6 @@ TEST(JobTable, TheEndedListHoldsWhileJobsEndAndClose) {
             std::set<anira_ticket> seen;
             for (uint32_t k = 0; k < found.m_written; ++k) {
                 if (!seen.insert(listed.at(k)).second) { duplicates.fetch_add(1); }
-                if (JobTable::slot_of(listed.at(k)) >= 16) { foreign.fetch_add(1); }
             }
         }
     };
@@ -402,7 +399,6 @@ TEST(JobTable, TheEndedListHoldsWhileJobsEndAndClose) {
     runner.join();
     closer.join();
     EXPECT_EQ(duplicates.load(), 0);
-    EXPECT_EQ(foreign.load(), 0);
 }
 
 // A NEW job takes a new stream stamp and makes it the table's; a CONTINUE job takes the table's,

@@ -465,9 +465,10 @@ public:
     /// How many open tickets have ended: one pass over the slots, each one acquire load.
     uint32_t count_ended() const noexcept ANIRA_NONBLOCKING;
     /// Whether an open ticket's job has ended (anira_handler_wait_ended's level): one load. Never
-    /// false while an ended ticket is open and no close of one is in flight; true for a moment
-    /// behind a close's transition, before it uncounts the ticket (a caller then finds the list
-    /// empty and waits again).
+    /// false while an ended ticket is open (an end counts ahead of its transition, a close
+    /// uncounts behind its own); true for a moment around an end that frees a closed ticket's
+    /// slot and behind a close's transition (a caller then finds the list empty and waits
+    /// again).
     bool any_ended() const noexcept ANIRA_NONBLOCKING {
         return m_ended_open.load(std::memory_order::seq_cst) > 0;
     }
@@ -615,6 +616,10 @@ private:
     /// The most threads that sleep on the end signal at once (wait_for_end()); a waiter beyond
     /// them polls.
     static constexpr uint32_t k_wait_places = 64;
+    /// How long before its deadline a wait's sleep keeps the deadline exactly (Tight); before
+    /// that it sleeps by the kernel's own timeout (Loose), which ends within a system timer's tick
+    /// (15.6 ms on Windows) or a coalescing window (Apple platforms) of its time.
+    static constexpr std::chrono::milliseconds k_tight_margin{20};
     /// Claims a free waiter's place, its semaphore made by its first owner (the claimer's thread,
     /// which may allocate): nothing when every place is owned, or the semaphore cannot be made.
     std::optional<uint32_t> claim_wait_place() noexcept;
@@ -637,13 +642,19 @@ private:
 #endif
             m_wait_asleep.fetch_or(bit, std::memory_order::seq_cst);
             if (m_end_count.load(std::memory_order::seq_cst) == ends) {
-                // A sleep to the deadline keeps it (the kernel's timer, Tight); one that ends a
-                // slice before it only bounds the arithmetic and takes the kernel's own timeout
-                // (Loose: one sleep, no timer to arm).
-                static_cast<void>(signal.try_acquire_until(
-                    slice_end,
-                    slice_end < until ? anira::detail::DeadlineAccuracy::Loose
-                                      : anira::detail::DeadlineAccuracy::Tight));
+                // Far from the deadline a sleep takes the kernel's own timeout (Loose: one sleep,
+                // no timer to arm; on Windows it ends on the system timer's tick, on Apple
+                // platforms coalesced), up to k_tight_margin before it; the last stretch keeps
+                // the deadline (Tight, the kernel's timer). A slice that ends before the deadline
+                // only bounds the arithmetic.
+                const auto now = std::chrono::steady_clock::now();
+                const bool loose = slice_end < until || until - now > k_tight_margin;
+                const auto sleep_end =
+                    loose && slice_end >= until ? until - k_tight_margin : slice_end;
+                static_cast<void>(
+                    signal.try_acquire_until(sleep_end,
+                                             loose ? anira::detail::DeadlineAccuracy::Loose
+                                                   : anira::detail::DeadlineAccuracy::Tight));
             }
             m_wait_asleep.fetch_and(~bit, std::memory_order::seq_cst);
             // The posts of ends behind this one (each end posts every place marked asleep): taken
@@ -694,9 +705,9 @@ private:
     std::atomic<uint64_t> m_current_stream{0};
     /// The next end order (JobRecord::m_end_order), from 1.
     std::atomic<uint64_t> m_next_end{1};
-    /// The open tickets whose jobs have ended (any_ended()): counted behind an end's transition
-    /// and uncounted behind a close's, so a close may come first for a moment (signed).
-    std::atomic<int32_t> m_ended_open{0};
+    /// The open tickets whose jobs have ended (any_ended()): counted ahead of an end's
+    /// transition, uncounted behind a close's (end_record()), never below 0.
+    std::atomic<uint32_t> m_ended_open{0};
     /// The end signal (wait_for_end()): the count of ends; the waiters' places, owned by one
     /// waiter each for its call, and those whose owner is marked asleep; each place's semaphore,
     /// made by its first owner and kept with the table.

@@ -357,6 +357,11 @@ JobTable::EndWake JobTable::end_record(uint32_t slot,
     // moved on at its second look when the order is a later job's of the slot (ended()).
     record.m_end_order.store(m_next_end.fetch_add(1, std::memory_order::relaxed),
                              std::memory_order::release);
+    // Counted ended and open ahead of the transition: a close that reads the ticket ended
+    // uncounts it behind, so the level never reads low while an ended ticket is open (a close's
+    // decrement cannot come first and hide another ticket); it reads high for a moment, which a
+    // waiter answers by finding the list empty and waiting again.
+    m_ended_open.fetch_add(1, std::memory_order::seq_cst);
     uint32_t word = record.m_word.load(std::memory_order::relaxed);
     for (;;) {
         const uint32_t generation = generation_of_word(word);
@@ -368,6 +373,8 @@ JobTable::EndWake JobTable::end_record(uint32_t slot,
                     word_of(next_generation(generation), JobState::Free),
                     std::memory_order::acq_rel,
                     std::memory_order::relaxed)) {
+                // Never ENDED and open: the count taken ahead goes back.
+                m_ended_open.fetch_sub(1, std::memory_order::seq_cst);
                 free_slot(slot);
                 break;
             }
@@ -379,9 +386,6 @@ JobTable::EndWake JobTable::end_record(uint32_t slot,
                                                 word_of(generation, JobState::Ended),
                                                 std::memory_order::release,
                                                 std::memory_order::relaxed)) {
-            // Counted ended and open behind the transition, ahead of the signal: a waiter that
-            // read the level before the count is woken by the signal behind it.
-            m_ended_open.fetch_add(1, std::memory_order::seq_cst);
             break;
         }
     }
