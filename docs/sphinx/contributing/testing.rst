@@ -63,8 +63,8 @@ directory decides the binary (``test/CMakeLists.txt``).
 - The exhaustive searches of ``test_scheduler`` (``test/scheduler/test_UnitProtocol.cpp``,
   ``test/scheduler/test_HardShares.cpp``, #342) reach every small state of the units' protocol of
   the two run lists (thread objects of each kind made and destroyed, Async jobs of both classes, a
-  session whose jobs run one at a time, and in a second world a Hard session's chunks beside them,
-  pushed by its driver; picks, races of two and three picks through the pick seam, and inside a
+  session whose jobs run one at a time, and in two more worlds a Hard session's chunks beside them,
+  pushed by its driver, on an instance or one at a time; picks, races of two and three picks through the pick seam, and inside a
   pick at each seam point a thread object made or destroyed, a Hard place, a job submitted or a
   chunk pushed, or another thread's pick and the end of what it took; a pick between a submit's or
   a driver's push and its look, ends, the Hard places) and of the Hard places across prepares (two
@@ -73,10 +73,10 @@ directory decides the binary (``test/CMakeLists.txt``).
   After every event they assert that a semaphore with an idle thread and work its threads may start
   holds a unit, that every pending job and chunk some thread serves runs, that a prepare keeps its
   handler's places until a session takes them over, and that no place leaks, and they assert that
-  something ran inside a pick at every seam point and that a pick took a Hard chunk between its
-  push and its look; a path that breaks one prints its events. The units' two searches take about
-  a minute together in a Debug build; they are skipped under ThreadSanitizer, since they run no
-  second thread.
+  something ran inside a pick at every seam point the world reaches and that a pick took a Hard
+  chunk between its push and its look; a path that breaks one prints its events. The units' three
+  searches take about a minute and a half together in a Debug build; they are skipped under
+  ThreadSanitizer, since they run no second thread.
 - ``test_clock`` (``test/abi/test_DriverClock.cpp``) is a binary of its own because it defines
   ``clock_gettime`` and ``gettimeofday`` (``test/support/clock_probe.h``): ELF symbol interposition
   binds every clock read of the process to them, the C++ runtime's included, and they count the

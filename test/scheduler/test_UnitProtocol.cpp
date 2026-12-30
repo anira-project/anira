@@ -12,8 +12,11 @@
 //               list with an Async session N (parallel 2) on M, the load Async handlers of both
 //               classes share (D26). The Hard world: R2 replaced by a Hard session H (priority 80,
 //               worker execution) on a model M3 of one instance, whose chunks its driver pushes
-//               (#337's follow-up). In both, thread objects of REALTIME work alone, of NORMAL work
-//               alone and of both, at most two of a kind and three in all;
+//               (#337's follow-up). The stateful Hard world: H's chunks run one at a time instead
+//               (a stateful model's, on its own executor: held by the pick that takes one, no
+//               instance), so its push's look reads the hold. In each, thread objects of REALTIME
+//               work alone, of NORMAL work alone and of both, at most two of a kind and three in
+//               all;
 //   the events  a thread object made and counted in (a host's thread made, a group's start) or
 //               counted out (its destruction); a job submitted (pushed, then its unit,
 //               RunLists::post_for_job) or a chunk of H pushed by its driver (pushed, then its
@@ -29,9 +32,10 @@
 //               counted in or out, which may move the route of NORMAL units, a Hard place added or
 //               taken back, where its scan chose a session or claimed an instance; a job
 //               submitted or a chunk pushed, or another thread's pick and the end of what it took,
-//               at any of the four points); FoundEmpty's window (another thread runs R2's job where
-//               the pick chose R2, then where it found R2's held ring empty a job of R2 is
-//               submitted and a third thread may pick: the pick lets R2 go with a job on its ring;
+//               at any of the four points); FoundEmpty's window, in a world with a session whose
+//               work runs one at a time, R2 or the stateful H (another thread runs its work where
+//               the pick chose it, then where it found its held ring empty its work is pushed and a
+//               third thread may pick: the pick lets it go with work on its ring;
 //               a race or a single step armed at FoundEmpty reaches it only so, and runs behind the
 //               pick otherwise); a job's or a chunk's end; a Hard session's places added or taken
 //               back (RunLists::add_hard), at most two;
@@ -155,8 +159,9 @@ struct Event {
         Wake,              ///< an idle m_kind thread takes a unit and picks
         Race,              ///< m_kind picks; m_second (and m_third) pick inside it at m_point
         Inside,            ///< m_kind picks; the control step m_inner runs inside it at m_point
-        InsideFoundEmpty,  ///< m_kind picks; inside it an m_second thread runs R2's job at
-                           ///< Chosen, then at FoundEmpty a job of R2 is submitted and, with
+        InsideFoundEmpty,  ///< m_kind picks; inside it an m_second thread runs m_session's
+                           ///< work (one at a time) at Chosen, then at FoundEmpty work of
+                           ///< m_session is pushed and, with
                            ///< m_three, an idle m_third thread picks
         Picks,             ///< (a step only) an idle m_kind thread takes a unit and picks
         End,               ///< a job or chunk of m_session on an m_kind thread ends
@@ -214,7 +219,8 @@ std::string text_of(const Event& event) {
         case Event::Type::InsideFoundEmpty:
             text << name_of(event.m_kind)
                  << " picks; inside it at Chosen: " << name_of(event.m_second)
-                 << " picks and what it took ends; at FoundEmpty: submit R2";
+                 << " picks and what it took ends; at FoundEmpty: " << verb_of(event.m_session)
+                 << name_of(event.m_session);
             if (event.m_three) { text << ", " << name_of(event.m_third) << " picks"; }
             break;
         case Event::Type::Picks: text << name_of(event.m_kind) << " picks"; break;
@@ -298,18 +304,23 @@ std::vector<Event> every_event() {
                                   .m_inner = inner});
             }
         }
-        // FoundEmpty's window: R2's one-at-a-time jobs run on the threads that serve REALTIME
-        // work, the picker and the others alike.
+        // FoundEmpty's window: the work of R2 or of the stateful H, one at a time, runs on the
+        // threads that serve REALTIME work, the picker and the others alike.
         if (kind == Kind::Normal) { continue; }
-        for (const Kind second : {Kind::Realtime, Kind::Both}) {
-            events.push_back(
-                {.m_type = Event::Type::InsideFoundEmpty, .m_kind = kind, .m_second = second});
-            for (const Kind third : {Kind::Realtime, Kind::Both}) {
+        for (const Session held : {Session::R2, Session::H}) {
+            for (const Kind second : {Kind::Realtime, Kind::Both}) {
                 events.push_back({.m_type = Event::Type::InsideFoundEmpty,
                                   .m_kind = kind,
                                   .m_second = second,
-                                  .m_third = third,
-                                  .m_three = true});
+                                  .m_session = held});
+                for (const Kind third : {Kind::Realtime, Kind::Both}) {
+                    events.push_back({.m_type = Event::Type::InsideFoundEmpty,
+                                      .m_kind = kind,
+                                      .m_second = second,
+                                      .m_third = third,
+                                      .m_three = true,
+                                      .m_session = held});
+                }
             }
         }
     }
@@ -353,7 +364,8 @@ struct Inside {
 /// can break it.
 std::array<uint64_t, 5> g_passed{};
 std::array<uint64_t, 5> g_fired{};
-/// How often a pick that found R2's held ring empty let it go with a job pushed on it meanwhile
+/// How often a pick that found the held ring of R2 or the stateful H empty let it go with work
+/// pushed on it meanwhile
 /// and no unit left on the REALTIME semaphore, the state in which the let-go's owed unit
 /// (RunList::take: `owes || !actor.empty()`) is the job's one.
 uint64_t g_let_go_refilled = 0;
@@ -361,20 +373,21 @@ uint64_t g_let_go_refilled = 0;
 /// the race the pick's owed unit is for (Taken::m_push_looks_at_claim).
 uint64_t g_push_look_spent = 0;
 
-bool r2_queued_without_unit(World& world);
+bool held_queued_without_unit(World& world);
 
 void run_inside(void* context, PickSeamPoint point) {
     ++g_passed.at(static_cast<size_t>(point));
     auto& inside = *static_cast<Inside*>(context);
     if (!inside.m_armed || point != inside.m_point) { return; }
     inside.run(point);
-    if (point == PickSeamPoint::FoundEmpty && r2_queued_without_unit(*inside.m_world)) {
+    if (point == PickSeamPoint::FoundEmpty && held_queued_without_unit(*inside.m_world)) {
         ++g_let_go_refilled;
     }
 }
 
-/// The sessions a world holds: the Async world R, R2 and N; the Hard world H, R and N.
-enum class Shape : uint8_t { Async, Hard };
+/// The sessions a world holds: the Async world R, R2 and N; the Hard worlds H, R and N, H's
+/// chunks on an instance (Hard) or one at a time (StatefulHard).
+enum class Shape : uint8_t { Async, Hard, StatefulHard };
 
 /// The world a path builds.
 class World {
@@ -452,7 +465,8 @@ public:
                        control_applies(Event{.m_type = Event::Type::Wake, .m_kind = event.m_second},
                                        picker->m_object.get(),
                                        /*picker_holds_unit=*/false) &&
-                       may_submit(Session::R2);
+                       may_submit(event.m_session) &&
+                       element(event.m_session).m_actor.one_at_a_time();
             }
             case Event::Type::End:
                 return std::ranges::any_of(m_threads, [&](const Thread& thread) {
@@ -555,9 +569,16 @@ public:
         return key;
     }
 
-    /// Whether R2's ring holds a job and the REALTIME semaphore no unit.
-    bool r2_queued_without_unit() {
-        return !m_r2.session().m_actor.empty() && units(m_lists.m_realtime) == 0;
+    /// Whether the ring of the world's session whose work runs one at a time (R2, the stateful H)
+    /// holds work and the REALTIME semaphore no unit.
+    bool held_queued_without_unit() {
+        for (const Session session : {Session::R2, Session::H}) {
+            const anira::scheduler::Actor& actor = element(session).m_actor;
+            if (holds(session) && actor.one_at_a_time() && !actor.empty()) {
+                return units(m_lists.m_realtime) == 0;
+            }
+        }
+        return false;
     }
 
     /// A control step inside a pick (Inside::run): whether it applied.
@@ -684,7 +705,7 @@ private:
     anira::engine::Loaded* model_of(Session session) const {
         switch (session) {
             case Session::R2: return m_m2.get();
-            case Session::H: return m_m3.get();
+            case Session::H: return m_shape == Shape::StatefulHard ? nullptr : m_m3.get();
             default: return m_m.get();
         }
     }
@@ -709,10 +730,12 @@ private:
     }
 
     /// Whether a job of `session` may start now on a thread that claims a place of the reserve
-    /// (`reserved`) or not, or a chunk of H (no place: Hard work), counted from the world's own
-    /// facts.
+    /// (`reserved`) or not, or a chunk of H (no place: Hard work; one at a time, while H is not
+    /// held), counted from the world's own facts.
     bool may_start(Session session, bool reserved) {
-        if (pending(session) == 0 || model_of(session)->free_instances() == 0) { return false; }
+        if (pending(session) == 0) { return false; }
+        if (session == Session::H && m_h.actor().one_at_a_time()) { return !m_h.actor().held(); }
+        if (model_of(session)->free_instances() == 0) { return false; }
         if (session == Session::H) { return true; }
         const anira::SessionElement& jobs = element(session);
         const anira::scheduler::Actor& actor = jobs.m_actor;
@@ -767,7 +790,7 @@ private:
     bool holds(Session session) const {
         switch (session) {
             case Session::R2: return m_shape == Shape::Async;
-            case Session::H: return m_shape == Shape::Hard;
+            case Session::H: return m_shape != Shape::Async;
             default: return true;
         }
     }
@@ -925,7 +948,7 @@ private:
                 Event{.m_type = Event::Type::Wake, .m_kind = event.m_second}};
             inside.m_steps.at(inside.m_num_steps++) = {
                 PickSeamPoint::FoundEmpty,
-                Event{.m_type = Event::Type::Submit, .m_session = Session::R2}};
+                Event{.m_type = Event::Type::Submit, .m_session = event.m_session}};
             if (event.m_three) {
                 inside.m_steps.at(inside.m_num_steps++) = {
                     PickSeamPoint::FoundEmpty,
@@ -967,7 +990,7 @@ private:
     std::unique_ptr<anira_test::SlotsOnly> m_m = anira_test::slots_only(2);
     std::unique_ptr<anira_test::SlotsOnly> m_m2 = anira_test::slots_only(1);
     std::unique_ptr<anira_test::SlotsOnly> m_m3 = anira_test::slots_only(1);
-    anira_test::StandIn m_h{80, 2};
+    anira_test::StandIn m_h{80, 2, /*one_at_a_time=*/m_shape == Shape::StatefulHard};
     anira_test::JobStandIn m_r{60, 2, 8};
     anira_test::JobStandIn m_r2{50, 1, 8, /*one_at_a_time=*/true};
     anira_test::JobStandIn m_n{0, 2, 8};
@@ -1005,8 +1028,8 @@ void Inside::run(std::optional<PickSeamPoint> point) {
     }
 }
 
-bool r2_queued_without_unit(World& world) {
-    return world.r2_queued_without_unit();
+bool held_queued_without_unit(World& world) {
+    return world.held_queued_without_unit();
 }
 
 /// The world reset and the path replayed on it; false when a step did not apply or the state
@@ -1090,10 +1113,10 @@ TEST(UnitProtocol, EverySmallStateKeepsAUnitForWorkAThreadMayStart) {
     // The let-go behind FoundEmpty with a job on the ring and no unit left for it. Its owed unit
     // is not needed within this search: the search's scans are atomic, and the holder's rescan
     // behind its let-go takes the job (nothing in the window makes R's higher-ranked job
-    // startable). It covers a rescan that takes a higher-ranked chunk whose unit a pick in the
-    // middle of a scan spent (a scan is no snapshot), and a one-at-a-time session's Hard chunk,
-    // whose push posts nothing while the session is held (RunList.ALetGoInsideAPickOwesAUnitFor-
-    // TheChunkBehindIt); both outside this search.
+    // startable); in the stateful Hard world likewise H's chunk, whose push posted nothing while
+    // H was held (H ranks first). It covers a rescan that takes a higher-ranked chunk whose unit a
+    // pick in the middle of a scan spent (a scan is no snapshot; RunList.ALetGoInsideAPickOwes-
+    // AUnitForTheChunkBehindIt), outside these searches.
     EXPECT_GT(g_let_go_refilled, 0U)
         << "no pick let R2 go with a job pushed on its ring and no unit for it";
     RecordProperty("states", static_cast<int>(states));
@@ -1133,6 +1156,46 @@ TEST(UnitProtocol, EverySmallStateWithAHardSessionKeepsAUnitForWorkAThreadMaySta
         "times; a pick took H's chunk ahead of its push's look %llu times\n",
         states,
         static_cast<unsigned long long>(g_fired.at(0)),
+        static_cast<unsigned long long>(g_fired.at(3)),
+        static_cast<unsigned long long>(g_push_look_spent));
+}
+
+// The stateful Hard world's search (#337's follow-up): H's chunks run one at a time, so its push's
+// look reads the hold; a pick between the push and the look takes the hold; FoundEmpty's window
+// with H: a holder lets H go with a chunk pushed behind its scan, whose push posted nothing while
+// H was held (#337's own shape).
+TEST(UnitProtocol, EverySmallStateWithAStatefulHardSessionKeepsAUnitForWorkAThreadMayStart) {
+#if defined(ANIRA_WITH_TSAN)
+    GTEST_SKIP() << "the search runs no second thread: nothing for ThreadSanitizer to see, at the "
+                    "cost of many minutes";
+#endif
+    World world(Shape::StatefulHard);
+    size_t states = 0;
+    search(world, states);
+    if (HasFatalFailure()) { return; }
+    for (const PickSeamPoint point : {PickSeamPoint::Chosen,
+                                      PickSeamPoint::Held,
+                                      PickSeamPoint::FoundEmpty,
+                                      PickSeamPoint::Claimed}) {
+        EXPECT_GT(g_passed.at(static_cast<size_t>(point)), 0U)
+            << "no pick passed " << name_of(point);
+        EXPECT_GT(g_fired.at(static_cast<size_t>(point)), 0U)
+            << "nothing ran inside a pick at " << name_of(point);
+    }
+    EXPECT_GT(g_let_go_refilled, 0U)
+        << "no pick let H go with a chunk pushed on its ring and no unit for it";
+    EXPECT_GT(g_push_look_spent, 0U)
+        << "no pick took H's chunk between its push and its look with the look posting nothing";
+    RecordProperty("states", static_cast<int>(states));
+    std::printf(
+        "[ UnitProtocol ] %zu states; something ran inside a pick at Chosen %llu, Held %llu, "
+        "FoundEmpty %llu (a chunk pushed meanwhile %llu), Claimed %llu times; a pick took H's "
+        "chunk ahead of its push's look %llu times\n",
+        states,
+        static_cast<unsigned long long>(g_fired.at(0)),
+        static_cast<unsigned long long>(g_fired.at(1)),
+        static_cast<unsigned long long>(g_fired.at(2)),
+        static_cast<unsigned long long>(g_let_go_refilled),
         static_cast<unsigned long long>(g_fired.at(3)),
         static_cast<unsigned long long>(g_push_look_spent));
 }
