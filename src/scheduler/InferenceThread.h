@@ -476,9 +476,9 @@ private:
      * otherwise runs its inference (Core::run_inference) on the executor the pick chose: the
      * instance it claimed, the session's own (a session whose chunks run one at a time), or the
      * engine room's claim loop. Then publishes the struct's done signal, and behind it gives back
-     * what the pick took and posts for what may start then: the instance (release-then-look,
-     * RunList::any_startable), the session's hold (a unit when its ring is not empty), the
-     * chunk's count on its plan slot, and last the session's in-flight count. A hybrid call's
+     * what the pick took (the instance, the session's hold) and looks at the whole list
+     * (RunList::any_startable: a unit when a chunk may start anywhere, #337), then the chunk's
+     * count on its plan slot, and last the session's in-flight count. A hybrid call's
      * offer whose chunk turned out formed under another plan (its 24-bit claim sequence wrapped)
      * never gets here: the pick completed it (SessionElement::claim_offer). The post behind a
      * release or a let-go is added alone in the thread's own loop (`looping`), which takes it
@@ -494,11 +494,11 @@ private:
      * Inside the session's chunk mark (ChunkMark), the job runs on the chunk the pick claimed for
      * it (scheduler::JobTable::run: the job's tensors bound or staged, the inference, the outputs,
      * the job's end), on the instance the pick claimed, the session's own executor (its jobs run
-     * one at a time) or the claim loop. Behind the job's end, each release is followed by its look
-     * (release-then-look, RunList::any_startable): the chunk back to the session's pool, a look,
-     * and the session's hold (both concern this session's next job: one unit between them, also
-     * when its ring is not empty); then the instance back to its model and a look (another
-     * handler's job may start on it: a unit of its own, posted with a wake when it is the second).
+     * one at a time) or the claim loop. Behind the job's end it gives back what the pick took and
+     * looks at the whole list behind it, as run_taken does behind a chunk (#337): the chunk back
+     * to the session's pool and the session's hold, then a look (RunList::any_startable); then the
+     * instance back to its model and a look again (another handler's job may start on it: a unit
+     * of its own, posted with a wake when it is the second).
      * Then the job's count on its plan slot (behind the instance, which the slot keeps loaded),
      * and last the session's in-flight count. No struct's done signal: nobody collects a job's
      * chunk.

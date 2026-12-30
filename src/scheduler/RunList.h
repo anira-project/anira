@@ -59,15 +59,17 @@
  *   ring ahead of the push, and the chunk it was posted for was taken: it dropped its unit;
  *   #337). Behind a job likewise: it gives back its session's chunk of the pool and the hold,
  *   then looks; then the instance, and looks again (InferenceThread::run_job).
- * One release or let-go makes one chunk startable at most, so its thread posts one unit, which a
- * thread inside its loop takes itself at its next look: it adds the unit and wakes nobody; a
- * thread outside its loop (a host's execute()) wakes one. A job's taker gives back two things:
- * its session's chunk (with the let-go, one unit for that session's next job) and an instance
- * (another handler's chunk may start on it), each followed by its look, so it may post two
- * units, the second with a wake. A pick owes a unit too where it gave
- * one back or made a chunk startable that it did not take (Taken::m_owed); a chunk whose
- * ring holds an earlier one gets no unit from its push when its session's chunks run one at a
- * time (the holder of the earlier one looks behind its let-go).
+ * A look posts one unit even when it finds two chunks (the one its release made startable and
+ * the one whose unit its pick consumed): the thread that takes it looks behind its own chunk in
+ * turn, so the chain reaches every chunk. A thread inside its loop takes the unit itself at its
+ * next look: it adds the unit and wakes nobody; a thread outside its loop (a host's execute())
+ * wakes one. A job's taker gives back two things, each followed by a look: its session's chunk
+ * of the pool with the hold, and an instance (another handler's chunk may start on it), so it
+ * may post two units, the second with a wake. A pick owes a unit too where it gave one back or
+ * made a chunk startable that it did not take (Taken::m_owed); a Hard chunk whose ring holds an
+ * earlier one gets no unit from its push when its session's chunks run one at a time (the
+ * holder of the earlier one looks behind its let-go); a job's push posts whenever its session is
+ * not held.
  * Each pair is a store and a load on either side, all sequentially consistent: a push and the
  * pusher's look at the hold or the instances against a let-go or a release and that thread's
  * look at the list. Either the pusher sees the session free or the instance given back and

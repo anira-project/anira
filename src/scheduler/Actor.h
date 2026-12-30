@@ -168,7 +168,8 @@ public:
     }
 
     /// Gives the hold back (sequentially consistent: a push that read it held is seen by the
-    /// look at the ring after this, InferenceThread::run_taken's and RunList::take's).
+    /// look at the list after this, InferenceThread::run_taken's and run_job's, and the look at
+    /// the ring in RunList::take).
     void let_go() noexcept ANIRA_NONBLOCKING { m_held.store(0, std::memory_order::seq_cst); }
 
     /// Whether a thread holds the session (one at a time).
