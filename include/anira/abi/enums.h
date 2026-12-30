@@ -864,9 +864,11 @@ typedef enum anira_scheduling {
      * about 1.25 times less: nice 0 against nice 5 is about three to one). The handler that ran
      * least for its weight goes next; one back from idle starts level with the others, never
      * ahead for the time it was away. Where no thread serves NORMAL work alone (the normal
-     * threads ANIRA_THREADS_SHARED, or a host's threads of both classes only), NORMAL work runs
-     * on the threads that serve REALTIME work, behind it and within the Hard reserve, at their
-     * OS class. An Async contract's only; a Hard contract refuses it (ANIRA_ERROR_CONFIG).
+     * threads ANIRA_THREADS_SHARED; the realtime threads ANIRA_THREADS_SHARED, under which
+     * every thread that serves NORMAL work serves REALTIME work too; or the normal threads 0
+     * with a host's threads of both classes), NORMAL work runs on the threads that serve
+     * REALTIME work, behind it and within the Hard reserve, at their OS class. An Async
+     * contract's only; a Hard contract refuses it (ANIRA_ERROR_CONFIG).
      */
     ANIRA_SCHEDULING_NORMAL = 2,
     ANIRA_SCHEDULING_FORCE32 = 0x7fffffff

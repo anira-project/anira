@@ -238,7 +238,8 @@ level (``normal_thread_policy({.priority = ANIRA_THREAD_PRIORITY_LOW})``).
 A Warning ``Hard sessions reserve all N realtime threads`` says the Hard handlers' parallel
 inferences cover every realtime thread while Async jobs run there: the Async jobs take one anyway,
 and a Hard latency may miss while one runs. Add threads that serve REALTIME work, or run the
-Async work as ``NORMAL`` on threads of its own (:ref:`scheduling-reserve`).
+Async work as ``NORMAL`` on threads of its own (not under a realtime ``ANIRA_THREADS_SHARED``, where
+every thread that serves ``NORMAL`` work serves ``REALTIME`` work too; :ref:`scheduling-reserve`).
 
 The ``_wait`` entries (``anira_handler_process_wait``, ``anira_handler_pop_data_wait``, ...) and the
 compatibility layer's ``blocking_ratio`` above 0 (``anira/compat/v2.hpp``, :doc:`migration/compat`)

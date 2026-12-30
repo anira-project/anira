@@ -58,10 +58,11 @@ extern "C" {
  * anira_inference_thread_run_loop. Every Hard handler's work is REALTIME; NORMAL work is
  * the Async NORMAL handlers' jobs, which a thread that serves NORMAL alone takes. A
  * thread of both classes takes REALTIME work first, and NORMAL work only while no thread
- * serves NORMAL alone (anira's normal threads, a host's NORMAL thread): then every
- * thread that serves REALTIME work takes NORMAL work behind it, within the Hard reserve
- * (anira_contract_async_set_policy), so that a thread woken for a job always finds one
- * it may run.
+ * serves NORMAL alone (anira's normal threads, a host's NORMAL thread; under a realtime
+ * ANIRA_THREADS_SHARED none does, since such a thread takes the REALTIME work too): then
+ * every thread that serves REALTIME work takes NORMAL work behind it, within the Hard
+ * reserve (anira_contract_async_set_policy), so that a thread woken for a job always
+ * finds one it may run.
  * @param context The context whose core the thread serves.
  * @param classes The work the thread serves: ANIRA_THREAD_REALTIME, ANIRA_THREAD_NORMAL, or
  *        both ORed (REALTIME work first); never implied. The class of a group set to
