@@ -17,6 +17,7 @@
 #include <anira/abi/processor.h>
 #include <anira/abi/status.h>
 #include <anira/abi/tensor.h>
+#include <anira/abi/thread.h>
 #include <anira/abi/version.h>
 #include <tanh/core/threading/RCU.h>
 
@@ -3237,10 +3238,13 @@ struct PrepareRecord {
 // give them back with the session.
 // The processor's init (anira_processor_desc::init), once per registration
 // (ProcessorCarrier::ensure_init), with the facts of the core in effect: the level, the thread
-// groups as the prepare leaves them, the handler's context. A refusal throws, naming the phase.
-void init_processor(const anira_handler& handler, const anira::capi::ProcessorCarrier& processor) {
+// groups as the prepare leaves them (the group that runs the handler's class of work,
+// `work_class`, grown), the handler's context. A refusal throws, naming the phase.
+void init_processor(const anira_handler& handler,
+                    const anira::capi::ProcessorCarrier& processor,
+                    uint32_t work_class) {
     const anira::scheduler::GroupSizes groups =
-        anira::Core::prospective_group_sizes(handler.m_context->m_config);
+        anira::Core::prospective_group_sizes(handler.m_context->m_config, work_class);
     anira_init_info init = ANIRA_INIT_INFO_INIT;
     init.log_level = static_cast<uint32_t>(anira::get_log_level());
     init.realtime_threads = groups.m_realtime;
@@ -4196,6 +4200,11 @@ void prepare_async_handler(anira_handler& handler, const anira_contract& contrac
     const anira::capi::Scheduling asked_scheduling = snapshot.m_scheduling;
     snapshot.m_scheduling = anira::capi::resolved_scheduling(snapshot);
     log_scheduling(asked_scheduling, snapshot.m_scheduling);
+    // The handler's class of work (D15): a REALTIME handler's jobs on the REALTIME run list and
+    // the threads that serve it, a NORMAL handler's on the NORMAL list and the normal threads.
+    const uint32_t work_class = snapshot.m_scheduling.m_policy == ANIRA_SCHEDULING_REALTIME
+                                    ? ANIRA_THREAD_REALTIME
+                                    : ANIRA_THREAD_NORMAL;
     // The plans' providers against what their engines serve, then a flexible Buffer window's
     // promise (D31: a job's extent is the call's, which needs per-call lengths from every plan's
     // engine, ANIRA_ENGINE_FLAG_DYNAMIC_TIME; the inference threads run it, worker execution).
@@ -4215,7 +4224,7 @@ void prepare_async_handler(anira_handler& handler, const anira_contract& contrac
     anira::scheduler::JobForm form = job_form(model, derived, snapshot, stage_inputs);
     const anira::VariantBounds bounds = variant_bounds(handler.m_pipeline);
     // The processor's init, as a Hard prepare runs it.
-    if (processor != nullptr) { init_processor(handler, *processor); }
+    if (processor != nullptr) { init_processor(handler, *processor, work_class); }
 
     // Quiescence: the previous session is released (its queued jobs end CANCELLED, its running
     // ones are waited for) before the new one is built, and the declared state starts at zeros.
@@ -4232,8 +4241,8 @@ void prepare_async_handler(anira_handler& handler, const anira_contract& contrac
                                                                   handler.m_input_ports,
                                                                   handler.m_output_ports);
     // The session: no Hard stream, the handler's own loads (D26), over every variant's plans
-    // within the contract's edge cost.
-    const auto make_session = [&handler, &bounds, &prepared, &form] {
+    // within the contract's edge cost, of the handler's class of work.
+    const auto make_session = [&handler, &bounds, &prepared, &form, work_class] {
         return std::make_unique<anira::capi::JobSession>(
             anira::Core::create_session(&handler,
                                         *handler.m_pp,
@@ -4243,7 +4252,8 @@ void prepare_async_handler(anira_handler& handler, const anira_contract& contrac
                                         job_plan_requests(handler, handler.m_variant_derived, form),
                                         handler.m_context->m_config,
                                         &handler.m_rt,
-                                        &handler.m_selected_plan));
+                                        &handler.m_selected_plan,
+                                        work_class));
     };
     handler.m_jobs = make_session_within_edge_cost(handler,
                                                    0,
@@ -4252,15 +4262,17 @@ void prepare_async_handler(anira_handler& handler, const anira_contract& contrac
                                                    "anira_handler_prepare",
                                                    make_session);
     anira::SessionElement& session = handler.m_jobs->session();
-    // The run list orders the handler's jobs by its class and value (D15): a REALTIME priority
-    // as it is; in this pre-release a NORMAL handler's jobs run on the realtime threads too,
-    // below every REALTIME priority (1 to 99).
-    session.m_priority = prepared_contract.m_scheduling.m_policy == ANIRA_SCHEDULING_REALTIME
-                             ? prepared_contract.m_scheduling.m_value
-                             : 0;
-    // The worst pickup of an idle realtime thread, which every row reports as for a worker plan.
+    // Its list orders the handler's jobs by its class's value (D15): the REALTIME list by the
+    // priority, the NORMAL list by a fair share weighted by the nice.
+    if (work_class == ANIRA_THREAD_REALTIME) {
+        session.m_priority = prepared_contract.m_scheduling.m_value;
+    } else {
+        session.m_nice = prepared_contract.m_scheduling.m_value;
+    }
+    // The worst pickup of an idle thread of the group that runs the class, which every row
+    // reports as for a worker plan.
     const anira_wait_strategy idle_wait =
-        handler.m_context->m_config.m_realtime_idle_wait.value_or(anira::capi::k_default_wait);
+        anira::Core::idle_wait_of_class(handler.m_context->m_config, work_class);
     const PlanRowFacts row_facts{
         .m_budget_ms = 0.0,
         .m_execution = ANIRA_EXECUTION_WORKER,
@@ -4349,13 +4361,16 @@ void prepare_async_handler(anira_handler& handler, const anira_contract& contrac
     const anira_prepare_info& info = record.m_info;
     prepare_user_code(handler, session, info, processor, *handler.m_pp);
 
+    const std::string list_order =
+        work_class == ANIRA_THREAD_REALTIME
+            ? "the REALTIME list, priority " + std::to_string(session.m_priority)
+            : "the NORMAL list, nice " + std::to_string(session.m_nice);
     ANIRA_LOG_INFO(anira::log_group::k_capi,
-                   "anira_handler_prepare: Async: parallel %u, max_tickets %u, %u chunks, "
-                   "list priority %d",
+                   "anira_handler_prepare: Async: parallel %u, max_tickets %u, %u chunks, on %s",
                    parallel,
                    max_tickets,
                    handler.m_num_entries.load(std::memory_order_relaxed),
-                   static_cast<int>(session.m_priority));
+                   list_order.c_str());
     log_report(handler);
     const uint32_t suppressed = handler.m_rt.rearm();
     if (suppressed > 0) {
@@ -4478,7 +4493,7 @@ void prepare_handler(anira_handler& handler, const anira_contract& contract) {
     // that work away and is tried again by the next prepare), with the facts of the core in
     // effect: the level, the thread groups as this session's prepare leaves them, this handler's
     // context.
-    if (processor != nullptr) { init_processor(handler, *processor); }
+    if (processor != nullptr) { init_processor(handler, *processor, ANIRA_THREAD_REALTIME); }
     // The execution this prepare builds in, decided before anything is built (choose_execution):
     // as the contract forces it, or what ANIRA_EXECUTION_AUTO's promises and time rule allow. The
     // snapshot holds it resolved, with the driver ratio resolved under it (resolve_execution):
@@ -5823,6 +5838,10 @@ void prepare_or_unprepare(anira_handler& handler, const anira_contract& contract
     refuse_reentry(handler, "anira_handler_prepare");
     const ControlScope control(handler);
     try {
+        // The Hard reserve's places of the previous session stay counted until the new session's
+        // prepare takes them over (Core::ReserveHold): no Async job starts on them in between. A
+        // hold that cannot be made fails the prepare as any step does.
+        const anira::Core::ReserveHold hold(&handler);
         prepare_handler(handler, contract);
     } catch (...) {
         // A failed prepare leaves the handler unprepared whatever step failed: a refused

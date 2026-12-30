@@ -970,7 +970,8 @@ private:
 /// process, never an OS priority (the threads' OS priority is ContextConfig's thread policy).
 /// ANIRA_SCHEDULING_REALTIME with a priority from 1 to 99 (the higher first; within one priority
 /// the chunk whose deadline comes first), ANIRA_SCHEDULING_NORMAL with a nice value from -20 to 19
-/// (an Async contract's only: a Hard contract refuses it, Error{ANIRA_ERROR_CONFIG}), or
+/// (an Async contract's only: a Hard contract refuses it, Error{ANIRA_ERROR_CONFIG}; on the normal
+/// threads, a weighted fair share of their time by nice as the kernel weighs it), or
 /// ANIRA_SCHEDULING_AUTO with 0, the default, which prepare resolves (a Hard handler: REALTIME 80;
 /// InferenceHandler::get_scheduling answers the pair).
 struct Scheduling {
@@ -1099,7 +1100,10 @@ struct Async {
     anira_late_policy on_late = ANIRA_LATE_FINISH;
     /// The most inferences of the handler that run at once (anira_contract_async_set_policy, the
     /// contract file's "parallel"): 0, the default, is auto, the instance count of the load the
-    /// handler runs on; a stateful handler runs one at a time.
+    /// handler runs on; a stateful handler runs one at a time. On the threads that serve REALTIME
+    /// work the Hard reserve bounds every Async handler's inferences together as well: those
+    /// threads minus the parallel inferences of the prepared Hard handlers that use them, at
+    /// least one (a Warning when that leaves none).
     uint32_t parallel = 0;
     /// The most tickets the handler holds open, from submit to close
     /// (anira_contract_async_set_policy, the contract file's "max_tickets"): 0, the default, is
@@ -2236,8 +2240,9 @@ public:
     /// contract's background jobs) at the normal OS class: a count, ANIRA_THREADS_AUTO (the
     /// default: half the hardware threads natively, ANIRA_THREADS_SHARED on WebAssembly), 0
     /// (the host brings them) or ANIRA_THREADS_SHARED (NORMAL work runs on the realtime
-    /// threads). The group starts with the first handler whose work it runs, so a host of Hard
-    /// handlers never has normal threads unless the realtime group is ANIRA_THREADS_SHARED.
+    /// threads, within the threads the Hard reserve leaves). The group starts with the first
+    /// handler whose work it runs, so a host of Hard handlers never has normal threads unless the
+    /// realtime group is ANIRA_THREADS_SHARED.
     /// Both groups ANIRA_THREADS_SHARED is refused by the Context.
     ContextConfig& normal_threads(uint32_t count) {
         detail::check(anira_context_config_set_normal_threads(m_config, count),

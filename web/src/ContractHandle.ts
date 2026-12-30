@@ -18,7 +18,8 @@ import type { Fetcher, WithAbi } from './ModelConfig'
  * inference Workers take the chunks of the handlers of a page, never an OS priority.
  * `ANIRA_SCHEDULING_REALTIME` with a priority from 1 to 99 (the higher first; within one priority
  * the chunk whose deadline comes first), `ANIRA_SCHEDULING_NORMAL` with a nice value from -20 to
- * 19 (an Async contract's only: a Hard contract refuses it with `ANIRA_ERROR_CONFIG`), or
+ * 19 (an Async contract's only: a Hard contract refuses it with `ANIRA_ERROR_CONFIG`; a weighted
+ * fair share of the threads' time by nice as the kernel weighs it), or
  * `ANIRA_SCHEDULING_AUTO` with 0, which prepare resolves (a Hard handler: `REALTIME` 80;
  * `InferenceHandler.getScheduling` answers the pair).
  */
@@ -188,7 +189,9 @@ export type AsyncContractOptions = {
    * The most inferences of the handler that run at once (`anira::Async::parallel`,
    * `anira_contract_async_set_policy`, the contract file's `"parallel"`): 0 (the default, also
    * when left out) is auto, the instance count of the load the handler runs on; a stateful
-   * handler runs one at a time.
+   * handler runs one at a time. On the threads that serve REALTIME work the Hard reserve bounds
+   * every Async handler's inferences together as well: those threads minus the parallel
+   * inferences of the prepared Hard handlers that use them, at least one.
    */
   parallel?: number
   /**

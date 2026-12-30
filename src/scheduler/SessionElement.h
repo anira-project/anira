@@ -5,6 +5,7 @@
 #include <anira/abi/export.h>
 #include <anira/abi/status.h>
 #include <anira/abi/tensor.h>
+#include <anira/abi/thread.h>
 #include <tanh/core/threading/RCU.h>
 
 #include <atomic>
@@ -257,8 +258,8 @@ public:
      * The pool holds the table's parallel chunks; a job runs on one, claimed by the run list's
      * pick before it takes the job (scheduler::RunList::take), so that no job is taken without
      * one, and given back by the thread that ran it, behind the job's end, before it looks at the
-     * list again. The count is what the pick reads first (sequentially consistent: a submit's look
-     * and a release's look pair as the run list's posts do).
+     * list again. The count is what the pick reads first (sequentially consistent: a release's
+     * look and a pick pair as the run list's posts do).
      * @{
      */
     /// Claims a free chunk: its entry, or false when every chunk runs a job.
@@ -1061,6 +1062,24 @@ public:
     /// value for a Hard handler (capi::k_auto_hard_priority) for a session built without one (a
     /// 2.x session, a test's). Read by Core::prepare_session alone, which hands it to the actor.
     int32_t m_priority;
+
+    /// The session's scheduling class (D15): ANIRA_THREAD_REALTIME (every Hard session, an Async
+    /// REALTIME handler's) on the REALTIME run list, ANIRA_THREAD_NORMAL (an Async NORMAL
+    /// handler's) on the NORMAL list. Set by Core::create_session before the lock that registers
+    /// the session publishes it, and never again: the plain reads of push_job (any thread, an
+    /// audio thread included), the inference threads, release_session and the reserve's Warning
+    /// rely on that.
+    uint32_t m_work_class = ANIRA_THREAD_REALTIME;
+    /// A NORMAL session's nice value, its fair-share weight's (Actor::weight_of_nice): set by the
+    /// handler before the session's prepare, read by Core::prepare_session.
+    int32_t m_nice = 0;
+
+    /// Whether the session's prepare ran its part on the inference threads (Core::prepare_session
+    /// sets it under the lifecycle lock, before the groups' start re-reads the reserve's Warning,
+    /// and nothing clears it: the release unregisters the session in the same critical section):
+    /// the reserve's facts read an Async session from then on
+    /// (Core::async_on_realtime_threads_locked). Under the lifecycle lock.
+    bool m_prepared_on_threads = false;
 
     /** @brief Complete a task without running inference: zero its output tensors and signal
      * completion. Used when a chunk is dropped (its ring had no room, its session is being

@@ -110,9 +110,10 @@ void ANIRA_CALL anira_inference_thread_destroy(anira_inference_thread* thread) A
                         "happens.");
         return;
     }
-#else
-    thread->m_thread->stop();  // joins; a no-op when the caller stopped it already
 #endif
+    // Natively the core's destroy joins it (a no-op when the caller stopped it already). Only the
+    // join can fail, and it leaves the object whole with its wrapper: the caller destroys again.
+    anira::Core::destroy_inference_thread(thread->m_thread);
     delete thread;
 } catch (...) { anira::capi::report_void_failure(__func__); }
 

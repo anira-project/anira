@@ -2,8 +2,9 @@
 #define ANIRA_SCHEDULER_RUNLIST_H
 /*
  * The run list (D15, #337): every prepared session that uses the inference threads, one list
- * per scheduling class (M3-R fills the REALTIME list; Hard sessions are REALTIME), and the
- * group semaphore that counts the chunks a thread may start now.
+ * per scheduling class (the REALTIME list, every Hard session's and the REALTIME Async ones'; the
+ * NORMAL list, the NORMAL Async sessions', #342: RunLists.h), and the semaphore that counts the
+ * chunks a thread may start now.
  *
  * The list. Each session is an actor (Actor.h): its own single-producer ring of chunk
  * references. The list itself is a table of entries, each naming a session or none, published
@@ -25,22 +26,27 @@
  * nothing to allocate; no thread-local object with a destructor, which would keep libanira
  * mapped past its unload; one store per read, no lookup.
  *
- * The order. A thread takes, of every session whose next chunk it may start now, the one of the
- * highest priority, then of the earliest deadline (the chunk at its ring's head), then in turn
- * (a cursor that moves on with every pick names the session the scan starts at, and a tie keeps
- * the first). A session's own chunks start in the order it formed them (its ring).
+ * The order (Order). A thread takes, of every session whose next chunk it may start now, on the
+ * REALTIME list the one of the highest priority, then of the earliest deadline (the chunk at its
+ * ring's head), then in turn (a cursor that moves on with every pick names the session the scan
+ * starts at, and a tie keeps the first); on the NORMAL list the one furthest behind in its fair
+ * share (Actor::vtime), then in turn. A session's own chunks start in the order it formed them
+ * (its ring).
  *
  * What may start. Within the session's `parallel`: a session whose chunks run one at a time is
  * held by the thread that runs its chunk (Actor::try_hold) and passed over while held; an Async
  * session's job needs a free chunk of the session's pool of parallel chunks, claimed
- * (SessionElement::claim_job_chunk) before the instance. With an
+ * (SessionElement::claim_job_chunk) before the instance, and, on a thread that serves REALTIME
+ * work, a place of the Hard reserve (Reserve.h), claimed behind the chunk of the pool. With an
  * instance of the chunk's model: claimed (engine::Loaded::try_claim) before the chunk is taken,
  * so no chunk ever waits for one in a thread's hand. A hybrid call's offer only while the
  * driver thread has not claimed its chunk: a taken offer claims it for the inference threads
  * (CompletionWord::claim_for_pool) under its formation's sequence; a stale one is popped and
  * dropped.
  *
- * The units (#302's protocol, one semaphore per thread group). Natively a NativeSemaphore
+ * The units (#302's protocol, one semaphore per list: the threads that serve REALTIME work sleep
+ * on the REALTIME list's, those that serve NORMAL work alone on the NORMAL list's, and NORMAL
+ * work's units go where RunLists::route says). Natively a NativeSemaphore
  * counts the chunks a thread may start now, and a thread that takes a unit looks for one
  * (take()); every unit is posted after the chunk it stands for is on its ring, so a thread that
  * holds a unit finds work, unless a chunk it would have found was taken meanwhile by a thread
@@ -48,17 +54,29 @@
  * wake, never a lost one). A unit is posted:
  * - by the submitting call, for each chunk it pushed that may start now as the look behind that
  *   push reads it (each push its own look: an earlier push's says nothing of a let-go or a
- *   release since): a session not held, and a free instance of the chunk's model;
- * - by a submit, for its job, when the job may start as the look behind its push reads it
- *   (Core::push_job: the session not held, a free chunk of its pool, a free instance);
+ *   release since): a session not held, and a free instance of the chunk's model. A known gap,
+ *   outside the exhaustive search of the units (test/scheduler/test_UnitProtocol.cpp, which
+ *   searches Async jobs) and to be closed before #340 merges: a pick that takes the chunk
+ *   between its push and that look, holding a unit that stood for another chunk, claims the hold
+ *   or the last instance, the look posts nothing, and the other chunk waits for the taker's look
+ *   behind its own chunk (the Async submit posts always for this reason);
+ * - by a submit, for its job, always (RunLists::post_for_job): a pick may take the job between
+ *   its push and this post, holding a unit that stood for another chunk, which this unit then
+ *   stands for; a job that may not start now makes it a spurious one;
  * - by a thread behind every chunk it took, once it gave back what the pick took (the instance,
  *   the hold), when a chunk may start now that it finds anywhere on the list (any_startable(),
  *   release-then-look): the chunk its release or let-go made startable, and one whose unit its
  *   own pick consumed, which a push put on a ring while the pick held its session (the push's
  *   look found it held and posted nothing) or which another pick's scan missed (it read that
  *   ring ahead of the push, and the chunk it was posted for was taken: it dropped its unit;
- *   #337). Behind a job likewise: it gives back its session's chunk of the pool and the hold,
- *   then looks; then the instance, and looks again (InferenceThread::run_job).
+ *   #337). Behind a job likewise: it gives back its session's chunk of the pool, its place of
+ *   the reserve and the hold, then looks at both lists; then the instance, and looks again
+ *   (InferenceThread::run_job, InferenceThread::look_and_post);
+ * - by the control thread, for each place the Hard reserve's limit gains (a Hard session
+ *   released or re-prepared with a smaller share, a thread that serves REALTIME work counted in),
+ *   and on the new route of NORMAL units for each thread that may sleep there when a thread
+ *   object's count in (a host's at its making, a group's at its start) or out (at its
+ *   destruction) moves it.
  * A look posts one unit even when it finds two chunks (the one its release made startable and
  * the one whose unit its pick consumed): the thread that takes it looks behind its own chunk in
  * turn, so the chain reaches every chunk. A thread inside its loop takes the unit itself at its
@@ -68,8 +86,7 @@
  * may post two units, the second with a wake. A pick owes a unit too where it gave one back or
  * made a chunk startable that it did not take (Taken::m_owed); a Hard chunk whose ring holds an
  * earlier one gets no unit from its push when its session's chunks run one at a time (the
- * holder of the earlier one looks behind its let-go); a job's push posts whenever its session is
- * not held.
+ * holder of the earlier one looks behind its let-go); a job's push posts always.
  * Each pair is a store and a load on either side, all sequentially consistent: a push and the
  * pusher's look at the hold or the instances against a let-go or a release and that thread's
  * look at the list. Either the pusher sees the session free or the instance given back and
@@ -90,6 +107,7 @@
 #include <vector>
 
 #include "Actor.h"
+#include "Reserve.h"
 
 #if !defined(__EMSCRIPTEN__)
 #include "../utils/NativeSemaphore.h"
@@ -139,8 +157,17 @@ struct Taken {
     uint32_t m_instance = 0;
     /// The pick holds the session (one at a time) and gives the hold back behind the chunk.
     bool m_held = false;
+    /// The pick claimed a place of the Hard reserve for the Async chunk (Reserve::try_claim),
+    /// which the taker gives back behind it.
+    bool m_reserved = false;
     /// What the pick owes the count, whether it took a chunk or not (Owed).
     Owed m_owed = Owed::Nothing;
+    /// The unit the pick owes (m_owed) may stand for the other class's work too: the pick gave
+    /// back an instance of an Async load (whose handlers may be of both classes, D26), or, on the
+    /// NORMAL list, a place of the Hard reserve (which REALTIME Async jobs wait for). Otherwise it
+    /// stands for the list's own work (the picked session's next chunk, the unit the pick came
+    /// with).
+    bool m_owed_across = false;
 };
 
 /**
@@ -170,7 +197,19 @@ public:
         ReaderSlot* m_slot = nullptr;
     };
 
-    RunList();
+    /**
+     * @brief The order of a list's picks
+     *
+     * Priority: the REALTIME list (every Hard handler's and the Async REALTIME handlers'): the
+     * highest priority first, within one the earliest deadline, ties in turn. FairShare: the
+     * NORMAL list: a weighted fair share as the kernel's fair class weighs nice values; the
+     * session furthest behind in virtual time goes next (Actor::vtime, charged by its chunks'
+     * run time over its weight), a session below the list's floor (new, or idle meanwhile)
+     * counted at the floor, ties in turn. Within one session its chunks start in ring order.
+     */
+    enum class Order : uint8_t { Priority, FairShare };
+
+    explicit RunList(Order order = Order::Priority);
     ~RunList();
     RunList(const RunList&) = delete;
     RunList& operator=(const RunList&) = delete;
@@ -179,8 +218,8 @@ public:
 
     /// Adds `session` to the list: control thread, under the list's own mutex; allocates
     /// when no entry is free (a new table, published, and the old one freed behind a grace
-    /// period). Its actor is prepared (Actor::prepare) and its ring empty. A throw leaves the
-    /// list as it was.
+    /// period). Its actor is prepared (Actor::prepare) and its ring empty; in a fair-share list
+    /// its virtual time starts at the list's floor. A throw leaves the list as it was.
     void add(SessionElement& session);
 
     /**
@@ -226,9 +265,13 @@ public:
      *
      * @param reader The caller's reader slot (acquire_reader())
      * @param out What it took
+     * @param reserve The Hard reserve, when the caller serves REALTIME work: an Async chunk it
+     *                takes claims a place there (Taken::m_reserved), and one the reserve leaves
+     *                no place for may not start; null for a thread that serves NORMAL work
+     *                alone
      * @return Whether it took a chunk
      */
-    bool take(Reader reader, Taken& out) noexcept;
+    bool take(Reader reader, Taken& out, Reserve* reserve = nullptr) noexcept;
 
     /**
      * @brief Whether a chunk may start now (a ring's head of a session not held, whose model
@@ -236,9 +279,10 @@ public:
      * file's comment)
      *
      * Inference thread, through its reader slot (acquire_reader()); never waits, claims
-     * nothing.
+     * nothing. `reserve`: as take()'s, the Hard reserve where the chunks this look posts for run
+     * on threads that serve REALTIME work.
      */
-    bool any_startable(Reader reader) const noexcept;
+    bool any_startable(Reader reader, const Reserve* reserve = nullptr) const noexcept;
 
     /// Adds `count` units without waking anybody: a driver thread's call wakes once behind its
     /// last add (wake()); an inference thread adds without a wake only for a unit it takes itself
@@ -363,6 +407,12 @@ private:
     std::vector<Reader> m_spare_readers;
     /// The sessions in the list (size()).
     std::atomic<size_t> m_size{0};
+    /// The order of the picks (Order).
+    const Order m_order;
+    /// A fair-share list's floor: the least virtual time of the sessions with work (a chunk on
+    /// their ring or running) at a pick, never lowered (the kernel's minimum virtual time):
+    /// where a new or idle session starts.
+    std::atomic<uint64_t> m_floor{0};
     /// The cursor of the turn: the session a pick's scan starts at, moved on by every pick.
     mutable std::atomic<uint32_t> m_turn{0};
 };

@@ -1,6 +1,7 @@
 // The Async contract's jobs and tickets (anira/abi/ticket.h, #341): an Async prepare, submit of
 // one-inference jobs (Buffer, Static and State slots), the ticket accessors, cancel, close, the
-// job counts, anira's own tensors, and the Async sessions on the run list.
+// job counts, anira's own tensors, and the Async sessions on the run lists; Async beside Hard
+// (#342): the Hard reserve, parallel, the normal threads, the fair share and the semaphore rule.
 #include <anira/abi/config.h>
 #include <anira/abi/context.h>
 #include <anira/abi/core.h>
@@ -8,9 +9,11 @@
 #include <anira/abi/enums.h>
 #include <anira/abi/export.h>
 #include <anira/abi/handler.h>
+#include <anira/abi/lifecycle.h>
 #include <anira/abi/processor.h>
 #include <anira/abi/status.h>
 #include <anira/abi/tensor.h>
+#include <anira/abi/thread.h>
 #include <anira/abi/ticket.h>
 #include <gtest/gtest.h>
 
@@ -32,19 +35,31 @@
 #include <memory>
 #include <new>
 #include <optional>
+#include <ratio>
 #include <span>
+#include <sstream>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
 
+#if defined(__linux__)
+#include <pthread.h>
+#include <sys/resource.h>
+#include <unistd.h>
+#endif
+
 #include "../../extras/models/model_files.h"
 #include "../engines/data_dependent_models.h"
+#include "../support/log_record_collector.h"
 #include "capi/handler.h"
 #include "handler_support.h"
 #include "scheduler/Actor.h"
 #include "scheduler/Core.h"
+#include "scheduler/InferenceThread.h"
 #include "scheduler/JobTable.h"
+#include "scheduler/Reserve.h"
 #include "scheduler/SessionElement.h"
 
 namespace {
@@ -432,7 +447,8 @@ TEST(AbiJobs, ThePrepareResolvesTheAsyncContract) {
         EXPECT_EQ(value, 0);
         const anira::SessionElement& session = handler.get()->m_jobs->session();
         EXPECT_EQ(session.jobs().max_tickets(), 64U) << "max_tickets auto without a deadline";
-        EXPECT_EQ(session.m_actor.priority(), 0) << "NORMAL below every REALTIME priority";
+        EXPECT_EQ(session.m_work_class, ANIRA_THREAD_NORMAL) << "on the NORMAL list";
+        EXPECT_EQ(session.m_actor.weight(), 1024U) << "nice 0's weight";
         // A NORMAL handler's jobs run all the same.
         AlignedFloats in(8);
         AlignedFloats out(8);
@@ -1598,10 +1614,11 @@ TEST(AbiJobs, TheRunListTakesTheJobDueFirstUnderRealtimeAndNoneUnderNormal) {
     EXPECT_EQ(wait_ended(normal.get(), queued), ANIRA_TICKET_DONE);
 }
 
-// On one realtime thread, a NORMAL Async handler's job waits behind a REALTIME one submitted after
-// it: NORMAL work runs behind every REALTIME priority until the normal threads take it (#342).
-TEST(AbiJobs, ANormalJobWaitsBehindARealtimeOne) {
-    const Context context(1);
+// On one realtime thread that serves both classes (the normal threads ANIRA_THREADS_SHARED), a
+// NORMAL Async handler's job waits behind a REALTIME one submitted after it: the thread takes
+// REALTIME work first (#342).
+TEST(AbiJobs, ANormalJobWaitsBehindARealtimeOneOnASharedThread) {
+    const Context context(Context::Groups{.m_realtime = 1, .m_normal = ANIRA_THREADS_SHARED});
     IdentityHandler realtime(context, async_contract(1));
     IdentityHandler normal(context, normal_contract(1));
     ASSERT_EQ(realtime.m_status, ANIRA_OK);
@@ -1624,6 +1641,30 @@ TEST(AbiJobs, ANormalJobWaitsBehindARealtimeOne) {
     EXPECT_EQ(gate.m_order.at(1).load(), urgent);
     EXPECT_LT(gate.m_stamps.at(1).load(), normal.m_rig.m_engine.m_stamps.at(0).load())
         << "the REALTIME job submitted later ran first";
+}
+
+// With normal threads of their own, a NORMAL Async handler's job runs there while the one
+// realtime thread is busy with a REALTIME job: the classes take no thread from each other (#342).
+TEST(AbiJobs, ANormalJobRunsOnTheNormalThreadsBesideABusyRealtimeOne) {
+    const Context context(Context::Groups{.m_realtime = 1, .m_normal = 1});
+    IdentityHandler realtime(context, async_contract(1));
+    const IdentityHandler normal(context, normal_contract(1));
+    ASSERT_EQ(realtime.m_status, ANIRA_OK);
+    ASSERT_EQ(normal.m_status, ANIRA_OK);
+    EXPECT_EQ(anira_num_normal_threads(), 1U) << "the first NORMAL prepare starts the group";
+    EnteringGate& gate = realtime.m_rig.m_engine;
+    gate.m_open.store(false);
+    AlignedFloats in(16);
+    std::array<AlignedFloats, 2> outs{AlignedFloats(16), AlignedFloats(16)};
+    const anira_ticket blocking =
+        submit_row(realtime.get(), row(in.data(), 16), row(outs[0].data(), 16));
+    ASSERT_TRUE(gate.wait_entered(1));
+    const anira_ticket background =
+        submit_row(normal.get(), row(in.data(), 16), row(outs[1].data(), 16));
+    EXPECT_EQ(wait_ended(normal.get(), background), ANIRA_TICKET_DONE)
+        << "the NORMAL job waited for the realtime thread";
+    gate.m_open.store(true);
+    EXPECT_EQ(wait_ended(realtime.get(), blocking), ANIRA_TICKET_DONE);
 }
 
 // An input reads released once anira reads it no more: a staged one behind its copy (while the
@@ -3066,5 +3107,1256 @@ TEST(AbiJobs, ADataDependentOutputLaidOutApartFromItsSpecIsRefused) {
         << handler.m_err.message;
 }
 #endif
+
+// ============================================================================================
+// Async beside Hard (#342): the Hard reserve, parallel, the normal threads, the fair share
+// ============================================================================================
+
+/// The pass-through that holds its thread for m_hold per inference: a slow model. It sleeps, so a
+/// flood of it holds threads without taking the machine's cores. It records how many of its calls
+/// ran at once, and when each call ran (the first k_spans, readable once their jobs ended).
+class SlowEngine : public GateEngine {
+public:
+    SlowEngine() { m_flags = ANIRA_ENGINE_FLAG_DYNAMIC_TIME; }
+
+    static constexpr size_t k_spans = 512;
+    using Span =
+        std::pair<std::chrono::steady_clock::time_point, std::chrono::steady_clock::time_point>;
+
+    anira_status run(const anira_engine_ctx& ctx) noexcept override {
+        const int running = m_running.fetch_add(1) + 1;
+        int seen = m_most_at_once.load();
+        while (running > seen && !m_most_at_once.compare_exchange_weak(seen, running)) {}
+        const auto start = std::chrono::steady_clock::now();
+        std::this_thread::sleep_for(m_hold);
+        const auto end = std::chrono::steady_clock::now();
+        const size_t index = m_runs.fetch_add(1);
+        if (index < k_spans) { m_spans.at(index) = {start, end}; }
+        m_running.fetch_sub(1);
+        return anira_test::passthrough(ctx);
+    }
+
+    std::chrono::microseconds m_hold{30000};
+    std::atomic<int> m_running{0};
+    std::atomic<int> m_most_at_once{0};
+    std::atomic<size_t> m_runs{0};
+    std::array<Span, k_spans> m_spans{};
+};
+
+/// Keeps `depth` jobs of an Async handler submitted ([1, 16] in to out), until stopped: a flood.
+/// stop() (and the destructor) stops the feeder, cancels what is left and waits for it to end.
+class Flood {
+public:
+    Flood(anira_handler* handler, size_t depth)
+        : m_handler(handler), m_tickets(depth, ANIRA_TICKET_INVALID) {
+        m_outs.reserve(depth);
+        for (size_t i = 0; i < depth; ++i) {
+            m_outs.push_back(std::make_unique<AlignedFloats>(16));
+        }
+        m_feeder = std::thread([this] { feed(); });
+    }
+    ~Flood() { stop(); }
+    Flood(const Flood&) = delete;
+    Flood& operator=(const Flood&) = delete;
+    Flood(Flood&&) = delete;
+    Flood& operator=(Flood&&) = delete;
+
+    void stop() {
+        if (!m_feeder.joinable()) { return; }
+        m_stop.store(true);
+        m_feeder.join();
+        for (const anira_ticket ticket : m_tickets) {
+            if (ticket == ANIRA_TICKET_INVALID) { continue; }
+            static_cast<void>(anira_handler_ticket_cancel(m_handler, ticket));
+            EXPECT_NE(wait_ended(m_handler, ticket, std::chrono::seconds(30)),
+                      ANIRA_TICKET_PENDING);
+            static_cast<void>(anira_handler_ticket_close(m_handler, ticket));
+        }
+    }
+
+    /// The flood's jobs that ended DONE so far.
+    size_t done() const { return m_done.load(); }
+
+private:
+    void feed() {
+        while (!m_stop.load()) {
+            for (size_t i = 0; i < m_tickets.size(); ++i) {
+                anira_ticket& ticket = m_tickets[i];
+                if (ticket != ANIRA_TICKET_INVALID) {
+                    const anira_ticket_status status =
+                        anira_handler_ticket_status(m_handler, ticket);
+                    if (status == ANIRA_TICKET_PENDING) { continue; }
+                    if (status == ANIRA_TICKET_DONE) { m_done.fetch_add(1); }
+                    EXPECT_EQ(anira_handler_ticket_close(m_handler, ticket), ANIRA_OK);
+                }
+                ticket = submit_row(m_handler, row(m_in.data(), 16), row(m_outs[i]->data(), 16));
+            }
+            std::this_thread::sleep_for(std::chrono::microseconds(500));
+        }
+    }
+
+    anira_handler* m_handler;
+    AlignedFloats m_in{16};
+    std::vector<std::unique_ptr<AlignedFloats>> m_outs;
+    std::vector<anira_ticket> m_tickets;
+    std::atomic<bool> m_stop{false};
+    std::atomic<size_t> m_done{0};
+    std::thread m_feeder;
+};
+
+constexpr size_t k_hard_block = 128;
+constexpr double k_hard_rate = 48000.0;
+
+/// A Hard contract of blocks of `block` samples at 48 kHz under worker execution, its budget
+/// `budget_ms` (the engine takes microseconds): by default blocks of 128 (2.67 ms) and a budget of
+/// 2 ms, a stream that needs an inference thread within milliseconds.
+ContractHandle hard_worker_contract(size_t block = k_hard_block, double budget_ms = 2.0) {
+    anira::Hard hard{.host_block_min = static_cast<double>(block),
+                     .host_block_max = static_cast<double>(block),
+                     .host_rate = k_hard_rate,
+                     .budget = std::chrono::duration<double, std::milli>(budget_ms)};
+    hard.warmup = ANIRA_WARMUP_FIXED;
+    hard.warmup_iterations = 0;
+    hard.on_miss = ANIRA_MISS_ZEROS;
+    hard.execution = ANIRA_EXECUTION_WORKER;
+    return ContractHandle(hard);
+}
+
+/// A Hard handler on the open pass-through (mono_stream_model of `block`, one instance: one
+/// parallel inference in the Hard reserve) under hard_worker_contract(block, budget_ms).
+struct HardHandler {
+    explicit HardHandler(const Context& context,
+                         size_t block = k_hard_block,
+                         double budget_ms = 2.0)
+        : m_handler(context,
+                    anira_test::mono_stream_model(static_cast<int64_t>(block), 1),
+                    m_candidates,
+                    {},
+                    m_engine.engine()) {
+        m_status = m_handler.prepare(hard_worker_contract(block, budget_ms));
+    }
+
+    anira_handler* get() const noexcept { return m_handler.m_handler; }
+
+    GateEngine m_engine;
+    std::vector<anira_backend_id> m_candidates = custom_candidates();
+    Handler m_handler;
+    anira_status m_status = ANIRA_OK;
+};
+
+/// What a paced Hard stream saw: its blocks, those that missed, and those during which `holds`
+/// said the flood beside it held its threads.
+struct PacedStream {
+    size_t m_blocks = 0;
+    size_t m_missed = 0;
+    size_t m_held = 0;
+};
+
+/// Streams `blocks` blocks of `samples` samples through `hard`, one at each block's period (an
+/// absolute sleep per block, as a device's callback comes), asking `holds` after each.
+PacedStream paced_stream(
+    anira_handler* hard,
+    size_t blocks,
+    size_t samples,
+    const std::function<bool()>& holds = [] { return false; }) {
+    PacedStream result;
+    AlignedFloats in(samples);
+    AlignedFloats out(samples);
+    const anira_tensor input = row(in.data(), static_cast<int64_t>(samples));
+    const anira_tensor output = row(out.data(), static_cast<int64_t>(samples));
+    const auto period = std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+        std::chrono::duration<double>(static_cast<double>(samples) / k_hard_rate));
+    auto next = std::chrono::steady_clock::now();
+    for (size_t block = 0; block < blocks; ++block) {
+        next += period;
+        std::this_thread::sleep_until(next);
+        size_t delivered = 0;
+        const anira_status status = anira_handler_process(hard, &input, 0, &output, 0, &delivered);
+        EXPECT_TRUE(status == ANIRA_OK || status == ANIRA_MISSED) << "block " << block;
+        result.m_missed += status == ANIRA_MISSED ? 1U : 0U;
+        result.m_held += holds() ? 1U : 0U;
+        ++result.m_blocks;
+    }
+    return result;
+}
+
+/// A Hard handler streams beside an offline flood of a slow Async model on one context, its work
+/// of `flood_class`, two realtime threads and one normal one: the Hard stream (blocks of 512, 10.7
+/// ms, a budget of 5 ms) misses no block.
+/// REALTIME: the flood's chunks hold at most the realtime threads the Hard reserve leaves (two
+/// minus the Hard session's one), so one realtime thread stays the Hard stream's. NORMAL: the
+/// flood runs on the normal thread and takes no realtime thread at all.
+///
+/// Robust by the measured regime: a quiet stream of as many blocks first measures the machine
+/// (a machine that misses without the flood skips: its misses are not the flood's), and a stream
+/// that missed beside the flood is followed by another quiet one (a machine that misses there too
+/// was out of the regime meanwhile, as a loaded test run can be, and skips); the flood's jobs hold
+/// their thread for 80 ms, sixteen times the Hard stream's budget and more than seven blocks, so a
+/// Hard chunk that waited for one would miss a run of blocks; and the case asserts the flood held
+/// its threads while the stream ran (a flood that held none skips: it tested nothing). The flood's
+/// jobs sleep, so the case proves which threads the Async work holds, the scheduler's part; that
+/// NORMAL work at its OS class leaves the realtime threads their cores is the kernel's (the thread
+/// policy, #334's Warning when the system did not grant the order).
+void expect_no_miss_beside_a_flood(anira_scheduling flood_class) {
+    ASSERT_TRUE(anira_test::fresh_core()) << "the groups' shape is the first context's";
+    const Context context(Context::Groups{.m_realtime = 2, .m_normal = 1});
+    constexpr size_t k_block = 512;
+    const HardHandler hard(context, k_block, 5.0);
+    ASSERT_EQ(hard.m_status, ANIRA_OK) << hard.m_handler.m_err.message;
+    SlowEngine slow;
+    slow.m_hold = std::chrono::microseconds(80000);
+    // REALTIME: parallel 2 on the two realtime threads, held to the reserve's one. NORMAL: the
+    // one normal thread.
+    const bool realtime = flood_class == ANIRA_SCHEDULING_REALTIME;
+    Handler async(context,
+                  identity_model(realtime ? 2 : 1),
+                  custom_candidates(),
+                  {},
+                  slow.engine());
+    ASSERT_EQ(async.prepare(realtime ? async_contract(2) : normal_contract(1)), ANIRA_OK)
+        << async.m_err.message;
+    anira::scheduler::Reserve* const reserve = anira::Core::hard_reserve();
+    ASSERT_NE(reserve, nullptr);
+    EXPECT_EQ(reserve->limit(), 1U) << "two realtime threads, one held for the Hard session";
+
+    constexpr size_t k_blocks = 150;
+    const PacedStream quiet = paced_stream(hard.get(), k_blocks, k_block);
+    PacedStream loud;
+    {
+        Flood flood(async.m_handler, 8);
+        const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (slow.m_running.load() == 0 && std::chrono::steady_clock::now() < until) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        reserve->reset_high_water();
+        loud = paced_stream(hard.get(), k_blocks, k_block, [&slow] {
+            return slow.m_running.load() > 0;
+        });
+        flood.stop();
+        EXPECT_GT(flood.done(), 0U) << "the flood's jobs ran";
+    }
+    // A stream that missed beside the flood: the machine measured once more, quiet.
+    const PacedStream after =
+        loud.m_missed > 0 ? paced_stream(hard.get(), k_blocks, k_block) : PacedStream{};
+    if (quiet.m_missed > 0) {
+        GTEST_SKIP() << "the machine misses without the flood (" << quiet.m_missed << " of "
+                     << quiet.m_blocks << " blocks): its regime tells nothing about the flood";
+    }
+    if (after.m_missed > 0) {
+        GTEST_SKIP() << "the machine missed " << after.m_missed << " of " << after.m_blocks
+                     << " blocks without the flood after the run beside it: out of the regime";
+    }
+    if (loud.m_held < loud.m_blocks / 2) {
+        GTEST_SKIP() << "the flood held its threads during " << loud.m_held << " of "
+                     << loud.m_blocks << " blocks only: the case tested nothing";
+    }
+    EXPECT_EQ(loud.m_missed, 0U) << "blocks missed beside the flood, none without it";
+    EXPECT_EQ(slow.m_most_at_once.load(), 1)
+        << "the flood ran more chunks at once than its threads allow";
+    if (flood_class == ANIRA_SCHEDULING_REALTIME) {
+        EXPECT_EQ(reserve->high_water(), 1U) << "the flood held one realtime thread, no more";
+    } else {
+        EXPECT_EQ(reserve->high_water(), 0U) << "NORMAL work took a realtime thread";
+    }
+}
+
+// The acceptance of #342 under REALTIME: an Async flood within the Hard reserve.
+TEST(AbiAsyncBesideHard, AHardStreamMissesNothingBesideARealtimeFlood) {
+    expect_no_miss_beside_a_flood(ANIRA_SCHEDULING_REALTIME);
+}
+
+// The acceptance of #342 under NORMAL: an Async flood on the normal threads.
+TEST(AbiAsyncBesideHard, AHardStreamMissesNothingBesideANormalFlood) {
+    expect_no_miss_beside_a_flood(ANIRA_SCHEDULING_NORMAL);
+}
+
+// A handler's parallel bounds its running jobs, and the Hard reserve bounds the Async jobs on the
+// threads that serve REALTIME work: on four realtime threads a handler of parallel 2 runs two of
+// four jobs at once; with a second handler and a Hard session of one parallel inference, the
+// Async jobs hold three threads at most; the Hard session released, its place lets a fourth start
+// (the release posts for it).
+TEST(AbiAsyncBesideHard, ParallelAndTheReserveBoundTheRunningJobs) {
+    ASSERT_TRUE(anira_test::fresh_core()) << "the groups' shape is the first context's";
+    const Context context(Context::Groups{.m_realtime = 4, .m_normal = 1});
+    IdentityHandler pair(context, async_contract(2), identity_model(4));
+    IdentityHandler wide(context, async_contract(4), identity_model(4));
+    ASSERT_EQ(pair.m_status, ANIRA_OK) << pair.m_handler.m_err.message;
+    ASSERT_EQ(wide.m_status, ANIRA_OK) << wide.m_handler.m_err.message;
+    anira::scheduler::Reserve* const reserve = anira::Core::hard_reserve();
+    ASSERT_NE(reserve, nullptr);
+    pair.m_rig.m_engine.m_open.store(false);
+    wide.m_rig.m_engine.m_open.store(false);
+    AlignedFloats in(16);
+    std::vector<std::unique_ptr<AlignedFloats>> outs;
+    std::vector<std::pair<anira_handler*, anira_ticket>> tickets;
+    const auto submit = [&](IdentityHandler& handler) {
+        outs.push_back(std::make_unique<AlignedFloats>(16));
+        const anira_ticket ticket =
+            submit_row(handler.get(), row(in.data(), 16), row(outs.back()->data(), 16));
+        ASSERT_NE(ticket, ANIRA_TICKET_INVALID);
+        tickets.emplace_back(handler.get(), ticket);
+    };
+    for (int i = 0; i < 4; ++i) { submit(pair); }
+    ASSERT_TRUE(pair.m_rig.m_engine.wait_entered(2));
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    EXPECT_EQ(pair.m_rig.m_engine.m_in_process.load(), 2) << "parallel 2 on four free threads";
+    {
+        const HardHandler hard(context);
+        ASSERT_EQ(hard.m_status, ANIRA_OK) << hard.m_handler.m_err.message;
+        EXPECT_EQ(reserve->limit(), 3U) << "four realtime threads, one held for the Hard session";
+        for (int i = 0; i < 4; ++i) { submit(wide); }
+        ASSERT_TRUE(wide.m_rig.m_engine.wait_entered(1));
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        EXPECT_EQ(wide.m_rig.m_engine.m_in_process.load(), 1) << "the reserve's third place";
+        EXPECT_EQ(reserve->running(), 3U);
+        EXPECT_EQ(reserve->high_water(), 3U);
+    }
+    // The Hard session released: its place goes to a waiting job.
+    EXPECT_TRUE(wide.m_rig.m_engine.wait_entered(2)) << "the released place started no job";
+    EXPECT_EQ(reserve->limit(), 4U);
+    pair.m_rig.m_engine.m_open.store(true);
+    wide.m_rig.m_engine.m_open.store(true);
+    for (const auto& [handler, ticket] : tickets) {
+        EXPECT_EQ(wait_ended(handler, ticket), ANIRA_TICKET_DONE);
+    }
+    EXPECT_LE(reserve->high_water(), 4U);
+}
+
+// When the Hard sessions reserve every realtime thread, Async work still takes one, and the
+// prepare that makes it so logs a Warning naming the handlers and the remedy, whichever handler's
+// prepare it is: the Async one's after the Hard one's, or the Hard one's after the Async one's.
+TEST(AbiAsyncBesideHard, AReserveOfEveryRealtimeThreadLetsAsyncTakeOneAndWarns) {
+    for (const bool hard_first : {true, false}) {
+        SCOPED_TRACE(hard_first ? "the Hard prepare first" : "the Async prepare first");
+        ASSERT_TRUE(anira_test::fresh_core()) << "the groups' shape is the first context's";
+        anira_test::RecordCollector collector;
+        const Context context(Context::Groups{.m_realtime = 1, .m_normal = 1}, ANIRA_LOG_WARNING);
+        std::optional<HardHandler> hard;
+        std::optional<IdentityHandler> async;
+        if (hard_first) { hard.emplace(context); }
+        EXPECT_FALSE(collector.has("reserve all", "native"));
+        async.emplace(context, async_contract(1));
+        if (!hard_first) {
+            EXPECT_FALSE(collector.has("reserve all", "native")) << "no Hard session yet";
+            hard.emplace(context);
+        }
+        ASSERT_EQ(hard->m_status, ANIRA_OK) << hard->m_handler.m_err.message;
+        ASSERT_EQ(async->m_status, ANIRA_OK) << async->m_handler.m_err.message;
+        EXPECT_TRUE(collector.has("Hard sessions reserve all 1 realtime threads", "native"));
+        EXPECT_TRUE(collector.has("add threads that serve REALTIME work", "native"));
+        // The handlers by their handles: the Hard one that holds the reserve, the Async one.
+        for (const anira_handler* handler : {hard->get(), async->get()}) {
+            std::array<char, 32> handle{};
+            static_cast<void>(std::snprintf(handle.data(),
+                                            handle.size(),
+                                            "%p (session",
+                                            static_cast<const void*>(handler)));
+            EXPECT_TRUE(collector.has(handle.data(), "native")) << handle.data();
+        }
+        EXPECT_EQ(anira_test::count_records(collector, "reserve all", "native"), 1U)
+            << "once, by one prepare";
+        AlignedFloats in(16);
+        AlignedFloats out(16);
+        const anira_ticket ticket =
+            submit_row(async->get(), row(in.data(), 16), row(out.data(), 16));
+        EXPECT_EQ(wait_ended(async->get(), ticket), ANIRA_TICKET_DONE) << "Async took the one";
+        async.reset();
+        hard.reset();
+    }
+}
+
+/// A host thread of `classes`, created and started on `context`: the caller stops and destroys
+/// it (stop_host_thread).
+anira_inference_thread* start_host_thread(const Context& context, uint32_t classes) {
+    anira_inference_thread* thread = nullptr;
+    anira_error err = ANIRA_ERROR_INIT;
+    EXPECT_EQ(anira_inference_thread_create(context.m_context, classes, &thread, &err), ANIRA_OK)
+        << err.message;
+    EXPECT_EQ(anira_inference_thread_start(thread, &err), ANIRA_OK) << err.message;
+    return thread;
+}
+
+void stop_host_thread(anira_inference_thread* thread) {
+    anira_inference_thread_stop(thread);
+    anira_inference_thread_destroy(thread);
+}
+
+// The Warning follows the counts wherever they change: a host thread of REALTIME work made gives
+// the realtime threads one more, so the Hard sessions no longer reserve them all; a second Hard
+// session's prepare makes them reserve all again, and that prepare warns again; that session
+// released, the host thread's destroy makes the first reserve the one thread again, and warns.
+TEST(AbiAsyncBesideHard, TheReserveWarningFollowsTheThreadsCountedInAndOut) {
+    ASSERT_TRUE(anira_test::fresh_core()) << "the groups' shape is the first context's";
+    anira_test::RecordCollector collector;
+    const Context context(Context::Groups{.m_realtime = 1, .m_normal = 1}, ANIRA_LOG_WARNING);
+    const HardHandler first(context);
+    ASSERT_EQ(first.m_status, ANIRA_OK) << first.m_handler.m_err.message;
+    const IdentityHandler async(context, async_contract(1));
+    ASSERT_EQ(async.m_status, ANIRA_OK) << async.m_handler.m_err.message;
+    EXPECT_EQ(anira_test::count_records(collector, "reserve all", "native"), 1U);
+    anira_inference_thread* host = nullptr;
+    anira_error err = ANIRA_ERROR_INIT;
+    ASSERT_EQ(anira_inference_thread_create(context.m_context, ANIRA_THREAD_REALTIME, &host, &err),
+              ANIRA_OK)
+        << err.message;
+    anira::scheduler::Reserve* const reserve = anira::Core::hard_reserve();
+    ASSERT_NE(reserve, nullptr);
+    EXPECT_EQ(reserve->threads(), 2U) << "a host's thread counts from its making";
+    EXPECT_EQ(reserve->limit(), 1U);
+    {
+        const HardHandler second(context);
+        ASSERT_EQ(second.m_status, ANIRA_OK) << second.m_handler.m_err.message;
+        EXPECT_EQ(anira_test::count_records(collector, "reserve all 2 realtime threads", "native"),
+                  1U)
+            << "the second Hard prepare made the reserve cover every thread again";
+    }
+    // The second Hard session released, the host thread's destroy leaves the first covering
+    // the one realtime thread again: the destroy warns.
+    anira_inference_thread_destroy(host);
+    EXPECT_EQ(reserve->threads(), 1U);
+    EXPECT_EQ(anira_test::count_records(collector, "reserve all 1 realtime threads", "native"), 2U)
+        << "the destroy that made the reserve cover every thread again";
+}
+
+// A host thread of both classes brings NORMAL work onto the threads that serve REALTIME work
+// where no thread serves NORMAL work alone: made where the Hard sessions reserve every such
+// thread, it makes the reserve cover them with Async work there, and its making warns. The NORMAL
+// job it then takes runs within the one place.
+TEST(AbiAsyncBesideHard, AHostThreadThatBringsNormalWorkOntoCoveredThreadsWarns) {
+    ASSERT_TRUE(anira_test::fresh_core()) << "the groups' shape is the first context's";
+    anira_test::RecordCollector collector;
+    const Context context(Context::Groups{.m_realtime = 1, .m_normal = 0}, ANIRA_LOG_WARNING);
+    const HardHandler first(context);
+    const HardHandler second(context);
+    ASSERT_EQ(first.m_status, ANIRA_OK) << first.m_handler.m_err.message;
+    ASSERT_EQ(second.m_status, ANIRA_OK) << second.m_handler.m_err.message;
+    const IdentityHandler normal(context, normal_contract(1), identity_model(1));
+    ASSERT_EQ(normal.m_status, ANIRA_OK) << normal.m_handler.m_err.message;
+    EXPECT_EQ(anira_test::count_records(collector, "reserve all", "native"), 0U)
+        << "no Async work on the realtime threads yet";
+    anira_inference_thread* both =
+        start_host_thread(context, ANIRA_THREAD_REALTIME | ANIRA_THREAD_NORMAL);
+    EXPECT_EQ(anira_test::count_records(collector, "reserve all 2 realtime threads", "native"), 1U)
+        << "the making that brought NORMAL work onto the covered threads";
+    AlignedFloats in(16);
+    AlignedFloats out(16);
+    const anira_ticket ticket = submit_row(normal.get(), row(in.data(), 16), row(out.data(), 16));
+    EXPECT_EQ(wait_ended(normal.get(), ticket), ANIRA_TICKET_DONE);
+    anira::scheduler::Reserve* const reserve = anira::Core::hard_reserve();
+    ASSERT_NE(reserve, nullptr);
+    EXPECT_EQ(reserve->high_water(), 1U) << "the NORMAL job held the one place";
+    stop_host_thread(both);
+}
+
+// Under a normal ANIRA_THREADS_SHARED NORMAL work rides on the realtime threads, and the Hard
+// reserve holds it there as it holds REALTIME Async work: two realtime threads and a Hard session
+// of one inference leave a NORMAL handler of parallel 2 one place.
+TEST(AbiAsyncBesideHard, NormalWorkOnTheRealtimeThreadsKeepsToTheReserve) {
+    ASSERT_TRUE(anira_test::fresh_core()) << "the groups' shape is the first context's";
+    const Context context(Context::Groups{.m_realtime = 2, .m_normal = ANIRA_THREADS_SHARED});
+    const HardHandler hard(context);
+    ASSERT_EQ(hard.m_status, ANIRA_OK) << hard.m_handler.m_err.message;
+    IdentityHandler normal(context, normal_contract(2), identity_model(2));
+    ASSERT_EQ(normal.m_status, ANIRA_OK) << normal.m_handler.m_err.message;
+    anira::scheduler::Reserve* const reserve = anira::Core::hard_reserve();
+    ASSERT_NE(reserve, nullptr);
+    EXPECT_EQ(reserve->limit(), 1U);
+    reserve->reset_high_water();
+    EnteringGate& gate = normal.m_rig.m_engine;
+    gate.m_open.store(false);
+    AlignedFloats in(16);
+    std::array<AlignedFloats, 2> outs{AlignedFloats(16), AlignedFloats(16)};
+    std::array<anira_ticket, 2> tickets{};
+    for (size_t i = 0; i < tickets.size(); ++i) {
+        tickets.at(i) = submit_row(normal.get(), row(in.data(), 16), row(outs.at(i).data(), 16));
+        ASSERT_NE(tickets.at(i), ANIRA_TICKET_INVALID);
+    }
+    ASSERT_TRUE(gate.wait_entered(1));
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    EXPECT_EQ(gate.m_in_process.load(), 1) << "the reserve's one place";
+    EXPECT_EQ(reserve->running(), 1U);
+    gate.m_open.store(true);
+    for (const anira_ticket ticket : tickets) {
+        EXPECT_EQ(wait_ended(normal.get(), ticket), ANIRA_TICKET_DONE);
+    }
+    EXPECT_EQ(reserve->high_water(), 1U);
+}
+
+// A Hard session whose chunks run one at a time (a stateful model) holds one inference in the
+// reserve.
+TEST(AbiAsyncBesideHard, AStatefulSessionReservesOneInference) {
+    ASSERT_TRUE(anira_test::fresh_core()) << "the groups' shape is the first context's";
+    const Context context(Context::Groups{.m_realtime = 3, .m_normal = 1});
+    GateEngine engine;
+    anira::ModelConfig model = anira_test::mono_stream_model(static_cast<int64_t>(k_hard_block), 1);
+    model.state(ANIRA_MODEL_STATEFUL);
+    const std::vector<anira_backend_id> candidates = custom_candidates();
+    Handler stateful(context, model, candidates, {}, engine.engine());
+    ASSERT_EQ(stateful.prepare(hard_worker_contract()), ANIRA_OK) << stateful.m_err.message;
+    anira::scheduler::Reserve* const reserve = anira::Core::hard_reserve();
+    ASSERT_NE(reserve, nullptr);
+    EXPECT_EQ(reserve->hard(), 1U);
+    EXPECT_EQ(reserve->limit(), 2U);
+}
+
+#if defined(__linux__)
+// Realtime threads the system grants no more than the normal ones get #334's Warning, once per
+// pair of groups: the case lowers the process's soft limits for real-time priority and nice to 0
+// (any process may, and raise them back to its hard limits), so the realtime threads' SCHED_FIFO
+// and their fallback's nice -10 are refused and they keep the process's nice, the normal threads'
+// own. A second NORMAL prepare starts no thread and logs nothing more. root ignores the limits.
+TEST(AbiAsyncBesideHard, GroupsOutOfOrderLogTheWarningOncePerPair) {
+    if (geteuid() == 0) { GTEST_SKIP() << "root is granted SCHED_FIFO whatever its limits"; }
+    ASSERT_TRUE(anira_test::fresh_core()) << "the groups' shape is the first context's";
+    struct Limits {
+        Limits() {
+            EXPECT_EQ(getrlimit(RLIMIT_RTPRIO, &m_rtprio), 0);
+            EXPECT_EQ(getrlimit(RLIMIT_NICE, &m_nice), 0);
+            const rlimit none_rtprio{.rlim_cur = 0, .rlim_max = m_rtprio.rlim_max};
+            const rlimit none_nice{.rlim_cur = 0, .rlim_max = m_nice.rlim_max};
+            EXPECT_EQ(setrlimit(RLIMIT_RTPRIO, &none_rtprio), 0);
+            EXPECT_EQ(setrlimit(RLIMIT_NICE, &none_nice), 0);
+        }
+        ~Limits() {
+            setrlimit(RLIMIT_RTPRIO, &m_rtprio);
+            setrlimit(RLIMIT_NICE, &m_nice);
+        }
+        Limits(const Limits&) = delete;
+        Limits& operator=(const Limits&) = delete;
+        Limits(Limits&&) = delete;
+        Limits& operator=(Limits&&) = delete;
+        rlimit m_rtprio{};
+        rlimit m_nice{};
+    } const limits;
+    anira_test::RecordCollector collector;
+    const Context context(Context::Groups{.m_realtime = 1, .m_normal = 1}, ANIRA_LOG_WARNING);
+    const HardHandler hard(context);
+    ASSERT_EQ(hard.m_status, ANIRA_OK) << hard.m_handler.m_err.message;
+    const IdentityHandler first(context, normal_contract(1), identity_model(1));
+    ASSERT_EQ(first.m_status, ANIRA_OK) << first.m_handler.m_err.message;
+    const IdentityHandler second(context, normal_contract(1), identity_model(1));
+    ASSERT_EQ(second.m_status, ANIRA_OK) << second.m_handler.m_err.message;
+    EXPECT_EQ(anira_test::count_records(collector,
+                                        "are not scheduled above the normal threads",
+                                        "native"),
+              1U);
+}
+#endif
+
+/// The pass-through that counts where it ran: on a thread named "anira-normal" or elsewhere (on
+/// Linux, by the thread's name; elsewhere it counts every call elsewhere).
+class WhereEngine : public GateEngine {
+public:
+    WhereEngine() { m_flags = ANIRA_ENGINE_FLAG_DYNAMIC_TIME; }
+
+    anira_status run(const anira_engine_ctx& ctx) noexcept override {
+        bool on_normal = false;
+#if defined(__linux__)
+        std::array<char, 16> name{};
+        on_normal = pthread_getname_np(pthread_self(), name.data(), name.size()) == 0 &&
+                    std::string_view(name.data()) == "anira-normal";
+#endif
+        (on_normal ? m_on_normal : m_elsewhere).fetch_add(1);
+        return anira_test::passthrough(ctx);
+    }
+
+    std::atomic<int> m_on_normal{0};
+    std::atomic<int> m_elsewhere{0};
+};
+
+/// Submits `jobs` jobs to `handler`, at most `depth` open at once, closing each as it ends: the
+/// jobs that ended DONE.
+size_t submit_and_close(anira_handler* handler, size_t jobs, size_t depth) {
+    AlignedFloats in(16);
+    std::vector<std::unique_ptr<AlignedFloats>> outs;
+    std::vector<anira_ticket> open(depth, ANIRA_TICKET_INVALID);
+    outs.reserve(depth);
+    for (size_t i = 0; i < depth; ++i) { outs.push_back(std::make_unique<AlignedFloats>(16)); }
+    size_t submitted = 0;
+    size_t done = 0;
+    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+    while ((submitted < jobs ||
+            std::ranges::any_of(
+                open,
+                [](anira_ticket ticket) { return ticket != ANIRA_TICKET_INVALID; })) &&
+           std::chrono::steady_clock::now() < until) {
+        for (size_t i = 0; i < depth; ++i) {
+            anira_ticket& ticket = open[i];
+            if (ticket != ANIRA_TICKET_INVALID) {
+                const anira_ticket_status status = anira_handler_ticket_status(handler, ticket);
+                if (status == ANIRA_TICKET_PENDING) { continue; }
+                done += status == ANIRA_TICKET_DONE ? 1U : 0U;
+                EXPECT_EQ(anira_handler_ticket_close(handler, ticket), ANIRA_OK);
+                ticket = ANIRA_TICKET_INVALID;
+            }
+            if (submitted < jobs) {
+                ticket = submit_row(handler, row(in.data(), 16), row(outs[i]->data(), 16));
+                if (ticket != ANIRA_TICKET_INVALID) { ++submitted; }
+            }
+        }
+        std::this_thread::yield();
+    }
+    // A job still pending at the timeout borrows outs: cancelled and waited out before they go.
+    for (const anira_ticket ticket : open) {
+        if (ticket == ANIRA_TICKET_INVALID) { continue; }
+        static_cast<void>(anira_handler_ticket_cancel(handler, ticket));
+        static_cast<void>(wait_ended(handler, ticket, std::chrono::seconds(30)));
+    }
+    return done;
+}
+
+/// One thread configuration of the semaphore rule (#342): the groups' counts and the host threads
+/// started, by their classes; whether NORMAL work then runs on normal-only threads alone.
+struct ThreadConfiguration {
+    const char* m_name;
+    uint32_t m_realtime;
+    uint32_t m_normal;
+    std::vector<uint32_t> m_host_threads;
+    bool m_normal_on_normal_threads;
+};
+
+// Every job ends under each thread configuration of the semaphore rule ("holding a unit, a thread
+// finds work", per semaphore), with REALTIME and NORMAL Async work and a Hard stream at once from
+// several threads: a lost unit would leave a job pending. Normal-only threads beside host threads
+// of both classes: NORMAL work runs on the normal threads alone (a thread of both classes never
+// takes it beside them). The normal threads SHARED: NORMAL work rides the realtime threads within
+// the reserve. Host threads of both classes alone: they take both. anira's realtime threads beside
+// a host thread of both classes, no normal-only thread: every thread on the realtime semaphore
+// takes NORMAL work (the judgement call of the mixed case). The realtime threads SHARED: the
+// normal threads serve both classes, NORMAL work within the reserve. No configuration runs
+// REALTIME work on a normal-only thread. Run under ThreadSanitizer, the race check of the two lists
+// and their routes.
+TEST(AbiAsyncBesideHard, EveryJobEndsUnderEachThreadConfiguration) {
+    constexpr uint32_t k_both = ANIRA_THREAD_REALTIME | ANIRA_THREAD_NORMAL;
+    const std::array<ThreadConfiguration, 5> configurations{{
+        {.m_name = "normal-only threads beside host threads of both classes",
+         .m_realtime = 0,
+         .m_normal = 2,
+         .m_host_threads = {k_both, k_both},
+         .m_normal_on_normal_threads = true},
+        {.m_name = "the normal threads SHARED",
+         .m_realtime = 2,
+         .m_normal = ANIRA_THREADS_SHARED,
+         .m_host_threads = {},
+         .m_normal_on_normal_threads = false},
+        {.m_name = "host threads of both classes alone",
+         .m_realtime = 0,
+         .m_normal = 0,
+         .m_host_threads = {k_both, k_both},
+         .m_normal_on_normal_threads = false},
+        {.m_name = "realtime threads beside a host thread of both classes",
+         .m_realtime = 1,
+         .m_normal = 0,
+         .m_host_threads = {k_both},
+         .m_normal_on_normal_threads = false},
+        {.m_name = "the realtime threads SHARED",
+         .m_realtime = ANIRA_THREADS_SHARED,
+         .m_normal = 2,
+         .m_host_threads = {},
+         .m_normal_on_normal_threads = false},
+    }};
+    for (const ThreadConfiguration& configuration : configurations) {
+        SCOPED_TRACE(configuration.m_name);
+        ASSERT_TRUE(anira_test::fresh_core()) << "the groups' shape is the first context's";
+        const Context context(Context::Groups{.m_realtime = configuration.m_realtime,
+                                              .m_normal = configuration.m_normal});
+        std::vector<anira_inference_thread*> hosts;
+        for (const uint32_t classes : configuration.m_host_threads) {
+            anira_inference_thread* thread = nullptr;
+            anira_error err = ANIRA_ERROR_INIT;
+            ASSERT_EQ(anira_inference_thread_create(context.m_context, classes, &thread, &err),
+                      ANIRA_OK)
+                << err.message;
+            ASSERT_EQ(anira_inference_thread_start(thread, &err), ANIRA_OK) << err.message;
+            hosts.push_back(thread);
+        }
+        {
+            WhereEngine realtime_engine;
+            WhereEngine normal_engine;
+            Handler realtime(context,
+                             identity_model(2),
+                             custom_candidates(),
+                             {},
+                             realtime_engine.engine());
+            Handler normal(context,
+                           identity_model(2),
+                           custom_candidates(),
+                           {},
+                           normal_engine.engine());
+            ASSERT_EQ(realtime.prepare(async_contract(2)), ANIRA_OK) << realtime.m_err.message;
+            ASSERT_EQ(normal.prepare(normal_contract(2)), ANIRA_OK) << normal.m_err.message;
+            const HardHandler hard(context);
+            ASSERT_EQ(hard.m_status, ANIRA_OK) << hard.m_handler.m_err.message;
+
+            constexpr size_t k_jobs = 200;
+            std::array<std::atomic<size_t>, 4> done{};
+            std::vector<std::thread> submitters;
+            for (size_t i = 0; i < done.size(); ++i) {
+                anira_handler* const handler = i % 2 == 0 ? realtime.m_handler : normal.m_handler;
+                submitters.emplace_back([handler, &done, i] {
+                    done.at(i).store(submit_and_close(handler, k_jobs, 4));
+                });
+            }
+            // The Hard stream meanwhile, unpaced: its chunks between the jobs on the REALTIME list.
+            AlignedFloats in(k_hard_block);
+            AlignedFloats out(k_hard_block);
+            const anira_tensor input = row(in.data(), static_cast<int64_t>(k_hard_block));
+            const anira_tensor output = row(out.data(), static_cast<int64_t>(k_hard_block));
+            for (int block = 0; block < 400; ++block) {
+                size_t delivered = 0;
+                const anira_status status =
+                    anira_handler_process(hard.get(), &input, 0, &output, 0, &delivered);
+                EXPECT_TRUE(status == ANIRA_OK || status == ANIRA_MISSED) << "block " << block;
+            }
+            for (std::thread& submitter : submitters) { submitter.join(); }
+            for (size_t i = 0; i < done.size(); ++i) {
+                EXPECT_EQ(done.at(i).load(), k_jobs) << "submitter " << i << ": a job never ended";
+            }
+            // Then one job at a time, every thread idle: nothing else posts, so a unit that
+            // reached a semaphore whose threads cannot run its job would leave the job pending
+            // for good ("holding a unit, a thread finds work", per semaphore).
+            for (int round = 0; round < 25; ++round) {
+                for (Handler* handler : {&realtime, &normal}) {
+                    AlignedFloats in(16);
+                    AlignedFloats out(16);
+                    const anira_ticket ticket =
+                        submit_row(handler->m_handler, row(in.data(), 16), row(out.data(), 16));
+                    ASSERT_NE(ticket, ANIRA_TICKET_INVALID);
+                    ASSERT_EQ(wait_ended(handler->m_handler, ticket), ANIRA_TICKET_DONE)
+                        << "round " << round
+                        << ": a lone job's unit reached no thread of its class";
+                    EXPECT_EQ(anira_handler_ticket_close(handler->m_handler, ticket), ANIRA_OK);
+                }
+            }
+            // Under a realtime SHARED the normal threads, named "anira-normal", serve both
+            // classes: REALTIME work runs there by design.
+            if (configuration.m_realtime != ANIRA_THREADS_SHARED) {
+                EXPECT_EQ(realtime_engine.m_on_normal.load(), 0)
+                    << "REALTIME work ran on a normal-only thread";
+            }
+#if defined(__linux__)
+            if (configuration.m_normal_on_normal_threads) {
+                EXPECT_EQ(normal_engine.m_elsewhere.load(), 0)
+                    << "a thread of both classes took NORMAL work beside normal-only threads";
+            }
+#endif
+        }
+        for (anira_inference_thread* thread : hosts) {
+            anira_inference_thread_stop(thread);
+            anira_inference_thread_destroy(thread);
+        }
+    }
+}
+
+// A NORMAL job waits while no thread serves NORMAL work (its prepare warns), and starts once a
+// thread object that serves it is counted in: a host thread of both classes moves NORMAL units to
+// the REALTIME semaphore, and the count's own posts there wake it for the job already queued; a
+// normal-only host thread moves them back, takes the next job, and the thread of both classes
+// takes no NORMAL work beside it.
+TEST(AbiAsyncBesideHard, ANormalJobStartsOnceAThreadServesItsClass) {
+    ASSERT_TRUE(anira_test::fresh_core()) << "the groups' shape is the first context's";
+    anira_test::RecordCollector collector;
+    const Context context(Context::Groups{.m_realtime = 1, .m_normal = 0}, ANIRA_LOG_WARNING);
+    WhereEngine engine;
+    Handler normal(context, identity_model(1), custom_candidates(), {}, engine.engine());
+    ASSERT_EQ(normal.prepare(normal_contract(1)), ANIRA_OK) << normal.m_err.message;
+    EXPECT_TRUE(collector.has("no thread serves NORMAL work yet", "native"));
+    AlignedFloats in(16);
+    std::array<AlignedFloats, 2> outs{AlignedFloats(16), AlignedFloats(16)};
+    const anira_ticket waiting =
+        submit_row(normal.m_handler, row(in.data(), 16), row(outs[0].data(), 16));
+    ASSERT_NE(waiting, ANIRA_TICKET_INVALID);
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    EXPECT_EQ(anira_handler_ticket_status(normal.m_handler, waiting), ANIRA_TICKET_PENDING)
+        << "no thread serves NORMAL work";
+
+    anira_inference_thread* both =
+        start_host_thread(context, ANIRA_THREAD_REALTIME | ANIRA_THREAD_NORMAL);
+    EXPECT_EQ(wait_ended(normal.m_handler, waiting), ANIRA_TICKET_DONE)
+        << "the route's move posted no unit for the queued job";
+    anira_inference_thread* alone = start_host_thread(context, ANIRA_THREAD_NORMAL);
+    const int elsewhere = engine.m_elsewhere.load();
+    const anira_ticket next =
+        submit_row(normal.m_handler, row(in.data(), 16), row(outs[1].data(), 16));
+    EXPECT_EQ(wait_ended(normal.m_handler, next), ANIRA_TICKET_DONE);
+#if defined(__linux__)
+    EXPECT_EQ(engine.m_elsewhere.load(), elsewhere)
+        << "the thread of both classes took NORMAL work beside a normal-only one";
+#endif
+    stop_host_thread(alone);
+    stop_host_thread(both);
+}
+
+// A thread that serves REALTIME work, counted in, adds a place to the Hard reserve, and its count
+// posts for it: a job the full reserve held back starts at once. Two realtime threads and a Hard
+// session of one inference leave one place; a host thread of REALTIME work makes it two.
+TEST(AbiAsyncBesideHard, ANewRealtimeThreadGivesAHeldJobItsPlace) {
+    ASSERT_TRUE(anira_test::fresh_core()) << "the groups' shape is the first context's";
+    const Context context(Context::Groups{.m_realtime = 2, .m_normal = 1});
+    const HardHandler hard(context);
+    ASSERT_EQ(hard.m_status, ANIRA_OK) << hard.m_handler.m_err.message;
+    IdentityHandler async(context, async_contract(2), identity_model(2));
+    ASSERT_EQ(async.m_status, ANIRA_OK) << async.m_handler.m_err.message;
+    anira::scheduler::Reserve* const reserve = anira::Core::hard_reserve();
+    ASSERT_NE(reserve, nullptr);
+    EXPECT_EQ(reserve->limit(), 1U);
+    EnteringGate& gate = async.m_rig.m_engine;
+    gate.m_open.store(false);
+    AlignedFloats in(16);
+    std::array<AlignedFloats, 2> outs{AlignedFloats(16), AlignedFloats(16)};
+    std::array<anira_ticket, 2> tickets{};
+    for (size_t i = 0; i < tickets.size(); ++i) {
+        tickets.at(i) = submit_row(async.get(), row(in.data(), 16), row(outs.at(i).data(), 16));
+        ASSERT_NE(tickets.at(i), ANIRA_TICKET_INVALID);
+    }
+    ASSERT_TRUE(gate.wait_entered(1));
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    EXPECT_EQ(gate.m_in_process.load(), 1) << "the reserve's one place";
+    anira_inference_thread* host = start_host_thread(context, ANIRA_THREAD_REALTIME);
+    EXPECT_EQ(reserve->limit(), 2U);
+    EXPECT_TRUE(gate.wait_entered(2)) << "the new thread's place started no job";
+    gate.m_open.store(true);
+    for (const anira_ticket ticket : tickets) {
+        EXPECT_EQ(wait_ended(async.get(), ticket), ANIRA_TICKET_DONE);
+    }
+    stop_host_thread(host);
+}
+
+// A Hard handler's re-prepare keeps its previous session's places counted until the new session
+// takes them over: two realtime threads, a Hard session of one inference, a job of an Async handler
+// of parallel 2 held at the gate on the one place and a second one held by the reserve. Released
+// with the previous session, the place would let the second job start during the re-prepare and
+// hold its thread past it, beside the new Hard session.
+TEST(AbiAsyncBesideHard, AReprepareKeepsItsPlacesInTheReserve) {
+    ASSERT_TRUE(anira_test::fresh_core()) << "the groups' shape is the first context's";
+    const Context context(Context::Groups{.m_realtime = 2, .m_normal = 1});
+    HardHandler hard(context);
+    ASSERT_EQ(hard.m_status, ANIRA_OK) << hard.m_handler.m_err.message;
+    IdentityHandler async(context, async_contract(2), identity_model(2));
+    ASSERT_EQ(async.m_status, ANIRA_OK) << async.m_handler.m_err.message;
+    anira::scheduler::Reserve* const reserve = anira::Core::hard_reserve();
+    ASSERT_NE(reserve, nullptr);
+    EXPECT_EQ(reserve->limit(), 1U);
+    EnteringGate& gate = async.m_rig.m_engine;
+    gate.m_open.store(false);
+    AlignedFloats in(16);
+    std::array<AlignedFloats, 2> outs{AlignedFloats(16), AlignedFloats(16)};
+    std::array<anira_ticket, 2> tickets{};
+    for (size_t i = 0; i < tickets.size(); ++i) {
+        tickets.at(i) = submit_row(async.get(), row(in.data(), 16), row(outs.at(i).data(), 16));
+        ASSERT_NE(tickets.at(i), ANIRA_TICKET_INVALID);
+    }
+    ASSERT_TRUE(gate.wait_entered(1));
+    for (int round = 0; round < 5; ++round) {
+        ASSERT_EQ(hard.m_handler.prepare(hard_worker_contract()), ANIRA_OK)
+            << hard.m_handler.m_err.message;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    EXPECT_EQ(gate.m_in_process.load(), 1) << "a job started on the re-prepared session's place";
+    EXPECT_EQ(reserve->high_water(), 1U);
+    EXPECT_EQ(reserve->hard(), 1U) << "the places counted once";
+    gate.m_open.store(true);
+    for (const anira_ticket ticket : tickets) {
+        EXPECT_EQ(wait_ended(async.get(), ticket), ANIRA_TICKET_DONE);
+    }
+}
+
+// A re-prepare that fails before a new session takes the places over gives them back at the
+// hold's end: the job the reserve held back starts, and the count of Hard inferences is the other
+// handlers' alone. Two realtime threads, a Hard session of one inference, an Async handler of
+// parallel 2 with one job at the gate and a second held; the Hard handler's re-prepare is refused
+// (its host blocks unset) and leaves it unprepared.
+TEST(AbiAsyncBesideHard, AFailedReprepareGivesItsPlacesBack) {
+    ASSERT_TRUE(anira_test::fresh_core()) << "the groups' shape is the first context's";
+    const Context context(Context::Groups{.m_realtime = 2, .m_normal = 1});
+    HardHandler hard(context);
+    ASSERT_EQ(hard.m_status, ANIRA_OK) << hard.m_handler.m_err.message;
+    IdentityHandler async(context, async_contract(2), identity_model(2));
+    ASSERT_EQ(async.m_status, ANIRA_OK) << async.m_handler.m_err.message;
+    anira::scheduler::Reserve* const reserve = anira::Core::hard_reserve();
+    ASSERT_NE(reserve, nullptr);
+    EXPECT_EQ(reserve->limit(), 1U);
+    EnteringGate& gate = async.m_rig.m_engine;
+    gate.m_open.store(false);
+    AlignedFloats in(16);
+    std::array<AlignedFloats, 2> outs{AlignedFloats(16), AlignedFloats(16)};
+    std::array<anira_ticket, 2> tickets{};
+    for (size_t i = 0; i < tickets.size(); ++i) {
+        tickets.at(i) = submit_row(async.get(), row(in.data(), 16), row(outs.at(i).data(), 16));
+        ASSERT_NE(tickets.at(i), ANIRA_TICKET_INVALID);
+    }
+    ASSERT_TRUE(gate.wait_entered(1));
+    EXPECT_EQ(hard.m_handler.prepare(ContractHandle(anira::Hard{})), ANIRA_ERROR_CONFIG);
+    EXPECT_TRUE(gate.wait_entered(2)) << "the held job did not start on the place given back";
+    EXPECT_EQ(reserve->hard(), 0U);
+    EXPECT_EQ(reserve->limit(), 2U);
+    gate.m_open.store(true);
+    for (const anira_ticket ticket : tickets) {
+        EXPECT_EQ(wait_ended(async.get(), ticket), ANIRA_TICKET_DONE);
+    }
+}
+
+// Under ANIRA_EXECUTION_AUTO a re-prepare may build inline first and, where a figure does not fit,
+// build again as worker within the one call: the inline session holds no place, so the previous
+// session's places wait for the worker session through both builds. Four realtime threads, two
+// Hard sessions of one inference each (limit 2), an Async handler of parallel 3 with two jobs at
+// the gate and a third held by the reserve; the second Hard handler's engine takes 10 ms an
+// inference, which no inline period of 128 samples at 48 kHz fits. Given back at the inline
+// build, the place would let the third job start and hold its thread past the prepare, beside the
+// new worker session.
+TEST(AbiAsyncBesideHard, AnAutoReprepareKeepsItsPlacesThroughItsInlineBuild) {
+    ASSERT_TRUE(anira_test::fresh_core()) << "the groups' shape is the first context's";
+    anira_test::RecordCollector collector;
+    const Context context(Context::Groups{.m_realtime = 4, .m_normal = 1}, ANIRA_LOG_INFO);
+    const HardHandler first(context);
+    ASSERT_EQ(first.m_status, ANIRA_OK) << first.m_handler.m_err.message;
+    SlowEngine slow;
+    slow.m_hold = std::chrono::microseconds(10000);
+    slow.m_flags |= ANIRA_ENGINE_FLAG_REALTIME_SAFE;  // else AUTO builds no inline session
+    const std::vector<anira_backend_id> candidates = custom_candidates();
+    Handler second(context,
+                   anira_test::mono_stream_model(static_cast<int64_t>(k_hard_block), 1),
+                   candidates,
+                   {},
+                   slow.engine());
+    ASSERT_EQ(second.prepare(hard_worker_contract()), ANIRA_OK) << second.m_err.message;
+    IdentityHandler async(context, async_contract(3), identity_model(3));
+    ASSERT_EQ(async.m_status, ANIRA_OK) << async.m_handler.m_err.message;
+    anira::scheduler::Reserve* const reserve = anira::Core::hard_reserve();
+    ASSERT_NE(reserve, nullptr);
+    ASSERT_EQ(reserve->limit(), 2U);
+    EnteringGate& gate = async.m_rig.m_engine;
+    gate.m_open.store(false);
+    AlignedFloats in(16);
+    std::array<AlignedFloats, 3> outs{AlignedFloats(16), AlignedFloats(16), AlignedFloats(16)};
+    std::array<anira_ticket, 3> tickets{};
+    for (size_t i = 0; i < tickets.size(); ++i) {
+        tickets.at(i) = submit_row(async.get(), row(in.data(), 16), row(outs.at(i).data(), 16));
+        ASSERT_NE(tickets.at(i), ANIRA_TICKET_INVALID);
+    }
+    ASSERT_TRUE(gate.wait_entered(2));
+    anira::Hard auto_hard{.host_block_min = static_cast<double>(k_hard_block),
+                          .host_block_max = static_cast<double>(k_hard_block),
+                          .host_rate = k_hard_rate,
+                          .budget = std::chrono::duration<double, std::milli>(1e-6)};
+    auto_hard.warmup = ANIRA_WARMUP_FIXED;
+    auto_hard.warmup_iterations = 2;
+    auto_hard.on_miss = ANIRA_MISS_ZEROS;
+    auto_hard.execution = ANIRA_EXECUTION_AUTO;
+    ASSERT_EQ(second.prepare(ContractHandle(auto_hard)), ANIRA_OK) << second.m_err.message;
+    ASSERT_EQ(anira_handler_get_execution(second.m_handler), ANIRA_EXECUTION_WORKER);
+    ASSERT_EQ(anira_test::count_records(collector, "; built again as worker", "native"), 1U)
+        << "the inline build came first";
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    EXPECT_EQ(gate.m_in_process.load(), 2) << "a job started on a place the inline build gave back";
+    EXPECT_EQ(reserve->high_water(), 2U);
+    EXPECT_EQ(reserve->hard(), 2U) << "the places counted once";
+    gate.m_open.store(true);
+    for (const anira_ticket ticket : tickets) {
+        EXPECT_EQ(wait_ended(async.get(), ticket), ANIRA_TICKET_DONE);
+    }
+}
+
+// A reserve's Warning raised while a re-prepare holds a handler's places (Core::ReserveHold) names
+// that handler among the Hard ones: here a host thread's destroy, during the hold, leaves the held
+// place covering the one realtime thread. The hold's end gives the place back.
+TEST(AbiAsyncBesideHard, AWarningDuringAReprepareNamesTheHandlerWhosePlacesItHolds) {
+    ASSERT_TRUE(anira_test::fresh_core()) << "the groups' shape is the first context's";
+    anira_test::RecordCollector collector;
+    const Context context(Context::Groups{.m_realtime = 1, .m_normal = 1}, ANIRA_LOG_WARNING);
+    anira_inference_thread* host = nullptr;
+    anira_error err = ANIRA_ERROR_INIT;
+    ASSERT_EQ(anira_inference_thread_create(context.m_context, ANIRA_THREAD_REALTIME, &host, &err),
+              ANIRA_OK)
+        << err.message;
+    const HardHandler hard(context);
+    ASSERT_EQ(hard.m_status, ANIRA_OK) << hard.m_handler.m_err.message;
+    const IdentityHandler async(context, async_contract(1));
+    ASSERT_EQ(async.m_status, ANIRA_OK) << async.m_handler.m_err.message;
+    EXPECT_FALSE(collector.has("reserve all", "native")) << "one place on two threads";
+    anira::scheduler::Reserve* const reserve = anira::Core::hard_reserve();
+    ASSERT_NE(reserve, nullptr);
+    {
+        const anira::Core::ReserveHold hold(hard.get());
+        EXPECT_EQ(reserve->hard(), 1U) << "the hold keeps the place counted";
+        anira_inference_thread_destroy(host);
+        EXPECT_EQ(reserve->threads(), 1U);
+        EXPECT_EQ(anira_test::count_records(collector, "reserve all 1 realtime threads", "native"),
+                  1U);
+        std::array<char, 48> held{};
+        static_cast<void>(std::snprintf(held.data(),
+                                        held.size(),
+                                        "%p (re-preparing)",
+                                        static_cast<const void*>(hard.get())));
+        EXPECT_TRUE(collector.has(held.data(), "native")) << held.data();
+    }
+    EXPECT_EQ(reserve->hard(), 0U) << "the hold's end gave the place back";
+}
+
+// The reserve's Warning names the newest sessions first, so that a list too long for the record,
+// cut short with "...", keeps the session whose prepare raised it: nine realtime threads, an Async
+// handler on the REALTIME list, then nine Hard handlers of one inference each, the ninth of which
+// makes the reserve cover the threads. Nine entries never fit the list, however wide the platform
+// prints a handle: of its 192 bytes the list keeps 186 for entries (the rest is the room for
+// ", ..." and the terminator), and nine take at least 187 (an entry at least 12 characters beside
+// its handle, a separator 2 more, a handle at least 7). The ninth handler's is the first, and the
+// first handler's is cut.
+TEST(AbiAsyncBesideHard, TheWarningNamesTheNewestSessionsFirst) {
+    constexpr uint32_t k_sessions = 9;
+    ASSERT_TRUE(anira_test::fresh_core()) << "the groups' shape is the first context's";
+    anira_test::RecordCollector collector;
+    const Context context(Context::Groups{.m_realtime = k_sessions, .m_normal = 1},
+                          ANIRA_LOG_WARNING);
+    const IdentityHandler async(context, async_contract(1));
+    ASSERT_EQ(async.m_status, ANIRA_OK) << async.m_handler.m_err.message;
+    std::vector<std::unique_ptr<HardHandler>> hard;
+    for (uint32_t i = 1; i <= k_sessions; ++i) {
+        hard.push_back(std::make_unique<HardHandler>(context));
+        ASSERT_EQ(hard.back()->m_status, ANIRA_OK) << hard.back()->m_handler.m_err.message;
+        EXPECT_EQ(anira_test::count_records(collector, "reserve all", "native"),
+                  i < k_sessions ? 0U : 1U)
+            << "after the Hard prepare " << i;
+    }
+    const auto named = [&collector](const anira_handler* handler) {
+        std::array<char, 32> handle{};
+        static_cast<void>(std::snprintf(handle.data(),
+                                        handle.size(),
+                                        "%p (session",
+                                        static_cast<const void*>(handler)));
+        return collector.has(handle.data(), "native");
+    };
+    EXPECT_TRUE(named(hard.back()->get())) << "the prepare that raised the Warning was cut";
+    EXPECT_FALSE(named(hard.front()->get())) << "the oldest Hard session was not the one cut";
+    const std::string cut = ", ..., " + std::to_string(k_sessions) + " parallel inferences";
+    EXPECT_TRUE(collector.has(cut.c_str(), "native")) << "the list was not cut";
+    EXPECT_TRUE(named(async.get()));
+}
+
+// A hybrid Hard session holds its shared slots in the reserve, not the driver thread's own
+// executor: the plan rows' rt_parallel (k = 1 + the shared slots the pool runs) less one.
+TEST(AbiAsyncBesideHard, AHybridSessionReservesItsSharedSlots) {
+    ASSERT_TRUE(anira_test::fresh_core()) << "the groups' shape is the first context's";
+    const Context context(Context::Groups{.m_realtime = 4, .m_normal = 1});
+    GateEngine engine;
+    engine.m_flags = ANIRA_ENGINE_FLAG_REALTIME_SAFE;
+    const std::vector<anira_backend_id> candidates = custom_candidates();
+    Handler hybrid(context,
+                   anira_test::mono_stream_model(static_cast<int64_t>(k_hard_block), 3),
+                   candidates,
+                   {},
+                   engine.engine());
+    anira::ContractHandle contract = anira_test::explicit_contract(4 * k_hard_block,
+                                                                   k_hard_rate,
+                                                                   ANIRA_MISS_ZEROS,
+                                                                   ANIRA_DRIVER_RATIO_AUTO,
+                                                                   1.0,
+                                                                   0);
+    contract.hard_execution(ANIRA_EXECUTION_HYBRID);
+    ASSERT_EQ(hybrid.prepare(contract), ANIRA_OK) << hybrid.m_err.message;
+    ASSERT_EQ(anira_handler_get_execution(hybrid.m_handler), ANIRA_EXECUTION_HYBRID);
+    const anira_plan_report* report = anira_handler_plan_report(hybrid.m_handler);
+    ASSERT_NE(report, nullptr);
+    uint32_t count = 1;
+    anira_plan_info row = ANIRA_PLAN_INFO_INIT;
+    ASSERT_EQ(anira_plan_report_plans(report, sizeof(anira_plan_info), &count, &row), ANIRA_OK);
+    anira::scheduler::Reserve* const reserve = anira::Core::hard_reserve();
+    ASSERT_NE(reserve, nullptr);
+    EXPECT_EQ(reserve->hard(), row.rt_parallel - 1) << "the shared slots, not the own executor";
+    EXPECT_EQ(reserve->limit(), 4U - (row.rt_parallel - 1));
+}
+
+/// What a processor's init saw of the thread groups (anira_init_info).
+struct InitSeen {
+    std::atomic<uint32_t> m_realtime{UINT32_MAX};
+    std::atomic<uint32_t> m_normal{UINT32_MAX};
+};
+
+anira_status ANIRA_CALL record_init(const anira_init_info* info, void* user_data) {
+    auto* seen = static_cast<InitSeen*>(user_data);
+    seen->m_realtime.store(info->realtime_threads);
+    seen->m_normal.store(info->normal_threads);
+    return ANIRA_OK;
+}
+
+// A NORMAL handler's prepare reads the facts of the group that runs its class: its processor's
+// init names the normal threads it grows (the realtime group as it is), and its plan rows the
+// pickup margin of the normal threads' idle wait.
+TEST(AbiAsyncBesideHard, ANormalPrepareReadsTheNormalThreadsFacts) {
+    ASSERT_TRUE(anira_test::fresh_core()) << "the groups' shape is the first context's";
+    const Context context(Context::Groups{.m_realtime = 1,
+                                          .m_normal = 3,
+                                          .m_realtime_idle_wait = ANIRA_WAIT_BLOCKING,
+                                          .m_normal_idle_wait = ANIRA_WAIT_SPIN_BACKOFF});
+    InitSeen seen;
+    anira_processor_desc processor = ANIRA_PROCESSOR_DESC_INIT;
+    processor.user_data = &seen;
+    processor.init = record_init;
+    const std::array<anira_processor_desc, 1> processors{processor};
+    const IdentityHandler normal(context, normal_contract(1), identity_model(1), processors);
+    ASSERT_EQ(normal.m_status, ANIRA_OK) << normal.m_handler.m_err.message;
+    EXPECT_EQ(seen.m_normal.load(), 3U) << "the normal threads the prepare grows";
+    EXPECT_EQ(seen.m_realtime.load(), 0U) << "no REALTIME work: no realtime threads yet";
+    const anira_plan_report* report = anira_handler_plan_report(normal.get());
+    ASSERT_NE(report, nullptr);
+    uint32_t count = 1;
+    anira_plan_info row = ANIRA_PLAN_INFO_INIT;
+    ASSERT_EQ(anira_plan_report_plans(report, sizeof(anira_plan_info), &count, &row), ANIRA_OK);
+    EXPECT_EQ(row.pickup_margin_ms,
+              anira::scheduler::InferenceThread::worst_pickup_ms(ANIRA_WAIT_SPIN_BACKOFF))
+        << "the normal threads' idle wait";
+}
+
+// A thread object reads the core's run lists from its making to its destruction, whatever its
+// classes and whether it ever started: the core is not released under it, even with no context.
+TEST(AbiAsyncBesideHard, AHostThreadObjectKeepsTheCore) {
+    ASSERT_TRUE(anira_test::fresh_core()) << "the groups' shape is the first context's";
+    anira_inference_thread* thread = nullptr;
+    {
+        const Context context(Context::Groups{.m_realtime = 0, .m_normal = 0});
+        anira_error err = ANIRA_ERROR_INIT;
+        ASSERT_EQ(
+            anira_inference_thread_create(context.m_context, ANIRA_THREAD_NORMAL, &thread, &err),
+            ANIRA_OK)
+            << err.message;
+    }
+    EXPECT_EQ(anira_release_core_if_idle(), 0U) << "a thread object reads the core's lists";
+    anira_inference_thread_destroy(thread);
+    EXPECT_NE(anira_release_core_if_idle(), 0U);
+}
+
+// Normal threads at BACKGROUND (SCHED_IDLE on Linux, granted to any user) sit below the realtime
+// threads whatever these got: once both groups have threads, #334's comparison logs no Warning.
+TEST(AbiAsyncBesideHard, GroupsInOrderLogNoWarning) {
+    ASSERT_TRUE(anira_test::fresh_core()) << "the groups' shape is the first context's";
+    anira_test::RecordCollector collector;
+    anira_thread_policy background = ANIRA_THREAD_POLICY_INIT;
+    background.priority = ANIRA_THREAD_PRIORITY_BACKGROUND;
+    const Context context(
+        Context::Groups{.m_realtime = 1, .m_normal = 1, .m_normal_thread_policy = background},
+        ANIRA_LOG_WARNING);
+    const HardHandler hard(context);
+    ASSERT_EQ(hard.m_status, ANIRA_OK) << hard.m_handler.m_err.message;
+    const IdentityHandler normal(context, normal_contract(1), identity_model(1));
+    ASSERT_EQ(normal.m_status, ANIRA_OK) << normal.m_handler.m_err.message;
+    EXPECT_EQ(anira_num_normal_threads(), 1U) << "the normal group started";
+    EXPECT_FALSE(collector.has("are not scheduled above the normal threads", "native"));
+}
+
+// nice 0 and nice 5 share a normal thread about three to one (the kernel's weights 1024 and 335),
+// both backlogged. Each job holds the thread 4 ms; the jobs are queued before the thread starts
+// (a host thread of NORMAL, started behind the submits), so both are backlogged from the first
+// pick until the nice-0 handler's last job ends: the window.
+//
+// The fair share keeps the two handlers' virtual times (run time over weight) within one job's
+// charge of each other. The case measures the window's regime and holds the run times to that
+// bound: each side's longest job, and the time the thread spent between jobs (anira's charge of a
+// job beyond the engine's own time is inside it). A machine on which that bound cannot tell three
+// to one from two to one (the thread off its CPU much of the window) skips.
+TEST(AbiAsyncBesideHard, NiceZeroAndNiceFiveShareANormalThreadAboutThreeToOne) {
+    ASSERT_TRUE(anira_test::fresh_core()) << "the groups' shape is the first context's";
+    const Context context(Context::Groups{.m_realtime = 1, .m_normal = 0});
+    SlowEngine nice_0_engine;
+    SlowEngine nice_5_engine;
+    nice_0_engine.m_hold = std::chrono::microseconds(4000);
+    nice_5_engine.m_hold = std::chrono::microseconds(4000);
+    Handler nice_0(context, identity_model(1), custom_candidates(), {}, nice_0_engine.engine());
+    Handler nice_5(context, identity_model(1), custom_candidates(), {}, nice_5_engine.engine());
+    const auto contract_at = [](int32_t nice) {
+        anira::Async async;
+        async.parallel = 1;
+        async.max_tickets = 256;
+        async.scheduling = anira::Scheduling{.policy = ANIRA_SCHEDULING_NORMAL, .value = nice};
+        return ContractHandle(async);
+    };
+    ASSERT_EQ(nice_0.prepare(contract_at(0)), ANIRA_OK) << nice_0.m_err.message;
+    ASSERT_EQ(nice_5.prepare(contract_at(5)), ANIRA_OK) << nice_5.m_err.message;
+
+    constexpr size_t k_jobs = 100;
+    AlignedFloats in(16);
+    std::vector<std::unique_ptr<AlignedFloats>> outs;
+    std::vector<std::pair<anira_handler*, anira_ticket>> tickets;
+    for (size_t i = 0; i < k_jobs; ++i) {
+        for (anira_handler* handler : {nice_0.m_handler, nice_5.m_handler}) {
+            outs.push_back(std::make_unique<AlignedFloats>(16));
+            const anira_ticket ticket =
+                submit_row(handler, row(in.data(), 16), row(outs.back()->data(), 16));
+            ASSERT_NE(ticket, ANIRA_TICKET_INVALID);
+            tickets.emplace_back(handler, ticket);
+        }
+    }
+    anira_inference_thread* thread = nullptr;
+    anira_error err = ANIRA_ERROR_INIT;
+    ASSERT_EQ(anira_inference_thread_create(context.m_context, ANIRA_THREAD_NORMAL, &thread, &err),
+              ANIRA_OK)
+        << err.message;
+    ASSERT_EQ(anira_inference_thread_start(thread, &err), ANIRA_OK) << err.message;
+    for (const auto& [handler, ticket] : tickets) {
+        EXPECT_EQ(wait_ended(handler, ticket, std::chrono::seconds(60)), ANIRA_TICKET_DONE);
+    }
+    anira_inference_thread_stop(thread);
+    anira_inference_thread_destroy(thread);
+    ASSERT_EQ(nice_0_engine.m_runs.load(), k_jobs);
+    ASSERT_EQ(nice_5_engine.m_runs.load(), k_jobs);
+
+    // The window: from the first job's start to the end of the last job of the side that
+    // finished first (the nice-0 one, if the share holds).
+    using Clock = std::chrono::steady_clock;
+    const auto last_end = [](const SlowEngine& engine) {
+        Clock::time_point last{};
+        for (size_t i = 0; i < k_jobs; ++i) { last = std::max(last, engine.m_spans.at(i).second); }
+        return last;
+    };
+    const Clock::time_point end_0 = last_end(nice_0_engine);
+    const Clock::time_point end_5 = last_end(nice_5_engine);
+    const Clock::time_point window_end = std::min(end_0, end_5);
+    Clock::time_point window_start = Clock::time_point::max();
+    for (const SlowEngine* engine : {&nice_0_engine, &nice_5_engine}) {
+        for (size_t i = 0; i < k_jobs; ++i) {
+            window_start = std::min(window_start, engine->m_spans.at(i).first);
+        }
+    }
+    // Each side's run time in the window and its longest job, in nanoseconds.
+    const auto run_in_window = [&](const SlowEngine& engine, double& longest) {
+        double total = 0.0;
+        for (size_t i = 0; i < k_jobs; ++i) {
+            const auto& [start, end] = engine.m_spans.at(i);
+            if (end > window_end) { continue; }
+            const auto ns = static_cast<double>(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(end - start).count());
+            total += ns;
+            longest = std::max(longest, ns);
+        }
+        return total;
+    };
+    double longest_0 = 0.0;
+    double longest_5 = 0.0;
+    const double run_0 = run_in_window(nice_0_engine, longest_0);
+    const double run_5 = run_in_window(nice_5_engine, longest_5);
+    const double window = static_cast<double>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(window_end - window_start).count());
+    const double between = std::max(0.0, window - run_0 - run_5);
+    // Virtual time, as anira counts it: a nanosecond of nice 0 once, of nice 5 1024 / 335 times.
+    constexpr double k_weight_0 = 1024.0;
+    constexpr double k_weight_5 = 335.0;
+    const double vtime_0 = run_0 * 1024.0 / k_weight_0;
+    const double vtime_5 = run_5 * 1024.0 / k_weight_5;
+    // One job's charge on either side, and the time between jobs counted at the smaller weight
+    // (where it weighs most).
+    const double bound = longest_0 * 1024.0 / k_weight_0 + longest_5 * 1024.0 / k_weight_5 +
+                         between * 1024.0 / k_weight_5;
+    const double ratio = run_0 / std::max(run_5, 1.0);
+    std::ostringstream regime;
+    regime << "run " << run_0 / 1e6 << " ms at nice 0, " << run_5 / 1e6 << " ms at nice 5 (ratio "
+           << ratio << "), window " << window / 1e6 << " ms, between jobs " << between / 1e6
+           << " ms, longest jobs " << longest_0 / 1e6 << " and " << longest_5 / 1e6 << " ms";
+    // The bound as a ratio: how far it lets the share stray from 1024 / 335.
+    const double slack = bound / std::max(vtime_5, 1.0);
+    if (slack > 0.25) {
+        GTEST_SKIP() << "the window's regime cannot tell three to one from two to one: "
+                     << regime.str();
+    }
+    EXPECT_LT(end_0, end_5) << "the nice-0 handler finished first: " << regime.str();
+    EXPECT_LE(std::abs(vtime_0 - vtime_5), bound) << regime.str();
+}
 
 }  // namespace

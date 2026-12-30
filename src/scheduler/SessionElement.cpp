@@ -492,8 +492,8 @@ bool SessionElement::claim_job_chunk(uint32_t& entry) noexcept ANIRA_NONBLOCKING
 
 void SessionElement::release_job_chunk(uint32_t entry) noexcept ANIRA_NONBLOCKING {
     // The chunk free before it counts (claim_job_chunk's scan relies on it), the count
-    // sequentially consistent: the look that follows (the run list's any_startable) and a
-    // submit's look behind its push see one another.
+    // sequentially consistent: the look that follows (the run list's any_startable) and a pick
+    // see one another.
     m_struct_pool[entry]->m_free.store(true, std::memory_order::release);
     m_free_job_chunks.fetch_add(1, std::memory_order::seq_cst);
 }

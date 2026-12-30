@@ -859,9 +859,17 @@ typedef enum anira_scheduling {
      */
     ANIRA_SCHEDULING_REALTIME = 1,
     /**
-     * On the normal threads, its value a nice value from -20 to 19: a weighted fair share as
-     * the kernel's fair class weighs nice (nice 0 weighs 1024, each step about 1.25 times
-     * less). An Async contract's only; a Hard contract refuses it (ANIRA_ERROR_CONFIG).
+     * On the normal threads, its value a nice value from -20 to 19: a weighted fair share of
+     * the threads' time as the kernel's fair class weighs nice (nice 0 weighs 1024, each step
+     * about 1.25 times less: nice 0 against nice 5 is about three to one). The handler that ran
+     * least for its weight goes next; one back from idle starts level with the others, never
+     * ahead for the time it was away. Where no thread serves NORMAL work alone (the normal
+     * threads ANIRA_THREADS_SHARED; the realtime threads ANIRA_THREADS_SHARED, under which
+     * every thread that serves NORMAL work serves REALTIME work too; or the normal threads 0
+     * with a host's threads of both classes and none of ANIRA_THREAD_NORMAL alone), NORMAL work
+     * runs on the threads that serve REALTIME work, behind it and within the Hard reserve, at
+     * their OS class. An Async contract's only; a Hard contract refuses it
+     * (ANIRA_ERROR_CONFIG).
      */
     ANIRA_SCHEDULING_NORMAL = 2,
     ANIRA_SCHEDULING_FORCE32 = 0x7fffffff
@@ -1187,7 +1195,8 @@ typedef enum anira_memory_kind {
  * other thread, so a Hard prepare logs a Warning (the latency is sized with the pickup
  * margin of the normal threads' idle wait, which counts an idle thread that wakes at
  * once). A normal SHARED saves threads (the normal group's default on WebAssembly) and
- * runs NORMAL work on the realtime threads, at the real-time OS class.
+ * runs NORMAL work on the realtime threads, at the real-time OS class, within the
+ * threads the Hard reserve leaves (anira_contract_async_set_policy).
  */
 #define ANIRA_THREADS_SHARED 0xfffffffeu
 

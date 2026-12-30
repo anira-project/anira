@@ -1009,7 +1009,20 @@ ANIRA_API anira_status ANIRA_CALL anira_contract_async_set_deadline(anira_contra
  *        the handler runs on (max_instances), so a stateless job's chunks fill every
  *        instance. A stateful handler runs one at a time on its own executor, and
  *        above 1 it is ANIRA_ERROR_NOT_SUPPORTED at prepare. A value below auto leaves
- *        threads to everything else (an offline render beside a stream).
+ *        threads to everything else (an offline render beside a stream). On the
+ *        threads that serve REALTIME work the Hard reserve bounds every Async
+ *        handler's jobs together as well: at most those threads minus the parallel
+ *        inferences of the prepared Hard handlers that use them (worker: their
+ *        instances; hybrid: their shared slots), and one when that leaves none, which
+ *        the change that makes it so (a prepare, a group's start, a host thread made
+ *        or destroyed) logs as a Warning naming the handlers. The reserve holds back
+ *        the jobs that would start; one already running when the limit falls (a Hard
+ *        prepare that adds places: a handler's first, a re-prepare to more parallel
+ *        inferences, anira_handler_add_variant's warm-up pass while it runs; a thread
+ *        that serves REALTIME work destroyed) runs to its end (no job is interrupted).
+ *        A re-prepare keeps its previous session's places counted until the new
+ *        session takes them over, or, for an inline or an Async session, gives them
+ *        back by its end.
  * @param max_tickets The most tickets the handler holds open: a ticket is open from its submit
  *        to its close (anira_handler_ticket_close), and one closed while its job is
  *        pending counts until the job ends; a submit with none free is

@@ -8,6 +8,8 @@
 #include <cstdint>
 #include <memory>
 
+#include "../utils/AtomicMax.h"
+
 namespace anira {
 
 namespace engine {
@@ -157,6 +159,41 @@ public:
     /// The session's priority on its list (prepare()).
     int32_t priority() const noexcept { return m_priority; }
 
+    /**
+     * @brief The session's weight in a fair-share list (RunList::Order::FairShare): the kernel's
+     * weight of its nice value (weight_of_nice(); nice 0 is 1024), set at prepare
+     *
+     * Control thread, while the session is off its list. Its virtual time starts over at 0: the
+     * list places it at its floor when it adds it (RunList::add).
+     */
+    void set_weight(uint32_t weight) noexcept {
+        m_weight = weight == 0 ? 1U : weight;
+        m_vtime.store(0, std::memory_order::relaxed);
+    }
+
+    /// The session's weight (set_weight(); 1024 unless set).
+    uint32_t weight() const noexcept { return m_weight; }
+
+    /// The session's virtual time: the run time its chunks took, each nanosecond counted 1024 /
+    /// weight() times (relaxed: a fair share is an order, not a guarantee of each pick).
+    uint64_t vtime() const noexcept ANIRA_NONBLOCKING {
+        return m_vtime.load(std::memory_order::relaxed);
+    }
+
+    /// Charges `run_ns` nanoseconds of a chunk's run to the session's virtual time (the taker,
+    /// behind the chunk; several takers at once add each their own).
+    void charge(uint64_t run_ns) noexcept ANIRA_NONBLOCKING {
+        m_vtime.fetch_add(run_ns * 1024U / m_weight, std::memory_order::relaxed);
+    }
+
+    /// Raises the virtual time to `floor` when it is below (a session that was idle, or new,
+    /// starts at the list's floor and does not run ahead for the time it was away).
+    void lift_vtime(uint64_t floor) noexcept ANIRA_NONBLOCKING { detail::raise_to(m_vtime, floor); }
+
+    /// The kernel's weight of a nice value (its fair class's table: nice 0 is 1024, each step
+    /// about 1.25 times; -20 is 88761, 19 is 15). A value out of -20 to 19 is clamped.
+    static uint32_t weight_of_nice(int32_t nice) noexcept;
+
     /// Takes the session's hold (one at a time): one compare-and-swap, false while another
     /// thread holds it.
     bool try_hold() noexcept ANIRA_NONBLOCKING {
@@ -208,6 +245,8 @@ private:
     std::unique_ptr<Slot[]> m_slots;  // NOLINT(modernize-avoid-c-arrays) sized at prepare
     size_t m_capacity = 0;
     int32_t m_priority = 0;
+    uint32_t m_weight = 1024;
+    std::atomic<uint64_t> m_vtime{0};
     std::atomic<uint32_t> m_held{0};
     bool m_one_at_a_time = false;
     bool m_multi_producer = false;

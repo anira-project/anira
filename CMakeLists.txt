@@ -403,6 +403,7 @@ target_sources(anira_objects
         src/scheduler/HardStream.cpp
         src/scheduler/LatencyCalculator.cpp
         src/scheduler/RunList.cpp
+        src/scheduler/RunLists.cpp
         src/scheduler/TimeEstimate.cpp
         src/scheduler/Warmup.cpp
 

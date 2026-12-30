@@ -348,7 +348,8 @@ TEST(AbiThreadGroups, AHostThreadDeclaresItsClasses) {
 
 // Every Hard handler's work is REALTIME. A host thread that serves NORMAL work alone takes none
 // of it while the realtime group has threads of its own to bring (NORMAL work comes with the
-// Async contract): its execute runs nothing and its loop waits for its stop, counted by no wait.
+// Async contract): its execute runs nothing, and its loop, asleep on the NORMAL list's semaphore,
+// is counted by no wait.
 // A thread of the REALTIME class takes the block. Under a realtime ANIRA_THREADS_SHARED the
 // normal threads run REALTIME work, a NORMAL host thread among them. A prepare whose work no
 // thread serves yet says so.
@@ -378,8 +379,8 @@ TEST(AbiThreadGroups, ANormalHostThreadTakesRealtimeWorkOnlyUnderARealtimeShared
             for (int i = 0; i < 10; ++i) {
                 EXPECT_EQ(anira_inference_thread_execute(normal), 0U) << "no NORMAL work exists";
             }
-            // Its loop waits for its stop and counts as no thread in its loop: natively the start
-            // returns once the thread is inside its loop.
+            // Its loop takes NORMAL work alone and counts as no thread a wait may count on:
+            // natively the start returns once the thread is inside its loop.
             anira_error err = ANIRA_ERROR_INIT;
             ASSERT_EQ(anira_inference_thread_start(normal, &err), ANIRA_OK) << err.message;
             EXPECT_NE(anira_inference_thread_is_running(normal), 0U);
@@ -393,6 +394,49 @@ TEST(AbiThreadGroups, ANormalHostThreadTakesRealtimeWorkOnlyUnderARealtimeShared
         anira_inference_thread_destroy(normal);
     }
 }
+
+#if !defined(__EMSCRIPTEN__)
+// #334's run-time check compares what the two groups got: on Linux the kernel's policies first
+// (SCHED_FIFO and SCHED_RR above SCHED_OTHER and SCHED_BATCH, those above SCHED_IDLE), then two
+// real-time threads by their priority and two others by their nice; elsewhere the level in
+// effect. Equal is not above.
+TEST(AbiThreadGroups, TheRealtimeThreadsAreAboveTheNormalOnesByWhatEachGot) {
+    using thl::core::ThreadPriority;
+    using thl::core::ThreadState;
+    const auto state = [](ThreadPriority level, int policy, int fifo, int nice) {
+        ThreadState granted;
+        granted.m_priority = level;
+        granted.m_linux.m_policy = policy;
+        granted.m_linux.m_fifo_priority = fifo;
+        granted.m_linux.m_nice = nice;
+        return granted;
+    };
+#if defined(__linux__)
+    const ThreadState fifo_4 = state(ThreadPriority::RealTime, SCHED_FIFO, 4, 0);
+    const ThreadState fifo_2 = state(ThreadPriority::RealTime, SCHED_FIFO, 2, 0);
+    const ThreadState nice_0 = state(ThreadPriority::Normal, SCHED_OTHER, 0, 0);
+    const ThreadState nice_m10 = state(ThreadPriority::VeryHigh, SCHED_OTHER, 0, -10);
+    const ThreadState idle = state(ThreadPriority::Background, SCHED_IDLE, 0, 19);
+    constexpr int k_sched_deadline = 6;  // the kernel's uapi; glibc's <sched.h> does not name it
+    const ThreadState deadline = state(ThreadPriority::RealTime, k_sched_deadline, 0, 0);
+    EXPECT_TRUE(anira::capi::scheduled_above(fifo_4, nice_0));
+    EXPECT_TRUE(anira::capi::scheduled_above(fifo_4, fifo_2));
+    EXPECT_FALSE(anira::capi::scheduled_above(fifo_2, fifo_4));
+    EXPECT_TRUE(anira::capi::scheduled_above(nice_m10, nice_0));
+    EXPECT_FALSE(anira::capi::scheduled_above(nice_0, nice_0))
+        << "a refused level: level with them";
+    EXPECT_FALSE(anira::capi::scheduled_above(nice_0, fifo_2));
+    EXPECT_TRUE(anira::capi::scheduled_above(nice_0, idle));
+    EXPECT_FALSE(anira::capi::scheduled_above(fifo_4, deadline)) << "SCHED_DEADLINE runs first";
+    EXPECT_TRUE(anira::capi::scheduled_above(deadline, fifo_4));
+#else
+    const ThreadState realtime = state(ThreadPriority::RealTime, 0, 0, 0);
+    const ThreadState normal = state(ThreadPriority::Normal, 0, 0, 0);
+    EXPECT_TRUE(anira::capi::scheduled_above(realtime, normal));
+    EXPECT_FALSE(anira::capi::scheduled_above(normal, normal));
+#endif
+}
+#endif
 
 // A host thread waits by the idle wait of the group whose work it runs: under a realtime
 // ANIRA_THREADS_SHARED a thread of the REALTIME class runs the normal threads' work and waits by

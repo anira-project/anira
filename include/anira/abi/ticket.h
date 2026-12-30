@@ -38,17 +38,20 @@
  * tickets do not outlive the handler's session in this pre-release: a prepare or a destroy
  * cancels the queued jobs, waits for the running ones and drops the table, and a ticket of it
  * answers stale from then on (the next prepare's table starts past every generation the dropped
- * one handed out). The jobs run on the inference threads, from the run list every prepared
- * session is on: a REALTIME Async handler's jobs by its priority, then by their deadlines
- * (earliest first, a job without one last), a handler's own jobs starting in submit order; at
- * most parallel of them at once (anira_contract_async_set_policy), each on a chunk of the
- * handler's pool of parallel chunks (anira_handler_num_entries) and an instance of the plan's
- * model. In this pre-release a NORMAL Async handler's jobs run on the realtime threads too,
- * behind every REALTIME handler's, in submit order (under NORMAL a deadline orders nothing). A
- * tensor of a job is bound in place, the chunk's descriptor pointing at the host's memory,
- * where the plan binds the slot in place (its slot row ANIRA_EDGE_ZERO_COPY, moved by nobody)
- * and the tensor conforms: host memory, packed (all-zero strides, or the packed strides), its
- * data on the plan's buffer alignment (64 bytes for every built-in engine), not
+ * one handed out). The jobs run on the inference threads, from the run list of their class: a
+ * REALTIME Async handler's jobs on the threads that serve REALTIME work, by its priority, then
+ * by their deadlines (earliest first, a job without one last); a NORMAL one's on the normal
+ * threads, in a weighted fair share among the NORMAL handlers by their nice values (nice 0
+ * against nice 5 about three to one of the threads' time; a deadline orders nothing). A
+ * handler's own jobs start in submit order; at most parallel of them run at once
+ * (anira_contract_async_set_policy), each on a chunk of the handler's pool of parallel chunks
+ * (anira_handler_num_entries) and an instance of the plan's model; and on the threads that
+ * serve REALTIME work the Async jobs of every handler run at most those threads minus the
+ * parallel inferences of the prepared Hard handlers that use them (the Hard reserve), at least
+ * one. A tensor of a job is bound in place, the chunk's descriptor pointing at the host's
+ * memory, where the plan binds the slot in place (its slot row ANIRA_EDGE_ZERO_COPY, moved by
+ * nobody) and the tensor conforms: host memory, packed (all-zero strides, or the packed
+ * strides), its data on the plan's buffer alignment (64 bytes for every built-in engine), not
  * ANIRA_TENSOR_PLANAR. Every other tensor is staged, copied by anira into the chunk's own
  * storage (an input ahead of the inference, an output back behind it) and counted
  * (anira_ticket_info.input_copies, output_copies); under the contract's edge cost
@@ -167,28 +170,30 @@ typedef struct anira_job_counts {
  * included: the tensors are checked against their slots (domain, rank, extents, dtype,
  * flags, the window), a free ticket is claimed, the descriptors are copied into the
  * job's record with the plan selected now, and the job joins the end of its handler's
- * queue on the run list; one inference thread asleep on the run list is woken when the
- * job may start now (one system call, outside RealtimeSanitizer's scope for that call
- * alone). Nothing is allocated and no lock is taken. A Buffer input whose Time axis the
- * job sets must hold a legal window: its extent within [window_min, the effective
- * maximum], the effective maximum being the smaller of the spec's window_max and the
- * contract's window_max (counted in the anchor's elements; a tensor that follows the
- * anchor by a time ratio in its own elements by that ratio), on the window quantum's
- * grid; a job below window_min or off the grid is refused (ANIRA_PAD_REJECT, the
- * default) or padded with zeros up to the next legal window and its outputs trimmed back
- * (ANIRA_PAD_ZEROS, staged; ANIRA_ERROR_CONFIG over a data-dependent output with a Time
- * axis the job sets, which the engine writes at the padded window and nothing trims
- * back); a job above the effective maximum is refused: a Buffer is one inference, never
- * cut. Every other Buffer tensor follows the anchor by its time ratio, exactly, or, an
- * input without a ratio, is a legal window of its own; the extent a follower's inference
- * runs at (the anchor's run extent by the ratio, a discarded output's too) must be a
- * legal window of the follower's own spec, else the job is refused. A tensor that
- * conforms binds in place where the plan binds the slot in place, every other one is
- * staged (see the header); under an unbounded effective maximum anira stages nothing of
- * the job's size, and a tensor that would be staged, or a job off the grid, is refused.
- * A refusal returns at once and leaves no ticket; every one but ANIRA_ERROR_CAPACITY is
- * recorded in anira_handler_rt_error and logged once through the real-time queue, naming
- * the slot, while ANIRA_ERROR_CAPACITY is back-pressure, counted as refused
+ * queue on the run list; one inference thread asleep on the run list is woken, whether
+ * the job may start now or not (natively one system call while one sleeps, outside
+ * RealtimeSanitizer's scope for that call alone; on WebAssembly the parked Workers look
+ * at the run list; a job that may not start yet makes it a spurious wake). Nothing is
+ * allocated and no lock is taken. A Buffer input whose Time axis the job sets must hold
+ * a legal window: its extent within [window_min, the effective maximum], the effective
+ * maximum being the smaller of the spec's window_max and the contract's window_max
+ * (counted in the anchor's elements; a tensor that follows the anchor by a time ratio in
+ * its own elements by that ratio), on the window quantum's grid; a job below window_min
+ * or off the grid is refused (ANIRA_PAD_REJECT, the default) or padded with zeros up to
+ * the next legal window and its outputs trimmed back (ANIRA_PAD_ZEROS, staged;
+ * ANIRA_ERROR_CONFIG over a data-dependent output with a Time axis the job sets, which
+ * the engine writes at the padded window and nothing trims back); a job above the
+ * effective maximum is refused: a Buffer is one inference, never cut. Every other Buffer
+ * tensor follows the anchor by its time ratio, exactly, or, an input without a ratio, is
+ * a legal window of its own; the extent a follower's inference runs at (the anchor's run
+ * extent by the ratio, a discarded output's too) must be a legal window of the
+ * follower's own spec, else the job is refused. A tensor that conforms binds in place
+ * where the plan binds the slot in place, every other one is staged (see the header);
+ * under an unbounded effective maximum anira stages nothing of the job's size, and a
+ * tensor that would be staged, or a job off the grid, is refused. A refusal returns at
+ * once and leaves no ticket; every one but ANIRA_ERROR_CAPACITY is recorded in
+ * anira_handler_rt_error and logged once through the real-time queue, naming the slot,
+ * while ANIRA_ERROR_CAPACITY is back-pressure, counted as refused
  * (anira_handler_job_counts) and not recorded.
  * @param handler A handler prepared under an Async contract.
  * @param inputs One tensor per slot of the model config's input list (see the header): a Buffer
@@ -218,9 +223,10 @@ typedef struct anira_job_counts {
  * @param deadline_ms The job's absolute deadline in anira_now_ms; negative for the contract's
  *        relative deadline from now (anira_contract_async_set_deadline), or none
  *        without one. It orders the job among its handler's priority's jobs
- *        (earliest first) under REALTIME, and nothing under NORMAL (submit order);
- *        one past the clock's range (about 292 years) is none; not finite is
- *        refused. In this pre-release a job past it still ends ANIRA_TICKET_DONE.
+ *        (earliest first) under REALTIME, and nothing under NORMAL (a handler's
+ *        jobs start in submit order, the handlers by their fair share); one past
+ *        the clock's range (about 292 years) is none; not finite is refused. In
+ *        this pre-release a job past it still ends ANIRA_TICKET_DONE.
  * @param job_user_data The host's pointer for the job, read back by
  *        anira_handler_ticket_user_data; never dereferenced.
  * @param out Receives the ticket; ANIRA_TICKET_INVALID on every failure.
