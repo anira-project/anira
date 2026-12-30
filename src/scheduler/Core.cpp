@@ -3075,8 +3075,11 @@ Core::ReserveHold::~ReserveHold() {
     const std::scoped_lock<detail::LifecycleMutex> lifecycle_lock(state.m_lifecycle_mutex);
     // No session took the places over (the prepare built an inline session, or failed first):
     // they go back, a job the reserve held back may start, and the Warning is re-read, as at
-    // every change of the counts.
-    apply_hard_change_locked(state, state.m_hard_shares.end_hold(m_handler));
+    // every change of the counts. Nothing held (a session took them over, or there were none):
+    // no change, no re-read.
+    const int32_t change = state.m_hard_shares.end_hold(m_handler);
+    if (change == 0) { return; }
+    apply_hard_change_locked(state, change);
     reread_reserve_warning_locked(state);
 }
 
