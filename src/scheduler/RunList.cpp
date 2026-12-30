@@ -439,13 +439,14 @@ bool RunList::take(Reader reader, Taken& out, Reserve* reserve) noexcept {
             pick_seam(PickSeamPoint::Held);
 #endif
             if (!actor.peek(chosen_head, chosen_ref)) {
-                // Another holder ran the chunk the scan saw. This let-go owes its look as a
-                // taker's does: a push that found the session held meanwhile posted nothing.
+                // Another holder ran the chunk the scan saw. A push that found the session held
+                // meanwhile posted nothing; the scan behind this let-go reads its chunk, and this
+                // pick takes it or owes for it (the scan's count, as every take does), or another
+                // pick took it or holds the session and looks behind its let-go.
 #ifdef ANIRA_TEST_SEAMS
                 pick_seam(PickSeamPoint::FoundEmpty);
 #endif
                 actor.let_go();
-                owes = owes || !actor.empty();
                 continue;
             }
             // An Async job runs on a chunk of its session's pool: the holder before this one gave
