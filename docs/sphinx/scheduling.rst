@@ -135,11 +135,13 @@ reserve).
 realtime threads hold two of them at most, and the Hard handler keeps the other two whatever the
 Async load.
 
-The reserve bounds the Async jobs that start, not those already running: a Hard prepare (or a thread
-that serves ``REALTIME`` work destroyed) that lowers the limit leaves the jobs running on the
+The reserve bounds the Async jobs that start, not those already running: a first Hard prepare (or a
+thread that serves ``REALTIME`` work destroyed) that lowers the limit leaves the jobs running on the
 threads it now reserves to their end, since anira interrupts no job, and only new ones wait. A Hard
 stream that starts at once may miss blocks until they end, as long as an Async job lasts. Prepare
-the Hard handlers before the Async load starts, or keep Async jobs short.
+the Hard handlers before the Async load starts, or keep Async jobs short. A re-prepare (a new block
+range, a new contract) keeps its previous session's places counted until the new session takes them
+over, so no Async job starts on them in between.
 
 When the Hard handlers reserve every realtime thread, the Async jobs still take one, so that they
 run at all. The change that makes it so (a prepare, whichever handler's it is, a group's start, or a
@@ -176,13 +178,15 @@ work too, at the normal threads' OS class), ``NORMAL`` work runs on the threads 
 ``REALTIME`` work, every one of them, behind the ``REALTIME`` work and within the Hard reserve. In
 the first two shapes that is **the real-time OS class**: background jobs there set aside every
 non-real-time thread on their core, and on Apple platforms a long one may be demoted by the
-time-constraint fail-safe. To keep ``NORMAL`` work off the real-time class, give the first context a
-normal count instead of ``ANIRA_THREADS_SHARED`` or ``0`` (the groups' shape is the first
-context's), or, under the normal threads ``0``, start a host thread of ``ANIRA_THREAD_NORMAL``.
-Under a normal ``ANIRA_THREADS_SHARED`` such a host thread takes ``NORMAL`` work off the realtime
-threads and out of the reserve, but runs it under the realtime threads' OS policy, the policy of the
-group that runs ``NORMAL`` work there. There ``NORMAL`` jobs also share the reserve's places with
-the ``REALTIME`` Async jobs: a running background job holds its place to its end, so a ``REALTIME``
+time-constraint fail-safe. To keep ``NORMAL`` work off the real-time class, give the normal threads
+a count: instead of ``ANIRA_THREADS_SHARED`` in the first context's configuration (which group is
+``SHARED`` is the first context's), instead of ``0`` in any context's (a prepare grows the group to
+the largest count among them); or, under the normal threads ``0``, start a host thread of
+``ANIRA_THREAD_NORMAL``. Under a normal ``ANIRA_THREADS_SHARED`` such a host thread takes ``NORMAL``
+work off the realtime threads and out of the reserve, but runs it under the realtime threads' OS
+policy, the policy of the group that runs ``NORMAL`` work there. In the shapes where ``NORMAL`` work
+rides on the threads that serve ``REALTIME`` work, its jobs also share the reserve's places with the
+``REALTIME`` Async jobs: a running background job holds its place to its end, so a ``REALTIME``
 Async job may wait a whole background job for one. With no thread that serves ``NORMAL`` work at
 all, a ``NORMAL`` prepare logs a Warning and its jobs wait for one.
 

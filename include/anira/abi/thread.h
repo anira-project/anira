@@ -51,9 +51,10 @@ extern "C" {
  * covering every such thread logs the reserve's Warning,
  * anira_contract_async_set_policy) and keeping the core until its destroy: the realtime
  * group's for a thread that serves REALTIME work (alone or with NORMAL), the normal
- * group's for a thread of ANIRA_THREAD_NORMAL alone. It waits for work by that group's
- * idle wait as the core reconciled it (the first user's), and
- * anira_inference_thread_start gives it the group's name and OS class. The classes are
+ * group's for a thread of ANIRA_THREAD_NORMAL alone. It waits for work by the idle wait
+ * of the group that runs its group's work as the core reconciled it (the first user's:
+ * under ANIRA_THREADS_SHARED the other group's), and anira_inference_thread_start gives
+ * it its group's name and the OS class of the group that runs that work. The classes are
  * read against the core's groups as they are now. Nothing runs until
  * anira_inference_thread_start or anira_inference_thread_run_loop. Every Hard handler's
  * work is REALTIME; NORMAL work is the Async NORMAL handlers' jobs, which a thread that

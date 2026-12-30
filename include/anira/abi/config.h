@@ -1016,8 +1016,10 @@ ANIRA_API anira_status ANIRA_CALL anira_contract_async_set_deadline(anira_contra
  *        instances; hybrid: their shared slots), and one when that leaves none, which
  *        the change that makes it so (a prepare, a group's start, a host thread made
  *        or destroyed) logs as a Warning naming the handlers. The reserve holds back
- *        the jobs that would start; one already running when a Hard prepare lowers the
- *        limit runs to its end (no job is interrupted).
+ *        the jobs that would start; one already running when the limit falls (a first
+ *        Hard prepare, a thread that serves REALTIME work destroyed) runs to its end
+ *        (no job is interrupted). A re-prepare keeps its previous session's places
+ *        counted until the new session takes them over.
  * @param max_tickets The most tickets the handler holds open: a ticket is open from its submit
  *        to its close (anira_handler_ticket_close), and one closed while its job is
  *        pending counts until the job ends; a submit with none free is
