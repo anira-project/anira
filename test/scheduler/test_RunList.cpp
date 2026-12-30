@@ -292,12 +292,14 @@ namespace {
 struct InsideThePick {
     RunList* m_list = nullptr;
     RunList::Reader m_reader;
+    RunList::Reader m_watcher;  ///< a slot of the test's own, which sees the removal's clear
     SessionElement* m_removed = nullptr;
     bool m_second_took = true;
     bool m_second_owes = false;
     bool m_second_looked = false;
     std::atomic<bool> m_removal_done{false};
     bool m_removal_done_inside = true;
+    bool m_entry_cleared = false;
     std::thread m_remover;
 };
 
@@ -312,6 +314,18 @@ void inside_the_pick(void* context, RunList::PickSeamPoint point) {
         inside.m_list->remove(*inside.m_removed);
         inside.m_removal_done.store(true);
     });
+    // The removal clears the other session's entry ahead of its grace period. The first pick's
+    // next scan must read it cleared, so wait until the test's own slot sees no chunk that may
+    // start (the other session's was the one left), not a fixed time: a 50 ms sleep did not cover a
+    // Windows runner's thread start, and that scan took the chunk.
+    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (inside.m_list->any_startable(inside.m_watcher) &&
+           std::chrono::steady_clock::now() < until) {
+        std::this_thread::sleep_for(std::chrono::microseconds(50));
+    }
+    inside.m_entry_cleared = !inside.m_list->any_startable(inside.m_watcher);
+    // The grace period waits for this section, however long it lasts: a removal done by now
+    // missed it.
     std::this_thread::sleep_for(std::chrono::milliseconds(50));
     inside.m_removal_done_inside = inside.m_removal_done.load();
 }
@@ -335,14 +349,19 @@ TEST(RunList, ASecondUserOfOneSlotReadsNothingAndTheGracePeriodWaitsForTheFirst)
     ASSERT_TRUE(other.push(0, 900));
     RunList list;
     const RunList::Reader reader = list.acquire_reader();
+    const RunList::Reader watcher = list.acquire_reader();
     list.add(offering.session());
     list.add(other.session());
-    InsideThePick inside{.m_list = &list, .m_reader = reader, .m_removed = &other.session()};
+    InsideThePick inside{.m_list = &list,
+                         .m_reader = reader,
+                         .m_watcher = watcher,
+                         .m_removed = &other.session()};
     RunList::set_pick_seam(&inside_the_pick, &inside);
     Taken taken;
     const bool took = list.take(reader, taken);
     RunList::set_pick_seam(nullptr, nullptr);
     inside.m_remover.join();
+    EXPECT_TRUE(inside.m_entry_cleared) << "the removal never cleared the other session's entry";
     EXPECT_FALSE(inside.m_second_took) << "the second user took the other session's chunk";
     EXPECT_TRUE(inside.m_second_looked);
     EXPECT_FALSE(inside.m_removal_done_inside) << "the grace period missed the first user";

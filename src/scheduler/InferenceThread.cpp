@@ -60,6 +60,14 @@ std::atomic<unsigned int> s_num_realtime_takers{0};
 // work.
 std::atomic<uint64_t> s_num_blocking_waits{0};
 std::atomic<uint64_t> s_num_spin_waits{0};
+#ifdef ANIRA_TEST_SEAMS
+/// The pass-over seam (InferenceThread::set_pass_over_seam) and its context.
+std::atomic<void (*)(void*)> s_pass_over_seam{nullptr};
+std::atomic<void*> s_pass_over_context{nullptr};
+/// The loop-entry seam (InferenceThread::set_loop_entry_seam) and its context.
+std::atomic<void (*)(void*) noexcept> s_loop_entry_seam{nullptr};
+std::atomic<void*> s_loop_entry_context{nullptr};
+#endif
 /// Counts a wait for work on `counter` once (`counted` says whether it was): the test seam above,
 /// in a build with tests alone.
 void count_wait([[maybe_unused]] std::atomic<uint64_t>& counter,
@@ -296,6 +304,40 @@ uint64_t InferenceThread::num_spin_waits() noexcept {
     return s_num_spin_waits.load(std::memory_order::relaxed);
 }
 
+void InferenceThread::set_pass_over_seam(void (*seam)(void* context), void* context) noexcept {
+#ifdef ANIRA_TEST_SEAMS
+    // The seam off first, then the context, then the seam: a thread that loads a seam loads the
+    // context stored with it, or no seam.
+    s_pass_over_seam.store(nullptr, std::memory_order::release);
+    s_pass_over_context.store(context, std::memory_order::release);
+    s_pass_over_seam.store(seam, std::memory_order::release);
+#else
+    static_cast<void>(seam);
+    static_cast<void>(context);
+#endif
+}
+
+void InferenceThread::set_loop_entry_seam(void (*seam)(void* context) noexcept,
+                                          void* context) noexcept {
+#ifdef ANIRA_TEST_SEAMS
+    s_loop_entry_seam.store(nullptr, std::memory_order::release);
+    s_loop_entry_context.store(context, std::memory_order::release);
+    s_loop_entry_seam.store(seam, std::memory_order::release);
+#else
+    static_cast<void>(seam);
+    static_cast<void>(context);
+#endif
+}
+
+InferenceThread::PassOverSeam InferenceThread::pass_over_seam() noexcept {
+#ifdef ANIRA_TEST_SEAMS
+    return {.m_seam = s_pass_over_seam.load(std::memory_order::acquire),
+            .m_context = s_pass_over_context.load(std::memory_order::acquire)};
+#else
+    return {};
+#endif
+}
+
 std::chrono::nanoseconds InferenceThread::worst_pickup(anira_wait_strategy wait) noexcept {
     if (wait == ANIRA_WAIT_BLOCKING) { return k_semaphore_wake; }
 #if defined(_WIN32)
@@ -311,7 +353,9 @@ double InferenceThread::worst_pickup_ms(anira_wait_strategy wait) noexcept {
 
 bool InferenceThread::any_loop_active() noexcept {
     // A relaxed read: the waits re-check between poll iterations, so a thread leaving the
-    // loop is seen at the next check.
+    // loop is seen at the next check. A thread that start() started is counted by the time
+    // start() returns: it counts itself before the in-loop mark start() acquires (run_loop()),
+    // so a _wait twin that checks once, right after the prepare that started it, sees it.
 #ifdef __EMSCRIPTEN__
     // A Wasm Worker of start() enters its loop once its module is imported: it will run.
     if (s_num_active_threads.load(std::memory_order::relaxed) > 0) { return true; }
@@ -353,12 +397,23 @@ void InferenceThread::run_loop() {
     // platform: natively the active count, everywhere what release_core_if_idle() and
     // (on WebAssembly) the destroy of a user-driven thread consult. A thread that takes no
     // REALTIME work is marked on the object alone: no wait and no warm-up pass may count on it.
+    // The count first, the in-loop mark behind it (a release): start() returns once it reads the
+    // mark (an acquire), so a _wait twin or a warm-up called right after the prepare that started
+    // the thread finds it counted. Marked first, a thread taken off its CPU between the two left
+    // start() returned and the count at 0, and every _wait twin refused INVALID_STATE meanwhile.
     struct LoopGuard {
         LoopGuard(std::atomic<bool>& has_exited, std::atomic<bool>& in_loop, bool counted)
             : m_has_exited(has_exited), m_in_loop(in_loop), m_counted(counted) {
+            if (m_counted) { s_num_loop_active.fetch_add(1, std::memory_order::acq_rel); }
+#ifdef ANIRA_TEST_SEAMS
+            if (void (*const seam)(void*) noexcept =
+                    s_loop_entry_seam.load(std::memory_order::acquire);
+                seam != nullptr) {
+                seam(s_loop_entry_context.load(std::memory_order::acquire));
+            }
+#endif
             m_has_exited.store(false, std::memory_order::release);
             m_in_loop.store(true, std::memory_order::release);
-            if (m_counted) { s_num_loop_active.fetch_add(1, std::memory_order::acq_rel); }
         }
         ~LoopGuard() {
             if (m_counted) { s_num_loop_active.fetch_sub(1, std::memory_order::acq_rel); }
@@ -709,6 +764,12 @@ void InferenceThread::run_taken(const Taken& taken, bool looping) noexcept {
                                       "An inference of session %d was passed over: its block "
                                       "was missed, so no call can deliver its output",
                                       session.m_session_id);
+#ifdef ANIRA_TEST_SEAMS
+            if (void (*const seam)(void*) = s_pass_over_seam.load(std::memory_order::acquire);
+                seam != nullptr) {
+                seam(s_pass_over_context.load(std::memory_order::acquire));
+            }
+#endif
             session.complete_with_zeros(chunk_ptr);
         } else if (stale || session.m_initialized.load(std::memory_order::seq_cst)) {
             if (!stale) {
@@ -738,20 +799,19 @@ void InferenceThread::run_taken(const Taken& taken, bool looping) noexcept {
             }
         }
     }
-    // Behind the done signal, what the pick took goes back, each release followed by its look
-    // (RunList.h: the posts): a chunk that may start behind the release gets a unit.
-    bool posts = false;
-    if (taken.m_model != nullptr) {
-        taken.m_model->release(taken.m_instance);
-        posts = m_run_list.any_startable(m_reader);
-    }
-    if (taken.m_held) {
-        session.m_actor.let_go();
-        posts = posts || !session.m_actor.empty();
-    }
-    // One chunk at most may start behind this thread's release or let-go; a thread in its loop
-    // looks again at once.
-    if (posts) { owe_unit(looping); }
+    // Behind the done signal, what the pick took goes back (the instance, the hold), and then the
+    // thread looks at the whole list (RunList.h: the posts): a chunk that may start now gets a
+    // unit. Not only the one its release or let-go made startable: the unit this pick consumed
+    // may have been posted for another chunk, one that a push put on its ring while a pick took
+    // the chunk the unit was posted for (the push found its session held by that pick and posted
+    // nothing), or one that a pick whose scan read its ring ahead of the push missed (that pick
+    // dropped its unit). Such a chunk waits for this look and for no later push (#337), so the
+    // thread looks behind every chunk it took, one that claimed neither an instance nor a hold
+    // too: what its pick consumed is what the look stands in for.
+    if (taken.m_model != nullptr) { taken.m_model->release(taken.m_instance); }
+    if (taken.m_held) { session.m_actor.let_go(); }
+    // One unit at most: a thread in its loop looks again at once and takes it itself.
+    if (m_run_list.any_startable(m_reader)) { owe_unit(looping); }
     if (slot != nullptr) { slot->release_chunk(); }
     if (taken.m_offer) {
         if (served) {

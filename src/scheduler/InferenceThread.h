@@ -291,6 +291,37 @@ public:
     static uint64_t num_spin_waits() noexcept;
 
     /**
+     * @brief A test seam of the pass-over: `seam(context)` is called on the inference thread that
+     * passes a chunk over (its block missed, ThreadSafeStruct::m_undeliverable), ahead of the
+     * chunk's completion as zeros; nullptr removes it
+     *
+     * A test whose engine holds every inference at a gate (the copy oracle's) holds a
+     * passed-over chunk at the same gate, so that the chunk completes no sooner than one that
+     * runs. Only a build with tests (ANIRA_TEST_SEAMS) calls it; any other build stores nothing.
+     * Set and removed while no thread passes a chunk over.
+     */
+    static void set_pass_over_seam(void (*seam)(void* context), void* context) noexcept;
+
+    /// The pass-over seam set now and its context (both null in a build without tests), for a
+    /// test that sets its own to give the previous one back.
+    struct PassOverSeam {
+        void (*m_seam)(void* context) = nullptr;
+        void* m_context = nullptr;
+    };
+    static PassOverSeam pass_over_seam() noexcept;
+
+    /**
+     * @brief A test seam of a thread's entry into its loop: `seam(context)` is called on the
+     * thread between its count in the loop count (any_loop_active()) and its in-loop mark, which
+     * start() waits for; nullptr removes it
+     *
+     * A test that holds a thread there sees what a thread taken off its CPU at that point leaves:
+     * start() still waiting, the count already taken. Only a build with tests (ANIRA_TEST_SEAMS)
+     * calls it; any other build stores nothing. Set and removed while no thread starts.
+     */
+    static void set_loop_entry_seam(void (*seam)(void* context) noexcept, void* context) noexcept;
+
+    /**
      * @brief The longest an idle inference thread takes to pick up a chunk posted for it, by the
      * wait strategy it runs: the pickup margin of every session on the inference threads
      *
