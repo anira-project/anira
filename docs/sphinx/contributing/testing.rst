@@ -71,7 +71,7 @@ directory decides the binary (``test/CMakeLists.txt``).
   reached it. After every event they assert that a semaphore with an idle thread and a job its
   threads may start holds a unit, that every pending job some thread serves runs, that a prepare
   keeps its handler's places until a session takes them over, and that no place leaks; a path that
-  breaks one prints its events. The units' search takes about twenty seconds in a Debug build; it is
+  breaks one prints its events. The units' search takes about thirty seconds in a Debug build; it is
   skipped under ThreadSanitizer, since it runs no second thread.
 - ``test_clock`` (``test/abi/test_DriverClock.cpp``) is a binary of its own because it defines
   ``clock_gettime`` and ``gettimeofday`` (``test/support/clock_probe.h``): ELF symbol interposition
