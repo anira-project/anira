@@ -25,23 +25,22 @@
 //               its look (the driver's push racing a pick: the pick may take the chunk and the
 //               instance or the hold the look reads, #337's follow-up); a chunk of H pushed and an
 //               idle thread's pick with that push's look inside it, where its scan chose a session,
-//               took a hold or claimed an instance, and the driver's next push behind the look; an
-//               idle
-//               thread's wake (a unit of its semaphore taken, then its pick); a race: idle threads
-//               woken at once, one or two of them picking inside the first's pick (the pick seam:
-//               where its scan chose a session, took the hold of a one-at-a-time session, found
-//               the held ring empty, or claimed an instance), as threads that win its chunk or look
-//               while it holds its claims would; a control step inside a pick (a thread object
-//               counted in or out, which may move the route of NORMAL units, a Hard place added or
-//               taken back, where its scan chose a session or claimed an instance; a job
-//               submitted or a chunk pushed, or another thread's pick and the end of what it took,
-//               at any of the four points); FoundEmpty's window, in a world with a session whose
-//               work runs one at a time, R2 or the stateful H (another thread runs its work where
-//               the pick chose it, then where it found its held ring empty its work is pushed and a
-//               third thread may pick: the pick lets it go with work on its ring;
-//               a race or a single step armed at FoundEmpty reaches it only so, and runs behind the
-//               pick otherwise); a job's or a chunk's end; a Hard session's places added or taken
-//               back (RunLists::add_hard), at most two;
+//               took a hold or claimed an instance, and optionally the driver's next push behind
+//               the look; an idle thread's wake (a unit of its semaphore taken, then its pick); a
+//               race: idle threads woken at once, one or two of them picking inside the first's
+//               pick (the pick seam: where its scan chose a session, took the hold of a
+//               one-at-a-time session, found the held ring empty, or claimed an instance), as
+//               threads that win its chunk or look while it holds its claims would; a control step
+//               inside a pick (a thread object counted in or out, which may move the route of
+//               NORMAL units, a Hard place added or taken back, where its scan chose a session or
+//               claimed an instance; a job submitted or a chunk pushed, or another thread's pick
+//               and the end of what it took, at any of the four points); FoundEmpty's window, in a
+//               world with a session whose work runs one at a time, R2 or the stateful H (another
+//               thread runs its work where the pick chose it, then where it found its held ring
+//               empty its work is pushed and a third thread may pick: the pick lets it go with work
+//               on its ring; a race or a single step armed at FoundEmpty reaches it only so, and
+//               runs behind the pick otherwise); a job's or a chunk's end; a Hard session's places
+//               added or taken back (RunLists::add_hard), at most two;
 //   after each  the invariant of the units (spurious ones allowed, a missing one never): a
 //               semaphore with an idle thread object asleep on it and a job or a chunk its threads
 //               may start now holds a unit; and a place of the Hard reserve claimed only within its
@@ -316,8 +315,8 @@ std::vector<Event> every_event() {
                                   .m_inner = inner});
             }
         }
-        // FoundEmpty's window: the work of R2 or of the stateful H, one at a time, runs on the
-        // threads that serve REALTIME work, the picker and the others alike.
+        // H's chunks run on the threads that serve REALTIME work, and so does the work of R2 or
+        // of the stateful H that FoundEmpty's window runs, the picker's and the others' alike.
         if (kind == Kind::Normal) { continue; }
         // H's look inside a pick of a thread that may take H's chunk.
         for (const PickSeamPoint point :
@@ -329,6 +328,7 @@ std::vector<Event> every_event() {
                                   .m_point = point});
             }
         }
+        // FoundEmpty's window.
         for (const Session held : {Session::R2, Session::H}) {
             for (const Kind second : {Kind::Realtime, Kind::Both}) {
                 events.push_back({.m_type = Event::Type::InsideFoundEmpty,
@@ -373,7 +373,8 @@ struct Inside {
     size_t m_num_steps = 0;
     size_t m_next_step = 0;
     const InferenceThread* m_picker = nullptr;
-    bool m_ran_ahead = false;  ///< a step ran ahead of the pick's claim of a place
+    bool m_ran_ahead = false;    ///< a step ran ahead of the pick's claim of a place
+    bool m_look_inside = false;  ///< a Look step ran inside the pick, at its point
 
     /// The race's other picks, or the steps armed at `point` (all of them for nullopt: behind
     /// a pick that never reached their points).
@@ -393,6 +394,9 @@ uint64_t g_let_go_refilled = 0;
 /// How often a pick took H's chunk between its push and its look, and the look posted nothing:
 /// the race the pick's owed unit is for (Taken::m_push_looks_at_claim).
 uint64_t g_push_look_spent = 0;
+/// How often the look of a LateLook event ran inside the pick, at its point, and posted nothing,
+/// the pick taking H's chunk: the look that read the pick's claim.
+uint64_t g_late_look_spent = 0;
 
 bool held_queued_without_unit(World& world);
 
@@ -623,7 +627,7 @@ public:
             case Event::Type::Wake: return runs_a_job(step.m_kind, picker);
             case Event::Type::Picks: return picks(step.m_kind, picker);
             case Event::Type::Look: {
-                static_cast<void>(look_after_push(Session::H));
+                m_look_posted = look_after_push(Session::H);
                 return true;
             }
             default: return false;
@@ -1024,7 +1028,11 @@ private:
         // ring found): the claim read the limit after it. At Claimed, or behind a pick that never
         // reached a step's point, the claim came first.
         if (inside.m_ran_ahead) { m_claim_limit = m_lists.m_reserve.limit(); }
-        inside.run();                            // the steps not run inside the pick, behind it
+        inside.run();  // the steps not run inside the pick, behind it
+        if (event.m_type == Event::Type::LateLook && inside.m_look_inside && !m_look_posted &&
+            picked && session_of(taken) == Session::H) {
+            ++g_late_look_spent;
+        }
         took(thread_of(object), picked, taken);  // a leave may have moved its entry
         return true;
     }
@@ -1059,6 +1067,7 @@ private:
     std::array<uint32_t, 4> m_pending{};
     uint32_t m_hard = 0;
     uint32_t m_claim_limit = 0;  ///< the reserve's limit the event's claims read
+    bool m_look_posted = false;  ///< whether the last Look step posted
     bool m_reserve_overrun = false;
 };
 
@@ -1074,6 +1083,9 @@ void Inside::run(std::optional<PickSeamPoint> point) {
     while (m_next_step < m_num_steps &&
            (!point.has_value() || m_steps.at(m_next_step).first == *point)) {
         if (point.has_value() && *point != PickSeamPoint::Claimed) { m_ran_ahead = true; }
+        if (point.has_value() && m_steps.at(m_next_step).second.m_type == Event::Type::Look) {
+            m_look_inside = true;
+        }
         // The picker took its unit before its pick: inside it or behind it alike.
         const bool applied = m_world->control(m_steps.at(m_next_step).second,
                                               m_picker,
@@ -1117,6 +1129,7 @@ void search(World& world, size_t& states) {
     g_fired = {};
     g_let_go_refilled = 0;
     g_push_look_spent = 0;
+    g_late_look_spent = 0;
     const std::vector<Event> events = every_event();
     world.reset();
     std::unordered_map<uint64_t, size_t> seen{{world.key(), 0}};
@@ -1210,14 +1223,18 @@ TEST(UnitProtocol, EverySmallStateWithAHardSessionKeepsAUnitForWorkAThreadMaySta
     }
     EXPECT_GT(g_push_look_spent, 0U)
         << "no pick took H's chunk between its push and its look with the look posting nothing";
+    EXPECT_GT(g_late_look_spent, 0U)
+        << "no look ran inside a pick that took H's chunk, reading its claim";
     RecordProperty("states", static_cast<int>(states));
     std::printf(
         "[ UnitProtocol ] %zu states; something ran inside a pick at Chosen %llu, Claimed %llu "
-        "times; a pick took H's chunk ahead of its push's look %llu times\n",
+        "times; a pick took H's chunk ahead of its push's look %llu times, the look inside it "
+        "%llu\n",
         states,
         static_cast<unsigned long long>(g_fired.at(0)),
         static_cast<unsigned long long>(g_fired.at(3)),
-        static_cast<unsigned long long>(g_push_look_spent));
+        static_cast<unsigned long long>(g_push_look_spent),
+        static_cast<unsigned long long>(g_late_look_spent));
 }
 
 // The stateful Hard world's search (#337's follow-up): H's chunks run one at a time, so its push's
@@ -1246,18 +1263,21 @@ TEST(UnitProtocol, EverySmallStateWithAStatefulHardSessionKeepsAUnitForWorkAThre
         << "no pick let H go with a chunk pushed on its ring and no unit for it";
     EXPECT_GT(g_push_look_spent, 0U)
         << "no pick took H's chunk between its push and its look with the look posting nothing";
+    EXPECT_GT(g_late_look_spent, 0U)
+        << "no look ran inside a pick that took H's chunk, reading its hold";
     RecordProperty("states", static_cast<int>(states));
     std::printf(
         "[ UnitProtocol ] %zu states; something ran inside a pick at Chosen %llu, Held %llu, "
         "FoundEmpty %llu (a chunk pushed meanwhile %llu), Claimed %llu times; a pick took H's "
-        "chunk ahead of its push's look %llu times\n",
+        "chunk ahead of its push's look %llu times, the look inside it %llu\n",
         states,
         static_cast<unsigned long long>(g_fired.at(0)),
         static_cast<unsigned long long>(g_fired.at(1)),
         static_cast<unsigned long long>(g_fired.at(2)),
         static_cast<unsigned long long>(g_let_go_refilled),
         static_cast<unsigned long long>(g_fired.at(3)),
-        static_cast<unsigned long long>(g_push_look_spent));
+        static_cast<unsigned long long>(g_push_look_spent),
+        static_cast<unsigned long long>(g_late_look_spent));
 }
 
 #endif  // !defined(__EMSCRIPTEN__)

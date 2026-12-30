@@ -52,8 +52,8 @@ bool offer_is_open(const SessionElement& session, const ChunkRef& ref) noexcept 
 
 /// The ring head of `session` that a thread could start now, read into `head` and `ref` (with the
 /// ring's tail at that read, `tail`): none while a thread holds a session whose chunks run one at
-/// a time, none for an empty ring, none
-/// for an Async job while every chunk of its session's pool runs one (the thread that gives one
+/// a time, none for an empty ring, none for an Async job while every chunk of its session's pool
+/// runs one (the thread that gives one
 /// back looks at the list behind its release), none for an Async job while the Hard reserve
 /// (`reserve`, when the job would run on a thread that serves REALTIME work) leaves no place
 /// (likewise), and none while every instance of the head's model is busy (likewise). An offer's
@@ -331,7 +331,7 @@ bool RunList::take(Reader reader, Taken& out, Reserve* reserve) noexcept {
     const auto owe_for_push_look = [&owes](size_t startable) noexcept {
         if (startable > 1) { owes = true; }
     };
-    // Whether the chunk at `head` was its ring's last at the scan's read of `tail`, before this
+    // Whether no chunk was behind the one at `head` at the scan's read of `tail`, before this
     // pick's claim: its push's look may still be ahead of the claim. A driver pushes a chunk,
     // looks, then pushes the next, so a chunk with another behind it at that read had its look
     // before the read, and so before the claim (all sequentially consistent: the look's loads,

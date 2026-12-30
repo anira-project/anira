@@ -134,7 +134,8 @@ public:
     /// peek(), with the tail it read beside the head (sequentially consistent). On a ring of a
     /// single producer, `tail` > `head` + 1 when an entry was pushed behind the head before the
     /// read (RunList::take: the producer pushed it behind the head's push and that push's look);
-    /// on a ring of several producers the tail counts positions claimed, not yet published.
+    /// on a ring of several producers the tail counts positions claimed, some perhaps not yet
+    /// published.
     bool peek(uint64_t& head, uint64_t& tail, ChunkRef& ref) const noexcept ANIRA_NONBLOCKING;
 
     /// Consumer: takes the entry at `head` (peek()'s); false when another consumer took it.

@@ -177,13 +177,12 @@ struct Taken {
     /// The chunk's push posts its unit only by a look at what this pick claimed
     /// (RunLists::post_for_chunk), and that look may still be ahead of the pick: a Hard chunk or
     /// an offer that took the hold of its session (one at a time) or an instance of its model,
-    /// never a job (whose push posts always), and the last on its ring at the scan's read, before
+    /// never a job (whose push posts always), with no chunk behind it at the scan's read, before
     /// the claim (a driver pushes the next chunk behind the look, so one with another behind it
     /// had its look first). Taken between its push and that look, the look reads the claim and
-    /// posts nothing,
-    /// and the unit this pick came with, which may have stood for another chunk, is spent on this
-    /// one: the pick owes it when its scan saw another session whose chunk may start (m_owed), and
-    /// its caller when NORMAL work that rides on the REALTIME semaphore may start
+    /// posts nothing, and the unit this pick came with, which may have stood for another chunk, is
+    /// spent on this one: the pick owes it when its scan saw another session whose chunk may start
+    /// (m_owed), and its caller when NORMAL work that rides on the REALTIME semaphore may start
     /// (InferenceThread::pick).
     bool m_push_looks_at_claim = false;
 };

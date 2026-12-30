@@ -747,8 +747,9 @@ TEST(RunList, APushBehindTheChunkInsideThePickLeavesItsOwe) {
             .m_point = held ? RunList::PickSeamPoint::Held : RunList::PickSeamPoint::Claimed};
         RunList::set_pick_seam(&push_behind, &at);
         Taken taken;
-        ASSERT_TRUE(list.take(reader, taken));
+        const bool took = list.take(reader, taken);
         RunList::set_pick_seam(nullptr, nullptr);
+        ASSERT_TRUE(took);
         EXPECT_TRUE(at.m_done);
         EXPECT_EQ(taken.m_session, &hard.session());
         EXPECT_EQ(taken.m_entry, 0U);
