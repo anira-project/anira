@@ -60,6 +60,17 @@ directory decides the binary (``test/CMakeLists.txt``).
   fails, and that a log record whose dispatch cannot allocate leaves no sink counted in flight. It
   is built on Linux and macOS, and not under ThreadSanitizer or LeakSanitizer, whose runtimes define
   these operators themselves (``test/CMakeLists.txt`` has the reasons).
+- The exhaustive searches of ``test_scheduler`` (``test/scheduler/test_UnitProtocol.cpp``,
+  ``test/scheduler/test_HardShares.cpp``, #342) reach every small state of the units' protocol of
+  the two run lists (thread objects of each kind made and destroyed, Async jobs of both classes,
+  picks, races of two and three picks through the pick seam, jobs' ends, the Hard places) and of the
+  Hard places across prepares (two handlers' prepares, builds of each kind, failures, destroys,
+  beside threads and Async places), on the production objects without a thread, each state by
+  replaying the events that reached it. After every event they assert that a semaphore with an idle
+  thread and a job its threads may start holds a unit, that every pending job some thread serves
+  runs, that a prepare keeps its handler's places until a session takes them over, and that no place
+  leaks; a path that breaks one prints its events. The units' search takes about a minute in a Debug
+  build; it is skipped under ThreadSanitizer, since it runs no second thread.
 - ``test_clock`` (``test/abi/test_DriverClock.cpp``) is a binary of its own because it defines
   ``clock_gettime`` and ``gettimeofday`` (``test/support/clock_probe.h``): ELF symbol interposition
   binds every clock read of the process to them, the C++ runtime's included, and they count the

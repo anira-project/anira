@@ -164,6 +164,7 @@ anira_add_test_binary(test_scheduler WHITE_BOX
 	scheduler/test_RunListSessions.cpp
 	scheduler/test_InferenceThread.cpp
 	scheduler/test_Actor.cpp
+	scheduler/test_HardShares.cpp
 	scheduler/test_JobTable.cpp
 	scheduler/test_Reserve.cpp
 	scheduler/test_RunList.cpp
@@ -177,6 +178,7 @@ anira_add_test_binary(test_scheduler WHITE_BOX
 	scheduler/test_TensorStems.cpp
 	scheduler/test_TensorRun.cpp
 	scheduler/test_TimeEstimate.cpp
+	scheduler/test_UnitProtocol.cpp
 	scheduler/test_Wait.cpp
 	scheduler/test_Warmup.cpp
 )
