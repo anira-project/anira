@@ -677,9 +677,10 @@ void InferenceThread::owe_unit(RunList& route, bool next_look_now) noexcept {
     // grow, one per chunk). A thread whose own next look comes at once takes a unit of its own
     // semaphore itself: it adds it and wakes nobody (no system call). Any other (one that runs a
     // chunk now, a host's execute(), one told to stop, a unit of another semaphore) wakes a
-    // thread asleep there.
-    const bool added = route.add_unit_below(m_lists.takers_on(route));
-    if (added && !(next_look_now && &route == &sleep_list() && !should_exit())) { route.wake(1); }
+    // thread asleep there, the post refused or not: units a driver added and wakes for only
+    // behind its call (Core::wake_for) may fill the count meanwhile.
+    static_cast<void>(route.add_unit_below(m_lists.takers_on(route)));
+    if (!(next_look_now && &route == &sleep_list() && !should_exit())) { route.wake(1); }
     notify_work();
 }
 
@@ -790,11 +791,12 @@ void InferenceThread::finish_job(const Taken& taken,
     std::atomic<int>& active = *session.m_active_inferences;
     // Behind the job's end, what the pick took goes back, and the thread looks at the lists
     // behind every job it took, as behind a chunk (run_taken, RunList.h: the posts; #337): the
-    // unit its pick consumed may stand for a chunk a push or another pick's scan left to this
-    // look. The chunk of the pool, the place of the Hard reserve and the hold first (the next
-    // holder of a session whose jobs run one at a time finds a chunk free), then a look; the
-    // instance may let another handler's chunk start (Async handlers of one model share a load),
-    // so its release has a look and a unit of its own.
+    // unit its pick consumed may stand for a chunk a push left to this look (the pick that took
+    // another beside it owed for it at once; this look is the backstop). The chunk of the pool, the
+    // place of the Hard reserve and the hold first (the next holder of a session whose jobs run one
+    // at a time finds a chunk free), then a look; the instance may let another handler's chunk
+    // start (Async handlers of one model share a load), so its release has a look and a unit of its
+    // own.
     session.release_job_chunk(taken.m_entry);
     if (taken.m_reserved) { m_lists.m_reserve.release(); }
     if (taken.m_held) { session.m_actor.let_go(); }
@@ -911,9 +913,9 @@ void InferenceThread::finish_chunk(const Taken& taken,
     // may have been posted for another chunk, one that a push put on its ring while a pick took
     // the chunk the unit was posted for (the push found its session held by that pick and posted
     // nothing), or one that a pick whose scan read its ring ahead of the push missed (that pick
-    // dropped its unit). Such a chunk waits for this look and for no later push (#337), so the
-    // thread looks behind every chunk it took, one that claimed neither an instance nor a hold
-    // too: what its pick consumed is what the look stands in for.
+    // dropped its unit). The pick that took another chunk beside such a one owed a unit for it
+    // at once (RunList::take); this look is the backstop, behind every chunk the thread took, one
+    // that claimed neither an instance nor a hold too (#337).
     if (taken.m_model != nullptr) { taken.m_model->release(taken.m_instance); }
     if (taken.m_held) { session.m_actor.let_go(); }
     // One unit at most per route: a thread in its loop looks again at once and takes it itself.

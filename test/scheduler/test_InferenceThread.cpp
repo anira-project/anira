@@ -641,6 +641,40 @@ TEST(InferenceThreadLists, AnObjectCountsInOnceEnteredAndOutAtItsDestruction) {
     EXPECT_EQ(lists.normal_takers(), 0U);
 }
 
+// The cap of an inference thread's post (InferenceThread::owe_unit) is the thread objects that take
+// units on the semaphore, one at least: on the REALTIME list's those that serve REALTIME work, on
+// the NORMAL list's those that serve NORMAL work alone. One at least: a unit stays for a thread
+// counted in later.
+TEST(InferenceThreadLists, ThePostsCapIsTheTakersOfTheSemaphoreOneAtLeast) {
+    scheduler::RunLists lists;
+    EXPECT_EQ(lists.takers_on(lists.m_realtime), 1U) << "none counted: one";
+    EXPECT_EQ(lists.takers_on(lists.m_normal), 1U);
+    scheduler::InferenceThread both(lists,
+                                    ANIRA_WAIT_BLOCKING,
+                                    scheduler::ThreadGroup::Realtime,
+                                    ANIRA_THREAD_REALTIME | ANIRA_THREAD_NORMAL);
+    scheduler::InferenceThread realtime(lists,
+                                        ANIRA_WAIT_BLOCKING,
+                                        scheduler::ThreadGroup::Realtime,
+                                        ANIRA_THREAD_REALTIME);
+    scheduler::InferenceThread first(lists,
+                                     ANIRA_WAIT_BLOCKING,
+                                     scheduler::ThreadGroup::Normal,
+                                     ANIRA_THREAD_NORMAL);
+    scheduler::InferenceThread second(lists,
+                                      ANIRA_WAIT_BLOCKING,
+                                      scheduler::ThreadGroup::Normal,
+                                      ANIRA_THREAD_NORMAL);
+    both.enter_lists();
+    realtime.enter_lists();
+    EXPECT_EQ(lists.takers_on(lists.m_realtime), 2U) << "both threads serve REALTIME work";
+    EXPECT_EQ(lists.takers_on(lists.m_normal), 1U) << "none serves NORMAL work alone: one";
+    first.enter_lists();
+    second.enter_lists();
+    EXPECT_EQ(lists.takers_on(lists.m_normal), 2U);
+    EXPECT_EQ(lists.takers_on(lists.m_realtime), 2U);
+}
+
 #if !defined(__EMSCRIPTEN__)
 // An inference thread under ANIRA_WAIT_BLOCKING sleeps on the run list's semaphore between
 // chunks and sees its stop within a slice of its wait (5 ms, as late as the kernel's own timeout

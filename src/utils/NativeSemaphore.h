@@ -386,7 +386,8 @@ public:
     void add(uint32_t count) noexcept { m_count.fetch_add(count, std::memory_order::seq_cst); }
 
     /// add() of one unit unless the count holds `cap` already (a compare-and-swap loop,
-    /// sequentially consistent as add()): whether it added one.
+    /// sequentially consistent as add()): whether it added one. A refusal stores nothing: the
+    /// units counted are taken by sequentially consistent takes behind its load (take()).
     [[nodiscard]] bool add_one_below(uint32_t cap) noexcept {
         uint32_t count = m_count.load(std::memory_order::seq_cst);
         while (count < cap) {
@@ -449,9 +450,14 @@ private:
     bool take(std::memory_order load_order) noexcept {
         uint32_t count = m_count.load(load_order);
         while (count != 0) {
+            // Sequentially consistent: a post refused at its cap (add_one_below()) stores
+            // nothing, so the taker does not synchronize with it; the refuser's look loads,
+            // sequentially consistent, ahead of its load of the count, and the taker's loads
+            // behind this take then follow both in the single total order (the run list's
+            // units: a release before a refused post is seen by the scan behind the take).
             if (m_count.compare_exchange_weak(count,
                                               count - 1,
-                                              std::memory_order::acquire,
+                                              std::memory_order::seq_cst,
                                               std::memory_order::relaxed)) {
                 return true;
             }

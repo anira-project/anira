@@ -67,7 +67,8 @@
  *   own pick consumed, which a push put on a ring while the pick held its session (the push's
  *   look found it held and posted nothing) or which another pick's scan missed (it read that
  *   ring ahead of the push, and the chunk it was posted for was taken: it dropped its unit;
- *   #337). Behind a job likewise: it gives back its session's chunk of the pool, its place of
+ *   #337; the pick that took another beside it owed for it at once, below: this look is the
+ *   backstop). Behind a job likewise: it gives back its session's chunk of the pool, its place of
  *   the reserve and the hold, then looks at both lists; then the instance, and looks again
  *   (InferenceThread::run_job, InferenceThread::look_and_post);
  * - by the control thread, for each place the Hard reserve's limit gains (a Hard session
@@ -78,13 +79,13 @@
  * A look posts one unit even when it finds two chunks (the one its release made startable and
  * the one whose unit its pick consumed): the thread that takes it looks behind its own chunk in
  * turn, so the chain reaches every chunk. A thread inside its loop takes the unit itself at its
- * next look: it adds the unit and wakes nobody; a thread outside its loop (a host's execute())
- * wakes one. A job's taker gives back two things, each followed by a look: its session's chunk
- * of the pool with the hold, and an instance (another handler's chunk may start on it), so it
- * may post two units, the second with a wake. A pick owes a unit too where it gave one back or
- * made a chunk startable that it did not take (Taken::m_owed), and, whatever it took, where its
- * scan saw another session whose chunk may start, or, on the REALTIME list, NORMAL work riding on
- * its semaphore may start (InferenceThread::pick): the unit it came with may have stood for that
+ * next look: it adds the unit (below the cap) and wakes nobody; a thread outside its loop (a
+ * host's execute()) wakes one. A job's taker gives back two things, each followed by a look: its
+ * session's chunk of the pool with the hold, and an instance (another handler's chunk may start on
+ * it), so it may post two units, the second with a wake. A pick owes a unit too where it gave one
+ * back or made a chunk startable that it did not take (Taken::m_owed), and, whatever it took, where
+ * its scan saw another session whose chunk may start, or, on the REALTIME list, NORMAL work riding
+ * on its semaphore may start (InferenceThread::pick): the unit it came with may have stood for that
  * chunk (#337's follow-up). Two ways: the chunk was pushed behind another pick's read of its ring
  * (a scan is no snapshot, below), and that pick drops its own unit, which stood for the chunk
  * this one took; or the pick took a chunk between its push and the push's look, which then reads
@@ -140,9 +141,10 @@ enum class Owed : uint8_t {
     /// at once, and posts it with a wake otherwise (InferenceThread::pick_and_run), never above
     /// the threads that take units there (InferenceThread::owe_unit).
     Unit,
-    /// A unit to a sleeper, posted with a wake whatever the caller: the caller's reader slot had
-    /// another user inside a section (a host's execute() beside a loop that is starting), so its
-    /// own next look would be refused as well.
+    /// A unit to a sleeper, posted with a wake whatever the caller (below the cap, as every
+    /// inference thread's post: InferenceThread::owe_unit): the caller's reader slot had another
+    /// user inside a section (a host's execute() beside a loop that is starting), so its own next
+    /// look would be refused as well.
     UnitToASleeper,
 };
 
@@ -296,8 +298,8 @@ public:
     bool any_startable(Reader reader, const Reserve* reserve = nullptr) const noexcept;
 
     /// Adds `count` units without waking anybody: a driver thread's call wakes once behind its
-    /// last add (wake()); an inference thread adds without a wake only for a unit it takes itself
-    /// at its next look. Nothing on WebAssembly.
+    /// last add (wake()). An inference thread adds through add_unit_below(). Nothing on
+    /// WebAssembly.
     void add_units([[maybe_unused]] uint32_t count) noexcept ANIRA_NONBLOCKING {
 #if !defined(__EMSCRIPTEN__)
         if (count != 0) { m_units.add(count); }
@@ -322,7 +324,8 @@ public:
 #endif
     }
 
-    /// add_units() and wake() in one: a thread's own post of one unit.
+    /// add_units() and wake() in one: the control thread's posts (RunLists::add_hard, a count's
+    /// change), uncapped.
     void post(uint32_t count) noexcept ANIRA_NONBLOCKING {
         add_units(count);
         wake(count);
