@@ -18,9 +18,6 @@
 #include <thread>
 #include <vector>
 
-#include "capi/port.h"
-#include "capi/processor.h"
-#include "capi/validate.h"
 #include "run_list_support.h"
 #include "scheduler/Actor.h"
 #include "scheduler/JobTable.h"
@@ -36,6 +33,8 @@ using anira::scheduler::Reserve;
 using anira::scheduler::RunList;
 using anira::scheduler::Taken;
 using anira_test::give_back;
+using anira_test::give_back_job;
+using anira_test::JobStandIn;
 using anira_test::slots_only;
 using anira_test::SlotsOnly;
 using anira_test::StandIn;
@@ -569,57 +568,6 @@ TEST(RunList, APopThatLeavesAHeadOnAnotherFreeModelOwesAUnit) {
 }
 
 // ---- an Async session's jobs ------------------------------------------------------------------
-
-namespace {
-
-/// An Async stand-in: a session of no tensors with a job table of `parallel` chunks and a
-/// multi-producer ring of `tickets` job references, prepared as the core prepares one.
-class JobStandIn {
-public:
-    JobStandIn(int32_t priority, uint32_t parallel, uint32_t tickets)
-        : m_session(std::make_shared<anira::SessionElement>(0,
-                                                            nullptr,
-                                                            m_runner,
-                                                            std::vector<size_t>{},
-                                                            m_derived,
-                                                            nullptr,
-                                                            1)) {
-        m_session->install_jobs(
-            std::make_unique<anira::scheduler::JobTable>(anira::scheduler::JobForm{},
-                                                         parallel,
-                                                         tickets,
-                                                         1));
-        m_session->prepare();
-        m_session->m_priority = priority;
-        m_session->m_actor.prepare(tickets, priority, false, /*multi_producer=*/true);
-    }
-
-    anira::SessionElement& session() const { return *m_session; }
-
-    /// A job reference onto the ring, as a submit pushes one.
-    bool push(uint32_t ticket_slot, int64_t deadline_ns, anira::engine::Loaded* model) const {
-        return m_session->m_actor.push_shared(ChunkRef{.m_entry = ticket_slot,
-                                                       .m_offer = ChunkRef::k_job | 1U,
-                                                       .m_model = model,
-                                                       .m_deadline_ns = deadline_ns});
-    }
-
-private:
-    anira::capi::Ports m_inputs{0};
-    anira::capi::Ports m_outputs{0};
-    anira::capi::ProcessorRunner m_runner{nullptr, m_inputs, m_outputs};
-    anira::capi::Derived m_derived;
-    std::shared_ptr<anira::SessionElement> m_session;
-};
-
-/// What InferenceThread::run_job gives back behind a job, without the run: the chunk of the pool,
-/// then what give_back() gives.
-void give_back_job(const Taken& taken) {
-    taken.m_session->release_job_chunk(taken.m_entry);
-    give_back(taken);
-}
-
-}  // namespace
 
 // A job runs on a chunk of its session's pool: with every chunk running one, the next job waits
 // (the pick passes it over), though an instance of its model is free; the chunk given back lets it

@@ -7,7 +7,6 @@
 
 #include <cstdint>
 #include <memory>
-#include <utility>
 
 #include "../scheduler/Core.h"
 #include "../scheduler/InferenceThread.h"
@@ -113,7 +112,7 @@ void ANIRA_CALL anira_inference_thread_destroy(anira_inference_thread* thread) A
     }
 #endif
     // Natively the core's destroy joins it (a no-op when the caller stopped it already).
-    anira::Core::destroy_inference_thread(std::move(thread->m_thread));
+    anira::Core::destroy_inference_thread(thread->m_thread);
     delete thread;
 } catch (...) { anira::capi::report_void_failure(__func__); }
 

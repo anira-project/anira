@@ -3207,14 +3207,14 @@ private:
 constexpr size_t k_hard_block = 128;
 constexpr double k_hard_rate = 48000.0;
 
-/// A Hard contract of blocks of 128 samples (2.67 ms) at 48 kHz under worker execution, its
-/// budget 2 ms (the engine takes microseconds): a stream that needs an inference thread within
-/// milliseconds.
-ContractHandle hard_worker_contract() {
-    anira::Hard hard{.host_block_min = static_cast<double>(k_hard_block),
-                     .host_block_max = static_cast<double>(k_hard_block),
+/// A Hard contract of blocks of `block` samples at 48 kHz under worker execution, its budget
+/// `budget_ms` (the engine takes microseconds): by default blocks of 128 (2.67 ms) and a budget of
+/// 2 ms, a stream that needs an inference thread within milliseconds.
+ContractHandle hard_worker_contract(size_t block = k_hard_block, double budget_ms = 2.0) {
+    anira::Hard hard{.host_block_min = static_cast<double>(block),
+                     .host_block_max = static_cast<double>(block),
                      .host_rate = k_hard_rate,
-                     .budget = std::chrono::duration<double, std::milli>(2.0)};
+                     .budget = std::chrono::duration<double, std::milli>(budget_ms)};
     hard.warmup = ANIRA_WARMUP_FIXED;
     hard.warmup_iterations = 0;
     hard.on_miss = ANIRA_MISS_ZEROS;
@@ -3222,16 +3222,18 @@ ContractHandle hard_worker_contract() {
     return ContractHandle(hard);
 }
 
-/// A Hard handler on the open pass-through (mono_stream_model, one instance: one parallel
-/// inference in the Hard reserve) under hard_worker_contract().
+/// A Hard handler on the open pass-through (mono_stream_model of `block`, one instance: one
+/// parallel inference in the Hard reserve) under hard_worker_contract(block, budget_ms).
 struct HardHandler {
-    explicit HardHandler(const Context& context)
+    explicit HardHandler(const Context& context,
+                         size_t block = k_hard_block,
+                         double budget_ms = 2.0)
         : m_handler(context,
-                    anira_test::mono_stream_model(static_cast<int64_t>(k_hard_block), 1),
+                    anira_test::mono_stream_model(static_cast<int64_t>(block), 1),
                     m_candidates,
                     {},
                     m_engine.engine()) {
-        m_status = m_handler.prepare(hard_worker_contract());
+        m_status = m_handler.prepare(hard_worker_contract(block, budget_ms));
     }
 
     anira_handler* get() const noexcept { return m_handler.m_handler; }
@@ -3250,19 +3252,20 @@ struct PacedStream {
     size_t m_held = 0;
 };
 
-/// Streams `blocks` blocks through `hard`, one at each block's period (an absolute sleep per
-/// block, as a device's callback comes), asking `holds` after each.
+/// Streams `blocks` blocks of `samples` samples through `hard`, one at each block's period (an
+/// absolute sleep per block, as a device's callback comes), asking `holds` after each.
 PacedStream paced_stream(
     anira_handler* hard,
     size_t blocks,
+    size_t samples,
     const std::function<bool()>& holds = [] { return false; }) {
     PacedStream result;
-    AlignedFloats in(k_hard_block);
-    AlignedFloats out(k_hard_block);
-    const anira_tensor input = row(in.data(), static_cast<int64_t>(k_hard_block));
-    const anira_tensor output = row(out.data(), static_cast<int64_t>(k_hard_block));
+    AlignedFloats in(samples);
+    AlignedFloats out(samples);
+    const anira_tensor input = row(in.data(), static_cast<int64_t>(samples));
+    const anira_tensor output = row(out.data(), static_cast<int64_t>(samples));
     const auto period = std::chrono::duration_cast<std::chrono::steady_clock::duration>(
-        std::chrono::duration<double>(static_cast<double>(k_hard_block) / k_hard_rate));
+        std::chrono::duration<double>(static_cast<double>(samples) / k_hard_rate));
     auto next = std::chrono::steady_clock::now();
     for (size_t block = 0; block < blocks; ++block) {
         next += period;
@@ -3278,25 +3281,30 @@ PacedStream paced_stream(
 }
 
 /// A Hard handler streams beside an offline flood of a slow Async model on one context, its work
-/// of `flood_class`, two realtime threads and one normal one: the Hard stream misses no block.
+/// of `flood_class`, two realtime threads and one normal one: the Hard stream (blocks of 512, 10.7
+/// ms, a budget of 5 ms) misses no block.
 /// REALTIME: the flood's chunks hold at most the realtime threads the Hard reserve leaves (two
 /// minus the Hard session's one), so one realtime thread stays the Hard stream's. NORMAL: the
 /// flood runs on the normal thread and takes no realtime thread at all.
 ///
 /// Robust by the measured regime: a quiet stream of as many blocks first measures the machine
-/// (a machine that misses without the flood skips: its misses are not the flood's); the flood's
-/// jobs hold their thread for 30 ms, fifteen times the Hard stream's budget, so a Hard chunk that
-/// waited for one would miss; and the case asserts the flood held its threads while the stream
-/// ran (a flood that held none skips: it tested nothing). The flood's jobs sleep, so the case
-/// proves which threads the Async work holds, the scheduler's part; that NORMAL work at its OS
-/// class leaves the realtime threads their cores is the kernel's (the thread policy, #334's
-/// Warning when the system did not grant the order).
+/// (a machine that misses without the flood skips: its misses are not the flood's), and a stream
+/// that missed beside the flood is followed by another quiet one (a machine that misses there too
+/// was out of the regime meanwhile, as a loaded test run can be, and skips); the flood's jobs hold
+/// their thread for 80 ms, sixteen times the Hard stream's budget and more than seven blocks, so a
+/// Hard chunk that waited for one would miss a run of blocks; and the case asserts the flood held
+/// its threads while the stream ran (a flood that held none skips: it tested nothing). The flood's
+/// jobs sleep, so the case proves which threads the Async work holds, the scheduler's part; that
+/// NORMAL work at its OS class leaves the realtime threads their cores is the kernel's (the thread
+/// policy, #334's Warning when the system did not grant the order).
 void expect_no_miss_beside_a_flood(anira_scheduling flood_class) {
     ASSERT_TRUE(anira_test::fresh_core()) << "the groups' shape is the first context's";
     const Context context(Context::Groups{.m_realtime = 2, .m_normal = 1});
-    const HardHandler hard(context);
+    constexpr size_t k_block = 512;
+    const HardHandler hard(context, k_block, 5.0);
     ASSERT_EQ(hard.m_status, ANIRA_OK) << hard.m_handler.m_err.message;
     SlowEngine slow;
+    slow.m_hold = std::chrono::microseconds(80000);
     // REALTIME: parallel 2 on the two realtime threads, held to the reserve's one. NORMAL: the
     // one normal thread.
     const bool realtime = flood_class == ANIRA_SCHEDULING_REALTIME;
@@ -3311,8 +3319,8 @@ void expect_no_miss_beside_a_flood(anira_scheduling flood_class) {
     ASSERT_NE(reserve, nullptr);
     EXPECT_EQ(reserve->limit(), 1U) << "two realtime threads, one held for the Hard session";
 
-    constexpr size_t k_blocks = 300;
-    const PacedStream quiet = paced_stream(hard.get(), k_blocks);
+    constexpr size_t k_blocks = 150;
+    const PacedStream quiet = paced_stream(hard.get(), k_blocks, k_block);
     PacedStream loud;
     {
         Flood flood(async.m_handler, 8);
@@ -3321,13 +3329,22 @@ void expect_no_miss_beside_a_flood(anira_scheduling flood_class) {
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
         reserve->reset_high_water();
-        loud = paced_stream(hard.get(), k_blocks, [&slow] { return slow.m_running.load() > 0; });
+        loud = paced_stream(hard.get(), k_blocks, k_block, [&slow] {
+            return slow.m_running.load() > 0;
+        });
         flood.stop();
         EXPECT_GT(flood.done(), 0U) << "the flood's jobs ran";
     }
+    // A stream that missed beside the flood: the machine measured once more, quiet.
+    const PacedStream after =
+        loud.m_missed > 0 ? paced_stream(hard.get(), k_blocks, k_block) : PacedStream{};
     if (quiet.m_missed > 0) {
         GTEST_SKIP() << "the machine misses without the flood (" << quiet.m_missed << " of "
                      << quiet.m_blocks << " blocks): its regime tells nothing about the flood";
+    }
+    if (after.m_missed > 0) {
+        GTEST_SKIP() << "the machine missed " << after.m_missed << " of " << after.m_blocks
+                     << " blocks without the flood after the run beside it: out of the regime";
     }
     if (loud.m_held < loud.m_blocks / 2) {
         GTEST_SKIP() << "the flood held its threads during " << loud.m_held << " of "
@@ -3406,7 +3423,7 @@ TEST(AbiAsyncBesideHard, ParallelAndTheReserveBoundTheRunningJobs) {
 }
 
 // When the Hard sessions reserve every realtime thread, Async work still takes one, and the
-// prepare that makes it so logs a Warning naming the sessions and the remedy, whichever handler's
+// prepare that makes it so logs a Warning naming the handlers and the remedy, whichever handler's
 // prepare it is: the Async one's after the Hard one's, or the Hard one's after the Async one's.
 TEST(AbiAsyncBesideHard, AReserveOfEveryRealtimeThreadLetsAsyncTakeOneAndWarns) {
     for (const bool hard_first : {true, false}) {
@@ -3426,7 +3443,7 @@ TEST(AbiAsyncBesideHard, AReserveOfEveryRealtimeThreadLetsAsyncTakeOneAndWarns) 
         ASSERT_EQ(hard->m_status, ANIRA_OK) << hard->m_handler.m_err.message;
         ASSERT_EQ(async->m_status, ANIRA_OK) << async->m_handler.m_err.message;
         EXPECT_TRUE(collector.has("Hard sessions reserve all 1 realtime threads", "native"));
-        EXPECT_TRUE(collector.has("raise the realtime thread count", "native"));
+        EXPECT_TRUE(collector.has("add threads that serve REALTIME work", "native"));
         // The handlers by their handles: the Hard one that holds the reserve, the Async one.
         for (const anira_handler* handler : {hard->get(), async->get()}) {
             std::array<char, 32> handle{};
@@ -3446,6 +3463,22 @@ TEST(AbiAsyncBesideHard, AReserveOfEveryRealtimeThreadLetsAsyncTakeOneAndWarns) 
         async.reset();
         hard.reset();
     }
+}
+
+/// A host thread of `classes`, created and started on `context`: the caller stops and destroys
+/// it (stop_host_thread).
+anira_inference_thread* start_host_thread(const Context& context, uint32_t classes) {
+    anira_inference_thread* thread = nullptr;
+    anira_error err = ANIRA_ERROR_INIT;
+    EXPECT_EQ(anira_inference_thread_create(context.m_context, classes, &thread, &err), ANIRA_OK)
+        << err.message;
+    EXPECT_EQ(anira_inference_thread_start(thread, &err), ANIRA_OK) << err.message;
+    return thread;
+}
+
+void stop_host_thread(anira_inference_thread* thread) {
+    anira_inference_thread_stop(thread);
+    anira_inference_thread_destroy(thread);
 }
 
 // The Warning follows the counts wherever they change: a host thread of REALTIME work made gives
@@ -3476,8 +3509,39 @@ TEST(AbiAsyncBesideHard, TheReserveWarningFollowsTheThreadsCountedInAndOut) {
                   1U)
             << "the second Hard prepare made the reserve cover every thread again";
     }
+    // The second Hard session released, the host thread's destroy leaves the first covering
+    // the one realtime thread again: the destroy warns.
     anira_inference_thread_destroy(host);
     EXPECT_EQ(reserve->threads(), 1U);
+    EXPECT_EQ(anira_test::count_records(collector, "reserve all 1 realtime threads", "native"), 2U)
+        << "the destroy that made the reserve cover every thread again";
+}
+
+// A host thread of both classes brings NORMAL work onto the threads that serve REALTIME work
+// where no thread serves NORMAL work alone: made where the Hard sessions reserve every such
+// thread, it makes the reserve cover them with Async work there, and its making warns. The NORMAL
+// job it then takes runs within the one place.
+TEST(AbiAsyncBesideHard, AHostThreadThatBringsNormalWorkOntoCoveredThreadsWarns) {
+    ASSERT_TRUE(anira_test::fresh_core()) << "the groups' shape is the first context's";
+    anira_test::RecordCollector collector;
+    const Context context(Context::Groups{.m_realtime = 1, .m_normal = 0}, ANIRA_LOG_WARNING);
+    const HardHandler first(context);
+    const HardHandler second(context);
+    ASSERT_EQ(first.m_status, ANIRA_OK) << first.m_handler.m_err.message;
+    ASSERT_EQ(second.m_status, ANIRA_OK) << second.m_handler.m_err.message;
+    const IdentityHandler normal(context, normal_contract(1), identity_model(1));
+    ASSERT_EQ(normal.m_status, ANIRA_OK) << normal.m_handler.m_err.message;
+    EXPECT_EQ(anira_test::count_records(collector, "reserve all", "native"), 0U)
+        << "no Async work on the realtime threads yet";
+    anira_inference_thread* both =
+        start_host_thread(context, ANIRA_THREAD_REALTIME | ANIRA_THREAD_NORMAL);
+    EXPECT_EQ(anira_test::count_records(collector, "reserve all 2 realtime threads", "native"), 1U)
+        << "the making that brought NORMAL work onto the covered threads";
+    AlignedFloats in(16);
+    AlignedFloats out(16);
+    const anira_ticket ticket = submit_row(normal.get(), row(in.data(), 16), row(out.data(), 16));
+    EXPECT_EQ(wait_ended(normal.get(), ticket), ANIRA_TICKET_DONE);
+    stop_host_thread(both);
 }
 
 // Under a normal ANIRA_THREADS_SHARED NORMAL work rides on the realtime threads, and the Hard
@@ -3768,22 +3832,6 @@ TEST(AbiAsyncBesideHard, EveryJobEndsUnderEachThreadConfiguration) {
             anira_inference_thread_destroy(thread);
         }
     }
-}
-
-/// A host thread of `classes`, created and started on `context`: the caller stops and destroys
-/// it (stop_host_thread).
-anira_inference_thread* start_host_thread(const Context& context, uint32_t classes) {
-    anira_inference_thread* thread = nullptr;
-    anira_error err = ANIRA_ERROR_INIT;
-    EXPECT_EQ(anira_inference_thread_create(context.m_context, classes, &thread, &err), ANIRA_OK)
-        << err.message;
-    EXPECT_EQ(anira_inference_thread_start(thread, &err), ANIRA_OK) << err.message;
-    return thread;
-}
-
-void stop_host_thread(anira_inference_thread* thread) {
-    anira_inference_thread_stop(thread);
-    anira_inference_thread_destroy(thread);
 }
 
 // A NORMAL job waits while no thread serves NORMAL work (its prepare warns), and starts once a

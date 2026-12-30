@@ -1163,12 +1163,13 @@ public:
      * @brief Destroys a host's inference thread (make_inference_thread()): stops it, then counts
      * it out of the run lists under the lifecycle lock, as every change of the lists' counts, and
      * re-reads the Hard reserve's Warning (a thread that served REALTIME work may leave the Hard
-     * sessions every thread)
+     * sessions covering every thread)
      *
-     * @param thread The thread; nullptr does nothing. Natively stop() joins it; on WebAssembly
-     *        the caller waited for its Worker to leave the loop.
+     * @param thread The thread, reset here; nullptr does nothing. Natively stop() joins it, and a
+     *        join that throws leaves it with the caller; on WebAssembly the caller waited for its
+     *        Worker to leave the loop.
      */
-    static void destroy_inference_thread(std::unique_ptr<scheduler::InferenceThread> thread);
+    static void destroy_inference_thread(std::unique_ptr<scheduler::InferenceThread>& thread);
 
     /**
      * @brief Number of inference threads currently active in the process.
@@ -1321,9 +1322,9 @@ private:
 
     /**
      * @brief Whether the reserve now covers every thread that serves REALTIME work while Async
-     * work runs on them, and was not before: the prepare that made it so warns
-     * (warn_reserve_covers_threads_locked). Keeps State::m_reserve_covers_threads. Called with
-     * the lifecycle lock held.
+     * work runs on them, and was not before: the change that made it so warns
+     * (warn_reserve_covers_threads_locked): a prepare, a group's start, a host thread made or
+     * destroyed. Keeps State::m_reserve_covers_threads. Called with the lifecycle lock held.
      */
     static bool reserve_covers_threads_locked(State& state);
 

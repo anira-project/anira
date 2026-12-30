@@ -21,6 +21,7 @@
 #include "../abi/handler_support.h"
 #include "gtest/gtest.h"
 #include "run_list_support.h"
+#include "scheduler/Actor.h"
 #include "scheduler/Core.h"
 #include "scheduler/InferenceThread.h"
 #include "scheduler/RunList.h"
@@ -528,6 +529,55 @@ TEST(InferenceThreadTimer, AHostThreadRunsItsJobsWithTheTimerOfItsExecute) {
     if (no_pool) { EXPECT_GE(engine.m_on_caller.load(), 1) << "execute() ran no job"; }
 }
 #endif
+
+namespace {
+
+/// What the pick seam of the test below does once the pick has claimed an instance for its job:
+/// pops the job, as the winner of the race for it would, so that the pick gives the instance back.
+struct PopAtClaim {
+    const anira_test::JobStandIn* m_jobs = nullptr;
+    bool m_done = false;
+};
+
+void pop_at_claim(void* context, scheduler::RunList::PickSeamPoint point) {
+    auto& at = *static_cast<PopAtClaim*>(context);
+    if (point != scheduler::RunList::PickSeamPoint::Claimed || at.m_done) { return; }
+    at.m_done = true;
+    uint64_t head = 0;
+    scheduler::ChunkRef ref;
+    ASSERT_TRUE(at.m_jobs->session().m_actor.peek(head, ref));
+    ASSERT_TRUE(at.m_jobs->session().m_actor.pop(head));
+}
+
+}  // namespace
+
+// A pick that gives back an instance of an Async load after a lost race owes a unit on both
+// classes' semaphores: Async handlers of both classes share a load (D26), so the instance may let
+// a REALTIME job start. A thread of NORMAL work alone, whose pick claims the model's instance and
+// then loses the job to another popper, posts on the NORMAL semaphore it picked under and on the
+// REALTIME one.
+TEST(InferenceThreadLists, AnInstanceGivenBackAfterALostRaceIsOwedToBothClasses) {
+    scheduler::RunLists lists;
+    auto model = anira_test::slots_only(1);
+    const anira_test::JobStandIn jobs(0, 1, 4);
+    lists.m_normal.add(jobs.session());
+    ASSERT_TRUE(jobs.push(0, INT64_MAX, model.get()));
+    {
+        scheduler::InferenceThread normal(lists,
+                                          ANIRA_WAIT_BLOCKING,
+                                          scheduler::ThreadGroup::Normal,
+                                          ANIRA_THREAD_NORMAL);
+        lists.m_normal.post(1);  // the job's unit
+        PopAtClaim at{.m_jobs = &jobs};
+        scheduler::RunList::set_pick_seam(&pop_at_claim, &at);
+        EXPECT_FALSE(normal.execute()) << "the job went to the other popper";
+        scheduler::RunList::set_pick_seam(nullptr, nullptr);
+        EXPECT_EQ(model->free_instances(), 1U) << "the instance given back";
+        EXPECT_TRUE(lists.m_realtime.try_take_unit()) << "the REALTIME side got no unit";
+        EXPECT_TRUE(lists.m_normal.try_take_unit()) << "the NORMAL side got no unit";
+    }
+    lists.m_normal.remove(jobs.session());
+}
 
 // A thread object is among the lists' users from its making to its destruction, and counted in
 // their counts (the reserve's threads, the NORMAL takers) only from enter_lists(), once: an object

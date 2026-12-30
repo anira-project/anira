@@ -225,8 +225,8 @@ struct Core::State {
     scheduler::RunLists m_lists;
 
     /// Whether the Hard reserve covers every thread that serves REALTIME work while Async work
-    /// runs on them (reserve_covers_threads_locked): the prepare that makes it so warns. Under
-    /// the lifecycle lock.
+    /// runs on them (reserve_covers_threads_locked): the change that makes it so (a prepare, a
+    /// group's start, a host thread made or destroyed) warns. Under the lifecycle lock.
     bool m_reserve_covers_threads = false;
 
     /**
@@ -1949,8 +1949,8 @@ void Core::prepare_session(const std::shared_ptr<SessionElement>& session,
                 std::max<uint32_t>(session->m_num_instances - (driver_executor ? 1U : 0U), 1U);
             set_reserve_share_locked(state, *session, share);
         }
+        // The groups' start re-reads the reserve's Warning, the share included.
         start_groups_locked(state);
-        if (reserve_covers_threads_locked(state)) { warn_reserve_covers_threads_locked(state); }
     } else {
         const std::scoped_lock<detail::LifecycleMutex> lifecycle_lock(state.m_lifecycle_mutex);
         set_reserve_share_locked(state, *session, 0);
@@ -3026,6 +3026,9 @@ void Core::start_groups_locked(State& state) {
             thread->enter_lists();
         }
     }
+    // The counts changed (a start counts its threads in, on WebAssembly a context's registration
+    // too): the reserve's Warning re-read, as at every change of them.
+    if (reserve_covers_threads_locked(state)) { warn_reserve_covers_threads_locked(state); }
 #ifndef __EMSCRIPTEN__
     for (const scheduler::ThreadGroup group :
          {scheduler::ThreadGroup::Realtime, scheduler::ThreadGroup::Normal}) {
@@ -3105,12 +3108,19 @@ void Core::warn_reserve_covers_threads_locked(const State& state) {
                                         session->m_session_id));
         names += name.data();
     }
+    // The remedies hold for every shape of the groups: more threads that serve REALTIME work
+    // (the realtime count, the normal count when the realtime threads are SHARED, or a host
+    // thread), or the Async work on threads of its own (NORMAL on normal threads that serve it
+    // alone: a REALTIME handler made NORMAL, or NORMAL work that rode here given its threads).
     ANIRA_LOG_WARNING(log_group::k_scheduler,
                       "Hard sessions reserve all %u realtime threads (handlers %s, %u parallel "
                       "inferences); Async work takes one anyway (handlers %s) and a Hard latency "
-                      "may miss while it runs: raise the realtime thread count "
-                      "(anira_context_config_set_realtime_threads), or run the Async work as "
-                      "NORMAL on the normal threads",
+                      "may miss while it runs: add threads that serve REALTIME work "
+                      "(anira_context_config_set_realtime_threads, the normal count when the "
+                      "realtime threads are ANIRA_THREADS_SHARED, or a host thread of "
+                      "ANIRA_THREAD_REALTIME), or run the Async work as NORMAL on threads of its "
+                      "own (anira_context_config_set_normal_threads, or a host thread of "
+                      "ANIRA_THREAD_NORMAL)",
                       state.m_lists.m_reserve.threads(),
                       hard.c_str(),
                       state.m_lists.m_reserve.hard(),
@@ -3259,7 +3269,14 @@ std::unique_ptr<scheduler::InferenceThread> Core::make_inference_thread(uint32_t
         // the lock, as every count's change: the reserve's Warning reads the counts there.
         const std::scoped_lock<detail::LifecycleMutex> lifecycle_lock(state.m_lifecycle_mutex);
         thread->enter_lists();
-        if (reserve_covers_threads_locked(state)) { warn_reserve_covers_threads_locked(state); }
+        try {
+            if (reserve_covers_threads_locked(state)) { warn_reserve_covers_threads_locked(state); }
+        } catch (...) {
+            // A Warning that could not be built (no memory for its text): the object goes, its
+            // count out under the lock as its count in was, and the caller learns why.
+            thread.reset();
+            throw;
+        }
     }
 #ifdef __EMSCRIPTEN__
     thread->set_worker_module(std::move(worker_module));
@@ -3267,13 +3284,14 @@ std::unique_ptr<scheduler::InferenceThread> Core::make_inference_thread(uint32_t
     return thread;
 }
 
-void Core::destroy_inference_thread(std::unique_ptr<scheduler::InferenceThread> thread) {
+void Core::destroy_inference_thread(std::unique_ptr<scheduler::InferenceThread>& thread) {
     if (thread == nullptr) { return; }
     // The join outside the lock (natively; on WebAssembly the caller waited for the Worker to
-    // leave its loop), then the object's count out of the lists under it, as every count's
+    // leave its loop), while the caller still owns the object: a join that throws leaves it
+    // there, whole. Then the object's count out of the lists under the lock, as every count's
     // change, and the reserve's Warning re-read: a thread that served REALTIME work may leave
-    // the Hard sessions every thread. The core lives meanwhile: the object is among the lists'
-    // users until its destructor's end.
+    // the Hard sessions covering every thread. The core lives meanwhile: the object is among the
+    // lists' users until its destructor's end.
     thread->stop();
     State& state = existing_state();
     const std::scoped_lock<detail::LifecycleMutex> lifecycle_lock(state.m_lifecycle_mutex);

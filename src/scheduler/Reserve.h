@@ -20,7 +20,7 @@ namespace anira::scheduler {
  * threads, a host's REALTIME threads, and NORMAL work on them while it rides there) therefore run
  * at most the limit(): those threads minus the parallel inferences of every prepared Hard session
  * on them (its instances under worker execution, the shared slots under hybrid), and one when the
- * Hard sessions reserve them all (the prepare that makes it so logs a Warning). The normal-only
+ * Hard sessions reserve them all (the change that makes it so logs a Warning). The normal-only
  * threads carry Async alone and need no reserve.
  *
  * The threads and the Hard sessions' inferences share one word (the threads in its low half, the

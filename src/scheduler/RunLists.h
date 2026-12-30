@@ -103,8 +103,9 @@ struct RunLists {
      * longer takes NORMAL work and been dropped. A thread that joins the NORMAL semaphore owes it
      * one unit as well, moved or not: the move paid the threads there at its instant, and a
      * backlog of jobs that had no unit (the reserve held them back on the REALTIME semaphore)
-     * reaches the threads that join after it one by one. Spurious units at worst. Control
-     * thread, under the core's lifecycle lock.
+     * reaches the threads that join after it one by one. Spurious units at worst. Exact under
+     * concurrent changes too (each reads its own atomic step); the core makes every change under
+     * its lifecycle lock all the same, where the reserve's Warning reads the counts.
      */
     Posts count_thread(uint32_t work_classes, bool joins) noexcept {
         Posts posts;
