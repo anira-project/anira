@@ -135,13 +135,16 @@ reserve).
 realtime threads hold two of them at most, and the Hard handler keeps the other two whatever the
 Async load.
 
-The reserve bounds the Async jobs that start, not those already running: a first Hard prepare (or a
-thread that serves ``REALTIME`` work destroyed) that lowers the limit leaves the jobs running on the
-threads it now reserves to their end, since anira interrupts no job, and only new ones wait. A Hard
-stream that starts at once may miss blocks until they end, as long as an Async job lasts. Prepare
-the Hard handlers before the Async load starts, or keep Async jobs short. A re-prepare (a new block
-range, a new contract) keeps its previous session's places counted until the new session takes them
-over, so no Async job starts on them in between.
+The reserve bounds the Async jobs that start, not those already running. A change that lowers the
+limit leaves the jobs running on the threads it now reserves to their end, since anira interrupts no
+job, and only new ones wait: a Hard prepare that adds places (a handler's first, a re-prepare to
+more parallel inferences, the warm-up pass of ``anira_handler_add_variant`` while it runs), or a
+thread that serves ``REALTIME`` work destroyed. A Hard stream that starts at once may miss blocks
+until they end, as long as an Async job lasts. Prepare the Hard handlers before the Async load
+starts, or keep Async jobs short. A re-prepare (a new block range, a new contract) keeps its
+previous session's places counted until the new session takes them over, under
+``ANIRA_EXECUTION_AUTO`` through an inline build that a worker build follows, so no Async job starts
+on them in between.
 
 When the Hard handlers reserve every realtime thread, the Async jobs still take one, so that they
 run at all. The change that makes it so (a prepare, whichever handler's it is, a group's start, or a

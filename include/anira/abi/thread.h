@@ -52,10 +52,10 @@ extern "C" {
  * anira_contract_async_set_policy) and keeping the core until its destroy: the realtime
  * group's for a thread that serves REALTIME work (alone or with NORMAL), the normal
  * group's for a thread of ANIRA_THREAD_NORMAL alone. It waits for work by the idle wait
- * of the group that runs its group's work as the core reconciled it (the first user's:
- * under ANIRA_THREADS_SHARED the other group's), and anira_inference_thread_start gives
- * it its group's name and the OS class of the group that runs that work. The classes are
- * read against the core's groups as they are now. Nothing runs until
+ * of the group whose threads run its work, as the core reconciled it (the first user's),
+ * and anira_inference_thread_start gives it that group's OS class and its own group's
+ * name. That group is its own, or under ANIRA_THREADS_SHARED the other one. The classes
+ * are read against the core's groups as they are now. Nothing runs until
  * anira_inference_thread_start or anira_inference_thread_run_loop. Every Hard handler's
  * work is REALTIME; NORMAL work is the Async NORMAL handlers' jobs, which a thread that
  * serves NORMAL alone takes. A thread of both classes takes REALTIME work first, and
@@ -197,7 +197,8 @@ ANIRA_API anira_bool ANIRA_CALL anira_inference_thread_is_running(const anira_in
  * WebAssembly: refused with one Error record unless has_exited (the Worker may still be
  * inside the loop). It no longer counts among the threads that serve its classes: a
  * thread that served REALTIME work may leave the Hard handlers covering every such
- * thread, which logs the reserve's Warning (anira_contract_async_set_policy).
+ * thread, which logs the reserve's Warning (anira_contract_async_set_policy). A destroy
+ * that fails (natively, at the join) leaves the object as it was: destroy it again.
  * @param thread The object; NULL is a no-op.
  * @par Thread contract
  * [main-thread]
