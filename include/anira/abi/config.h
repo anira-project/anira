@@ -1014,8 +1014,8 @@ ANIRA_API anira_status ANIRA_CALL anira_contract_async_set_deadline(anira_contra
  *        handler's jobs together as well: at most those threads minus the parallel
  *        inferences of the prepared Hard handlers that use them (worker: their
  *        instances; hybrid: their shared slots), and one when that leaves none, which
- *        the change that makes it so (a prepare, a host thread made or destroyed) logs
- *        as a Warning naming the handlers.
+ *        the change that makes it so (a prepare, a group's start, a host thread made
+ *        or destroyed) logs as a Warning naming the handlers.
  * @param max_tickets The most tickets the handler holds open: a ticket is open from its submit
  *        to its close (anira_handler_ticket_close), and one closed while its job is
  *        pending counts until the job ends; a submit with none free is

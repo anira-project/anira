@@ -127,21 +127,23 @@ handlers. Async jobs on the threads that serve ``REALTIME`` work therefore hold 
 threads minus the parallel inferences of the prepared Hard handlers that use them: a worker
 handler's instances, a hybrid handler's shared slots. Every Async handler's jobs count together,
 each handler's within its own ``parallel`` (``anira_contract_async_set_policy``); the normal threads
-carry ``NORMAL`` work alone and need no reserve.
+carry ``NORMAL`` work alone and need no reserve (under a realtime ``ANIRA_THREADS_SHARED`` every
+thread serves both classes, and ``NORMAL`` work keeps to the reserve too).
 
 **For example**, four realtime threads and a Hard handler of two instances: the Async jobs on the
 realtime threads hold two of them at most, and the Hard handler keeps the other two whatever the
 Async load.
 
 When the Hard handlers reserve every realtime thread, the Async jobs still take one, so that they
-run at all. The change that makes it so (a prepare, whichever handler's it is, or a host thread
-made or destroyed) logs a Warning naming the handlers by their handles: ``Hard sessions reserve
+run at all. The change that makes it so (a prepare, whichever handler's it is, a group's start,
+or a host thread made or destroyed) logs a Warning naming the handlers by their handles: ``Hard sessions reserve
 all 2 realtime threads (handlers 0x5571a0 (session 0), 2 parallel inferences); Async work takes
 one anyway (handlers 0x5572f0 (session 1)) and a Hard latency may miss while it runs: add threads
 that serve REALTIME work ...``. Add threads that serve ``REALTIME`` work (the realtime count, the
 normal count when the realtime threads are ``ANIRA_THREADS_SHARED``, or a host thread of
 ``ANIRA_THREAD_REALTIME``), or run the Async work as ``NORMAL`` on threads of its own (the normal
-count, or a host thread of ``ANIRA_THREAD_NORMAL``).
+count, or a host thread of ``ANIRA_THREAD_NORMAL``; not under a realtime ``ANIRA_THREADS_SHARED``,
+where every thread serves both classes).
 
 The threads counted are the ones that serve ``REALTIME`` work: anira's from their start, a host's
 thread object from its making (``anira_inference_thread_create``; it may be pumped without a
@@ -160,9 +162,11 @@ counts the chunks that may start: a thread woken by it always finds work it may 
 
 So where a thread serves ``NORMAL`` work alone, ``NORMAL`` work runs there, and a thread of both
 classes (a host thread of ``ANIRA_THREAD_REALTIME | ANIRA_THREAD_NORMAL``) never takes it. Where none
-does (the normal threads ``ANIRA_THREADS_SHARED``, or the normal threads ``0`` with host threads of
-both classes), ``NORMAL`` work runs on the threads that serve ``REALTIME`` work, every one of them,
-behind the ``REALTIME`` work and within the Hard reserve, **at the real-time OS class**: background
+does (the normal threads ``ANIRA_THREADS_SHARED``, the normal threads ``0`` with host threads of
+both classes, or the realtime threads ``ANIRA_THREADS_SHARED``, under which every thread serves both
+classes at the normal threads' OS class), ``NORMAL`` work runs on the threads that serve
+``REALTIME`` work, every one of them, behind the ``REALTIME`` work and within the Hard reserve. In
+the first two shapes that is **the real-time OS class**: background
 jobs there set aside every non-real-time thread on their core, and on Apple platforms a long one may
 be demoted by the time-constraint fail-safe. To keep ``NORMAL`` work off the real-time class, give
 the context normal threads (``normal_threads(N)``) or start a host thread of
