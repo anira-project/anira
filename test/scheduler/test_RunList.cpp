@@ -3,7 +3,8 @@
 // instance before a chunk, the look a release owes, what a pick gives back, the reader slots and
 // their sections, the units, a thread's own unit and the wake behind its loop, and the protocol
 // under several picking threads and pushing threads at once; an Async session's jobs, each on a
-// chunk of its session's pool (#341). The ring itself: test_Actor.cpp.
+// chunk of its session's pool (#341), within the Hard reserve, and the NORMAL list's fair share
+// (#342). The ring itself: test_Actor.cpp.
 
 #include <gtest/gtest.h>
 
@@ -23,6 +24,7 @@
 #include "run_list_support.h"
 #include "scheduler/Actor.h"
 #include "scheduler/JobTable.h"
+#include "scheduler/Reserve.h"
 #include "scheduler/RunList.h"
 #include "scheduler/SessionElement.h"
 
@@ -30,6 +32,7 @@ namespace {
 
 using anira::SessionElement;
 using anira::scheduler::ChunkRef;
+using anira::scheduler::Reserve;
 using anira::scheduler::RunList;
 using anira::scheduler::Taken;
 using anira_test::give_back;
@@ -680,6 +683,184 @@ TEST(RunList, APopThatLeavesAStartableJobOwesAUnit) {
     ASSERT_TRUE(list.take(reader, third));
     give_back_job(third);
     list.remove(jobs.session());
+}
+
+// ---- the Hard reserve (#342) ------------------------------------------------------------------
+
+// The reserve's limit: the threads that serve REALTIME work minus the Hard sessions' parallel
+// inferences, one when the Hard sessions reserve them all (Async work takes one anyway).
+TEST(RunList, TheReservesLimitIsTheThreadsTheHardSessionsLeaveAndAtLeastOne) {
+    Reserve reserve;
+    EXPECT_EQ(reserve.limit(), 1U) << "no thread yet";
+    reserve.add_thread(3);
+    EXPECT_EQ(reserve.limit(), 3U);
+    reserve.add_hard(2);
+    EXPECT_EQ(reserve.limit(), 1U);
+    reserve.add_hard(5);
+    EXPECT_EQ(reserve.limit(), 1U) << "every thread reserved: one all the same";
+    reserve.add_hard(-7);
+    reserve.add_thread(-1);
+    EXPECT_EQ(reserve.limit(), 2U);
+    EXPECT_TRUE(reserve.try_claim());
+    EXPECT_TRUE(reserve.try_claim());
+    EXPECT_FALSE(reserve.try_claim()) << "the limit holds";
+    EXPECT_FALSE(reserve.may_take());
+    EXPECT_EQ(reserve.high_water(), 2U);
+    reserve.release();
+    EXPECT_TRUE(reserve.may_take());
+    reserve.release();
+    EXPECT_EQ(reserve.running(), 0U);
+}
+
+// An Async job taken by a thread that serves REALTIME work claims a place of the reserve after the
+// chunk of its pool (Taken::m_reserved): with the reserve full, a job waits though its pool and
+// its model have room, and the look finds nothing for it; a Hard chunk never waits for the
+// reserve; the place given back lets the job start. A thread that serves NORMAL work alone reads
+// no reserve.
+TEST(RunList, AJobWaitsForAPlaceOfTheHardReserve) {
+    auto model = slots_only(4);
+    const JobStandIn jobs(50, 4, 8);
+    const StandIn hard(90, 2);
+    Reserve reserve;
+    reserve.add_thread(2);
+    reserve.add_hard(1);
+    RunList list;
+    const RunList::Reader reader = list.acquire_reader();
+    list.add(jobs.session());
+    list.add(hard.session());
+    ASSERT_TRUE(jobs.push(0, INT64_MAX, model.get()));
+    ASSERT_TRUE(jobs.push(1, INT64_MAX, model.get()));
+
+    Taken first;
+    ASSERT_TRUE(list.take(reader, first, &reserve));
+    EXPECT_TRUE(first.m_job);
+    EXPECT_TRUE(first.m_reserved);
+    EXPECT_EQ(reserve.running(), 1U);
+    Taken none;
+    EXPECT_FALSE(list.take(reader, none, &reserve)) << "the reserve's one place is taken";
+    EXPECT_FALSE(list.any_startable(reader, &reserve));
+    EXPECT_TRUE(list.any_startable(reader)) << "a thread that reads no reserve may start it";
+
+    ASSERT_TRUE(hard.push(0, 1));
+    Taken chunk;
+    ASSERT_TRUE(list.take(reader, chunk, &reserve)) << "a Hard chunk waits for no reserve";
+    EXPECT_FALSE(chunk.m_job);
+    EXPECT_FALSE(chunk.m_reserved);
+    give_back(chunk);
+
+    reserve.release();
+    give_back_job(first);
+    EXPECT_TRUE(list.any_startable(reader, &reserve)) << "the place given back: the look finds it";
+    Taken second;
+    ASSERT_TRUE(list.take(reader, second, &reserve));
+    EXPECT_EQ(second.m_ticket_slot, 1U);
+    EXPECT_EQ(reserve.high_water(), 1U) << "never more than the limit";
+    reserve.release();
+    give_back_job(second);
+
+    ASSERT_TRUE(jobs.push(2, INT64_MAX, model.get()));
+    Taken unreserved;
+    ASSERT_TRUE(list.take(reader, unreserved));
+    EXPECT_FALSE(unreserved.m_reserved) << "no reserve read, none claimed";
+    give_back_job(unreserved);
+    list.remove(hard.session());
+    list.remove(jobs.session());
+}
+
+// ---- the fair share (#342) --------------------------------------------------------------------
+
+// The NORMAL list's order: the session furthest behind in virtual time goes next, its chunks'
+// run time counted 1024 / weight per nanosecond. Two backlogged sessions at nice 0 and nice 5
+// (weights 1024 and 335), each chunk a run of 1 ms: after every pick their virtual times are
+// within one chunk's charge of each other, so the nice-0 session gets its 1024 / 335 share of the
+// picks, about three to one.
+TEST(RunList, AFairShareListGivesEachSessionItsWeightsShareOfTheRunTime) {
+    const JobStandIn nice_0(0, 1, 4);
+    const JobStandIn nice_5(0, 1, 4);
+    nice_0.session().m_actor.set_weight(anira::scheduler::Actor::weight_of_nice(0));
+    nice_5.session().m_actor.set_weight(anira::scheduler::Actor::weight_of_nice(5));
+    RunList list(RunList::Order::FairShare);
+    const RunList::Reader reader = list.acquire_reader();
+    list.add(nice_0.session());
+    list.add(nice_5.session());
+    ASSERT_TRUE(nice_0.push(0, INT64_MAX, nullptr));
+    ASSERT_TRUE(nice_5.push(0, INT64_MAX, nullptr));
+    constexpr uint64_t k_run_ns = 1'000'000;
+    const uint64_t charge_0 = k_run_ns * 1024 / 1024;
+    const uint64_t charge_5 = k_run_ns * 1024 / 335;
+    uint32_t picks_0 = 0;
+    uint32_t picks_5 = 0;
+    for (int pick = 0; pick < 400; ++pick) {
+        Taken taken;
+        ASSERT_TRUE(list.take(reader, taken));
+        const bool first = taken.m_session == &nice_0.session();
+        (first ? picks_0 : picks_5) += 1;
+        taken.m_session->m_actor.charge(k_run_ns);
+        give_back_job(taken);
+        // Backlogged: the session's next job behind the one it ran.
+        ASSERT_TRUE((first ? nice_0 : nice_5).push(0, INT64_MAX, nullptr));
+        const uint64_t v0 = nice_0.session().m_actor.vtime();
+        const uint64_t v5 = nice_5.session().m_actor.vtime();
+        ASSERT_LE(v0 > v5 ? v0 - v5 : v5 - v0, std::max(charge_0, charge_5)) << "pick " << pick;
+    }
+    // Within one chunk of each side: picks_0 * charge_0 and picks_5 * charge_5 differ by at most
+    // the larger charge.
+    const uint64_t run_0 = picks_0 * charge_0;
+    const uint64_t run_5 = picks_5 * charge_5;
+    EXPECT_LE(run_0 > run_5 ? run_0 - run_5 : run_5 - run_0, std::max(charge_0, charge_5))
+        << picks_0 << " picks at nice 0, " << picks_5 << " at nice 5";
+    EXPECT_EQ(picks_0 + picks_5, 400U);
+    list.remove(nice_5.session());
+    list.remove(nice_0.session());
+}
+
+// A session that joins a fair-share list, or comes back to it from idle, starts at the list's
+// floor (the least virtual time among the sessions with work): it does not run ahead for the time
+// it was away. A session's own running chunk keeps the floor from passing it.
+TEST(RunList, ANewOrIdleSessionStartsAtTheFloor) {
+    const JobStandIn busy(0, 1, 4);
+    const JobStandIn late(0, 1, 4);
+    RunList list(RunList::Order::FairShare);
+    const RunList::Reader reader = list.acquire_reader();
+    list.add(busy.session());
+    constexpr uint64_t k_run_ns = 1'000'000;
+    for (int pick = 0; pick < 50; ++pick) {
+        ASSERT_TRUE(busy.push(0, INT64_MAX, nullptr));
+        Taken taken;
+        ASSERT_TRUE(list.take(reader, taken));
+        // Running: the floor reaches the session's virtual time, not past it.
+        ASSERT_TRUE(busy.push(1, INT64_MAX, nullptr));
+        Taken passed;
+        EXPECT_FALSE(list.take(reader, passed)) << "the pool's one chunk runs";
+        taken.m_session->m_actor.charge(k_run_ns);
+        give_back_job(taken);
+        uint64_t head = 0;
+        ChunkRef ref;
+        ASSERT_TRUE(busy.session().m_actor.peek(head, ref));
+        ASSERT_TRUE(busy.session().m_actor.pop(head));
+    }
+    const uint64_t behind = busy.session().m_actor.vtime();
+    EXPECT_EQ(behind, 50 * k_run_ns);
+    list.add(late.session());
+    EXPECT_GE(late.session().m_actor.vtime(), behind - k_run_ns)
+        << "the new session starts at the floor, not at 0";
+    // From there the two take turns.
+    ASSERT_TRUE(busy.push(0, INT64_MAX, nullptr));
+    ASSERT_TRUE(late.push(0, INT64_MAX, nullptr));
+    uint32_t late_picks = 0;
+    for (int pick = 0; pick < 10; ++pick) {
+        Taken taken;
+        ASSERT_TRUE(list.take(reader, taken));
+        const bool is_late = taken.m_session == &late.session();
+        late_picks += is_late ? 1U : 0U;
+        taken.m_session->m_actor.charge(k_run_ns);
+        give_back_job(taken);
+        ASSERT_TRUE((is_late ? late : busy).push(0, INT64_MAX, nullptr));
+    }
+    EXPECT_GE(late_picks, 4U);
+    EXPECT_LE(late_picks, 6U) << "the new session ran ahead";
+    list.remove(late.session());
+    list.remove(busy.session());
 }
 
 // ---- units ------------------------------------------------------------------------------------

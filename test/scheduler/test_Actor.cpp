@@ -225,3 +225,27 @@ TEST(Actor, EveryReferenceIsPoppedOnceUnderSeveralProducersAndPoppers) {
         return count.load() == 1;
     })) << "a reference lost or taken twice";
 }
+
+// The fair share's weights are the kernel's of the nice values (sched_prio_to_weight): nice 0 is
+// 1024, nice 5 is 335 (about a third), each step about 1.25 times; a value outside -20 to 19 is
+// clamped (#342).
+TEST(Actor, TheWeightOfANiceValueIsTheKernels) {
+    using anira::scheduler::Actor;
+    EXPECT_EQ(Actor::weight_of_nice(0), 1024U);
+    EXPECT_EQ(Actor::weight_of_nice(5), 335U);
+    EXPECT_EQ(Actor::weight_of_nice(1), 820U);
+    EXPECT_EQ(Actor::weight_of_nice(-20), 88761U);
+    EXPECT_EQ(Actor::weight_of_nice(19), 15U);
+    EXPECT_EQ(Actor::weight_of_nice(-40), 88761U);
+    EXPECT_EQ(Actor::weight_of_nice(40), 15U);
+    Actor actor;
+    actor.set_weight(335);
+    actor.charge(335);
+    EXPECT_EQ(actor.vtime(), 1024U) << "a run counts 1024 / weight per nanosecond";
+    actor.lift_vtime(500);
+    EXPECT_EQ(actor.vtime(), 1024U) << "never lowered";
+    actor.lift_vtime(4096);
+    EXPECT_EQ(actor.vtime(), 4096U);
+    actor.set_weight(1024);
+    EXPECT_EQ(actor.vtime(), 0U) << "a new weight starts over";
+}

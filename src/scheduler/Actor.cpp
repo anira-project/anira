@@ -2,6 +2,8 @@
 
 #include <anira/abi/export.h>
 
+#include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -23,6 +25,18 @@ void Actor::prepare(size_t capacity, int32_t priority, bool one_at_a_time, bool 
     m_held.store(0, std::memory_order::relaxed);
     m_head.store(0, std::memory_order::relaxed);
     m_tail.store(0, std::memory_order::relaxed);
+}
+
+uint32_t Actor::weight_of_nice(int32_t nice) noexcept {
+    // Linux's sched_prio_to_weight (kernel/sched/core.c): nice -20 to 19.
+    static constexpr std::array<uint32_t, 40> k_weights{
+        88761, 71755, 56483, 46273, 36291, 29154, 23254, 18705, 14949, 11916,
+        9548,  7620,  6100,  4904,  3906,  3121,  2501,  1991,  1586,  1277,
+        1024,  820,   655,   526,   423,   335,   272,   215,   172,   137,
+        110,   87,    70,    56,    45,    36,    29,    23,    18,    15};
+    // The table's index: nice -20 is its first entry.
+    const int32_t index = std::clamp(nice, -20, 19) + 20;
+    return k_weights.at(static_cast<size_t>(index));
 }
 
 void Actor::write(Slot& slot, const ChunkRef& ref) noexcept ANIRA_NONBLOCKING {

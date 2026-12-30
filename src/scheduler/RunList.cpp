@@ -2,6 +2,7 @@
 
 #include <anira/abi/export.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstddef>
@@ -14,6 +15,7 @@
 #include "../engines/Adapter.h"
 #include "../utils/RealtimeSanitizer.h"
 #include "Actor.h"
+#include "Reserve.h"
 #include "SessionElement.h"
 
 namespace anira::scheduler {
@@ -39,13 +41,19 @@ bool offer_is_open(const SessionElement& session, const ChunkRef& ref) noexcept 
 /// The ring head of `session` that a thread could start now, read into `head` and `ref`: none
 /// while a thread holds a session whose chunks run one at a time, none for an empty ring, none
 /// for an Async job while every chunk of its session's pool runs one (the thread that gives one
-/// back looks at the list behind its release), and none while every instance of the head's model
-/// is busy (likewise). An offer's own check (offer_is_open) is the caller's.
-bool head_may_start(const SessionElement& session, uint64_t& head, ChunkRef& ref) noexcept {
+/// back looks at the list behind its release), none for an Async job while the Hard reserve
+/// (`reserve`, when the job would run on a thread that serves REALTIME work) leaves no place
+/// (likewise), and none while every instance of the head's model is busy (likewise). An offer's
+/// own check (offer_is_open) is the caller's.
+bool head_may_start(const SessionElement& session,
+                    uint64_t& head,
+                    ChunkRef& ref,
+                    const Reserve* reserve) noexcept {
     const Actor& actor = session.m_actor;
     if (actor.one_at_a_time() && actor.held()) { return false; }
     if (!actor.peek(head, ref)) { return false; }
     if (ref.job() && session.free_job_chunks() == 0) { return false; }
+    if (ref.job() && reserve != nullptr && !reserve->may_take()) { return false; }
     return ref.m_model == nullptr || ref.m_model->free_instances() > 0;
 }
 
@@ -168,7 +176,7 @@ private:
     const Table* m_table = nullptr;
 };
 
-RunList::RunList() = default;
+RunList::RunList(Order order) : m_order(order) {}
 
 RunList::~RunList() = default;
 
@@ -216,6 +224,11 @@ void RunList::add(SessionElement& session) {
         grace_period();
     }
     entry->m_in_use = true;
+    // A fair-share session starts at the floor: as far ahead as the sessions that ran meanwhile
+    // are behind, never ahead of them for the time it was away.
+    if (m_order == Order::FairShare) {
+        session.m_actor.lift_vtime(m_floor.load(std::memory_order::relaxed));
+    }
     entry->m_session.store(&session, std::memory_order::seq_cst);
     m_size.fetch_add(1, std::memory_order::relaxed);
 }
@@ -259,7 +272,7 @@ void RunList::release_reader(Reader reader) noexcept {
     m_spare_readers.push_back(reader);
 }
 
-bool RunList::take(Reader reader, Taken& out) noexcept {
+bool RunList::take(Reader reader, Taken& out, Reserve* reserve) noexcept {
     out = Taken{};
     // One read section per pick, on the caller's slot. A second user of the slot at once takes
     // nothing, and owes the unit it came with.
@@ -294,13 +307,36 @@ bool RunList::take(Reader reader, Taken& out) noexcept {
         SessionElement* chosen = nullptr;
         ChunkRef chosen_ref;
         uint64_t chosen_head = 0;
+        // A fair-share list's floor at this scan, the chosen session's virtual time counted
+        // from it, and the least virtual time of the sessions with work (queued or running).
+        const uint64_t floor =
+            m_order == Order::FairShare ? m_floor.load(std::memory_order::relaxed) : 0;
+        uint64_t chosen_vtime = 0;
+        uint64_t active_min = UINT64_MAX;
         for (size_t i = 0; i < count; ++i) {
             SessionElement* const session =
                 Section::session_of(table.m_entries[(start + i) % count]);
             if (session == nullptr) { continue; }
+            if (m_order == Order::FairShare &&
+                (!session->m_actor.empty() ||
+                 session->m_active_inferences->load(std::memory_order::relaxed) > 0)) {
+                active_min = std::min(active_min, session->m_actor.vtime());
+            }
             uint64_t head = 0;
             ChunkRef ref;
-            if (!head_may_start(*session, head, ref)) { continue; }
+            if (!head_may_start(*session, head, ref, reserve)) { continue; }
+            if (m_order == Order::FairShare) {
+                // The session furthest behind in virtual time, one below the floor counted at
+                // the floor; a tie keeps the first in turn.
+                const uint64_t vtime = std::max(session->m_actor.vtime(), floor);
+                if (chosen == nullptr || vtime < chosen_vtime) {
+                    chosen = session;
+                    chosen_ref = ref;
+                    chosen_head = head;
+                    chosen_vtime = vtime;
+                }
+                continue;
+            }
             if (chosen == nullptr || goes_before(session->m_actor.priority(),
                                                  ref.m_deadline_ns,
                                                  chosen->m_actor.priority(),
@@ -318,6 +354,16 @@ bool RunList::take(Reader reader, Taken& out) noexcept {
         pick_seam(PickSeamPoint::Chosen);
 #endif
         Actor& actor = chosen->m_actor;
+        // The chosen session, counted at the floor when it was below (back from idle), is
+        // charged from there; the floor rises to the least virtual time of the sessions with
+        // work, never lowered (the kernel's minimum virtual time): a session's own running chunk
+        // keeps it from passing that session.
+        if (m_order == Order::FairShare) {
+            actor.lift_vtime(floor);
+            uint64_t seen = m_floor.load(std::memory_order::relaxed);
+            while (active_min != UINT64_MAX && active_min > seen &&
+                   !m_floor.compare_exchange_weak(seen, active_min, std::memory_order::relaxed)) {}
+        }
         if (actor.one_at_a_time()) {
             // The hold first: from it on this thread alone pops the session's ring, so its head
             // is the chunk to run (in order), and nobody runs another chunk of it.
@@ -343,11 +389,20 @@ bool RunList::take(Reader reader, Taken& out) noexcept {
                 owes = owes || !actor.empty();
                 continue;
             }
+            // A place of the Hard reserve behind the pool's chunk: lost to another thread since
+            // the scan, the chunk goes back and the pick owes for it, as for the hold.
+            if (chosen_ref.job() && reserve != nullptr && !reserve->try_claim()) {
+                chosen->release_job_chunk(job_chunk);
+                actor.let_go();
+                owes = true;
+                continue;
+            }
             chosen->m_active_inferences->fetch_add(1, std::memory_order::seq_cst);
             static_cast<void>(actor.pop(chosen_head));
             owes = owes || owed_for_released(nullptr);
             if (chosen_ref.job()) {
                 out = taken_job(chosen, chosen_ref, job_chunk, nullptr, 0, true, owed());
+                out.m_reserved = reserve != nullptr;
                 return true;
             }
             out = Taken{.m_session = chosen,
@@ -370,14 +425,29 @@ bool RunList::take(Reader reader, Taken& out) noexcept {
             // session's pool busy.
             continue;
         }
-        // A chunk of the pool given back inside this pick, after a race it lost: the pick owes
-        // a unit for it whatever it takes next (a spurious unit at worst), since a scan that read
-        // the pool busy meanwhile passed a job over.
+        // The job's place of the Hard reserve, claimed behind the chunk of the pool, goes back
+        // with it. A chunk of the pool (and a place) given back inside this pick, after a race it
+        // lost: the pick owes a unit for it whatever it takes next (a spurious unit at worst),
+        // since a scan that read the pool busy (or the reserve full) meanwhile passed a job over.
+        bool reserved = false;
         const auto give_back_job_chunk = [&]() noexcept {
             if (!chosen_ref.job()) { return; }
+            if (reserved) {
+                reserve->release();
+                reserved = false;
+            }
             chosen->release_job_chunk(job_chunk);
             owes = true;
         };
+        if (chosen_ref.job() && reserve != nullptr) {
+            if (!reserve->try_claim()) {
+                // The last place went to another thread since the scan: the next scan reads the
+                // reserve full.
+                give_back_job_chunk();
+                continue;
+            }
+            reserved = true;
+        }
         uint32_t instance = 0;
         if (chosen_ref.m_model != nullptr && !chosen_ref.m_model->try_claim(instance)) {
             // Another thread claimed the last free one since the scan: the next scan reads the
@@ -425,7 +495,8 @@ bool RunList::take(Reader reader, Taken& out) noexcept {
         ChunkRef next;
         if (actor.peek(next_head, next) && (next.job() || next.m_model != chosen_ref.m_model) &&
             (next.m_model == nullptr || next.m_model->free_instances() > 0) &&
-            (!next.job() || chosen->free_job_chunks() > 0)) {
+            (!next.job() || chosen->free_job_chunks() > 0) &&
+            (!next.job() || reserve == nullptr || reserve->may_take())) {
             owes = true;
         }
         owes = owes || owed_for_released(chosen_ref.m_model);
@@ -437,6 +508,7 @@ bool RunList::take(Reader reader, Taken& out) noexcept {
                             instance,
                             false,
                             owed());
+            out.m_reserved = reserved;
             return true;
         }
         out = Taken{.m_session = chosen,
@@ -453,7 +525,7 @@ bool RunList::take(Reader reader, Taken& out) noexcept {
     return false;
 }
 
-bool RunList::any_startable(Reader reader) const noexcept {
+bool RunList::any_startable(Reader reader, const Reserve* reserve) const noexcept {
     const Section section(*this, reader);
     // A second user of the slot at once cannot look: it answers as if a chunk may start (a
     // spurious unit at worst, never a lost one).
@@ -464,7 +536,7 @@ bool RunList::any_startable(Reader reader) const noexcept {
         if (session == nullptr) { continue; }
         uint64_t head = 0;
         ChunkRef ref;
-        if (!head_may_start(*session, head, ref)) { continue; }
+        if (!head_may_start(*session, head, ref, reserve)) { continue; }
         if (ref.offer() && !offer_is_open(*session, ref)) { continue; }
         return true;
     }
