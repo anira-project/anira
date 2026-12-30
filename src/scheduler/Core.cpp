@@ -3003,9 +3003,6 @@ void Core::start_groups_locked(State& state) {
     }
     for (const GroupThreads& group : state.m_groups) {
         for (const std::unique_ptr<scheduler::InferenceThread>& thread : group) {
-            // Counted in the lists as it starts (InferenceThread::enter_lists): the reserve's
-            // limit and the route of NORMAL units count the threads that run.
-            if (!thread->is_running()) { thread->enter_lists(); }
             // A start without the memory for its thread throws (WebAssembly: the Worker's
             // region, ANIRA_ERROR_OUT_OF_MEMORY).
             if (!thread->is_running() && !thread->start()) {
@@ -3022,6 +3019,11 @@ void Core::start_groups_locked(State& state) {
             while (!thread->is_running()) {
                 std::this_thread::sleep_for(std::chrono::microseconds(50));
             }
+            // Counted in the lists once it runs (InferenceThread::enter_lists, once): the
+            // reserve's limit and the route of NORMAL units count the threads that run, and what
+            // the count owes reaches the thread's semaphore. A start that failed above leaves it
+            // uncounted.
+            thread->enter_lists();
         }
     }
 #ifndef __EMSCRIPTEN__
@@ -3074,9 +3076,12 @@ bool Core::reserve_covers_threads_locked(State& state) {
         std::ranges::any_of(state.m_sessions, [&state](const auto& session) {
             return async_on_realtime_threads_locked(state, *session);
         });
-    const bool covers = async_on_realtime_threads && lists.m_reserve.threads() > 0 &&
-                        lists.m_reserve.hard() >= lists.m_reserve.threads();
-    // Made so now: the caller's prepare warns (once, until it is undone).
+    const uint32_t threads = lists.m_reserve.threads();
+    const bool covers =
+        async_on_realtime_threads && threads > 0 && lists.m_reserve.hard() >= threads;
+    // Made so now: the caller warns (once, until it is undone). Every change of the counts it
+    // reads happens under the lifecycle lock (a session's prepare and release, a thread's count
+    // in or out), and each re-reads it.
     const bool made_now = covers && !state.m_reserve_covers_threads;
     state.m_reserve_covers_threads = covers;
     return made_now;
@@ -3249,12 +3254,31 @@ std::unique_ptr<scheduler::InferenceThread> Core::make_inference_thread(uint32_t
     }
     auto thread =
         std::make_unique<scheduler::InferenceThread>(state.m_lists, wait, group, work, policy);
-    // A host's thread serves from its making (it may pump execute() without a start).
-    thread->enter_lists();
+    {
+        // A host's thread serves from its making (it may pump execute() without a start). Under
+        // the lock, as every count's change: the reserve's Warning reads the counts there.
+        const std::scoped_lock<detail::LifecycleMutex> lifecycle_lock(state.m_lifecycle_mutex);
+        thread->enter_lists();
+        if (reserve_covers_threads_locked(state)) { warn_reserve_covers_threads_locked(state); }
+    }
 #ifdef __EMSCRIPTEN__
     thread->set_worker_module(std::move(worker_module));
 #endif
     return thread;
+}
+
+void Core::destroy_inference_thread(std::unique_ptr<scheduler::InferenceThread> thread) {
+    if (thread == nullptr) { return; }
+    // The join outside the lock (natively; on WebAssembly the caller waited for the Worker to
+    // leave its loop), then the object's count out of the lists under it, as every count's
+    // change, and the reserve's Warning re-read: a thread that served REALTIME work may leave
+    // the Hard sessions every thread. The core lives meanwhile: the object is among the lists'
+    // users until its destructor's end.
+    thread->stop();
+    State& state = existing_state();
+    const std::scoped_lock<detail::LifecycleMutex> lifecycle_lock(state.m_lifecycle_mutex);
+    thread.reset();
+    if (reserve_covers_threads_locked(state)) { warn_reserve_covers_threads_locked(state); }
 }
 
 unsigned int Core::get_num_inference_threads() {

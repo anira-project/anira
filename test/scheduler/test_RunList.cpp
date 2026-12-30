@@ -743,6 +743,65 @@ TEST(RunList, AJobWaitsForAPlaceOfTheHardReserve) {
     list.remove(jobs.session());
 }
 
+namespace {
+
+/// What the pick seam of the test below takes when the pick has chosen: the reserve's last place,
+/// or the last instance of the chosen job's model, as another thread's pick would since the scan.
+struct TakenAtChoice {
+    Reserve* m_reserve = nullptr;
+    anira::engine::Loaded* m_model = nullptr;
+    uint32_t m_instance = 0;
+    bool m_done = false;
+};
+
+void take_at_choice(void* context, RunList::PickSeamPoint point) {
+    auto& at = *static_cast<TakenAtChoice*>(context);
+    if (point != RunList::PickSeamPoint::Chosen || at.m_done) { return; }
+    at.m_done = true;
+    if (at.m_reserve != nullptr) { ASSERT_TRUE(at.m_reserve->try_claim()); }
+    if (at.m_model != nullptr) { ASSERT_TRUE(at.m_model->try_claim(at.m_instance)); }
+}
+
+}  // namespace
+
+// A pick that loses the reserve's last place to another thread after its scan gives the chunk of
+// the job's pool back and owes a unit (its next scan reads the reserve full); one that claims the
+// place and then loses the model's last instance gives back both, the place too.
+TEST(RunList, APickThatLosesThePlaceOrTheInstanceGivesBackWhatItClaimed) {
+    for (const bool lose_place : {true, false}) {
+        SCOPED_TRACE(lose_place ? "the place lost" : "the instance lost");
+        auto model = slots_only(1);
+        const JobStandIn jobs(50, 2, 4);
+        Reserve reserve;
+        reserve.add_thread(true);
+        RunList list;
+        const RunList::Reader reader = list.acquire_reader();
+        list.add(jobs.session());
+        ASSERT_TRUE(jobs.push(0, INT64_MAX, model.get()));
+        TakenAtChoice at{.m_reserve = lose_place ? &reserve : nullptr,
+                         .m_model = lose_place ? nullptr : model.get()};
+        RunList::set_pick_seam(&take_at_choice, &at);
+        Taken taken;
+        const bool took = list.take(reader, taken, &reserve);
+        RunList::set_pick_seam(nullptr, nullptr);
+        EXPECT_FALSE(took);
+        EXPECT_EQ(taken.m_owed, anira::scheduler::Owed::Unit);
+        EXPECT_EQ(jobs.session().free_job_chunks(), 2U) << "the pool's chunk given back";
+        EXPECT_EQ(reserve.running(), lose_place ? 1U : 0U) << "the pick's place given back";
+        if (lose_place) {
+            reserve.release();
+        } else {
+            model->release(at.m_instance);
+        }
+        Taken now;
+        ASSERT_TRUE(list.take(reader, now, &reserve)) << "the job starts once both are free";
+        EXPECT_TRUE(now.m_reserved);
+        reserve.release();
+        give_back_job(now);
+        list.remove(jobs.session());
+    }
+}
+
 // ---- the fair share (#342) --------------------------------------------------------------------
 
 // The NORMAL list's order: the session furthest behind in virtual time goes next, its chunks'

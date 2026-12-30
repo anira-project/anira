@@ -417,6 +417,8 @@ TEST(AbiThreadGroups, TheRealtimeThreadsAreAboveTheNormalOnesByWhatEachGot) {
     const ThreadState nice_0 = state(ThreadPriority::Normal, SCHED_OTHER, 0, 0);
     const ThreadState nice_m10 = state(ThreadPriority::VeryHigh, SCHED_OTHER, 0, -10);
     const ThreadState idle = state(ThreadPriority::Background, SCHED_IDLE, 0, 19);
+    constexpr int k_sched_deadline = 6;  // the kernel's uapi; glibc's <sched.h> does not name it
+    const ThreadState deadline = state(ThreadPriority::RealTime, k_sched_deadline, 0, 0);
     EXPECT_TRUE(anira::capi::scheduled_above(fifo_4, nice_0));
     EXPECT_TRUE(anira::capi::scheduled_above(fifo_4, fifo_2));
     EXPECT_FALSE(anira::capi::scheduled_above(fifo_2, fifo_4));
@@ -425,6 +427,8 @@ TEST(AbiThreadGroups, TheRealtimeThreadsAreAboveTheNormalOnesByWhatEachGot) {
         << "a refused level: level with them";
     EXPECT_FALSE(anira::capi::scheduled_above(nice_0, fifo_2));
     EXPECT_TRUE(anira::capi::scheduled_above(nice_0, idle));
+    EXPECT_FALSE(anira::capi::scheduled_above(fifo_4, deadline)) << "SCHED_DEADLINE runs first";
+    EXPECT_TRUE(anira::capi::scheduled_above(deadline, fifo_4));
 #else
     const ThreadState realtime = state(ThreadPriority::RealTime, 0, 0, 0);
     const ThreadState normal = state(ThreadPriority::Normal, 0, 0, 0);

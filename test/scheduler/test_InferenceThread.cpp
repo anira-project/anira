@@ -26,6 +26,7 @@
 #include "scheduler/RunList.h"
 #include "scheduler/RunLists.h"
 #include "scheduler/SessionElement.h"
+#include "scheduler/ThreadGroup.h"
 #include "scheduler/Warmup.h"
 
 #if defined(_WIN32)
@@ -527,6 +528,36 @@ TEST(InferenceThreadTimer, AHostThreadRunsItsJobsWithTheTimerOfItsExecute) {
     if (no_pool) { EXPECT_GE(engine.m_on_caller.load(), 1) << "execute() ran no job"; }
 }
 #endif
+
+// A thread object is among the lists' users from its making to its destruction, and counted in
+// their counts (the reserve's threads, the NORMAL takers) only from enter_lists(), once: an object
+// made and never entered moves neither the reserve's limit nor the route of NORMAL units.
+TEST(InferenceThreadLists, AnObjectCountsInOnceEnteredAndOutAtItsDestruction) {
+    scheduler::RunLists lists;
+    {
+        scheduler::InferenceThread realtime(lists,
+                                            ANIRA_WAIT_BLOCKING,
+                                            scheduler::ThreadGroup::Realtime,
+                                            ANIRA_THREAD_REALTIME | ANIRA_THREAD_NORMAL);
+        scheduler::InferenceThread normal(lists,
+                                          ANIRA_WAIT_BLOCKING,
+                                          scheduler::ThreadGroup::Normal,
+                                          ANIRA_THREAD_NORMAL);
+        EXPECT_EQ(lists.m_objects.load(), 2U);
+        EXPECT_EQ(lists.m_reserve.threads(), 0U) << "made, not entered";
+        EXPECT_EQ(lists.normal_takers(), 0U);
+        realtime.enter_lists();
+        realtime.enter_lists();
+        EXPECT_EQ(lists.m_reserve.threads(), 1U) << "counted once";
+        EXPECT_TRUE(lists.normal_on_realtime());
+        normal.enter_lists();
+        EXPECT_FALSE(lists.normal_on_realtime());
+        EXPECT_EQ(lists.normal_takers(), 2U);
+    }
+    EXPECT_EQ(lists.m_objects.load(), 0U);
+    EXPECT_EQ(lists.m_reserve.threads(), 0U);
+    EXPECT_EQ(lists.normal_takers(), 0U);
+}
 
 #if !defined(__EMSCRIPTEN__)
 // An inference thread under ANIRA_WAIT_BLOCKING sleeps on the run list's semaphore between

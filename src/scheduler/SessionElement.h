@@ -1065,9 +1065,13 @@ public:
 
     /// The session's scheduling class (D15): ANIRA_THREAD_REALTIME (every Hard session, an Async
     /// REALTIME handler's) on the REALTIME run list, ANIRA_THREAD_NORMAL (an Async NORMAL
-    /// handler's) on the NORMAL list with its nice value (m_nice, its fair-share weight). Set by
-    /// the handler before the session's prepare; read by Core::prepare_session.
+    /// handler's) on the NORMAL list. Set by Core::create_session before the lock that registers
+    /// the session publishes it, and never again: the plain reads of push_job (any thread, an
+    /// audio thread included), the inference threads, release_session and the reserve's Warning
+    /// rely on that.
     uint32_t m_work_class = ANIRA_THREAD_REALTIME;
+    /// A NORMAL session's nice value, its fair-share weight's (Actor::weight_of_nice): set by the
+    /// handler before the session's prepare, read by Core::prepare_session.
     int32_t m_nice = 0;
 
     /// The parallel inferences the session holds in the Hard reserve (scheduler::Reserve): a Hard

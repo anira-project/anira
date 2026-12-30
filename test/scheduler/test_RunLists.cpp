@@ -6,7 +6,10 @@
 #include <anira/abi/thread.h>
 #include <gtest/gtest.h>
 
+#include <atomic>
 #include <cstdint>
+#include <thread>
+#include <vector>
 
 #include "scheduler/RunLists.h"
 
@@ -66,10 +69,11 @@ TEST(RunLists, ACountThatMovesTheRouteOrTheLimitOwesTheUnits) {
     EXPECT_EQ(posts.m_realtime, 0U);
     EXPECT_EQ(posts.m_normal, 1U);
 
-    // A second normal-only one leaves the route: nothing owed.
+    // A second normal-only one leaves the route, and owes its semaphore one unit all the same:
+    // a backlog the move paid one thread for reaches the threads that join after it.
     posts = lists.count_thread(ANIRA_THREAD_NORMAL, true);
     EXPECT_EQ(posts.m_realtime, 0U);
-    EXPECT_EQ(posts.m_normal, 0U);
+    EXPECT_EQ(posts.m_normal, 1U);
 
     // Both counted out: the route moves to the REALTIME semaphore again.
     lists.count_thread(ANIRA_THREAD_NORMAL, false);
@@ -84,4 +88,31 @@ TEST(RunLists, ACountThatMovesTheRouteOrTheLimitOwesTheUnits) {
     EXPECT_EQ(posts.m_normal, 1U);
     EXPECT_FALSE(lists.normal_on_realtime());
     EXPECT_EQ(lists.normal_takers(), 0U);
+}
+
+// Thread objects counted in and out from several threads at once: each change reports from its
+// own atomic step, so a leave that leaves no normal-only thread reports the route's move back to
+// the REALTIME semaphore whatever the others did meanwhile, and the counts end where they began.
+// Run under ThreadSanitizer, this is the counts' race check.
+TEST(RunLists, CountsFromSeveralThreadsEndWhereTheyBegan) {
+    RunLists lists;
+    lists.count_thread(k_both, true);  // NORMAL rides on the REALTIME semaphore
+    std::atomic<uint32_t> moves_back{0};
+    std::vector<std::thread> counters;
+    counters.reserve(4);
+    for (int i = 0; i < 4; ++i) {
+        counters.emplace_back([&lists, &moves_back] {
+            for (int round = 0; round < 2000; ++round) {
+                static_cast<void>(lists.count_thread(ANIRA_THREAD_NORMAL, true));
+                if (lists.count_thread(ANIRA_THREAD_NORMAL, false).m_realtime > 0) {
+                    moves_back.fetch_add(1);
+                }
+            }
+        });
+    }
+    for (std::thread& counter : counters) { counter.join(); }
+    EXPECT_TRUE(lists.normal_on_realtime());
+    EXPECT_EQ(lists.normal_takers(), 1U);
+    EXPECT_EQ(lists.m_reserve.threads(), 1U);
+    EXPECT_GT(moves_back.load(), 0U) << "the last leave of a round moved the route back";
 }

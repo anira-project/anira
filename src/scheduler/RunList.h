@@ -46,7 +46,7 @@
  *
  * The units (#302's protocol, one semaphore per list: the threads that serve REALTIME work sleep
  * on the REALTIME list's, those that serve NORMAL work alone on the NORMAL list's, and NORMAL
- * work's units go where RunLists::normal_route says). Natively a NativeSemaphore
+ * work's units go where RunLists::route says). Natively a NativeSemaphore
  * counts the chunks a thread may start now, and a thread that takes a unit looks for one
  * (take()); every unit is posted after the chunk it stands for is on its ring, so a thread that
  * holds a unit finds work, unless a chunk it would have found was taken meanwhile by a thread

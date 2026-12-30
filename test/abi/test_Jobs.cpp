@@ -46,6 +46,8 @@
 
 #if defined(__linux__)
 #include <pthread.h>
+#include <sys/resource.h>
+#include <unistd.h>
 #endif
 
 #include "../../extras/models/model_files.h"
@@ -3425,6 +3427,15 @@ TEST(AbiAsyncBesideHard, AReserveOfEveryRealtimeThreadLetsAsyncTakeOneAndWarns) 
         ASSERT_EQ(async->m_status, ANIRA_OK) << async->m_handler.m_err.message;
         EXPECT_TRUE(collector.has("Hard sessions reserve all 1 realtime threads", "native"));
         EXPECT_TRUE(collector.has("raise the realtime thread count", "native"));
+        // The handlers by their handles: the Hard one that holds the reserve, the Async one.
+        for (const anira_handler* handler : {hard->get(), async->get()}) {
+            std::array<char, 32> handle{};
+            static_cast<void>(std::snprintf(handle.data(),
+                                            handle.size(),
+                                            "%p (session",
+                                            static_cast<const void*>(handler)));
+            EXPECT_TRUE(collector.has(handle.data(), "native")) << handle.data();
+        }
         EXPECT_EQ(anira_test::count_records(collector, "reserve all", "native"), 1U)
             << "once, by one prepare";
         AlignedFloats in(16);
@@ -3436,6 +3447,133 @@ TEST(AbiAsyncBesideHard, AReserveOfEveryRealtimeThreadLetsAsyncTakeOneAndWarns) 
         hard.reset();
     }
 }
+
+// The Warning follows the counts wherever they change: a host thread of REALTIME work made gives
+// the realtime threads one more, so the Hard sessions no longer reserve them all; a second Hard
+// session's prepare makes them reserve all again, and that prepare warns again.
+TEST(AbiAsyncBesideHard, TheReserveWarningFollowsTheThreadsCountedInAndOut) {
+    ASSERT_TRUE(anira_test::fresh_core()) << "the groups' shape is the first context's";
+    anira_test::RecordCollector collector;
+    const Context context(Context::Groups{.m_realtime = 1, .m_normal = 1}, ANIRA_LOG_WARNING);
+    const HardHandler first(context);
+    ASSERT_EQ(first.m_status, ANIRA_OK) << first.m_handler.m_err.message;
+    const IdentityHandler async(context, async_contract(1));
+    ASSERT_EQ(async.m_status, ANIRA_OK) << async.m_handler.m_err.message;
+    EXPECT_EQ(anira_test::count_records(collector, "reserve all", "native"), 1U);
+    anira_inference_thread* host = nullptr;
+    anira_error err = ANIRA_ERROR_INIT;
+    ASSERT_EQ(anira_inference_thread_create(context.m_context, ANIRA_THREAD_REALTIME, &host, &err),
+              ANIRA_OK)
+        << err.message;
+    anira::scheduler::Reserve* const reserve = anira::Core::hard_reserve();
+    ASSERT_NE(reserve, nullptr);
+    EXPECT_EQ(reserve->threads(), 2U) << "a host's thread counts from its making";
+    EXPECT_EQ(reserve->limit(), 1U);
+    {
+        const HardHandler second(context);
+        ASSERT_EQ(second.m_status, ANIRA_OK) << second.m_handler.m_err.message;
+        EXPECT_EQ(anira_test::count_records(collector, "reserve all 2 realtime threads", "native"),
+                  1U)
+            << "the second Hard prepare made the reserve cover every thread again";
+    }
+    anira_inference_thread_destroy(host);
+    EXPECT_EQ(reserve->threads(), 1U);
+}
+
+// Under a normal ANIRA_THREADS_SHARED NORMAL work rides on the realtime threads, and the Hard
+// reserve holds it there as it holds REALTIME Async work: two realtime threads and a Hard session
+// of one inference leave a NORMAL handler of parallel 2 one place.
+TEST(AbiAsyncBesideHard, NormalWorkOnTheRealtimeThreadsKeepsToTheReserve) {
+    ASSERT_TRUE(anira_test::fresh_core()) << "the groups' shape is the first context's";
+    const Context context(Context::Groups{.m_realtime = 2, .m_normal = ANIRA_THREADS_SHARED});
+    const HardHandler hard(context);
+    ASSERT_EQ(hard.m_status, ANIRA_OK) << hard.m_handler.m_err.message;
+    IdentityHandler normal(context, normal_contract(2), identity_model(2));
+    ASSERT_EQ(normal.m_status, ANIRA_OK) << normal.m_handler.m_err.message;
+    anira::scheduler::Reserve* const reserve = anira::Core::hard_reserve();
+    ASSERT_NE(reserve, nullptr);
+    EXPECT_EQ(reserve->limit(), 1U);
+    reserve->reset_high_water();
+    EnteringGate& gate = normal.m_rig.m_engine;
+    gate.m_open.store(false);
+    AlignedFloats in(16);
+    std::array<AlignedFloats, 2> outs{AlignedFloats(16), AlignedFloats(16)};
+    std::array<anira_ticket, 2> tickets{};
+    for (size_t i = 0; i < tickets.size(); ++i) {
+        tickets.at(i) = submit_row(normal.get(), row(in.data(), 16), row(outs.at(i).data(), 16));
+        ASSERT_NE(tickets.at(i), ANIRA_TICKET_INVALID);
+    }
+    ASSERT_TRUE(gate.wait_entered(1));
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    EXPECT_EQ(gate.m_in_process.load(), 1) << "the reserve's one place";
+    EXPECT_EQ(reserve->running(), 1U);
+    gate.m_open.store(true);
+    for (const anira_ticket ticket : tickets) {
+        EXPECT_EQ(wait_ended(normal.get(), ticket), ANIRA_TICKET_DONE);
+    }
+    EXPECT_EQ(reserve->high_water(), 1U);
+}
+
+// A Hard session whose chunks run one at a time (a stateful model) holds one inference in the
+// reserve.
+TEST(AbiAsyncBesideHard, AStatefulSessionReservesOneInference) {
+    ASSERT_TRUE(anira_test::fresh_core()) << "the groups' shape is the first context's";
+    const Context context(Context::Groups{.m_realtime = 3, .m_normal = 1});
+    GateEngine engine;
+    anira::ModelConfig model = anira_test::mono_stream_model(static_cast<int64_t>(k_hard_block), 1);
+    model.state(ANIRA_MODEL_STATEFUL);
+    const std::vector<anira_backend_id> candidates = custom_candidates();
+    Handler stateful(context, model, candidates, {}, engine.engine());
+    ASSERT_EQ(stateful.prepare(hard_worker_contract()), ANIRA_OK) << stateful.m_err.message;
+    anira::scheduler::Reserve* const reserve = anira::Core::hard_reserve();
+    ASSERT_NE(reserve, nullptr);
+    EXPECT_EQ(reserve->hard(), 1U);
+    EXPECT_EQ(reserve->limit(), 2U);
+}
+
+#if defined(__linux__)
+// Realtime threads the system grants no more than the normal ones get #334's Warning, once per
+// pair of groups: the case lowers the process's soft limits for real-time priority and nice to 0
+// (any process may, and raise them back to its hard limits), so the realtime threads' SCHED_FIFO
+// and their fallback's nice -10 are refused and they keep the process's nice, the normal threads'
+// own. A second NORMAL prepare starts no thread and logs nothing more. root ignores the limits.
+TEST(AbiAsyncBesideHard, GroupsOutOfOrderLogTheWarningOncePerPair) {
+    if (geteuid() == 0) { GTEST_SKIP() << "root is granted SCHED_FIFO whatever its limits"; }
+    ASSERT_TRUE(anira_test::fresh_core()) << "the groups' shape is the first context's";
+    struct Limits {
+        Limits() {
+            EXPECT_EQ(getrlimit(RLIMIT_RTPRIO, &m_rtprio), 0);
+            EXPECT_EQ(getrlimit(RLIMIT_NICE, &m_nice), 0);
+            const rlimit none_rtprio{.rlim_cur = 0, .rlim_max = m_rtprio.rlim_max};
+            const rlimit none_nice{.rlim_cur = 0, .rlim_max = m_nice.rlim_max};
+            EXPECT_EQ(setrlimit(RLIMIT_RTPRIO, &none_rtprio), 0);
+            EXPECT_EQ(setrlimit(RLIMIT_NICE, &none_nice), 0);
+        }
+        ~Limits() {
+            setrlimit(RLIMIT_RTPRIO, &m_rtprio);
+            setrlimit(RLIMIT_NICE, &m_nice);
+        }
+        Limits(const Limits&) = delete;
+        Limits& operator=(const Limits&) = delete;
+        Limits(Limits&&) = delete;
+        Limits& operator=(Limits&&) = delete;
+        rlimit m_rtprio{};
+        rlimit m_nice{};
+    } const limits;
+    anira_test::RecordCollector collector;
+    const Context context(Context::Groups{.m_realtime = 1, .m_normal = 1}, ANIRA_LOG_WARNING);
+    const HardHandler hard(context);
+    ASSERT_EQ(hard.m_status, ANIRA_OK) << hard.m_handler.m_err.message;
+    const IdentityHandler first(context, normal_contract(1), identity_model(1));
+    ASSERT_EQ(first.m_status, ANIRA_OK) << first.m_handler.m_err.message;
+    const IdentityHandler second(context, normal_contract(1), identity_model(1));
+    ASSERT_EQ(second.m_status, ANIRA_OK) << second.m_handler.m_err.message;
+    EXPECT_EQ(anira_test::count_records(collector,
+                                        "are not scheduled above the normal threads",
+                                        "native"),
+              1U);
+}
+#endif
 
 /// The pass-through that counts where it ran: on a thread named "anira-normal" or elsewhere (on
 /// Linux, by the thread's name; elsewhere it counts every call elsewhere).

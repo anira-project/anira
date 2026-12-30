@@ -14,7 +14,6 @@
 #include <optional>
 #include <ratio>
 #include <thread>
-#include <utility>
 
 #include "../capi/thread_policy.h"
 #include "../engines/Adapter.h"
@@ -622,36 +621,31 @@ bool InferenceThread::pick_and_run(bool looping) {
         took = m_lists.m_normal.take(m_normal_reader, taken, nullptr);
         normal_owed = taken.m_owed;
     }
-    // A unit the NORMAL pick owes goes to the semaphore it picked under (this thread's own: it
-    // may stand for a place of the reserve a REALTIME job waits for), and to the route of NORMAL
-    // units as well where that moved meanwhile (a thread object counted in or out).
-    RunList& picked_under = sleep_list();
-    RunList& normal_route = *m_lists.route(ANIRA_THREAD_NORMAL).m_list;
-    // The thread's own next look comes at once only when it took nothing inside its loop; it
-    // takes one unit itself at most, and a second owed unit wakes a sleeper.
+    // Where an owed unit goes: the semaphore this thread picked under, and the other class's
+    // semaphore where other threads sleep there (a REALTIME thread's other is the NORMAL route
+    // when NORMAL work has threads of its own; a normal-only thread's, the REALTIME one). What
+    // the unit stands for may be either class's: an instance of a load that Async handlers of
+    // both classes share, given back after a lost race; a place of the reserve given back inside
+    // a NORMAL pick riding on the REALTIME semaphore; a route moved since the pick. Spurious at
+    // worst. The thread's own next look comes at once only when it took nothing inside its
+    // loop: it takes one unit of its own semaphore itself, and every other one wakes a sleeper.
+    RunList& own = sleep_list();
+    RunList* const normal_route = m_lists.route(ANIRA_THREAD_NORMAL).m_list;
+    RunList* const other = takes_realtime_work() ? (normal_route != &own ? normal_route : nullptr)
+                                                 : &m_lists.m_realtime;
     bool next_look_now = !took && looping;
     bool pause = false;
-    for (const auto& [owed, route] :
-         {std::pair<Owed, RunList*>{realtime_owed, &m_lists.m_realtime},
-          std::pair<Owed, RunList*>{normal_owed, &picked_under},
-          std::pair<Owed, RunList*>{&normal_route == &picked_under ? Owed::Nothing : normal_owed,
-                                    &normal_route}}) {
-        switch (owed) {
-            case Owed::Nothing: break;
-            case Owed::Unit:
-                owe_unit(*route, next_look_now);
-                next_look_now = false;
-                break;
-            case Owed::UnitToASleeper:
-                owe_unit(*route, false);
-                pause = true;
-                break;
-        }
+    for (const Owed owed : {realtime_owed, normal_owed}) {
+        if (owed == Owed::Nothing) { continue; }
+        // The slot's other user (a host's execute() that passed its check before this loop
+        // began) is inside one pick: this loop's next look would be refused as well, and would
+        // take the unit it just posted. It sleeps through that pick instead (a sleep also lets a
+        // host of a lower priority run where a yield would not).
+        pause = pause || owed == Owed::UnitToASleeper;
+        owe_unit(own, next_look_now && owed == Owed::Unit);
+        next_look_now = next_look_now && owed != Owed::Unit;
+        if (other != nullptr) { owe_unit(*other, false); }
     }
-    // The slot's other user (a host's execute() that passed its check before this loop began) is
-    // inside one pick: this loop's next look would be refused as well, and would take the unit
-    // it just posted. It sleeps through that pick instead (a sleep also lets a host of a lower
-    // priority run where a yield would not).
     if (pause && looping) { std::this_thread::sleep_for(k_busy_slot_pause); }
     if (!took) { return false; }
     run_taken(taken, looping);

@@ -100,7 +100,11 @@ struct RunLists {
      * that moves the route of NORMAL units (normal_on_realtime(), read before and after this
      * change from its own atomic step) owes the new route as many units as threads may sleep
      * there: a unit posted on the old route for a NORMAL chunk may have met a thread that no
-     * longer takes NORMAL work and been dropped. Spurious units at worst. Control thread.
+     * longer takes NORMAL work and been dropped. A thread that joins the NORMAL semaphore owes it
+     * one unit as well, moved or not: the move paid the threads there at its instant, and a
+     * backlog of jobs that had no unit (the reserve held them back on the REALTIME semaphore)
+     * reaches the threads that join after it one by one. Spurious units at worst. Control
+     * thread, under the core's lifecycle lock.
      */
     Posts count_thread(uint32_t work_classes, bool joins) noexcept {
         Posts posts;
@@ -111,11 +115,15 @@ struct RunLists {
         const uint64_t before = joins ? m_normal_takers.fetch_add(unit, std::memory_order::seq_cst)
                                       : m_normal_takers.fetch_sub(unit, std::memory_order::seq_cst);
         const uint64_t after = joins ? before + unit : before - unit;
-        if (on_realtime(before) == on_realtime(after)) { return posts; }
-        if (on_realtime(after)) {
-            posts.m_realtime += std::max<uint32_t>(m_reserve.threads(), 1);
-        } else {
-            posts.m_normal = std::max<uint32_t>(static_cast<uint32_t>(after & k_half), 1);
+        if (on_realtime(before) != on_realtime(after)) {
+            if (on_realtime(after)) {
+                posts.m_realtime += std::max<uint32_t>(m_reserve.threads(), 1);
+            } else {
+                posts.m_normal = std::max<uint32_t>(static_cast<uint32_t>(after & k_half), 1);
+            }
+        }
+        if (joins && !realtime && !on_realtime(after)) {
+            posts.m_normal = std::max<uint32_t>(posts.m_normal, 1);
         }
         return posts;
     }
