@@ -5384,12 +5384,14 @@ export class AniraBindings {
   /**
    * Creates an inference thread bound to the core's run lists, a host thread of the group
    * of its classes, counted among the threads that serve them from its making (the Hard
-   * reserve's threads, the route of NORMAL work) and keeping the core until its destroy:
-   * the realtime group's for a thread that serves REALTIME work (alone or with NORMAL),
-   * the normal group's for NORMAL alone. It waits for work by that group's idle wait as
-   * the core reconciled it (the first user's), and anira_inference_thread_start gives it
-   * the group's name and OS class. The classes are read against the core's groups as they
-   * are now. Nothing runs until anira_inference_thread_start or
+   * reserve's threads, the route of NORMAL work; a count that leaves the Hard handlers
+   * covering every such thread logs the reserve's Warning,
+   * anira_contract_async_set_policy) and keeping the core until its destroy: the realtime
+   * group's for a thread that serves REALTIME work (alone or with NORMAL), the normal
+   * group's for NORMAL alone. It waits for work by that group's idle wait as the core
+   * reconciled it (the first user's), and anira_inference_thread_start gives it the
+   * group's name and OS class. The classes are read against the core's groups as they are
+   * now. Nothing runs until anira_inference_thread_start or
    * anira_inference_thread_run_loop. Every Hard handler's work is REALTIME; NORMAL work
    * is the Async NORMAL handlers' jobs, which a thread that serves NORMAL alone takes. A
    * thread of both classes takes REALTIME work first, and NORMAL work only while no
@@ -5556,7 +5558,9 @@ export class AniraBindings {
   /**
    * Destroys a stopped object. Native: stops and joins first if the caller did not.
    * WebAssembly: refused with one Error record unless has_exited (the Worker may still be
-   * inside the loop).
+   * inside the loop). It no longer counts among the threads that serve its classes: a
+   * thread that served REALTIME work may leave the Hard handlers covering every such
+   * thread, which logs the reserve's Warning (anira_contract_async_set_policy).
    *
    * @param thread The object; NULL is a no-op.
    * Thread: [main-thread]
