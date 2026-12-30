@@ -1864,7 +1864,9 @@ TEST(AbiJobs, ADescriptorReachingPastItsBoundsIsRefused) {
 
 // A descriptor whose memory or strides cannot address it is refused at submit, no ticket: packed
 // memory two bytes off its element size (by its byte_offset), a stride of 0 on an axis longer
-// than 1 beside a stride given, and a negative stride.
+// than 1 beside a stride given, and a negative stride, on an axis of one element too (the sign
+// has no extent condition). A stride of 0 on an axis of one element is no refusal: it is never
+// stepped, and the job runs.
 TEST(AbiJobs, ADescriptorThatCannotAddressItsElementsIsRefused) {
     const Context context;
     const IdentityHandler handler(context, async_contract());
@@ -1885,6 +1887,23 @@ TEST(AbiJobs, ADescriptorThatCannotAddressItsElementsIsRefused) {
             << stride;
         EXPECT_EQ(status, ANIRA_ERROR_INVALID_ARGUMENT) << stride;
     }
+    anira_tensor negative_unit = row(data.data(), 16);
+    negative_unit.strides[0] = -1;
+    negative_unit.strides[1] = 1;
+    EXPECT_EQ(submit_row(handler.get(), negative_unit, row(made.data(), 16), &status),
+              ANIRA_TICKET_INVALID);
+    EXPECT_EQ(status, ANIRA_ERROR_INVALID_ARGUMENT)
+        << "a negative stride on an axis of one element";
+
+    for (size_t i = 0; i < 16; ++i) { data[i] = static_cast<float>(i) + 1.0F; }
+    std::ranges::fill(made.span(), -1.0F);
+    anira_tensor zero_unit = row(data.data(), 16);
+    zero_unit.strides[0] = 0;
+    zero_unit.strides[1] = 1;
+    const anira_ticket ticket = submit_row(handler.get(), zero_unit, row(made.data(), 16), &status);
+    ASSERT_EQ(status, ANIRA_OK) << "a stride of 0 on an axis of one element";
+    ASSERT_EQ(wait_ended(handler.get(), ticket), ANIRA_TICKET_DONE);
+    for (size_t i = 0; i < 16; ++i) { EXPECT_EQ(made[i], data[i]) << i; }
 }
 
 // A planar tensor as tensor.h describes it: its plane count is its shape[0] (a count that differs
@@ -1961,6 +1980,24 @@ TEST(AbiJobs, APlanarTensorIsReadAsTensorHDescribesIt) {
         std::ranges::fill(made.span(), -1.0F);
         const anira_ticket ticket = submit(in, 16, status);
         ASSERT_EQ(status, ANIRA_OK) << "strides {16, 0}: packed planes";
+        ASSERT_EQ(wait_ended(handler.get(), ticket), ANIRA_TICKET_DONE);
+        for (size_t i = 0; i < 16; ++i) { EXPECT_EQ(made[i], source[i]) << i; }
+    }
+    {
+        // strides[0] is ignored by the stride checks too: a negative one is no refusal.
+        const std::array<int64_t, 2> shape{1, 16};
+        anira_tensor in{};
+        anira_tensor_init_host_planar(&in,
+                                      static_cast<const void*>(planes.data()),
+                                      1,
+                                      ANIRA_DTYPE_F32,
+                                      2,
+                                      shape.data());
+        in.strides[0] = -1;
+        in.strides[1] = 1;
+        std::ranges::fill(made.span(), -1.0F);
+        const anira_ticket ticket = submit(in, 16, status);
+        ASSERT_EQ(status, ANIRA_OK) << "strides {-1, 1} under PLANAR";
         ASSERT_EQ(wait_ended(handler.get(), ticket), ANIRA_TICKET_DONE);
         for (size_t i = 0; i < 16; ++i) { EXPECT_EQ(made[i], source[i]) << i; }
     }
