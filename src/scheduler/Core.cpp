@@ -24,6 +24,7 @@
 #include <mutex>
 #include <new>
 #include <optional>
+#include <ranges>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -3140,7 +3141,7 @@ class HandlerNames {
 public:
     /// Adds a handler with one of its sessions.
     void add_session(const anira_handler* handler, int session) noexcept {
-        std::array<char, 64> entry{};
+        Entry entry{};
         const int length = std::snprintf(entry.data(),
                                          entry.size(),
                                          "%s%p (session %d)",
@@ -3152,7 +3153,7 @@ public:
 
     /// Adds a handler whose re-prepare holds its places (Core::ReserveHold).
     void add_held(const anira_handler* handler) noexcept {
-        std::array<char, 64> entry{};
+        Entry entry{};
         const int length = std::snprintf(entry.data(),
                                          entry.size(),
                                          "%s%p (re-preparing)",
@@ -3165,9 +3166,12 @@ public:
     [[nodiscard]] const char* c_str() const noexcept { return m_text.data(); }
 
 private:
+    /// One entry: a handle and its session, at most 42 characters.
+    using Entry = std::array<char, 64>;
+
     const char* separator() const noexcept { return m_size == 0 ? "" : ", "; }
 
-    void append(const std::array<char, 64>& entry, int length) noexcept {
+    void append(const Entry& entry, int length) noexcept {
         if (m_cut || length < 0) { return; }
         const size_t size = std::min(static_cast<size_t>(length), entry.size() - 1);
         // Room for the mark is always kept: an entry that would take it ends the list instead.
@@ -3225,10 +3229,11 @@ void Core::reread_reserve_warning_locked(State& state) noexcept {
 void Core::warn_reserve_covers_threads_locked(const State& state) noexcept {
     // The handlers (the C handles the host holds) with their sessions: the Hard ones that hold
     // the reserve, a handler whose re-prepare holds its places (ReserveHold) among them, and the
-    // Async ones whose work takes the one thread anyway.
+    // Async ones whose work takes the one thread anyway. The newest sessions first: a list cut
+    // short keeps the session whose prepare raised the Warning, the last one registered.
     HandlerNames hard;
     HandlerNames async;
-    for (const std::shared_ptr<SessionElement>& session : state.m_sessions) {
+    for (const std::shared_ptr<SessionElement>& session : std::views::reverse(state.m_sessions)) {
         const bool is_hard = session->m_reserve_share > 0;
         if (!is_hard && !async_on_realtime_threads_locked(state, *session)) { continue; }
         (is_hard ? hard : async).add_session(session->m_handler, session->m_session_id);

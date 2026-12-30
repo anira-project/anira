@@ -50,7 +50,9 @@ TEST(LogSinkAllocation, ARecordWhoseDispatchCannotAllocateLeavesNoSinkInFlight) 
     const anira_test::Context context(0, ANIRA_WAIT_BLOCKING, ANIRA_LOG_WARNING);
     for (uint64_t nth = 1;; ++nth) {
         SCOPED_TRACE(nth);
-        std::atomic<int> calls{0};
+        // Static: a sink whose removal never returned stays registered with this address.
+        static std::atomic<int> calls{0};
+        calls.store(0);
         const anira::detail::LogSinkId first =
             anira::detail::add_log_sink(count_record, &calls, ANIRA_LOG_WARNING);
         const anira::detail::LogSinkId second =
