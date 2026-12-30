@@ -63,16 +63,18 @@ directory decides the binary (``test/CMakeLists.txt``).
 - The exhaustive searches of ``test_scheduler`` (``test/scheduler/test_UnitProtocol.cpp``,
   ``test/scheduler/test_HardShares.cpp``, #342) reach every small state of the units' protocol of
   the two run lists (thread objects of each kind made and destroyed, Async jobs of both classes, a
-  session whose jobs run one at a time, picks, races of two and three picks through the pick seam, a
-  thread object made or destroyed, a Hard place or a job submitted inside a pick, a pick between a
-  submit's push and its post, jobs' ends, the Hard places) and of the Hard places across prepares
-  (two handlers' prepares, builds of each kind, failures, destroys, beside threads and Async
-  places), on the production objects without a thread, each state by replaying the events that
-  reached it. After every event they assert that a semaphore with an idle thread and a job its
-  threads may start holds a unit, that every pending job some thread serves runs, that a prepare
-  keeps its handler's places until a session takes them over, and that no place leaks; a path that
-  breaks one prints its events. The units' search takes about thirty seconds in a Debug build; it is
-  skipped under ThreadSanitizer, since it runs no second thread.
+  session whose jobs run one at a time, picks, races of two and three picks through the pick seam,
+  and inside a pick at each seam point a thread object made or destroyed, a Hard place, a job
+  submitted, or another thread's pick and its job's end; a pick between a submit's push and its
+  post, jobs' ends, the Hard places) and of the Hard places across prepares (two handlers' prepares,
+  builds of each kind, failures, destroys, beside threads and Async places), on the production
+  objects without a thread, each state by replaying the events that reached it. After every event
+  they assert that a semaphore with an idle thread and a job its threads may start holds a unit,
+  that every pending job some thread serves runs, that a prepare keeps its handler's places until a
+  session takes them over, and that no place leaks, and they assert that something ran inside a pick
+  at every seam point; a path that breaks one prints its events. The units' search takes about
+  thirty seconds in a Debug build; it is skipped under ThreadSanitizer, since it runs no second
+  thread.
 - ``test_clock`` (``test/abi/test_DriverClock.cpp``) is a binary of its own because it defines
   ``clock_gettime`` and ``gettimeofday`` (``test/support/clock_probe.h``): ELF symbol interposition
   binds every clock read of the process to them, the C++ runtime's included, and they count the
