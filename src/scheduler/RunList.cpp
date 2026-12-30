@@ -50,22 +50,20 @@ bool offer_is_open(const SessionElement& session, const ChunkRef& ref) noexcept 
     return session.offer_chunk(ref.m_entry, ref.sequence()) != nullptr;
 }
 
-/// The ring head of `session` that a thread could start now, read into `head` and `ref` (with the
-/// ring's tail at that read, `tail`): none while a thread holds a session whose chunks run one at
-/// a time, none for an empty ring, none for an Async job while every chunk of its session's pool
-/// runs one (the thread that gives one
+/// The ring head of `session` that a thread could start now, read into `head` and `ref`: none
+/// while a thread holds a session whose chunks run one at a time, none for an empty ring, none
+/// for an Async job while every chunk of its session's pool runs one (the thread that gives one
 /// back looks at the list behind its release), none for an Async job while the Hard reserve
 /// (`reserve`, when the job would run on a thread that serves REALTIME work) leaves no place
 /// (likewise), and none while every instance of the head's model is busy (likewise). An offer's
 /// own check (offer_is_open) is the caller's.
 bool head_may_start(const SessionElement& session,
                     uint64_t& head,
-                    uint64_t& tail,
                     ChunkRef& ref,
                     const Reserve* reserve) noexcept {
     const Actor& actor = session.m_actor;
     if (actor.one_at_a_time() && actor.held()) { return false; }
-    if (!actor.peek(head, tail, ref)) { return false; }
+    if (!actor.peek(head, ref)) { return false; }
     if (ref.job() && session.free_job_chunks() == 0) { return false; }
     if (ref.job() && reserve != nullptr && !reserve->may_take()) { return false; }
     return ref.m_model == nullptr || ref.m_model->free_instances() > 0;
@@ -331,15 +329,14 @@ bool RunList::take(Reader reader, Taken& out, Reserve* reserve) noexcept {
     const auto owe_for_push_look = [&owes](size_t startable) noexcept {
         if (startable > 1) { owes = true; }
     };
-    // Whether no chunk was behind the one at `head` at the scan's read of `tail`, before this
-    // pick's claim: its push's look may still be ahead of the claim. A driver pushes a chunk,
-    // looks, then pushes the next, so a chunk with another behind it at that read had its look
-    // before the read, and so before the claim (all sequentially consistent: the look's loads,
-    // the next push's tail, the read, the claim). A tail read behind the claim (the hold path's
-    // peek) proves nothing: the look may have read the claim and the next push followed it. A
-    // tail only grows, so the scan's read holds for a later head (a holder ran the scan's).
-    const auto last_on_ring = [](uint64_t head, uint64_t tail) noexcept {
-        return tail <= head + 1;
+    // Whether the push's look of the chunk at `head` was not marked (Actor::mark_looked) at the
+    // read of `looked`, before this pick's claim: the look may still be ahead of the claim. A
+    // mark read there (release, acquire) puts the look's loads before the claim, so they read
+    // nothing it wrote. A mark read behind the claim proves nothing: the look may have read the
+    // claim and marked behind it. The mark only grows, so a read for the scan's head holds for a
+    // later one (a holder ran the scan's).
+    const auto look_pending = [](uint64_t head, uint64_t looked) noexcept {
+        return looked <= head;
     };
     const auto owed_across = [&owes, &owes_across]() noexcept { return owes && owes_across; };
     // Every attempt below that does not take a chunk lost a race to another thread: the last
@@ -351,7 +348,6 @@ bool RunList::take(Reader reader, Taken& out, Reserve* reserve) noexcept {
         SessionElement* chosen = nullptr;
         ChunkRef chosen_ref;
         uint64_t chosen_head = 0;
-        uint64_t chosen_tail = 0;
         // A fair-share list's floor at this scan, the chosen session's virtual time counted
         // from it, and the least virtual time of the sessions with work (queued or running).
         const uint64_t floor =
@@ -368,9 +364,8 @@ bool RunList::take(Reader reader, Taken& out, Reserve* reserve) noexcept {
                 active_min = std::min(active_min, session->m_actor.vtime());
             }
             uint64_t head = 0;
-            uint64_t tail = 0;
             ChunkRef ref;
-            if (!head_may_start(*session, head, tail, ref, reserve)) { continue; }
+            if (!head_may_start(*session, head, ref, reserve)) { continue; }
             ++startable;
             if (m_order == Order::FairShare) {
                 // The session furthest behind in virtual time, one below the floor counted at
@@ -380,7 +375,6 @@ bool RunList::take(Reader reader, Taken& out, Reserve* reserve) noexcept {
                     chosen = session;
                     chosen_ref = ref;
                     chosen_head = head;
-                    chosen_tail = tail;
                     chosen_vtime = vtime;
                 }
                 continue;
@@ -392,7 +386,6 @@ bool RunList::take(Reader reader, Taken& out, Reserve* reserve) noexcept {
                 chosen = session;
                 chosen_ref = ref;
                 chosen_head = head;
-                chosen_tail = tail;
             }
         }
         if (chosen == nullptr) {
@@ -411,6 +404,8 @@ bool RunList::take(Reader reader, Taken& out, Reserve* reserve) noexcept {
         pick_seam(PickSeamPoint::Chosen);
 #endif
         Actor& actor = chosen->m_actor;
+        // The look's mark, read before the claims below (look_pending).
+        const uint64_t chosen_looked = actor.looked();
         // The chosen session, counted at the floor when it was below (back from idle), is
         // charged from there; the floor rises to the least virtual time of the sessions with
         // work, never lowered (the kernel's minimum virtual time): a session's own running chunk
@@ -426,7 +421,6 @@ bool RunList::take(Reader reader, Taken& out, Reserve* reserve) noexcept {
 #ifdef ANIRA_TEST_SEAMS
             pick_seam(PickSeamPoint::Held);
 #endif
-            // The scan's tail stays: this peek comes behind the hold (last_on_ring).
             if (!actor.peek(chosen_head, chosen_ref)) {
                 // Another holder ran the chunk the scan saw. This let-go owes its look as a
                 // taker's does: a push that found the session held meanwhile posted nothing.
@@ -463,7 +457,7 @@ bool RunList::take(Reader reader, Taken& out, Reserve* reserve) noexcept {
                 return true;
             }
             // A Hard chunk: its push's look reads the hold.
-            const bool looks_at_claim = last_on_ring(chosen_head, chosen_tail);
+            const bool looks_at_claim = look_pending(chosen_head, chosen_looked);
             if (looks_at_claim) { owe_for_push_look(startable); }
             out = Taken{.m_session = chosen,
                         .m_entry = chosen_ref.m_entry,
@@ -580,7 +574,7 @@ bool RunList::take(Reader reader, Taken& out, Reserve* reserve) noexcept {
         }
         // A Hard chunk or an offer that claimed an instance: its push's look reads the instances.
         const bool looks_at_claim =
-            chosen_ref.m_model != nullptr && last_on_ring(chosen_head, chosen_tail);
+            chosen_ref.m_model != nullptr && look_pending(chosen_head, chosen_looked);
         if (looks_at_claim) { owe_for_push_look(startable); }
         out = Taken{.m_session = chosen,
                     .m_entry = chosen_ref.m_entry,
@@ -611,9 +605,8 @@ bool RunList::any_startable(Reader reader, const Reserve* reserve) const noexcep
         const SessionElement* const session = Section::session_of(entry);
         if (session == nullptr) { continue; }
         uint64_t head = 0;
-        uint64_t tail = 0;
         ChunkRef ref;
-        if (!head_may_start(*session, head, tail, ref, reserve)) { continue; }
+        if (!head_may_start(*session, head, ref, reserve)) { continue; }
         if (ref.offer() && !offer_is_open(*session, ref)) { continue; }
         return true;
     }

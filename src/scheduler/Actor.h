@@ -131,12 +131,24 @@ public:
     /// valid only if pop(head) succeeds afterwards.
     bool peek(uint64_t& head, ChunkRef& ref) const noexcept ANIRA_NONBLOCKING;
 
-    /// peek(), with the tail it read beside the head (sequentially consistent). On a ring of a
-    /// single producer, `tail` > `head` + 1 when an entry was pushed behind the head before the
-    /// read (RunList::take: the producer pushed it behind the head's push and that push's look);
-    /// on a ring of several producers the tail counts positions claimed, some perhaps not yet
-    /// published.
-    bool peek(uint64_t& head, uint64_t& tail, ChunkRef& ref) const noexcept ANIRA_NONBLOCKING;
+    /**
+     * @brief The single producer, behind its look at the entry it pushed last and that look's
+     * unit (RunLists::post_for_chunk): marks every entry pushed so far as looked at
+     *
+     * A release store of the tail, behind the look's loads: a pick that reads the mark (looked(),
+     * acquire) before its claim knows that the look of every entry below it read nothing the
+     * claim wrote (RunList::take, Taken::m_push_looks_at_claim). Wait-free; never on a ring of
+     * several producers (an Async job's push posts always).
+     */
+    void mark_looked() noexcept ANIRA_NONBLOCKING {
+        m_looked.store(m_tail.load(std::memory_order::relaxed), std::memory_order::release);
+    }
+
+    /// The entries whose push's look is marked (mark_looked()): an entry at an index below it had
+    /// its look before this read (acquire).
+    uint64_t looked() const noexcept ANIRA_NONBLOCKING {
+        return m_looked.load(std::memory_order::acquire);
+    }
 
     /// Consumer: takes the entry at `head` (peek()'s); false when another consumer took it.
     bool pop(uint64_t head) noexcept ANIRA_NONBLOCKING;
@@ -260,6 +272,9 @@ private:
     /// The next entry to push: the single producer's alone, or claimed by a compare-and-swap of
     /// the producers of a multi-producer ring.
     alignas(k_false_sharing_span) std::atomic<uint64_t> m_tail{0};
+    /// The entries below it had their push's look (mark_looked()): on the producer's line, which
+    /// a pick's peek reads already.
+    std::atomic<uint64_t> m_looked{0};
 };
 
 }  // namespace scheduler

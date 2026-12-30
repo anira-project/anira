@@ -129,13 +129,14 @@ struct RunLists {
      * the REALTIME list. The chunk may start when its session is not held and nothing is ahead of
      * it on the ring, where the session's chunks run one at a time (`actor`), and otherwise when
      * `model` (the model whose instance its plan claims, null for none) has a free instance. The
-     * caller counts the units and wakes once behind its call (Core::wake_for). Wait-free; one unit
-     * at most. A pick that takes the chunk between its push and this look claims what the look
-     * reads (the hold, the last instance), and the look then posts nothing: that pick owes the
-     * unit it came with when its scan saw another chunk that may start (RunList::take,
-     * Taken::m_push_looks_at_claim).
+     * caller counts the units and wakes once behind its call (Core::wake_for). Behind the look
+     * and its unit, the look's mark on the ring (Actor::mark_looked, a release store). Wait-free;
+     * one unit at most. A pick that takes the chunk between its push and this look claims what
+     * the look reads (the hold, the last instance), and the look then posts nothing: that pick,
+     * which read no mark for the chunk before its claim, owes the unit it came with when its scan
+     * saw another chunk that may start (RunList::take, Taken::m_push_looks_at_claim).
      */
-    bool post_for_chunk(const Actor& actor, const engine::Loaded* model) noexcept ANIRA_NONBLOCKING;
+    bool post_for_chunk(Actor& actor, const engine::Loaded* model) noexcept ANIRA_NONBLOCKING;
 
     /// The units a count's change owes, per semaphore (count_thread()).
     struct Posts {

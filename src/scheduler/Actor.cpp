@@ -25,6 +25,7 @@ void Actor::prepare(size_t capacity, int32_t priority, bool one_at_a_time, bool 
     m_held.store(0, std::memory_order::relaxed);
     m_head.store(0, std::memory_order::relaxed);
     m_tail.store(0, std::memory_order::relaxed);
+    m_looked.store(0, std::memory_order::relaxed);
 }
 
 uint32_t Actor::weight_of_nice(int32_t nice) noexcept {
@@ -95,14 +96,8 @@ bool Actor::push_shared(const ChunkRef& ref) noexcept ANIRA_NONBLOCKING {
 }
 
 bool Actor::peek(uint64_t& head, ChunkRef& ref) const noexcept ANIRA_NONBLOCKING {
-    uint64_t tail = 0;
-    return peek(head, tail, ref);
-}
-
-bool Actor::peek(uint64_t& head, uint64_t& tail, ChunkRef& ref) const noexcept ANIRA_NONBLOCKING {
     head = m_head.load(std::memory_order::seq_cst);
-    tail = m_tail.load(std::memory_order::seq_cst);
-    if (head == tail) { return false; }
+    if (head == m_tail.load(std::memory_order::seq_cst)) { return false; }
     const Slot& slot = m_slots[head % m_capacity];
     // Several producers: the position may be claimed and its entry not yet published.
     if (m_multi_producer && slot.m_sequence.load(std::memory_order::seq_cst) != head + 1) {

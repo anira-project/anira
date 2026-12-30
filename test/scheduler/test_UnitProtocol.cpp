@@ -899,7 +899,7 @@ private:
     /// the chunk may start (woken for at once: the driver's wake behind its call). Whether it
     /// posted.
     bool look_after_push(Session session) {
-        const anira::SessionElement& pushed = element(session);
+        anira::SessionElement& pushed = element(session);
         if (session != Session::H) {
             m_lists.post_for_job(pushed);
             return true;

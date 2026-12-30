@@ -2161,10 +2161,10 @@ void Core::push_offers(const std::shared_ptr<SessionElement>& session,
     scheduler::Actor& actor = session->m_actor;
     scheduler::RunLists& lists = existing_state().m_lists;
     // A unit per offer that may start now (an instance of its model free, the look behind its
-    // own push: scheduler::RunLists::post_for_chunk; a hybrid session's chunks never run one at a
-    // time), each added at once, and one wake for all of them behind the loop. An offer without
-    // one waits for a thread's release and its look; the driver thread runs whatever nobody
-    // claimed in any case.
+    // own push, and its mark: scheduler::RunLists::post_for_chunk; a hybrid session's chunks never
+    // run one at a time), each added at once, and one wake for all of them behind the loop. An
+    // offer without one waits for a thread's release and its look; the driver thread runs whatever
+    // nobody claimed in any case.
     uint32_t units = 0;
     for (size_t i = 1; i < count; ++i) {
         const SessionElement::ThreadSafeStruct& chunk = *stream.m_batch[i];
