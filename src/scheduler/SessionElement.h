@@ -1074,12 +1074,6 @@ public:
     /// handler before the session's prepare, read by Core::prepare_session.
     int32_t m_nice = 0;
 
-    /// The parallel inferences the session holds in the Hard reserve (scheduler::Reserve): a Hard
-    /// session's on the inference threads, set by its prepare (which first takes over the places
-    /// a re-prepare of its handler held, Core::ReserveHold) and given back by its release or its
-    /// next prepare (Core::prepare_session); a re-prepare's hold moves it out of the session
-    /// meanwhile. Control thread, under the lifecycle lock.
-    uint32_t m_reserve_share = 0;
     /// Whether the session's prepare ran its part on the inference threads (Core::prepare_session
     /// sets it under the lifecycle lock, before the groups' start re-reads the reserve's Warning,
     /// and nothing clears it: the release unregisters the session in the same critical section):

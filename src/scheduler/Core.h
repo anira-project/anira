@@ -1182,7 +1182,7 @@ public:
      * on the threads the next session needs, and hold them to their ends (no job is
      * interrupted). Made ahead of the release (anira_handler_prepare), the hold keeps the places
      * counted until the prepare of the next Hard session on the inference threads takes them
-     * over (adopt_held_share_locked(); an inline build does not, since under
+     * over (scheduler::HardShares::prepare(); an inline build does not, since under
      * ANIRA_EXECUTION_AUTO a worker build may follow it, and an Async build gives them back at
      * its own prepare), or gives them back at its destruction when none did (the prepare built
      * an inline session, or failed first). Only a handler with places makes an entry. A
@@ -1342,18 +1342,14 @@ private:
                                                uint32_t grows_class);
 
     /**
-     * @brief Sets a session's places in the Hard reserve (D15, scheduler::Reserve): a Hard
-     * session's parallel inferences on the inference threads at its prepare, 0 at its release
+     * @brief Applies a change of the Hard sessions' places (scheduler::HardShares: a session's
+     * prepare or release, a re-prepare's hold's end) to the Hard reserve (D15)
      *
-     * Posts a unit on the REALTIME list's semaphore per place the reserve's limit gained (an
-     * Async chunk the reserve held back may start). Called with the lifecycle lock held.
+     * RunLists::add_hard posts a unit on the REALTIME list's semaphore per place the reserve's
+     * limit gained (an Async chunk the reserve held back may start). Called with the lifecycle
+     * lock held.
      */
-    static void set_reserve_share_locked(State& state, SessionElement& session, uint32_t share);
-
-    /// Takes over the places a re-prepare of the session's handler holds (ReserveHold) into the
-    /// session's share, which set_reserve_share_locked() then replaces in one step. Called with
-    /// the lifecycle lock held.
-    static void adopt_held_share_locked(State& state, SessionElement& session);
+    static void apply_hard_change_locked(State& state, int32_t change) noexcept;
 
     /**
      * @brief Updates State::m_reserve_covers_threads to the counts as they are, and says

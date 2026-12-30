@@ -41,6 +41,7 @@
 #include "ChunkDeadline.h"
 #include "CompletionWord.h"
 #include "FigureKey.h"
+#include "HardShares.h"
 #include "InferenceThread.h"
 #include "JobTable.h"
 #include "RunList.h"
@@ -226,10 +227,10 @@ struct Core::State {
      */
     scheduler::RunLists m_lists;
 
-    /// The Hard reserve's places of a handler's previous session that a re-prepare holds
-    /// (Core::ReserveHold) until its new session's prepare takes them over: the handler and the
-    /// places. Under the lifecycle lock.
-    std::vector<std::pair<const anira_handler*, uint32_t>> m_held_shares;
+    /// The Hard sessions' places in the Hard reserve, per session and across a re-prepare
+    /// (Core::ReserveHold): its total is the reserve's count of Hard inferences. Under the
+    /// lifecycle lock.
+    scheduler::HardShares m_hard_shares;
 
     /// Whether the Hard reserve covers every thread that serves REALTIME work while Async work
     /// runs on them (update_reserve_covers_threads_locked): the change that makes it so (a prepare,
@@ -1710,7 +1711,7 @@ void Core::release_session(const std::shared_ptr<SessionElement>& session) {
     {
         const std::scoped_lock<detail::LifecycleMutex> lifecycle_lock(state.m_lifecycle_mutex);
         // Its places in the Hard reserve back (an Async chunk the reserve held may start).
-        set_reserve_share_locked(state, *session, 0);
+        apply_hard_change_locked(state, state.m_hard_shares.release(session.get()));
         unregister_session_locked(state, session);
         reread_reserve_warning_locked(state);
         was_last_user = !has_users_locked(state);
@@ -1949,20 +1950,21 @@ void Core::prepare_session(const std::shared_ptr<SessionElement>& session,
         // own executor is not an inference thread's), one for a session whose chunks run one at
         // a time.
         const std::scoped_lock<detail::LifecycleMutex> lifecycle_lock(state.m_lifecycle_mutex);
-        // A re-prepare's places of the handler's previous session first (ReserveHold): a Hard
-        // session's share below replaces them in one step, so no place opens between the two
-        // sessions; an Async session takes none, and they go back before its start re-reads the
-        // Warning.
-        adopt_held_share_locked(state, *session);
-        if (!session->has_jobs()) {
-            const bool driver_executor =
-                session->execution() == ANIRA_EXECUTION_HYBRID && !session->stateful();
-            const uint32_t share =
-                std::max<uint32_t>(session->m_num_instances - (driver_executor ? 1U : 0U), 1U);
-            set_reserve_share_locked(state, *session, share);
-        } else {
-            set_reserve_share_locked(state, *session, 0);
-        }
+        // The share replaces the places a re-prepare of the handler's previous session holds
+        // (ReserveHold) in one step, so no place opens between the two sessions; an Async session
+        // takes none, and they go back before its start re-reads the Warning (HardShares).
+        const bool driver_executor =
+            session->execution() == ANIRA_EXECUTION_HYBRID && !session->stateful();
+        const uint32_t share =
+            std::max<uint32_t>(session->m_num_instances - (driver_executor ? 1U : 0U), 1U);
+        apply_hard_change_locked(
+            state,
+            state.m_hard_shares.prepare(session.get(),
+                                        session->m_handler,
+                                        session->has_jobs()
+                                            ? scheduler::HardShares::Build::AsyncOnThreads
+                                            : scheduler::HardShares::Build::HardOnThreads,
+                                        share));
         // From here on the reserve's facts read the session (async_on_realtime_threads_locked),
         // and the groups' start re-reads the Warning, the share included (a start that throws
         // leaves the re-read to the release that follows, which re-reads it as every change).
@@ -1970,9 +1972,13 @@ void Core::prepare_session(const std::shared_ptr<SessionElement>& session,
         start_groups_locked(state);
     } else {
         // An inline session holds no place: a re-prepare's held places wait for the worker build
-        // that may follow it (ANIRA_EXECUTION_AUTO), or go back at the hold's end.
+        // that may follow it (ANIRA_EXECUTION_AUTO), or go back at the hold's end (HardShares).
         const std::scoped_lock<detail::LifecycleMutex> lifecycle_lock(state.m_lifecycle_mutex);
-        set_reserve_share_locked(state, *session, 0);
+        apply_hard_change_locked(state,
+                                 state.m_hard_shares.prepare(session.get(),
+                                                             session->m_handler,
+                                                             scheduler::HardShares::Build::Inline,
+                                                             0));
         reread_reserve_warning_locked(state);
     }
 
@@ -3061,17 +3067,7 @@ Core::ReserveHold::ReserveHold(const anira_handler* handler) : m_handler(handler
     if (handler == nullptr || !has_core()) { return; }
     State& state = existing_state();
     const std::scoped_lock<detail::LifecycleMutex> lifecycle_lock(state.m_lifecycle_mutex);
-    const auto holds_places = [handler](const std::shared_ptr<SessionElement>& session) {
-        return session->m_handler == handler && session->m_reserve_share > 0;
-    };
-    if (std::ranges::none_of(state.m_sessions, holds_places)) { return; }
-    // The entry first: once a share moves into it, nothing may fail and leave the share nowhere.
-    std::pair<const anira_handler*, uint32_t>& held = state.m_held_shares.emplace_back(handler, 0);
-    for (const std::shared_ptr<SessionElement>& session : state.m_sessions) {
-        if (session->m_handler != handler) { continue; }
-        held.second += session->m_reserve_share;
-        session->m_reserve_share = 0;  // the reserve's count of Hard inferences keeps it
-    }
+    state.m_hard_shares.hold(handler);  // the reserve's count of Hard inferences keeps them
 }
 
 Core::ReserveHold::~ReserveHold() {
@@ -3081,39 +3077,14 @@ Core::ReserveHold::~ReserveHold() {
     // No session took the places over (the prepare built an inline session, or failed first):
     // they go back, a job the reserve held back may start, and the Warning is re-read, as at
     // every change of the counts.
-    const auto held = std::ranges::find(state.m_held_shares, m_handler, [](const auto& entry) {
-        return entry.first;
-    });
-    if (held == state.m_held_shares.end()) { return; }
-    const uint32_t gained = state.m_lists.m_reserve.add_hard(-static_cast<int32_t>(held->second));
-    state.m_held_shares.erase(held);
-    if (gained > 0) {
-        state.m_lists.m_realtime.post(gained);
-        scheduler::InferenceThread::notify_work();
-    }
+    apply_hard_change_locked(state, state.m_hard_shares.end_hold(m_handler));
     reread_reserve_warning_locked(state);
 }
 
-void Core::adopt_held_share_locked(State& state, SessionElement& session) {
-    const auto held = std::ranges::find(state.m_held_shares,
-                                        session.m_handler,
-                                        [](const auto& entry) { return entry.first; });
-    if (held == state.m_held_shares.end()) { return; }
-    session.m_reserve_share += held->second;
-    state.m_held_shares.erase(held);
-}
-
-void Core::set_reserve_share_locked(State& state, SessionElement& session, uint32_t share) {
-    const uint32_t gained = state.m_lists.m_reserve.add_hard(
-        static_cast<int32_t>(share) - static_cast<int32_t>(session.m_reserve_share));
-    session.m_reserve_share = share;
-    // A place the reserve gained: an Async chunk it held back may start, a unit on the REALTIME
-    // list's semaphore for it (every chunk the reserve holds runs on its threads; a spurious unit
-    // at worst).
-    if (gained > 0) {
-        state.m_lists.m_realtime.post(gained);
-        scheduler::InferenceThread::notify_work();
-    }
+void Core::apply_hard_change_locked(State& state, int32_t change) noexcept {
+    // A place the reserve gained: an Async chunk it held back may start (RunLists::add_hard posts
+    // its unit on the REALTIME semaphore), and a parked Worker looks.
+    if (state.m_lists.add_hard(change) > 0) { scheduler::InferenceThread::notify_work(); }
 }
 
 namespace {
@@ -3221,11 +3192,13 @@ void Core::warn_reserve_covers_threads_locked(const State& state) noexcept {
     HandlerNames hard;
     HandlerNames async;
     for (const std::shared_ptr<SessionElement>& session : std::views::reverse(state.m_sessions)) {
-        const bool is_hard = session->m_reserve_share > 0;
+        const bool is_hard = state.m_hard_shares.share_of(session.get()) > 0;
         if (!is_hard && !async_on_realtime_threads_locked(state, *session)) { continue; }
         (is_hard ? hard : async).add_session(session->m_handler, session->m_session_id);
     }
-    for (const auto& held : state.m_held_shares) { hard.add_held(held.first); }
+    for (const scheduler::HardShares::Held& held : state.m_hard_shares.held()) {
+        hard.add_held(static_cast<const anira_handler*>(held.first));
+    }
     // The remedies: more threads that serve REALTIME work (the realtime count, the normal count
     // when the realtime threads are SHARED, or a host thread), which holds for every shape of the
     // groups; or the Async work on threads of its own (NORMAL on normal threads that serve it
