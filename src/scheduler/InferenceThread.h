@@ -90,7 +90,7 @@ public:
      * @param group The thread's group: its name and OS class at start()
      * @param work_classes The work the thread takes (ANIRA_THREAD_REALTIME, ANIRA_THREAD_NORMAL,
      *                     ORed): counted in `lists` (the Hard reserve's threads, the routes of
-     *                     NORMAL units) for the object's life
+     *                     NORMAL units) from enter_lists() to the object's destruction
      * @param policy The OS policy start() applies, resolved (capi::resolved_policy): the policy
      *               of the group that runs the thread's work (Core::make_inference_thread); none
      *               for the AUTO policy of the thread's own group. Without effect on WebAssembly.
@@ -131,6 +131,20 @@ public:
     RunList& sleep_list() const noexcept {
         return takes_realtime_work() ? m_lists.m_realtime : m_lists.m_normal;
     }
+
+    /**
+     * @brief Counts the object's work classes in the lists (RunLists::count_thread: the Hard
+     * reserve's threads, the routes of NORMAL units) and posts what that owes; once
+     *
+     * Control thread, under the core's lifecycle lock or for an object no other thread knows
+     * yet: a host's thread object at its making (Core::make_inference_thread), since it serves
+     * from then on (a host may pump execute() without starting it), and a thread group's at its
+     * start (Core::start_groups_locked), since a group grows at a session's create and starts at
+     * its prepare, which may fail in between: an object made but never started must neither
+     * raise the reserve's limit nor move the route of NORMAL units. Counted out at the object's
+     * destruction.
+     */
+    void enter_lists() noexcept;
 
     ~InferenceThread();
 
@@ -540,7 +554,30 @@ private:
     static constexpr uint32_t k_posted_normal = 2U;
 
 private:
+    /// The object among the users of the lists (RunLists::m_objects) for its whole life: made
+    /// ahead of the reader slots and destroyed behind every touch of the lists, so that the core
+    /// that holds them is not freed under the object (Core::release_core_if_idle).
+    class ListsUser {
+    public:
+        explicit ListsUser(RunLists& lists) noexcept : m_lists(lists) {
+            m_lists.m_objects.fetch_add(1, std::memory_order::seq_cst);
+        }
+        ~ListsUser() { m_lists.m_objects.fetch_sub(1, std::memory_order::seq_cst); }
+        ListsUser(const ListsUser&) = delete;
+        ListsUser& operator=(const ListsUser&) = delete;
+        ListsUser(ListsUser&&) = delete;
+        ListsUser& operator=(ListsUser&&) = delete;
+
+    private:
+        RunLists& m_lists;
+    };
+
+    /// Posts the units a count's change owes (RunLists::count_thread), with the wake word.
+    void post(const RunLists::Posts& posts) noexcept;
+
     RunLists& m_lists;                    ///< The run lists whose chunks the thread takes
+    ListsUser m_object;                   ///< The object among the lists' users
+    bool m_counted = false;               ///< Counted in the lists (enter_lists())
     RunList::Reader m_realtime_reader;    ///< Its reader slot of the REALTIME list
     RunList::Reader m_normal_reader;      ///< Its reader slot of the NORMAL list
     anira_wait_strategy m_wait_strategy;  ///< How run_loop() waits for work while no chunk may

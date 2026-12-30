@@ -13,6 +13,7 @@
 #include <utility>
 
 #include "../engines/Adapter.h"
+#include "../utils/AtomicMax.h"
 #include "../utils/RealtimeSanitizer.h"
 #include "Actor.h"
 #include "Reserve.h"
@@ -30,6 +31,17 @@ bool goes_before(int32_t priority,
                  int64_t chosen_deadline_ns) noexcept {
     if (priority != chosen_priority) { return priority > chosen_priority; }
     return deadline_ns < chosen_deadline_ns;
+}
+
+/// Whether `session` has work, a chunk on its ring or one running, for the fair share's floor
+/// (RunList::take): its running count read on either side of the ring's, so that a session whose
+/// job ends as the next one is pushed, or whose next job is taken as the look reads its ring,
+/// still reads busy (two reads that agree on idle saw it idle in between).
+bool has_work(const SessionElement& session) noexcept {
+    const std::atomic<int>& running = *session.m_active_inferences;
+    if (running.load(std::memory_order::seq_cst) > 0) { return true; }
+    if (!session.m_actor.empty()) { return true; }
+    return running.load(std::memory_order::seq_cst) > 0;
 }
 
 /// Whether the offer `ref` still names an unclaimed chunk of `session` (the driver thread has not
@@ -317,9 +329,7 @@ bool RunList::take(Reader reader, Taken& out, Reserve* reserve) noexcept {
             SessionElement* const session =
                 Section::session_of(table.m_entries[(start + i) % count]);
             if (session == nullptr) { continue; }
-            if (m_order == Order::FairShare &&
-                (!session->m_actor.empty() ||
-                 session->m_active_inferences->load(std::memory_order::relaxed) > 0)) {
+            if (m_order == Order::FairShare && has_work(*session)) {
                 active_min = std::min(active_min, session->m_actor.vtime());
             }
             uint64_t head = 0;
@@ -360,9 +370,7 @@ bool RunList::take(Reader reader, Taken& out, Reserve* reserve) noexcept {
         // keeps it from passing that session.
         if (m_order == Order::FairShare) {
             actor.lift_vtime(floor);
-            uint64_t seen = m_floor.load(std::memory_order::relaxed);
-            while (active_min != UINT64_MAX && active_min > seen &&
-                   !m_floor.compare_exchange_weak(seen, active_min, std::memory_order::relaxed)) {}
+            if (active_min != UINT64_MAX) { detail::raise_to(m_floor, active_min); }
         }
         if (actor.one_at_a_time()) {
             // The hold first: from it on this thread alone pops the session's ring, so its head

@@ -6,7 +6,6 @@
 #include <anira/abi/thread.h>
 #include <tanh/core/threading/Thread.h>
 
-#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -137,46 +136,6 @@ const char* thread_name(ThreadGroup group) noexcept {
     return group == ThreadGroup::Realtime ? "anira-realtime" : "anira-normal";
 }
 
-namespace {
-
-/// Counts a thread object's work in `lists` (+1 at its making, -1 at its destruction): the Hard
-/// reserve's threads and the routes of NORMAL units (RunLists), then the posts the new counts
-/// owe. A thread that serves REALTIME work adds a place to the reserve: an Async chunk the full
-/// reserve held back may start, a unit on the REALTIME list's semaphore for it. A count that
-/// moves the route of NORMAL units (RunLists::normal_on_realtime) posts on the new route as many
-/// units as threads may sleep there: a unit posted on the old route for a NORMAL chunk may have
-/// met a thread that no longer takes NORMAL work and been dropped. Spurious units at worst.
-void count_work(RunLists& lists, uint32_t work_classes, int32_t delta) noexcept {
-    const bool route_before = lists.normal_on_realtime();
-    const uint32_t limit_before = lists.m_reserve.limit();
-    const bool realtime = (work_classes & ANIRA_THREAD_REALTIME) != 0;
-    const bool normal = (work_classes & ANIRA_THREAD_NORMAL) != 0;
-    if (realtime) { lists.m_reserve.add_thread(delta); }
-    if (normal && realtime) {
-        lists.m_normal_beside_realtime.fetch_add(static_cast<uint32_t>(delta),
-                                                 std::memory_order::seq_cst);
-    } else if (normal) {
-        lists.m_normal_alone.fetch_add(static_cast<uint32_t>(delta), std::memory_order::seq_cst);
-    }
-    const uint32_t limit_after = lists.m_reserve.limit();
-    uint32_t realtime_units = limit_after > limit_before ? limit_after - limit_before : 0;
-    uint32_t normal_units = 0;
-    if (lists.normal_on_realtime() != route_before) {
-        if (lists.normal_on_realtime()) {
-            realtime_units += std::max<uint32_t>(lists.m_reserve.threads(), 1);
-        } else {
-            normal_units =
-                std::max<uint32_t>(lists.m_normal_alone.load(std::memory_order::seq_cst), 1);
-        }
-    }
-    if (realtime_units == 0 && normal_units == 0) { return; }
-    lists.m_realtime.post(realtime_units);
-    lists.m_normal.post(normal_units);
-    InferenceThread::notify_work();
-}
-
-}  // namespace
-
 InferenceThread::InferenceThread(RunLists& lists,
                                  anira_wait_strategy wait_strategy,
                                  ThreadGroup group,
@@ -184,22 +143,35 @@ InferenceThread::InferenceThread(RunLists& lists,
                                  const std::optional<anira_thread_policy>& policy,
                                  const detail::BackoffSchedule& backoff)
     : m_lists(lists)
+    , m_object(lists)
     , m_realtime_reader(lists.m_realtime.acquire_reader())
     , m_normal_reader(lists.m_normal.acquire_reader())
     , m_wait_strategy(wait_strategy)
     , m_group(group)
     , m_policy(policy.value_or(capi::resolved_policy(ANIRA_THREAD_POLICY_INIT, group)))
     , m_work_classes(work_classes)
-    , m_backoff(backoff) {
-    count_work(m_lists, m_work_classes, 1);
-}
+    , m_backoff(backoff) {}
 
 InferenceThread::~InferenceThread() {
     stop();
-    count_work(m_lists, m_work_classes, -1);
-    // Behind the join: the slots' next users start after this one ended.
+    if (m_counted) { post(m_lists.count_thread(m_work_classes, /*joins=*/false)); }
+    // Behind the join: the slots' next users start after this one ended. The object's count in
+    // the lists' users goes last (m_object, a member declared ahead of the slots).
     m_lists.m_realtime.release_reader(m_realtime_reader);
     m_lists.m_normal.release_reader(m_normal_reader);
+}
+
+void InferenceThread::enter_lists() noexcept {
+    if (m_counted) { return; }
+    m_counted = true;
+    post(m_lists.count_thread(m_work_classes, /*joins=*/true));
+}
+
+void InferenceThread::post(const RunLists::Posts& posts) noexcept {
+    if (posts.m_realtime == 0 && posts.m_normal == 0) { return; }
+    m_lists.m_realtime.post(posts.m_realtime);
+    m_lists.m_normal.post(posts.m_normal);
+    notify_work();
 }
 
 #ifndef __EMSCRIPTEN__
@@ -635,25 +607,35 @@ bool InferenceThread::pick_and_run(bool looping) {
     if (takes_realtime_work()) {
         // REALTIME work first, Async chunks within the Hard reserve; then NORMAL work while its
         // units come to this semaphore (RunLists::normal_on_realtime), within the reserve too.
+        // Not after a pick refused for its busy reader slot (UnitToASleeper): the slot's other
+        // user picks the NORMAL list next as well, and this loop sleeps through that pick, which
+        // it must not do with a chunk in hand.
         took = m_lists.m_realtime.take(m_realtime_reader, taken, &m_lists.m_reserve);
         realtime_owed = taken.m_owed;
-        if (!took && m_lists.normal_on_realtime()) {
+        if (!took && realtime_owed != Owed::UnitToASleeper && m_lists.normal_on_realtime()) {
             took = m_lists.m_normal.take(m_normal_reader, taken, &m_lists.m_reserve);
             normal_owed = taken.m_owed;
         }
     } else {
-        // A thread that takes NORMAL work alone: NORMAL units come to its semaphore (it is
-        // counted, RunLists::m_normal_alone), and no reserve holds its chunks.
+        // A thread that takes NORMAL work alone: NORMAL units come to its semaphore while it is
+        // counted, and no reserve holds its chunks.
         took = m_lists.m_normal.take(m_normal_reader, taken, nullptr);
         normal_owed = taken.m_owed;
     }
+    // A unit the NORMAL pick owes goes to the semaphore it picked under (this thread's own: it
+    // may stand for a place of the reserve a REALTIME job waits for), and to the route of NORMAL
+    // units as well where that moved meanwhile (a thread object counted in or out).
+    RunList& picked_under = sleep_list();
+    RunList& normal_route = *m_lists.route(ANIRA_THREAD_NORMAL).m_list;
     // The thread's own next look comes at once only when it took nothing inside its loop; it
     // takes one unit itself at most, and a second owed unit wakes a sleeper.
     bool next_look_now = !took && looping;
     bool pause = false;
     for (const auto& [owed, route] :
          {std::pair<Owed, RunList*>{realtime_owed, &m_lists.m_realtime},
-          std::pair<Owed, RunList*>{normal_owed, &m_lists.normal_route()}}) {
+          std::pair<Owed, RunList*>{normal_owed, &picked_under},
+          std::pair<Owed, RunList*>{&normal_route == &picked_under ? Owed::Nothing : normal_owed,
+                                    &normal_route}}) {
         switch (owed) {
             case Owed::Nothing: break;
             case Owed::Unit:

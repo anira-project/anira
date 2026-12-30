@@ -1316,6 +1316,11 @@ private:
      */
     static bool reserve_covers_threads_locked(State& state);
 
+    /// Whether a registered session is an Async one whose work runs on the threads that serve
+    /// REALTIME work: REALTIME work, or NORMAL work while it rides there
+    /// (scheduler::RunLists::normal_on_realtime). Called with the lifecycle lock held.
+    static bool async_on_realtime_threads_locked(const State& state, const SessionElement& session);
+
     /// The Warning of D15 for reserve_covers_threads_locked(): the Hard and Async sessions, the
     /// threads, the remedy. Called with the lifecycle lock held.
     static void warn_reserve_covers_threads_locked(const State& state);

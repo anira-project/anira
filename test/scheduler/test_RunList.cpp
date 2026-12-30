@@ -687,31 +687,6 @@ TEST(RunList, APopThatLeavesAStartableJobOwesAUnit) {
 
 // ---- the Hard reserve (#342) ------------------------------------------------------------------
 
-// The reserve's limit: the threads that serve REALTIME work minus the Hard sessions' parallel
-// inferences, one when the Hard sessions reserve them all (Async work takes one anyway).
-TEST(RunList, TheReservesLimitIsTheThreadsTheHardSessionsLeaveAndAtLeastOne) {
-    Reserve reserve;
-    EXPECT_EQ(reserve.limit(), 1U) << "no thread yet";
-    reserve.add_thread(3);
-    EXPECT_EQ(reserve.limit(), 3U);
-    reserve.add_hard(2);
-    EXPECT_EQ(reserve.limit(), 1U);
-    reserve.add_hard(5);
-    EXPECT_EQ(reserve.limit(), 1U) << "every thread reserved: one all the same";
-    reserve.add_hard(-7);
-    reserve.add_thread(-1);
-    EXPECT_EQ(reserve.limit(), 2U);
-    EXPECT_TRUE(reserve.try_claim());
-    EXPECT_TRUE(reserve.try_claim());
-    EXPECT_FALSE(reserve.try_claim()) << "the limit holds";
-    EXPECT_FALSE(reserve.may_take());
-    EXPECT_EQ(reserve.high_water(), 2U);
-    reserve.release();
-    EXPECT_TRUE(reserve.may_take());
-    reserve.release();
-    EXPECT_EQ(reserve.running(), 0U);
-}
-
 // An Async job taken by a thread that serves REALTIME work claims a place of the reserve after the
 // chunk of its pool (Taken::m_reserved): with the reserve full, a job waits though its pool and
 // its model have room, and the look finds nothing for it; a Hard chunk never waits for the
@@ -722,7 +697,8 @@ TEST(RunList, AJobWaitsForAPlaceOfTheHardReserve) {
     const JobStandIn jobs(50, 4, 8);
     const StandIn hard(90, 2);
     Reserve reserve;
-    reserve.add_thread(2);
+    reserve.add_thread(true);
+    reserve.add_thread(true);
     reserve.add_hard(1);
     RunList list;
     const RunList::Reader reader = list.acquire_reader();

@@ -395,6 +395,45 @@ TEST(AbiThreadGroups, ANormalHostThreadTakesRealtimeWorkOnlyUnderARealtimeShared
     }
 }
 
+#if !defined(__EMSCRIPTEN__)
+// #334's run-time check compares what the two groups got: on Linux the kernel's policies first
+// (SCHED_FIFO and SCHED_RR above SCHED_OTHER and SCHED_BATCH, those above SCHED_IDLE), then two
+// real-time threads by their priority and two others by their nice; elsewhere the level in
+// effect. Equal is not above.
+TEST(AbiThreadGroups, TheRealtimeThreadsAreAboveTheNormalOnesByWhatEachGot) {
+    using thl::core::ThreadPriority;
+    using thl::core::ThreadState;
+    const auto state = [](ThreadPriority level, int policy, int fifo, int nice) {
+        ThreadState granted;
+        granted.m_priority = level;
+        granted.m_linux.m_policy = policy;
+        granted.m_linux.m_fifo_priority = fifo;
+        granted.m_linux.m_nice = nice;
+        return granted;
+    };
+#if defined(__linux__)
+    const ThreadState fifo_4 = state(ThreadPriority::RealTime, SCHED_FIFO, 4, 0);
+    const ThreadState fifo_2 = state(ThreadPriority::RealTime, SCHED_FIFO, 2, 0);
+    const ThreadState nice_0 = state(ThreadPriority::Normal, SCHED_OTHER, 0, 0);
+    const ThreadState nice_m10 = state(ThreadPriority::VeryHigh, SCHED_OTHER, 0, -10);
+    const ThreadState idle = state(ThreadPriority::Background, SCHED_IDLE, 0, 19);
+    EXPECT_TRUE(anira::capi::scheduled_above(fifo_4, nice_0));
+    EXPECT_TRUE(anira::capi::scheduled_above(fifo_4, fifo_2));
+    EXPECT_FALSE(anira::capi::scheduled_above(fifo_2, fifo_4));
+    EXPECT_TRUE(anira::capi::scheduled_above(nice_m10, nice_0));
+    EXPECT_FALSE(anira::capi::scheduled_above(nice_0, nice_0))
+        << "a refused level: level with them";
+    EXPECT_FALSE(anira::capi::scheduled_above(nice_0, fifo_2));
+    EXPECT_TRUE(anira::capi::scheduled_above(nice_0, idle));
+#else
+    const ThreadState realtime = state(ThreadPriority::RealTime, 0, 0, 0);
+    const ThreadState normal = state(ThreadPriority::Normal, 0, 0, 0);
+    EXPECT_TRUE(anira::capi::scheduled_above(realtime, normal));
+    EXPECT_FALSE(anira::capi::scheduled_above(normal, normal));
+#endif
+}
+#endif
+
 // A host thread waits by the idle wait of the group whose work it runs: under a realtime
 // ANIRA_THREADS_SHARED a thread of the REALTIME class runs the normal threads' work and waits by
 // their idle wait, the one the latency's pickup margin follows, not by the realtime threads'

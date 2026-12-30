@@ -8,6 +8,8 @@
 #include <cstdint>
 #include <memory>
 
+#include "../utils/AtomicMax.h"
+
 namespace anira {
 
 namespace engine {
@@ -186,11 +188,7 @@ public:
 
     /// Raises the virtual time to `floor` when it is below (a session that was idle, or new,
     /// starts at the list's floor and does not run ahead for the time it was away).
-    void lift_vtime(uint64_t floor) noexcept ANIRA_NONBLOCKING {
-        uint64_t seen = m_vtime.load(std::memory_order::relaxed);
-        while (seen < floor &&
-               !m_vtime.compare_exchange_weak(seen, floor, std::memory_order::relaxed)) {}
-    }
+    void lift_vtime(uint64_t floor) noexcept ANIRA_NONBLOCKING { detail::raise_to(m_vtime, floor); }
 
     /// The kernel's weight of a nice value (its fair class's table: nice 0 is 1024, each step
     /// about 1.25 times; -20 is 88761, 19 is 15). A value out of -20 to 19 is clamped.

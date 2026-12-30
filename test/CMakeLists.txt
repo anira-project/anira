@@ -165,7 +165,9 @@ anira_add_test_binary(test_scheduler WHITE_BOX
 	scheduler/test_InferenceThread.cpp
 	scheduler/test_Actor.cpp
 	scheduler/test_JobTable.cpp
+	scheduler/test_Reserve.cpp
 	scheduler/test_RunList.cpp
+	scheduler/test_RunLists.cpp
 	scheduler/test_LatencyCalculator.cpp
 	scheduler/test_OneSidedStreamingInternals.cpp
 	scheduler/test_Overload.cpp

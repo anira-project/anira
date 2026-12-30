@@ -4,6 +4,7 @@
 #include <anira/abi/export.h>
 #include <anira/abi/thread.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 
@@ -30,54 +31,108 @@ namespace anira::scheduler {
  * REALTIME work, within the Hard reserve, so that a unit posted there for a NORMAL chunk never
  * meets a thread that cannot run it. With no thread that serves NORMAL work at all they go to
  * the NORMAL list's semaphore, where nobody takes them until such a thread exists (a prepare
- * warns). The route is read at every post from the counts of thread objects below; a thread
- * object whose making or destruction moves it posts on the new route (on_route_change()).
+ * warns).
+ *
+ * The route is read from one word of the counts of thread objects at every post (route()), and
+ * each count's change knows from its own atomic step whether it moved the route
+ * (count_thread()): the caller then posts on the new route for every thread that may sleep there.
  */
 struct RunLists {
     RunList m_realtime{RunList::Order::Priority};
     RunList m_normal{RunList::Order::FairShare};
     Reserve m_reserve;
 
-    /// Thread objects alive that take NORMAL work alone, and that take it beside REALTIME work
-    /// (their work classes, InferenceThread::work_classes).
-    std::atomic<uint32_t> m_normal_alone{0};
-    std::atomic<uint32_t> m_normal_beside_realtime{0};
+    /// The thread objects alive that read these lists (InferenceThread: from its making, before
+    /// its reader slots, to its destruction, behind its last touch): the core that holds the
+    /// lists is not freed while one exists (Core::release_core_if_idle).
+    std::atomic<uint32_t> m_objects{0};
+
+    /// Where a chunk of one class goes: the semaphore its unit is posted on, and the reserve its
+    /// picks and looks read there (none on normal-only threads). One snapshot of the route.
+    struct Route {
+        RunList* m_list;
+        Reserve* m_reserve;
+    };
+
+    /// The route of a chunk of `work_class` (SessionElement::m_work_class), from one load of the
+    /// counts: REALTIME work on the REALTIME semaphore within the reserve; NORMAL work on the
+    /// REALTIME semaphore within the reserve while it rides there (normal_on_realtime()), else on
+    /// the NORMAL semaphore without one.
+    Route route(uint32_t work_class) noexcept ANIRA_NONBLOCKING {
+        if (work_class != ANIRA_THREAD_NORMAL ||
+            on_realtime(m_normal_takers.load(std::memory_order::seq_cst))) {
+            return {.m_list = &m_realtime, .m_reserve = &m_reserve};
+        }
+        return {.m_list = &m_normal, .m_reserve = nullptr};
+    }
 
     /// Whether NORMAL work's units go to the REALTIME list's semaphore, whose threads then take
     /// NORMAL work too: no thread serves NORMAL work alone, and one serves it beside REALTIME
-    /// work.
+    /// work. One load.
     bool normal_on_realtime() const noexcept ANIRA_NONBLOCKING {
-        return m_normal_alone.load(std::memory_order::seq_cst) == 0 &&
-               m_normal_beside_realtime.load(std::memory_order::seq_cst) > 0;
+        return on_realtime(m_normal_takers.load(std::memory_order::seq_cst));
     }
 
-    /// The list whose semaphore NORMAL work's units go to (normal_on_realtime()).
-    RunList& normal_route() noexcept ANIRA_NONBLOCKING {
-        return normal_on_realtime() ? m_realtime : m_normal;
+    /// The thread objects counted in that serve NORMAL work, alone or beside REALTIME work.
+    uint32_t normal_takers() const noexcept {
+        const uint64_t takers = m_normal_takers.load(std::memory_order::seq_cst);
+        return static_cast<uint32_t>(takers & k_half) + static_cast<uint32_t>(takers >> 32U);
     }
 
-    /// The reserve that NORMAL work's picks and looks read: the Hard reserve while it runs on the
-    /// threads that serve REALTIME work (normal_on_realtime()), none on normal-only threads.
-    Reserve* normal_reserve() noexcept ANIRA_NONBLOCKING {
-        return normal_on_realtime() ? &m_reserve : nullptr;
-    }
-
-    /// The list of a session of `work_class` (SessionElement::m_work_class): the NORMAL list for
-    /// ANIRA_THREAD_NORMAL, the REALTIME list otherwise.
+    /// The list of a session of `work_class`: the NORMAL list for ANIRA_THREAD_NORMAL, the
+    /// REALTIME list otherwise.
     RunList& list_of(uint32_t work_class) noexcept {
         return work_class == ANIRA_THREAD_NORMAL ? m_normal : m_realtime;
     }
 
-    /// The semaphore a unit for a chunk of `work_class` goes to (normal_route() for NORMAL).
-    RunList& route_of(uint32_t work_class) noexcept ANIRA_NONBLOCKING {
-        return work_class == ANIRA_THREAD_NORMAL ? normal_route() : m_realtime;
+    /// The units a count's change owes, per semaphore (count_thread()).
+    struct Posts {
+        uint32_t m_realtime = 0;
+        uint32_t m_normal = 0;
+    };
+
+    /**
+     * @brief Counts a thread object's work classes in (`joins`) or out: the Hard reserve's
+     * threads, the routes of NORMAL units; the units the change owes, which the caller posts
+     *
+     * A thread that serves REALTIME work adds a place to the reserve: an Async chunk the full
+     * reserve held back may start, a unit on the REALTIME semaphore per place gained. A change
+     * that moves the route of NORMAL units (normal_on_realtime(), read before and after this
+     * change from its own atomic step) owes the new route as many units as threads may sleep
+     * there: a unit posted on the old route for a NORMAL chunk may have met a thread that no
+     * longer takes NORMAL work and been dropped. Spurious units at worst. Control thread.
+     */
+    Posts count_thread(uint32_t work_classes, bool joins) noexcept {
+        Posts posts;
+        const bool realtime = (work_classes & ANIRA_THREAD_REALTIME) != 0;
+        if (realtime) { posts.m_realtime = m_reserve.add_thread(joins); }
+        if ((work_classes & ANIRA_THREAD_NORMAL) == 0) { return posts; }
+        const uint64_t unit = realtime ? k_beside : k_alone;
+        const uint64_t before = joins ? m_normal_takers.fetch_add(unit, std::memory_order::seq_cst)
+                                      : m_normal_takers.fetch_sub(unit, std::memory_order::seq_cst);
+        const uint64_t after = joins ? before + unit : before - unit;
+        if (on_realtime(before) == on_realtime(after)) { return posts; }
+        if (on_realtime(after)) {
+            posts.m_realtime += std::max<uint32_t>(m_reserve.threads(), 1);
+        } else {
+            posts.m_normal = std::max<uint32_t>(static_cast<uint32_t>(after & k_half), 1);
+        }
+        return posts;
     }
 
-    /// The reserve an Async chunk of `work_class` is held to (normal_reserve() for NORMAL; the
-    /// Hard reserve for REALTIME).
-    Reserve* reserve_of(uint32_t work_class) noexcept ANIRA_NONBLOCKING {
-        return work_class == ANIRA_THREAD_NORMAL ? normal_reserve() : &m_reserve;
+private:
+    static constexpr uint64_t k_half = 0xffffffffULL;
+    static constexpr uint64_t k_alone = 1;                   ///< NORMAL alone, the low half
+    static constexpr uint64_t k_beside = uint64_t{1} << 32;  ///< NORMAL beside REALTIME, high
+
+    /// The route a word of the counts gives: no thread alone, one beside.
+    static bool on_realtime(uint64_t takers) noexcept {
+        return (takers & k_half) == 0 && (takers >> 32U) > 0;
     }
+
+    /// The thread objects counted in that take NORMAL work alone (low half) and beside REALTIME
+    /// work (high half): one word, so that the route is one load.
+    std::atomic<uint64_t> m_normal_takers{0};
 };
 
 }  // namespace anira::scheduler

@@ -210,9 +210,6 @@ public:
     /// its virtual time starts at the list's floor. A throw leaves the list as it was.
     void add(SessionElement& session);
 
-    /// The list's order (its constructor's).
-    Order order() const noexcept { return m_order; }
-
     /**
      * @brief Takes `session` out of the list and waits until no pick that could see it still
      * runs
