@@ -2159,11 +2159,12 @@ void Core::push_offers(const std::shared_ptr<SessionElement>& session,
                        int64_t deadline_ns) noexcept {
     HardStream& stream = session->hard_stream();
     scheduler::Actor& actor = session->m_actor;
-    scheduler::RunList& run_list = existing_state().m_lists.m_realtime;
+    scheduler::RunLists& lists = existing_state().m_lists;
     // A unit per offer that may start now (an instance of its model free, the look behind its
-    // own push), each added at once, and one wake for all of them behind the loop. An offer
-    // without one waits for a thread's release and its look; the driver thread runs whatever
-    // nobody claimed in any case.
+    // own push: scheduler::RunLists::post_for_chunk; a hybrid session's chunks never run one at a
+    // time), each added at once, and one wake for all of them behind the loop. An offer without
+    // one waits for a thread's release and its look; the driver thread runs whatever nobody
+    // claimed in any case.
     uint32_t units = 0;
     for (size_t i = 1; i < count; ++i) {
         const SessionElement::ThreadSafeStruct& chunk = *stream.m_batch[i];
@@ -2184,10 +2185,7 @@ void Core::push_offers(const std::shared_ptr<SessionElement>& session,
                 .m_deadline_ns = deadline_ns})) {
             break;
         }
-        if (model->free_instances() > 0) {
-            ++units;
-            run_list.add_units(1);
-        }
+        if (lists.post_for_chunk(actor, model)) { ++units; }
     }
     wake_for(units);
 }
@@ -2498,20 +2496,11 @@ bool Core::push_chunk(const std::shared_ptr<SessionElement>& session,
         return false;
     }
     // Behind the push (sequentially consistent, Actor::push), this push's own look whether the
-    // chunk may start now: a thread that lets the session go or gives an instance back after
-    // this look sees the chunk in its own look and posts for it (scheduler::RunList.h).
-    bool may_start = true;
-    if (actor.one_at_a_time()) {
-        // The head alone may start, while no thread holds the session: a chunk behind an
-        // earlier one waits for that one's holder, whose let-go looks at the ring.
-        may_start = !actor.held() && actor.holds_one_at_most();
-    } else if (model != nullptr) {
-        may_start = model->free_instances() > 0;
-    }
-    if (may_start) {
-        ++units;
-        existing_state().m_lists.m_realtime.add_units(1);
-    }
+    // chunk may start now, and its unit (scheduler::RunLists::post_for_chunk): a thread that lets
+    // the session go or gives an instance back after this look sees the chunk in its own look and
+    // posts for it, and a pick that took the chunk ahead of the look owes for what else may start
+    // (scheduler::RunList.h).
+    if (existing_state().m_lists.post_for_chunk(actor, model)) { ++units; }
     return true;
 }
 

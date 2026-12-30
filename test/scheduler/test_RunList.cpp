@@ -1,6 +1,7 @@
 // The run list (src/scheduler/RunList.h, #337), white-box: the pick's order (priority, then
 // deadline, then in turn), its hold of a session whose chunks run one at a time, its claim of an
-// instance before a chunk, the look a release owes, what a pick gives back, the reader slots and
+// instance before a chunk, the look a release owes, the look behind a driver's push and the unit a
+// pick owes when it took the pushed chunk ahead of it, what a pick gives back, the reader slots and
 // their sections, the units, a thread's own unit and the wake behind its loop, and the protocol
 // under several picking threads and pushing threads at once; an Async session's jobs, each on a
 // chunk of its session's pool (#341), within the Hard reserve, and the NORMAL list's fair share
@@ -24,6 +25,7 @@
 #include "scheduler/JobTable.h"
 #include "scheduler/Reserve.h"
 #include "scheduler/RunList.h"
+#include "scheduler/RunLists.h"
 #include "scheduler/SessionElement.h"
 
 namespace {
@@ -567,6 +569,129 @@ TEST(RunList, APopThatLeavesAHeadOnAnotherFreeModelOwesAUnit) {
         << "the new head is on another model, free";
     give_back(taken);
     list.remove(session.session());
+}
+
+// ---- the look behind a driver's push ----------------------------------------------------------
+
+// The look behind a Hard chunk's push (RunLists::post_for_chunk, Core::push_chunk and push_offers):
+// one unit on the REALTIME semaphore, without a wake, exactly when the chunk may start: a free
+// instance of its model (none needed without one); for a session whose chunks run one at a time,
+// the session not held and nothing ahead of the chunk on its ring.
+TEST(RunList, APushsLookPostsOnlyForAChunkThatMayStart) {
+    anira::scheduler::RunLists lists;
+    RunList& list = lists.m_realtime;
+    const auto units = [&list] {
+        uint32_t count = 0;
+        while (list.try_take_unit()) { ++count; }
+        return count;
+    };
+    auto model = slots_only(1);
+    const StandIn pooled(80, 2);
+    list.add(pooled.session());
+    ASSERT_TRUE(pooled.push(0, 100, model.get()));
+    EXPECT_TRUE(lists.post_for_chunk(pooled.actor(), model.get())) << "an instance free";
+    EXPECT_EQ(units(), 1U);
+    uint32_t instance = 0;
+    ASSERT_TRUE(model->try_claim(instance));
+    ASSERT_TRUE(pooled.push(1, 200, model.get()));
+    EXPECT_FALSE(lists.post_for_chunk(pooled.actor(), model.get())) << "every instance busy";
+    EXPECT_TRUE(lists.post_for_chunk(pooled.actor(), nullptr)) << "no instance to claim";
+    EXPECT_EQ(units(), 1U);
+    model->release(instance);
+
+    const StandIn stateful(80, 2, /*one_at_a_time=*/true);
+    list.add(stateful.session());
+    ASSERT_TRUE(stateful.push(0, 100));
+    EXPECT_TRUE(lists.post_for_chunk(stateful.actor(), nullptr)) << "the head, not held";
+    ASSERT_TRUE(stateful.push(1, 200));
+    EXPECT_FALSE(lists.post_for_chunk(stateful.actor(), nullptr)) << "a chunk ahead of it";
+    EXPECT_EQ(units(), 1U);
+    const RunList::Reader reader = list.acquire_reader();
+    for (const StandIn* session : {&pooled, &stateful}) {
+        while (session->actor().size() > 0) {
+            Taken taken;
+            ASSERT_TRUE(list.take(reader, taken));
+            give_back(taken);
+        }
+    }
+    ASSERT_TRUE(stateful.actor().try_hold());
+    ASSERT_TRUE(stateful.push(0, 300));
+    EXPECT_FALSE(lists.post_for_chunk(stateful.actor(), nullptr)) << "the session held";
+    stateful.actor().let_go();
+    static_cast<void>(units());
+    list.remove(pooled.session());
+    list.remove(stateful.session());
+}
+
+// A pick that takes a chunk whose push's look reads its claim (Taken::m_push_looks_at_claim: the
+// last instance of its model, the hold of a session whose chunks run one at a time) owes a unit
+// when its scan saw another session whose chunk may start: taken between its push and that look,
+// the look posts nothing, and the unit the pick came with may have stood for that other chunk.
+// Not alone on the list; not for a chunk whose push posts whatever the pick claims (no instance to
+// claim), nor for a job (a submit posts always).
+TEST(RunList, APickThatTakesAChunkItsPushsLookReadsOwesWhenAnotherMayStart) {
+    struct Case {
+        const char* m_what = "";
+        bool m_held = false;   ///< the chunk's session runs one chunk at a time
+        bool m_model = false;  ///< the chunk claims an instance
+        bool m_job = false;    ///< the other session's head is a job (else a chunk without a model)
+        bool m_other = false;  ///< the other session has work
+        bool m_looks = false;  ///< Taken::m_push_looks_at_claim
+        bool m_owes = false;   ///< Owed::Unit
+    };
+    for (const Case& c : {
+             Case{.m_what = "an instance, another chunk",
+                  .m_model = true,
+                  .m_other = true,
+                  .m_looks = true,
+                  .m_owes = true},
+             Case{.m_what = "an instance, another job",
+                  .m_model = true,
+                  .m_job = true,
+                  .m_other = true,
+                  .m_looks = true,
+                  .m_owes = true},
+             Case{.m_what = "an instance, alone", .m_model = true, .m_looks = true},
+             Case{.m_what = "a hold, another chunk",
+                  .m_held = true,
+                  .m_other = true,
+                  .m_looks = true,
+                  .m_owes = true},
+             Case{.m_what = "no claim the look reads", .m_other = true},
+         }) {
+        SCOPED_TRACE(c.m_what);
+        auto model = slots_only(1);
+        auto other_model = slots_only(2);
+        const StandIn hard(90, 1, c.m_held);
+        const StandIn other(50, 1);
+        const JobStandIn jobs(50, 1, 4);
+        RunList list;
+        const RunList::Reader reader = list.acquire_reader();
+        list.add(hard.session());
+        list.add(c.m_job ? jobs.session() : other.session());
+        ASSERT_TRUE(hard.push(0, 100, c.m_model ? model.get() : nullptr));
+        if (c.m_other) {
+            ASSERT_TRUE(c.m_job ? jobs.push(0, INT64_MAX, other_model.get()) : other.push(0, 900));
+        }
+        Taken taken;
+        ASSERT_TRUE(list.take(reader, taken));
+        EXPECT_EQ(taken.m_session, &hard.session());
+        EXPECT_EQ(taken.m_push_looks_at_claim, c.m_looks);
+        EXPECT_EQ(taken.m_owed,
+                  c.m_owes ? anira::scheduler::Owed::Unit : anira::scheduler::Owed::Nothing);
+        give_back(taken);
+        if (c.m_other) {
+            ASSERT_TRUE(list.take(reader, taken));
+            EXPECT_FALSE(taken.m_push_looks_at_claim) << "a job, or a chunk without a model";
+            if (c.m_job) {
+                give_back_job(taken);
+            } else {
+                give_back(taken);
+            }
+        }
+        list.remove(hard.session());
+        list.remove(c.m_job ? jobs.session() : other.session());
+    }
 }
 
 // ---- an Async session's jobs ------------------------------------------------------------------
