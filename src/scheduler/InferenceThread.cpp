@@ -686,17 +686,16 @@ void InferenceThread::run_job(const Taken& taken, bool looping) noexcept {
                                      executor,
                                      stop);
     }
-    // Behind the job's end, what the pick took goes back, each release followed by its look
-    // (RunList.h: the posts). The chunk of the pool first, so that the next holder of a session
-    // whose jobs run one at a time finds one free; it and the let-go concern this session's next
-    // job alone, one unit between them. The instance may let another handler's chunk start (Async
-    // handlers of one model share a load): a unit of its own.
+    // Behind the job's end, what the pick took goes back, and the thread looks at the whole list
+    // behind every job it took, as behind a chunk (run_taken, RunList.h: the posts; #337): the
+    // unit its pick consumed may stand for a chunk a push or another pick's scan left to this
+    // look. The chunk of the pool and the hold first (the next holder of a session whose jobs run
+    // one at a time finds a chunk free), then a look; the instance may let another handler's
+    // chunk start (Async handlers of one model share a load), so its release has a look and a
+    // unit of its own.
     session.release_job_chunk(taken.m_entry);
-    bool posts = m_run_list.any_startable(m_reader);
-    if (taken.m_held) {
-        session.m_actor.let_go();
-        posts = posts || !session.m_actor.empty();
-    }
+    if (taken.m_held) { session.m_actor.let_go(); }
+    const bool posts = m_run_list.any_startable(m_reader);
     bool posts_for_instance = false;
     if (taken.m_model != nullptr) {
         taken.m_model->release(taken.m_instance);
