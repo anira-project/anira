@@ -3,8 +3,10 @@
 #include <anira/abi/config.h>
 #include <anira/abi/enums.h>
 #include <anira/abi/status.h>
+#include <anira/abi/thread.h>
 #include <tanh/core/threading/Thread.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -13,6 +15,7 @@
 #include <optional>
 #include <ratio>
 #include <thread>
+#include <utility>
 
 #include "../capi/thread_policy.h"
 #include "../engines/Adapter.h"
@@ -23,6 +26,7 @@
 #include "Core.h"
 #include "JobTable.h"
 #include "RunList.h"
+#include "RunLists.h"
 #include "SessionElement.h"
 #include "ThreadGroup.h"
 
@@ -47,13 +51,12 @@ namespace {
 // every WASM instance sees the same value. Deliberately not an inline static class member
 // — see InferenceThread.h. Natively this is also the active count.
 std::atomic<unsigned int> s_num_loop_active{0};
+// Process-wide count of every thread inside run_loop() right now, whatever work it takes: each
+// reads the core's run lists, so the core is not freed while one runs (Core::release_core_if_idle).
+std::atomic<unsigned int> s_num_loops{0};
 // Process-wide count of inferences in flight: a thread holds one from its pick of a chunk to
 // the chunk's end (InferenceThread::run_taken), idle threads none. The unload hook waits on it.
 std::atomic<unsigned int> s_num_in_flight{0};
-// Process-wide count of the objects alive that take REALTIME work, started or not
-// (InferenceThread::num_realtime_takers): read by a prepare for its Warning that no thread
-// serves its work, a count and never a protocol, so relaxed.
-std::atomic<unsigned int> s_num_realtime_takers{0};
 // Process-wide counts of the waits of idle threads for work, by strategy (test seams that count
 // only in a build with tests, ANIRA_TEST_SEAMS; InferenceThread::num_blocking_waits /
 // num_spin_waits): one per wait, a spin-then-block one or a backoff, whose first look found no
@@ -134,31 +137,69 @@ const char* thread_name(ThreadGroup group) noexcept {
     return group == ThreadGroup::Realtime ? "anira-realtime" : "anira-normal";
 }
 
-InferenceThread::InferenceThread(RunList& run_list,
+namespace {
+
+/// Counts a thread object's work in `lists` (+1 at its making, -1 at its destruction): the Hard
+/// reserve's threads and the routes of NORMAL units (RunLists), then the posts the new counts
+/// owe. A thread that serves REALTIME work adds a place to the reserve: an Async chunk the full
+/// reserve held back may start, a unit on the REALTIME list's semaphore for it. A count that
+/// moves the route of NORMAL units (RunLists::normal_on_realtime) posts on the new route as many
+/// units as threads may sleep there: a unit posted on the old route for a NORMAL chunk may have
+/// met a thread that no longer takes NORMAL work and been dropped. Spurious units at worst.
+void count_work(RunLists& lists, uint32_t work_classes, int32_t delta) noexcept {
+    const bool route_before = lists.normal_on_realtime();
+    const uint32_t limit_before = lists.m_reserve.limit();
+    const bool realtime = (work_classes & ANIRA_THREAD_REALTIME) != 0;
+    const bool normal = (work_classes & ANIRA_THREAD_NORMAL) != 0;
+    if (realtime) { lists.m_reserve.add_thread(delta); }
+    if (normal && realtime) {
+        lists.m_normal_beside_realtime.fetch_add(static_cast<uint32_t>(delta),
+                                                 std::memory_order::seq_cst);
+    } else if (normal) {
+        lists.m_normal_alone.fetch_add(static_cast<uint32_t>(delta), std::memory_order::seq_cst);
+    }
+    const uint32_t limit_after = lists.m_reserve.limit();
+    uint32_t realtime_units = limit_after > limit_before ? limit_after - limit_before : 0;
+    uint32_t normal_units = 0;
+    if (lists.normal_on_realtime() != route_before) {
+        if (lists.normal_on_realtime()) {
+            realtime_units += std::max<uint32_t>(lists.m_reserve.threads(), 1);
+        } else {
+            normal_units =
+                std::max<uint32_t>(lists.m_normal_alone.load(std::memory_order::seq_cst), 1);
+        }
+    }
+    if (realtime_units == 0 && normal_units == 0) { return; }
+    lists.m_realtime.post(realtime_units);
+    lists.m_normal.post(normal_units);
+    InferenceThread::notify_work();
+}
+
+}  // namespace
+
+InferenceThread::InferenceThread(RunLists& lists,
                                  anira_wait_strategy wait_strategy,
                                  ThreadGroup group,
                                  uint32_t work_classes,
                                  const std::optional<anira_thread_policy>& policy,
                                  const detail::BackoffSchedule& backoff)
-    : m_run_list(run_list)
-    , m_reader(run_list.acquire_reader())
+    : m_lists(lists)
+    , m_realtime_reader(lists.m_realtime.acquire_reader())
+    , m_normal_reader(lists.m_normal.acquire_reader())
     , m_wait_strategy(wait_strategy)
     , m_group(group)
     , m_policy(policy.value_or(capi::resolved_policy(ANIRA_THREAD_POLICY_INIT, group)))
     , m_work_classes(work_classes)
     , m_backoff(backoff) {
-    if (takes_realtime_work()) { s_num_realtime_takers.fetch_add(1, std::memory_order::relaxed); }
+    count_work(m_lists, m_work_classes, 1);
 }
 
 InferenceThread::~InferenceThread() {
     stop();
-    if (takes_realtime_work()) { s_num_realtime_takers.fetch_sub(1, std::memory_order::relaxed); }
-    // Behind the join: the slot's next user starts after this one ended.
-    m_run_list.release_reader(m_reader);
-}
-
-unsigned int InferenceThread::num_realtime_takers() noexcept {
-    return s_num_realtime_takers.load(std::memory_order::relaxed);
+    count_work(m_lists, m_work_classes, -1);
+    // Behind the join: the slots' next users start after this one ended.
+    m_lists.m_realtime.release_reader(m_realtime_reader);
+    m_lists.m_normal.release_reader(m_normal_reader);
 }
 
 #ifndef __EMSCRIPTEN__
@@ -296,6 +337,10 @@ unsigned int InferenceThread::get_num_loop_active() {
     return s_num_loop_active.load(std::memory_order::acquire);
 }
 
+unsigned int InferenceThread::get_num_loops() {
+    return s_num_loops.load(std::memory_order::acquire);
+}
+
 uint64_t InferenceThread::num_blocking_waits() noexcept {
     return s_num_blocking_waits.load(std::memory_order::relaxed);
 }
@@ -396,7 +441,8 @@ void InferenceThread::run_loop() {
     // Count this thread as inside its loop, and mark the exit on the object, on every
     // platform: natively the active count, everywhere what release_core_if_idle() and
     // (on WebAssembly) the destroy of a user-driven thread consult. A thread that takes no
-    // REALTIME work is marked on the object alone: no wait and no warm-up pass may count on it.
+    // REALTIME work counts among the loops alone (get_num_loops()): no wait and no warm-up pass
+    // may count on it.
     // The count first, the in-loop mark behind it (a release): start() returns once it reads the
     // mark (an acquire), so a _wait twin or a warm-up called right after the prepare that started
     // the thread finds it counted. Marked first, a thread taken off its CPU between the two left
@@ -404,6 +450,7 @@ void InferenceThread::run_loop() {
     struct LoopGuard {
         LoopGuard(std::atomic<bool>& has_exited, std::atomic<bool>& in_loop, bool counted)
             : m_has_exited(has_exited), m_in_loop(in_loop), m_counted(counted) {
+            s_num_loops.fetch_add(1, std::memory_order::acq_rel);
             if (m_counted) { s_num_loop_active.fetch_add(1, std::memory_order::acq_rel); }
 #ifdef ANIRA_TEST_SEAMS
             if (void (*const seam)(void*) noexcept =
@@ -417,6 +464,7 @@ void InferenceThread::run_loop() {
         }
         ~LoopGuard() {
             if (m_counted) { s_num_loop_active.fetch_sub(1, std::memory_order::acq_rel); }
+            s_num_loops.fetch_sub(1, std::memory_order::acq_rel);
             m_in_loop.store(false, std::memory_order::release);
             m_has_exited.store(true, std::memory_order::release);
         }
@@ -426,10 +474,6 @@ void InferenceThread::run_loop() {
         std::atomic<bool>& m_in_loop;
         bool m_counted;
     } const loop_guard(m_has_exited, m_in_loop, takes_realtime_work());
-    if (!takes_realtime_work()) {
-        wait_for_stop();
-        return;
-    }
 #ifndef __EMSCRIPTEN__
     if (m_wait_strategy == ANIRA_WAIT_BLOCKING) {
         run_loop_blocking();
@@ -470,9 +514,9 @@ void InferenceThread::run_loop() {
 
 void InferenceThread::wake_behind_the_loop() noexcept {
     // A unit this thread added for itself without a wake (its own post behind a chunk, a pick's
-    // give-back), which a stop left it no turn to take: one thread asleep on the run list takes
+    // give-back), which a stop left it no turn to take: one thread asleep on its semaphore takes
     // it now rather than at the end of its slice. No system call while none sleeps there.
-    m_run_list.wake(1);
+    sleep_list().wake(1);
 }
 
 #ifndef __EMSCRIPTEN__
@@ -504,12 +548,12 @@ bool InferenceThread::wait_for_unit() {
     bool counted = false;
     return detail::spin_then_block(
                [this, &counted] {
-                   if (m_run_list.try_take_unit()) { return true; }
+                   if (sleep_list().try_take_unit()) { return true; }
                    count_wait(s_num_blocking_waits, counted);
                    return false;
                },
                [this](std::chrono::steady_clock::time_point until) {
-                   return m_run_list.take_unit_until(until);
+                   return sleep_list().take_unit_until(until);
                },
                [this] { return should_exit(); },
                std::chrono::steady_clock::time_point::max(),
@@ -554,30 +598,13 @@ bool InferenceThread::execute() {
     const detail::HighResolutionTimer::ThreadScope timer_scope(m_timer);
 #endif
     // A host thread that pumps this call may never have run the loop: its first access to the
-    // chunk marks is made here, ahead of the chunk's mark (run_loop()). The object's reader slot
-    // of the run list it reads through was made with the object.
+    // chunk marks is made here, ahead of the chunk's mark (run_loop()). The object's reader
+    // slots of the run lists it reads through were made with the object.
     ChunkMark::prime_this_thread();
-    // A thread that takes no REALTIME work runs nothing (wait_for_stop()), nor does an object
-    // whose own loop runs: its loop is the object's one user of its reader slot.
-    if (!takes_realtime_work() || is_in_loop()) { return false; }
+    // An object whose own loop runs runs nothing here: its loop is the object's one user of its
+    // reader slots.
+    if (is_in_loop()) { return false; }
     return run_next_chunk(/*looping=*/false);
-}
-
-void InferenceThread::wait_for_stop() {
-    while (!should_exit()) {
-#ifdef ANIRA_INFERENCE_WAKE_WORD
-        // Parked on the wake word, which stop() bumps; bounded, so a missed bump costs a park.
-        const uint32_t seen = s_wake.load(std::memory_order::acquire);
-        if (should_exit()) { return; }
-        // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast) the builtin's int*
-        __builtin_wasm_memory_atomic_wait32(reinterpret_cast<int*>(&s_wake),
-                                            static_cast<int>(seen),
-                                            k_park_timeout_ns);
-#else
-        // The blocking wait's exit-check interval (wait_for_unit()): a stop is seen within it.
-        std::this_thread::sleep_for(std::chrono::milliseconds(5));
-#endif
-    }
 }
 
 bool InferenceThread::run_next_chunk(bool looping) {
@@ -592,43 +619,102 @@ bool InferenceThread::run_next_chunk(bool looping) {
 #else
     // Holding a unit, the thread finds a chunk to start, or the unit was a spurious one
     // (RunList.h).
-    if (!m_run_list.try_take_unit()) { return false; }
+    if (!sleep_list().try_take_unit()) { return false; }
     return pick_and_run(looping);
 #endif
 }
 
 bool InferenceThread::pick_and_run(bool looping) {
     Taken taken;
-    const bool took = m_run_list.take(m_reader, taken);
-    // What the pick owes the units' count (Owed): the thread's own next look comes at once only
-    // when it took nothing inside its loop.
-    switch (taken.m_owed) {
-        case Owed::Nothing: break;
-        case Owed::Unit: owe_unit(!took && looping); break;
-        case Owed::UnitToASleeper:
-            owe_unit(false);
-            // The slot's other user (a host's execute() that passed its check before this loop
-            // began) is inside one pick: this loop's next look would be refused as well, and
-            // would take the unit it just posted. It sleeps through that pick instead (a sleep
-            // also lets a host of a lower priority run where a yield would not).
-            if (looping) { std::this_thread::sleep_for(k_busy_slot_pause); }
-            break;
+    bool took = false;
+    // What each pick owes the units' count (Owed), on the semaphore its list's units go to,
+    // settled once both picks are done: a unit the REALTIME pick owes is never left for this
+    // thread's next look while it runs a NORMAL chunk.
+    Owed realtime_owed = Owed::Nothing;
+    Owed normal_owed = Owed::Nothing;
+    if (takes_realtime_work()) {
+        // REALTIME work first, Async chunks within the Hard reserve; then NORMAL work while its
+        // units come to this semaphore (RunLists::normal_on_realtime), within the reserve too.
+        took = m_lists.m_realtime.take(m_realtime_reader, taken, &m_lists.m_reserve);
+        realtime_owed = taken.m_owed;
+        if (!took && m_lists.normal_on_realtime()) {
+            took = m_lists.m_normal.take(m_normal_reader, taken, &m_lists.m_reserve);
+            normal_owed = taken.m_owed;
+        }
+    } else {
+        // A thread that takes NORMAL work alone: NORMAL units come to its semaphore (it is
+        // counted, RunLists::m_normal_alone), and no reserve holds its chunks.
+        took = m_lists.m_normal.take(m_normal_reader, taken, nullptr);
+        normal_owed = taken.m_owed;
     }
+    // The thread's own next look comes at once only when it took nothing inside its loop; it
+    // takes one unit itself at most, and a second owed unit wakes a sleeper.
+    bool next_look_now = !took && looping;
+    bool pause = false;
+    for (const auto& [owed, route] :
+         {std::pair<Owed, RunList*>{realtime_owed, &m_lists.m_realtime},
+          std::pair<Owed, RunList*>{normal_owed, &m_lists.normal_route()}}) {
+        switch (owed) {
+            case Owed::Nothing: break;
+            case Owed::Unit:
+                owe_unit(*route, next_look_now);
+                next_look_now = false;
+                break;
+            case Owed::UnitToASleeper:
+                owe_unit(*route, false);
+                pause = true;
+                break;
+        }
+    }
+    // The slot's other user (a host's execute() that passed its check before this loop began) is
+    // inside one pick: this loop's next look would be refused as well, and would take the unit
+    // it just posted. It sleeps through that pick instead (a sleep also lets a host of a lower
+    // priority run where a yield would not).
+    if (pause && looping) { std::this_thread::sleep_for(k_busy_slot_pause); }
     if (!took) { return false; }
     run_taken(taken, looping);
     return true;
 }
 
-void InferenceThread::owe_unit(bool next_look_now) noexcept {
-    // A thread whose own next look comes at once takes the unit itself: it adds it and wakes
-    // nobody (no system call). Any other (one that runs a chunk now, a host's execute(), one told
-    // to stop) wakes a thread asleep on the run list for it.
-    if (next_look_now && !should_exit()) {
-        m_run_list.add_units(1);
+void InferenceThread::owe_unit(RunList& route, bool next_look_now) noexcept {
+    // A thread whose own next look comes at once takes a unit of its own semaphore itself: it
+    // adds it and wakes nobody (no system call). Any other (one that runs a chunk now, a host's
+    // execute(), one told to stop, a unit of another semaphore) wakes a thread asleep there.
+    if (next_look_now && &route == &sleep_list() && !should_exit()) {
+        route.add_units(1);
     } else {
-        m_run_list.post(1);
+        route.post(1);
     }
     notify_work();
+}
+
+uint32_t InferenceThread::look_and_post(bool looping,
+                                        bool after_job,
+                                        uint32_t posted_before) noexcept {
+    const bool normal_on_realtime = m_lists.normal_on_realtime();
+    bool realtime_posts = false;
+    bool normal_posts = false;
+    if (takes_realtime_work() || after_job) {
+        realtime_posts = m_lists.m_realtime.any_startable(m_realtime_reader, &m_lists.m_reserve);
+    }
+    if (normal_on_realtime) {
+        // NORMAL units ride on the REALTIME list's semaphore, within the reserve.
+        if (takes_realtime_work() || after_job) {
+            realtime_posts = realtime_posts ||
+                             m_lists.m_normal.any_startable(m_normal_reader, &m_lists.m_reserve);
+        }
+    } else if (!takes_realtime_work() || after_job) {
+        normal_posts = m_lists.m_normal.any_startable(m_normal_reader, nullptr);
+    }
+    // A second post on a route this thread posted on behind the same job wakes a sleeper: the
+    // first is the one the thread may take itself.
+    if (realtime_posts) {
+        owe_unit(m_lists.m_realtime, looping && (posted_before & k_posted_realtime) == 0);
+    }
+    if (normal_posts) {
+        owe_unit(m_lists.m_normal, looping && (posted_before & k_posted_normal) == 0);
+    }
+    return (realtime_posts ? k_posted_realtime : 0U) | (normal_posts ? k_posted_normal : 0U);
 }
 
 namespace {
@@ -674,6 +760,10 @@ void InferenceThread::run_job(const Taken& taken, bool looping) noexcept {
     const engine::StopSignal stop = stop_signal_of(this);
     const uint32_t executor = executor_of(taken, session);
     SessionElement::PlanSlot* counted = nullptr;
+    // A NORMAL session's share of the threads is its run time (the fair share, RunList::Order).
+    const bool fair_share = session.m_work_class == ANIRA_THREAD_NORMAL;
+    const auto started =
+        fair_share ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     {
         // This thread runs a chunk of the session from here: a control entry of the session's
         // handler called inside it (a processor's hook, an engine's process) is refused instead
@@ -686,25 +776,30 @@ void InferenceThread::run_job(const Taken& taken, bool looping) noexcept {
                                      executor,
                                      stop);
     }
-    // Behind the job's end, what the pick took goes back, and the thread looks at the whole list
+    // The run time to the session's virtual time first, ahead of the looks: the next pick of
+    // the NORMAL list weighs it.
+    if (fair_share) {
+        session.m_actor.charge(
+            static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                      std::chrono::steady_clock::now() - started)
+                                      .count()));
+    }
+    // Behind the job's end, what the pick took goes back, and the thread looks at the lists
     // behind every job it took, as behind a chunk (run_taken, RunList.h: the posts; #337): the
     // unit its pick consumed may stand for a chunk a push or another pick's scan left to this
-    // look. The chunk of the pool and the hold first (the next holder of a session whose jobs run
-    // one at a time finds a chunk free), then a look; the instance may let another handler's
-    // chunk start (Async handlers of one model share a load), so its release has a look and a
-    // unit of its own.
+    // look. The chunk of the pool, the place of the Hard reserve and the hold first (the next
+    // holder of a session whose jobs run one at a time finds a chunk free), then a look; the
+    // instance may let another handler's chunk start (Async handlers of one model share a load),
+    // so its release has a look and a unit of its own.
     session.release_job_chunk(taken.m_entry);
+    if (taken.m_reserved) { m_lists.m_reserve.release(); }
     if (taken.m_held) { session.m_actor.let_go(); }
-    const bool posts = m_run_list.any_startable(m_reader);
-    bool posts_for_instance = false;
+    const uint32_t posted = look_and_post(looping, /*after_job=*/true, 0);
     if (taken.m_model != nullptr) {
         taken.m_model->release(taken.m_instance);
-        posts_for_instance = m_run_list.any_startable(m_reader);
+        // A second unit on a route already posted on wakes a sleeper (a spurious unit at worst).
+        static_cast<void>(look_and_post(looping, /*after_job=*/true, posted));
     }
-    // The first unit as any taker owes it (this thread takes it itself at its next look when it
-    // is in its loop); a second one wakes a sleeper (a spurious unit at worst).
-    if (posts || posts_for_instance) { owe_unit(looping); }
-    if (posts && posts_for_instance) { owe_unit(false); }
     // The count on the plan slot last, behind the instance (the slot keeps the model loaded).
     if (counted != nullptr) { counted->release_chunk(); }
     // Last: behind it the session may be released and freed.
@@ -809,8 +904,8 @@ void InferenceThread::run_taken(const Taken& taken, bool looping) noexcept {
     // too: what its pick consumed is what the look stands in for.
     if (taken.m_model != nullptr) { taken.m_model->release(taken.m_instance); }
     if (taken.m_held) { session.m_actor.let_go(); }
-    // One unit at most: a thread in its loop looks again at once and takes it itself.
-    if (m_run_list.any_startable(m_reader)) { owe_unit(looping); }
+    // One unit at most per route: a thread in its loop looks again at once and takes it itself.
+    static_cast<void>(look_and_post(looping, /*after_job=*/false, 0));
     if (slot != nullptr) { slot->release_chunk(); }
     if (taken.m_offer) {
         if (served) {

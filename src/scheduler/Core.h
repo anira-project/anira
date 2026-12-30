@@ -182,6 +182,10 @@ public:
      * @param selection The atomic that holds the session's selected plan: a 3.x handler's own
      * (so anira_handler_get_plan reads one word of the handler); nullptr gives the session its
      * own. Reaches the SessionElement constructor, which sets it to 0
+     * @param work_class The session's class of work (SessionElement::m_work_class):
+     * ANIRA_THREAD_REALTIME (every Hard session, an Async REALTIME handler's) or
+     * ANIRA_THREAD_NORMAL (an Async NORMAL handler's): the group whose threads run it grows, and
+     * the session joins that class's run list at its prepare
      * @return Shared pointer to the newly created session
      * @throws std::invalid_argument for an empty request list
      *
@@ -197,7 +201,8 @@ public:
         std::vector<engine::PlanRequest> requests,
         const anira_context_config& context_config,
         RtLatch* rt_latch = nullptr,
-        std::atomic<uint32_t>* selection = nullptr);
+        std::atomic<uint32_t>* selection = nullptr,
+        uint32_t work_class = ANIRA_THREAD_REALTIME);
 
     /**
      * @brief Releases an inference session and its resources
@@ -421,6 +426,12 @@ public:
     static uint32_t num_realtime_wake_calls();
 
     /**
+     * @brief The core's Hard reserve (scheduler::Reserve: its limit, its Async chunks running and
+     * their high-water mark); nullptr without a core. Diagnostic; used by the tests.
+     */
+    static scheduler::Reserve* hard_reserve();
+
+    /**
      * @brief The core's engine object of a built-in engine of this build, one per engine
      * while anything holds it
      *
@@ -514,16 +525,20 @@ public:
      *
      * What the init record of a registration names for a session that does not exist yet
      * (the processor's init runs before the session's models load): the group that runs the
-     * session's work (REALTIME work: the realtime threads, or the normal threads under a
-     * realtime SHARED) grown to the largest count among the live contexts and this one's, the
+     * session's class of work (REALTIME work on the realtime threads, or the normal threads under
+     * a realtime SHARED; NORMAL work on the normal threads, or the realtime threads under a
+     * normal SHARED) grown to the largest count among the live contexts and this one's, the
      * other as it is; 0 for a group whose threads are the host's or SHARED. Takes the lifecycle
      * lock.
      *
      * @param context_config The context's configuration, the C struct itself
+     * @param work_class The session's class of work (ANIRA_THREAD_REALTIME, every Hard
+     *        handler's, or ANIRA_THREAD_NORMAL): the group that runs it is the one that grows
      * @return The groups' prospective sizes
      */
     static scheduler::GroupSizes prospective_group_sizes(
-        const anira_context_config& context_config);
+        const anira_context_config& context_config,
+        uint32_t work_class = ANIRA_THREAD_REALTIME);
 
     /**
      * @brief The threads of the group that will run a session's REALTIME work once a session
@@ -533,6 +548,18 @@ public:
      * lifecycle lock.
      */
     static size_t prospective_realtime_work_threads(const anira_context_config& context_config);
+
+    /**
+     * @brief How the threads that run a class of work wait for it: the idle wait of the group
+     * that serves the class (the one named after it, or the other under ANIRA_THREADS_SHARED),
+     * under the core's groups' shape once a user exists, else under this configuration's. What a
+     * prepare sizes a pickup margin by. Takes the lifecycle lock.
+     *
+     * @param context_config The context's configuration, the C struct itself
+     * @param work_class ANIRA_THREAD_REALTIME or ANIRA_THREAD_NORMAL
+     */
+    static anira_wait_strategy idle_wait_of_class(const anira_context_config& context_config,
+                                                  uint32_t work_class);
 
     /**
      * @brief The thread count ANIRA_THREADS_AUTO stands for: half the hardware threads, at
@@ -1259,17 +1286,39 @@ private:
      * wins), which thread group is SHARED and the groups' idle waits (first win), drain mode,
      * queue capacity and interval (first win) — and every mismatch is reported. Then the log
      * queue and the drain thread are made to exist, and for a session the thread group that
-     * runs its work grows to group_target_locked() (threads are created but not started; none
-     * is ever stopped here).
+     * runs its class of work grows to group_target_locked() (threads are created but not
+     * started; none is ever stopped here).
      *
      * @param state The core's state
      * @param context_config Sanitized configuration of the session or context
-     * @param grows_group True for a session (a group exists while sessions on it do), false
-     *        for a context
+     * @param grows_class A session's class of work (ANIRA_THREAD_REALTIME or
+     *        ANIRA_THREAD_NORMAL): the group that runs it grows (a group exists while sessions on
+     *        it do); 0 for a context, which grows none
      */
     static void apply_or_compare_config_locked(State& state,
                                                const anira_context_config& context_config,
-                                               bool grows_group);
+                                               uint32_t grows_class);
+
+    /**
+     * @brief Sets a session's places in the Hard reserve (D15, scheduler::Reserve): a Hard
+     * session's parallel inferences on the inference threads at its prepare, 0 at its release
+     *
+     * Posts a unit on the REALTIME list's semaphore per place the reserve's limit gained (an
+     * Async chunk the reserve held back may start). Called with the lifecycle lock held.
+     */
+    static void set_reserve_share_locked(State& state, SessionElement& session, uint32_t share);
+
+    /**
+     * @brief Whether the reserve now covers every thread that serves REALTIME work while Async
+     * work runs on them, and was not before: the prepare that made it so warns
+     * (warn_reserve_covers_threads_locked). Keeps State::m_reserve_covers_threads. Called with
+     * the lifecycle lock held.
+     */
+    static bool reserve_covers_threads_locked(State& state);
+
+    /// The Warning of D15 for reserve_covers_threads_locked(): the Hard and Async sessions, the
+    /// threads, the remedy. Called with the lifecycle lock held.
+    static void warn_reserve_covers_threads_locked(const State& state);
 
     /// The configuration whose groups' shape (which one is SHARED) and idle waits are in
     /// effect: the core's while it has a user, else `context_config`, the first user's to be.
@@ -1303,10 +1352,13 @@ private:
      * Called with the lifecycle lock held.
      *
      * @param context_config Sanitized configuration of the session being created
+     * @param work_class The session's class of work (ANIRA_THREAD_REALTIME or
+     *        ANIRA_THREAD_NORMAL): the group that runs it is the one that grows
      */
     static scheduler::GroupSizes prospective_group_sizes_locked(
         const State& state,
-        const anira_context_config& context_config);
+        const anira_context_config& context_config,
+        uint32_t work_class);
 
     /**
      * @brief Grows a thread group to `count` threads, never shrinks it

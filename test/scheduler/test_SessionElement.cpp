@@ -21,6 +21,7 @@
 #include "scheduler/InferenceThread.h"
 #include "scheduler/JobTable.h"
 #include "scheduler/RunList.h"
+#include "scheduler/RunLists.h"
 #include "scheduler/SessionElement.h"
 #include "utils/StatusError.h"
 
@@ -1210,11 +1211,12 @@ TEST(SessionWithoutHardStream, AStatefulOneRunsItsChunkOnItsOwnExecutor) {
     chunk.m_completed_as_zeros = false;
     ASSERT_EQ(chunk.m_slot, &plan);
     ASSERT_TRUE(session->m_actor.push(scheduler::ChunkRef{.m_entry = chunk.m_entry}));
-    scheduler::RunList list;
+    scheduler::RunLists lists;
+    scheduler::RunList& list = lists.m_realtime;
     list.add(*session);
     list.post(1);
     {
-        scheduler::InferenceThread thread(list, ANIRA_WAIT_SPIN_BACKOFF);
+        scheduler::InferenceThread thread(lists, ANIRA_WAIT_SPIN_BACKOFF);
         EXPECT_TRUE(thread.execute());
     }
     list.remove(*session);

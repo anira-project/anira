@@ -348,7 +348,8 @@ TEST(AbiThreadGroups, AHostThreadDeclaresItsClasses) {
 
 // Every Hard handler's work is REALTIME. A host thread that serves NORMAL work alone takes none
 // of it while the realtime group has threads of its own to bring (NORMAL work comes with the
-// Async contract): its execute runs nothing and its loop waits for its stop, counted by no wait.
+// Async contract): its execute runs nothing, and its loop, asleep on the NORMAL list's semaphore,
+// is counted by no wait.
 // A thread of the REALTIME class takes the block. Under a realtime ANIRA_THREADS_SHARED the
 // normal threads run REALTIME work, a NORMAL host thread among them. A prepare whose work no
 // thread serves yet says so.
@@ -378,8 +379,8 @@ TEST(AbiThreadGroups, ANormalHostThreadTakesRealtimeWorkOnlyUnderARealtimeShared
             for (int i = 0; i < 10; ++i) {
                 EXPECT_EQ(anira_inference_thread_execute(normal), 0U) << "no NORMAL work exists";
             }
-            // Its loop waits for its stop and counts as no thread in its loop: natively the start
-            // returns once the thread is inside its loop.
+            // Its loop takes NORMAL work alone and counts as no thread a wait may count on:
+            // natively the start returns once the thread is inside its loop.
             anira_error err = ANIRA_ERROR_INIT;
             ASSERT_EQ(anira_inference_thread_start(normal, &err), ANIRA_OK) << err.message;
             EXPECT_NE(anira_inference_thread_is_running(normal), 0U);

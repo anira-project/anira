@@ -5,6 +5,7 @@
 #include <anira/abi/export.h>
 #include <anira/abi/status.h>
 #include <anira/abi/tensor.h>
+#include <anira/abi/thread.h>
 #include <tanh/core/threading/RCU.h>
 
 #include <atomic>
@@ -1061,6 +1062,18 @@ public:
     /// value for a Hard handler (capi::k_auto_hard_priority) for a session built without one (a
     /// 2.x session, a test's). Read by Core::prepare_session alone, which hands it to the actor.
     int32_t m_priority;
+
+    /// The session's scheduling class (D15): ANIRA_THREAD_REALTIME (every Hard session, an Async
+    /// REALTIME handler's) on the REALTIME run list, ANIRA_THREAD_NORMAL (an Async NORMAL
+    /// handler's) on the NORMAL list with its nice value (m_nice, its fair-share weight). Set by
+    /// the handler before the session's prepare; read by Core::prepare_session.
+    uint32_t m_work_class = ANIRA_THREAD_REALTIME;
+    int32_t m_nice = 0;
+
+    /// The parallel inferences the session holds in the Hard reserve (scheduler::Reserve): a Hard
+    /// session's on the inference threads, set by its prepare and given back by its release or
+    /// its next prepare (Core::prepare_session). Control thread.
+    uint32_t m_reserve_share = 0;
 
     /** @brief Complete a task without running inference: zero its output tensors and signal
      * completion. Used when a chunk is dropped (its ring had no room, its session is being

@@ -19,6 +19,7 @@
 
 #include "../utils/Backoff.h"
 #include "RunList.h"
+#include "RunLists.h"
 #include "SessionElement.h"
 #include "ThreadGroup.h"
 #if defined(_WIN32)
@@ -42,7 +43,8 @@ const char* thread_name(ThreadGroup group) noexcept;
  *
  * The InferenceThread class provides a dedicated thread
  * for executing neural network inference operations in real-time audio processing contexts.
- * It takes the chunks of the sessions on its run list (RunList), one at a time, and runs them.
+ * It takes the chunks of the sessions on the core's run lists (RunLists: the REALTIME list and
+ * the NORMAL list, as its work classes say), one at a time, and runs them.
  *
  * On native builds start() runs the loop on a thl::core::Thread named for the thread's group
  * ("anira-realtime", "anira-normal") under the thread policy it was made with (policy(): the
@@ -64,7 +66,7 @@ const char* thread_name(ThreadGroup group) noexcept;
  * an instance back, or lets a session whose chunks run one at a time go, posts a unit for what may
  * start behind it (RunList's posts). execute() and run_loop() allocate nothing (but for a thread's
  * first access to the library's thread-local storage, ChunkMark::prime_this_thread()): the
- * object's reader slot of the run list is made with the object (RunList::acquire_reader()).
+ * object's reader slots of the run lists are made with the object (RunList::acquire_reader()).
  */
 class InferenceThread {
 public:
@@ -74,8 +76,11 @@ public:
      * The thread is not started automatically and must be explicitly started using the start()
      * method.
      *
-     * @param run_list The run list whose chunks the thread takes (the core's REALTIME list): it
-     *                 outlives the thread
+     * @param lists The run lists whose chunks the thread takes (the core's): they outlive the
+     *              thread. A thread that takes REALTIME work sleeps on the REALTIME list's
+     *              semaphore and takes REALTIME work first, then NORMAL work while it rides there
+     *              (RunLists::normal_on_realtime), within the Hard reserve; a thread that takes
+     *              NORMAL work alone sleeps on the NORMAL list's and takes NORMAL work
      * @param wait_strategy How run_loop() waits for new work when no chunk may start (an
      *                      anira_wait_strategy: spin with backoff, or spin and then block on the
      *                      list's semaphore): the idle wait of the thread's group as
@@ -84,9 +89,8 @@ public:
      *                      wake word.
      * @param group The thread's group: its name and OS class at start()
      * @param work_classes The work the thread takes (ANIRA_THREAD_REALTIME, ANIRA_THREAD_NORMAL,
-     *                     ORed): the run list carries REALTIME work, every Hard handler's, so a
-     *                     thread without ANIRA_THREAD_REALTIME takes nothing from it (execute()
-     *                     returns false, run_loop() waits for its stop) until NORMAL work exists
+     *                     ORed): counted in `lists` (the Hard reserve's threads, the routes of
+     *                     NORMAL units) for the object's life
      * @param policy The OS policy start() applies, resolved (capi::resolved_policy): the policy
      *               of the group that runs the thread's work (Core::make_inference_thread); none
      *               for the AUTO policy of the thread's own group. Without effect on WebAssembly.
@@ -96,7 +100,7 @@ public:
      *                makes; the backoff probe (test/scheduler/backoff_probe.cpp) passes the one
      *                it measures.
      */
-    InferenceThread(RunList& run_list,
+    InferenceThread(RunLists& lists,
                     anira_wait_strategy wait_strategy,
                     ThreadGroup group = ThreadGroup::Realtime,
                     uint32_t work_classes = ANIRA_THREAD_REALTIME,
@@ -116,15 +120,17 @@ public:
     /// The OS policy start() applies, resolved (no AUTO field left).
     const anira_thread_policy& policy() const noexcept { return m_policy; }
 
-    /// Whether the thread takes REALTIME work, the realtime run list's (every Hard handler's).
+    /// Whether the thread takes REALTIME work, the realtime run list's (every Hard handler's):
+    /// then it sleeps on that list's semaphore.
     bool takes_realtime_work() const noexcept {
         return (m_work_classes & ANIRA_THREAD_REALTIME) != 0;
     }
 
-    /// The objects alive in the process that take REALTIME work (takes_realtime_work()), started
-    /// or not: with a group of 0 threads, the host's threads that serve REALTIME work (a prepare
-    /// warns when there is none).
-    static unsigned int num_realtime_takers() noexcept;
+    /// The list whose semaphore the thread sleeps on: the REALTIME list for a thread that takes
+    /// REALTIME work, the NORMAL list for one that takes NORMAL work alone.
+    RunList& sleep_list() const noexcept {
+        return takes_realtime_work() ? m_lists.m_realtime : m_lists.m_normal;
+    }
 
     ~InferenceThread();
 
@@ -134,9 +140,9 @@ public:
     /**
      * @brief Executes a single iteration of inference processing
      *
-     * Takes and runs one chunk of the run list, if one may start now (RunList::take: natively
-     * behind a unit of the list's semaphore). This method is designed to be called repeatedly in
-     * a loop.
+     * Takes and runs one chunk of the run lists, if one may start now (RunList::take: natively
+     * behind a unit of the semaphore the thread sleeps on, sleep_list()). This method is designed
+     * to be called repeatedly in a loop.
      *
      * On WebAssembly the call first releases what the calling thread's JavaScript engines
      * built for models unloaded since its last call (em::release_unloaded_js_models): such an
@@ -164,11 +170,11 @@ public:
      * Natively, this is invoked by the inherited HighPriorityThread via the
      * run() override, and waits for work according to the configured
      * wait strategy: either the exponential-backoff polling loop or the backoff's spin and then
-     * a sleep on the run list's semaphore (wait_for_unit()). Under Emscripten, JS Workers call this
-     * directly and the loop always polls (blocking is not possible there).
-     * Returns when should_exit() becomes true; on WebAssembly it first releases whatever the
-     * thread's JavaScript engines built for the models still loaded
-     * (em::release_all_js_models): the thread runs no further engine call.
+     * a sleep on its semaphore (sleep_list(), wait_for_unit()). Under Emscripten, JS Workers call
+     * this directly and the loop always polls (blocking is not possible there). Returns when
+     * should_exit() becomes true; on WebAssembly it first releases whatever the thread's JavaScript
+     * engines built for the models still loaded (em::release_all_js_models): the thread runs no
+     * further engine call.
      *
      * Nothing the loop body calls may throw; as a last resort an exception that reaches
      * the loop is logged once per prepare (anira::RtSite::InferenceThreadBodyThrew) and the
@@ -269,13 +275,18 @@ public:
      *
      * Counts run_loop() entries and exits wherever they happen, so on WebAssembly a
      * Worker that is still inside its loop after the main instance called stop() is
-     * counted until it leaves (there get_num_active_threads() already says 0).
-     * Core::release_core_if_idle() consults it. A thread that takes no REALTIME work is left
-     * out (it waits for its stop in wait_for_stop(), which touches neither the run list nor the
-     * core's state, so the core may be freed while it waits): a wait or a warm-up pass
-     * that asks whether a thread will run its job never counts on it.
+     * counted until it leaves (there get_num_active_threads() already says 0). A thread that
+     * takes no REALTIME work is left out: a wait or a warm-up pass that asks whether a thread
+     * will run its job never counts on it (get_num_loops() counts it).
      */
     static unsigned int get_num_loop_active();
+
+    /**
+     * @brief Number of threads inside run_loop() right now, whatever work they take, on every
+     * platform: each reads the core's run lists, so Core::release_core_if_idle() frees no core
+     * while one runs.
+     */
+    static unsigned int get_num_loops();
 
     /**
      * @brief How often an idle thread of the process waited for work, by strategy (test seams)
@@ -416,18 +427,10 @@ private:
     void exponential_backoff();
 
     /// execute()'s body, without its scope of the timer on Windows: natively takes a unit of
-    /// the run list's semaphore if one is posted and then picks (run_taken()); on WebAssembly
-    /// picks at once. Whether a chunk ran. `looping`: called from the object's own loop, whose
-    /// next look comes at once (pick_and_run(), run_taken()).
+    /// its semaphore (sleep_list()) if one is posted and then picks (pick_and_run()); on
+    /// WebAssembly picks at once. Whether a chunk ran. `looping`: called from the object's own
+    /// loop, whose next look comes at once (pick_and_run(), run_taken()).
     bool run_next_chunk(bool looping);
-
-    /**
-     * @brief The loop of a thread that takes no REALTIME work (takes_realtime_work() false: a
-     * host thread of ANIRA_THREAD_NORMAL alone while the realtime group has threads of its own):
-     * waits for should_exit() in slices, natively of 5 ms (the blocking wait's exit-check
-     * interval), on WebAssembly parked on the wake word, which a stop bumps.
-     */
-    void wait_for_stop();
 
 #ifndef __EMSCRIPTEN__
     /**
@@ -440,7 +443,7 @@ private:
     void run_loop_blocking();
 
     /**
-     * @brief The ANIRA_WAIT_BLOCKING wait for one unit of the run list's semaphore
+     * @brief The ANIRA_WAIT_BLOCKING wait for one unit of the thread's semaphore (sleep_list())
      *
      * detail::spin_then_block: the spin of the thread's schedule (m_backoff's immediate and
      * paused looks, a try for a unit each), then asleep on the semaphore
@@ -460,6 +463,11 @@ private:
     /**
      * @brief Picks a chunk (RunList::take) and runs it: whether one was taken
      *
+     * A thread that serves REALTIME work picks from the REALTIME list, its Async jobs within the
+     * Hard reserve, and then, while NORMAL work's units come to its semaphore
+     * (RunLists::normal_on_realtime), from the NORMAL list within the reserve too; a thread that
+     * serves NORMAL work alone picks from the NORMAL list.
+     *
      * The thread holds a unit natively (or none: a pick that finds nothing drops it, a spurious
      * wake). A unit the pick owes (Taken::m_owed) goes back to the count: added alone when the
      * thread took nothing and its loop looks again at once (`looping`), and with a wake of a
@@ -476,8 +484,8 @@ private:
      * otherwise runs its inference (Core::run_inference) on the executor the pick chose: the
      * instance it claimed, the session's own (a session whose chunks run one at a time), or the
      * engine room's claim loop. Then publishes the struct's done signal, and behind it gives back
-     * what the pick took (the instance, the session's hold) and looks at the whole list
-     * (RunList::any_startable: a unit when a chunk may start anywhere, #337), then the chunk's
+     * what the pick took (the instance, the session's hold) and looks at the lists its semaphore
+     * counts (look_and_post: a unit when a chunk may start anywhere there, #337), then the chunk's
      * count on its plan slot, and last the session's in-flight count. A hybrid call's
      * offer whose chunk turned out formed under another plan (its 24-bit claim sequence wrapped)
      * never gets here: the pick completed it (SessionElement::claim_offer). The post behind a
@@ -494,25 +502,47 @@ private:
      * Inside the session's chunk mark (ChunkMark), the job runs on the chunk the pick claimed for
      * it (scheduler::JobTable::run: the job's tensors bound or staged, the inference, the outputs,
      * the job's end), on the instance the pick claimed, the session's own executor (its jobs run
-     * one at a time) or the claim loop. Behind the job's end it gives back what the pick took and
-     * looks at the whole list behind it, as run_taken does behind a chunk (#337): the chunk back
-     * to the session's pool and the session's hold, then a look (RunList::any_startable); then the
-     * instance back to its model and a look again (another handler's job may start on it: a unit
-     * of its own, posted with a wake when it is the second).
+     * one at a time) or the claim loop. A NORMAL session's job charges its run time to the
+     * session's virtual time (Actor::charge, the NORMAL list's fair share). Behind the job's end
+     * it gives back what the pick took and looks at both lists behind it (look_and_post), as
+     * run_taken does behind a chunk (#337): the chunk back to the session's pool, the place of
+     * the Hard reserve and the session's hold, then a look; then the instance back to its model
+     * and a look again (another handler's job may start on it: a unit of its own, posted with a
+     * wake when it is the second).
      * Then the job's count on its plan slot (behind the instance, which the slot keeps loaded),
      * and last the session's in-flight count. No struct's done signal: nobody collects a job's
      * chunk.
      */
     void run_job(const Taken& taken, bool looping) noexcept;
 
-    /// A unit the thread owes the run list (a pick's Taken::m_owed, the post behind a
-    /// release or a let-go): added alone when the thread's own next look comes at once
-    /// (`next_look_now`, and not told to stop), posted with a wake of a sleeper otherwise.
-    void owe_unit(bool next_look_now) noexcept;
+    /// A unit the thread owes `route`'s semaphore (a pick's Taken::m_owed, the post behind a
+    /// release or a let-go): added alone when it is the thread's own semaphore and its next look
+    /// comes at once (`next_look_now`, and not told to stop), posted with a wake of a sleeper
+    /// otherwise.
+    void owe_unit(RunList& route, bool next_look_now) noexcept;
+
+    /**
+     * @brief The looks behind a chunk or a job and their posts (RunList.h: the posts; #337)
+     *
+     * Behind a chunk the thread looks at the lists whose units its semaphore counts (the
+     * REALTIME list, and the NORMAL list while its work rides there), behind a job at both
+     * lists, since a job gives back what work of either class may wait for (an instance of a
+     * load that Async handlers of both classes share, D26; a place of the Hard reserve). One
+     * unit per route that finds a chunk that may start, on that route's semaphore.
+     *
+     * @return Which routes it posted on: bit 0 the REALTIME list's semaphore, bit 1 the NORMAL
+     *         list's (run_job's second look posts its second unit with a wake)
+     */
+    uint32_t look_and_post(bool looping, bool after_job, uint32_t posted_before) noexcept;
+
+    /// look_and_post()'s routes: the REALTIME list's semaphore and the NORMAL list's.
+    static constexpr uint32_t k_posted_realtime = 1U;
+    static constexpr uint32_t k_posted_normal = 2U;
 
 private:
-    RunList& m_run_list;                  ///< The run list whose chunks the thread takes
-    RunList::Reader m_reader;             ///< Its reader slot of the list, for this object's life
+    RunLists& m_lists;                    ///< The run lists whose chunks the thread takes
+    RunList::Reader m_realtime_reader;    ///< Its reader slot of the REALTIME list
+    RunList::Reader m_normal_reader;      ///< Its reader slot of the NORMAL list
     anira_wait_strategy m_wait_strategy;  ///< How run_loop() waits for work while no chunk may
                                           ///< start
     ThreadGroup m_group;                  ///< The thread's name

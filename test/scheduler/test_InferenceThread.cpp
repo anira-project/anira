@@ -24,6 +24,7 @@
 #include "scheduler/Core.h"
 #include "scheduler/InferenceThread.h"
 #include "scheduler/RunList.h"
+#include "scheduler/RunLists.h"
 #include "scheduler/SessionElement.h"
 #include "scheduler/Warmup.h"
 
@@ -532,8 +533,9 @@ TEST(InferenceThreadTimer, AHostThreadRunsItsJobsWithTheTimerOfItsExecute) {
 // chunks and sees its stop within a slice of its wait (5 ms, as late as the kernel's own timeout
 // allows): a stop of a thread asleep there joins long before any chunk comes.
 TEST(InferenceThreadWait, ABlockingThreadAsleepOnTheRunListStops) {
-    scheduler::RunList list;
-    scheduler::InferenceThread thread(list, ANIRA_WAIT_BLOCKING);
+    scheduler::RunLists lists;
+    const scheduler::RunList& list = lists.m_realtime;
+    scheduler::InferenceThread thread(lists, ANIRA_WAIT_BLOCKING);
     ASSERT_TRUE(thread.start());
     const auto deadline =
         std::chrono::steady_clock::now() + std::chrono::seconds(anira_test::k_wait_s);
@@ -616,11 +618,12 @@ private:
 TEST(InferenceThreadUnits, AFinisherInItsLoopTakesItsOwnUnitWithoutAWake) {
     auto model = anira_test::slots_only(1);
     const anira_test::StandIn session(80, 2);
-    scheduler::RunList list;
+    scheduler::RunLists lists;
+    scheduler::RunList& list = lists.m_realtime;
     list.add(session.session());
     {
-        scheduler::InferenceThread first(list, ANIRA_WAIT_BLOCKING);
-        scheduler::InferenceThread second(list, ANIRA_WAIT_BLOCKING);
+        scheduler::InferenceThread first(lists, ANIRA_WAIT_BLOCKING);
+        scheduler::InferenceThread second(lists, ANIRA_WAIT_BLOCKING);
         ASSERT_TRUE(first.start());
         ASSERT_TRUE(second.start());
         ASSERT_TRUE(eventually([&list] { return list.sleepers() == 2; }));
@@ -641,9 +644,10 @@ TEST(InferenceThreadUnits, AFinisherInItsLoopTakesItsOwnUnitWithoutAWake) {
 // A loop that ends wakes one thread asleep on the run list, for a unit it added for itself and
 // had no turn left to take: two threads asleep, one stopped, and the other is woken.
 TEST(InferenceThreadUnits, ALoopThatEndsWakesAThreadAsleep) {
-    scheduler::RunList list;
-    scheduler::InferenceThread first(list, ANIRA_WAIT_BLOCKING);
-    scheduler::InferenceThread second(list, ANIRA_WAIT_BLOCKING);
+    scheduler::RunLists lists;
+    scheduler::RunList& list = lists.m_realtime;
+    scheduler::InferenceThread first(lists, ANIRA_WAIT_BLOCKING);
+    scheduler::InferenceThread second(lists, ANIRA_WAIT_BLOCKING);
     ASSERT_TRUE(first.start());
     ASSERT_TRUE(second.start());
     ASSERT_TRUE(eventually([&list] { return list.sleepers() == 2; }));
@@ -659,10 +663,11 @@ TEST(InferenceThreadUnits, ALoopThatEndsWakesAThreadAsleep) {
 TEST(InferenceThreadUnits, AHostsExecuteWakesASleeperForTheChunkBehindIt) {
     auto model = anira_test::slots_only(1);
     const anira_test::StandIn session(80, 2);
-    scheduler::RunList list;
+    scheduler::RunLists lists;
+    scheduler::RunList& list = lists.m_realtime;
     list.add(session.session());
     {
-        scheduler::InferenceThread host(list, ANIRA_WAIT_BLOCKING);
+        scheduler::InferenceThread host(lists, ANIRA_WAIT_BLOCKING);
         Waiter waiter(list);
         ASSERT_TRUE(asleep(list, 1));
         ASSERT_TRUE(session.push(0, 100, model.get()));
@@ -684,10 +689,11 @@ TEST(InferenceThreadUnits, AHostsExecuteWakesASleeperForTheChunkBehindIt) {
 TEST(InferenceThreadUnits, AHostsPickThatOwesAUnitWakesASleeper) {
     auto model = anira_test::slots_only(1);
     const anira_test::StandIn session(80, 2);
-    scheduler::RunList list;
+    scheduler::RunLists lists;
+    scheduler::RunList& list = lists.m_realtime;
     list.add(session.session());
     {
-        scheduler::InferenceThread host(list, ANIRA_WAIT_BLOCKING);
+        scheduler::InferenceThread host(lists, ANIRA_WAIT_BLOCKING);
         Waiter waiter(list);
         ASSERT_TRUE(asleep(list, 1));
         ASSERT_TRUE(session.push(0, 100));
@@ -708,10 +714,11 @@ TEST(InferenceThreadUnits, AHostsPickThatOwesAUnitWakesASleeper) {
 TEST(InferenceThreadUnits, ALoopsPickThatTakesAChunkAndOwesAUnitWakesASleeper) {
     auto model = anira_test::slots_only(1);
     const anira_test::StandIn session(80, 2);
-    scheduler::RunList list;
+    scheduler::RunLists lists;
+    scheduler::RunList& list = lists.m_realtime;
     list.add(session.session());
     {
-        scheduler::InferenceThread looping(list, ANIRA_WAIT_BLOCKING);
+        scheduler::InferenceThread looping(lists, ANIRA_WAIT_BLOCKING);
         ASSERT_TRUE(looping.start());
         const Waiter waiter(list);
         ASSERT_TRUE(asleep(list, 2));
@@ -762,10 +769,11 @@ void start_the_loop(void* context, scheduler::RunList::PickSeamPoint point) {
 TEST(InferenceThreadUnits, ALoopRefusedByItsSlotsOtherUserWakesASleeper) {
     auto model = anira_test::slots_only(1);
     const anira_test::StandIn session(80, 1);
-    scheduler::RunList list;
+    scheduler::RunLists lists;
+    scheduler::RunList& list = lists.m_realtime;
     list.add(session.session());
     {
-        scheduler::InferenceThread thread(list, ANIRA_WAIT_BLOCKING);
+        scheduler::InferenceThread thread(lists, ANIRA_WAIT_BLOCKING);
         Waiter waiter(list);
         ASSERT_TRUE(asleep(list, 1));
         ASSERT_TRUE(session.push(0, 100, model.get()));
@@ -786,10 +794,11 @@ TEST(InferenceThreadUnits, ALoopRefusedByItsSlotsOtherUserWakesASleeper) {
 // reader slot. The call takes nothing and returns false, though a chunk may start.
 TEST(InferenceThreadUnits, ExecuteBesideTheObjectsOwnLoopTakesNothing) {
     const anira_test::StandIn session(80, 1);
-    scheduler::RunList list;
+    scheduler::RunLists lists;
+    scheduler::RunList& list = lists.m_realtime;
     list.add(session.session());
     {
-        scheduler::InferenceThread thread(list, ANIRA_WAIT_BLOCKING);
+        scheduler::InferenceThread thread(lists, ANIRA_WAIT_BLOCKING);
         ASSERT_TRUE(thread.start());
         ASSERT_TRUE(eventually([&list] { return list.sleepers() == 1; }));
         ASSERT_TRUE(session.push(0, 100));
@@ -816,11 +825,12 @@ TEST(InferenceThreadUnits, AThreadBehindItsChunkPostsForAChunkOfAnotherSession) 
     for (const bool held : {true, false}) {
         const anira_test::StandIn first(90, 1, /*one_at_a_time=*/held);
         const anira_test::StandIn second(80, 1, /*one_at_a_time=*/true);
-        scheduler::RunList list;
+        scheduler::RunLists lists;
+        scheduler::RunList& list = lists.m_realtime;
         list.add(first.session());
         list.add(second.session());
         {
-            scheduler::InferenceThread thread(list, ANIRA_WAIT_BLOCKING);
+            scheduler::InferenceThread thread(lists, ANIRA_WAIT_BLOCKING);
             ASSERT_TRUE(first.push(0, 100));
             ASSERT_TRUE(second.push(0, 100));
             list.add_units(1);
@@ -857,10 +867,11 @@ void hold_the_loop_entry(void* /*context*/) noexcept {
 // loaded runner, its five calls in 40 ms).
 TEST(InferenceThreadStart, AStartedThreadIsCountedInItsLoopWhenStartReturns) {
     ASSERT_FALSE(scheduler::InferenceThread::any_loop_active());
-    scheduler::RunList list;
+    scheduler::RunLists lists;
+    const scheduler::RunList& list = lists.m_realtime;
     scheduler::InferenceThread::set_loop_entry_seam(&hold_the_loop_entry, nullptr);
     {
-        scheduler::InferenceThread thread(list, ANIRA_WAIT_BLOCKING);
+        scheduler::InferenceThread thread(lists, ANIRA_WAIT_BLOCKING);
         ASSERT_TRUE(thread.start());
         EXPECT_TRUE(scheduler::InferenceThread::any_loop_active())
             << "start() returned before the loop count counted the thread";
