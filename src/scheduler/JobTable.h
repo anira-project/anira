@@ -69,9 +69,15 @@ namespace job_tensor {
 /// forms read the empty tensor. Rank 0 is one element (a zeroed record's too): never empty.
 bool is_empty(const anira_tensor& tensor) noexcept ANIRA_NONBLOCKING;
 
-/// The element strides of a host tensor's description: all-zero strides are packed row-major
-/// over its shape; under ANIRA_TENSOR_PLANAR axis 0 picks the plane (its stride 0) and the
-/// strides of the other axes apply inside each plane (all-zero: packed over shape[1..]).
+/// Whether a host tensor's description gives strides: any stride other than 0, a planar
+/// tensor's strides[0] aside (ANIRA_TENSOR_PLANAR ignores it); all-zero strides are packed.
+bool has_strides(const anira_tensor& tensor) noexcept ANIRA_NONBLOCKING;
+
+/// The element strides of a host tensor's description: without strides (has_strides) packed
+/// row-major over its shape; with strides the descriptor's, but an axis of one element, which is
+/// never stepped, has a stride of 1 whatever the descriptor says. Under ANIRA_TENSOR_PLANAR axis 0
+/// picks the plane (its stride 0) and the strides of the other axes apply inside each plane
+/// (without strides: packed over shape[1..]).
 std::array<int64_t, ANIRA_MAX_RANK> strides_of(const anira_tensor& tensor) noexcept
     ANIRA_NONBLOCKING;
 

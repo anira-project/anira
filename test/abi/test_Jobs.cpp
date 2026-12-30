@@ -1842,6 +1842,16 @@ TEST(AbiJobs, ADescriptorAddressingPastInt64IsRefused) {
         ANIRA_ERROR_INVALID_ARGUMENT)
         << "2^62 + 2 * 2^62 elements";
     EXPECT_EQ(ticket, ANIRA_TICKET_INVALID);
+    // A byte_offset past ptrdiff_t beside a packed [2, 2].
+    const std::array<int64_t, 2> four{2, 2};
+    anira_tensor_init_host(&input, data.data(), ANIRA_DTYPE_F32, 2, four.data());
+    input.byte_offset = uint64_t{1} << 63;
+    anira_tensor_init_host(&output, data.data(), ANIRA_DTYPE_F32, 2, four.data());
+    EXPECT_EQ(
+        anira_handler_submit(handler.get(), &input, 1, &output, 1, nullptr, -1.0, nullptr, &ticket),
+        ANIRA_ERROR_INVALID_ARGUMENT)
+        << "a byte_offset of 2^63";
+    EXPECT_EQ(ticket, ANIRA_TICKET_INVALID);
 }
 
 // A planar tensor as tensor.h describes it: its plane count is its shape[0] (a count that differs
@@ -1876,6 +1886,21 @@ TEST(AbiJobs, APlanarTensorIsReadAsTensorHDescribesIt) {
         in.shape[0] = 2;
         EXPECT_EQ(submit(in, 16, status), ANIRA_TICKET_INVALID);
         EXPECT_EQ(status, ANIRA_ERROR_INVALID_ARGUMENT) << "two planes named, one given";
+    }
+    {
+        // A plane that does not start on a multiple of the element size.
+        const std::array<const void*, 1> misaligned{
+            static_cast<const void*>(reinterpret_cast<const char*>(source.data()) + 1)};  // NOLINT
+        const std::array<int64_t, 2> shape{1, 8};
+        anira_tensor in{};
+        anira_tensor_init_host_planar(&in,
+                                      static_cast<const void*>(misaligned.data()),
+                                      1,
+                                      ANIRA_DTYPE_F32,
+                                      2,
+                                      shape.data());
+        EXPECT_EQ(submit(in, 8, status), ANIRA_TICKET_INVALID);
+        EXPECT_EQ(status, ANIRA_ERROR_INVALID_ARGUMENT) << "a plane one byte off";
     }
     {
         const std::array<int64_t, 2> shape{1, 16};

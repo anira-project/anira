@@ -97,6 +97,31 @@ TEST(JobTensor, EmptyAndStrides) {
                                   shape.data());
     EXPECT_EQ(job_tensor::strides_of(planar)[0], 0) << "axis 0 picks the plane";
     EXPECT_EQ(job_tensor::strides_of(planar)[1], 1);
+
+    // An axis of one element is never stepped: a stride of 1, whatever the descriptor says.
+    anira_tensor single{};
+    const std::array<int64_t, 2> one_by_one{1, 1};
+    anira_tensor_init_host(&single, data.data(), ANIRA_DTYPE_F32, 2, one_by_one.data());
+    single.strides[1] = int64_t{1} << 62;
+    EXPECT_TRUE(job_tensor::has_strides(single));
+    EXPECT_EQ(job_tensor::strides_of(single)[0], 1);
+    EXPECT_EQ(job_tensor::strides_of(single)[1], 1);
+    anira_tensor column{};
+    const std::array<int64_t, 2> four_by_one{4, 1};
+    anira_tensor_init_host(&column, data.data(), ANIRA_DTYPE_F32, 2, four_by_one.data());
+    column.strides[0] = 1;
+    column.strides[1] = int64_t{1} << 62;
+    EXPECT_EQ(job_tensor::strides_of(column)[0], 1);
+    EXPECT_EQ(job_tensor::strides_of(column)[1], 1);
+    EXPECT_TRUE(job_tensor::conforms(column, 0)) << "a column of one sample is packed";
+    // Under ANIRA_TENSOR_PLANAR strides[0] is ignored, also when deciding whether strides are
+    // given: {16, 0} are packed planes.
+    anira_tensor planar_packed = planar;
+    planar_packed.strides[0] = 16;
+    planar_packed.strides[1] = 0;
+    EXPECT_FALSE(job_tensor::has_strides(planar_packed));
+    EXPECT_EQ(job_tensor::strides_of(planar_packed)[0], 0);
+    EXPECT_EQ(job_tensor::strides_of(planar_packed)[1], 1);
 }
 
 // A tensor conforms (binds in place) when it is packed, not planar and its first element (memory

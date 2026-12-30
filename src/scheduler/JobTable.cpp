@@ -47,13 +47,9 @@ std::array<int64_t, ANIRA_MAX_RANK> strides_of(const anira_tensor& tensor) noexc
     std::array<int64_t, ANIRA_MAX_RANK> strides{};
     const uint32_t ndim = tensor.ndim < ANIRA_MAX_RANK ? tensor.ndim : ANIRA_MAX_RANK;
     const bool planar = tensor_run::is_planar(tensor);
-    // Under ANIRA_TENSOR_PLANAR strides[0] is ignored. An axis of one element is never stepped:
-    // its stride is 1, whatever the descriptor says (submit bounds the strides of the others).
-    bool any = false;
-    for (uint32_t axis = planar ? 1U : 0U; axis < ndim; ++axis) {
-        any = any || tensor.strides[axis] != 0;
-    }
-    if (any) {
+    // An axis of one element is never stepped: its stride is 1, whatever the descriptor says
+    // (submit bounds the strides of the others).
+    if (has_strides(tensor)) {
         for (uint32_t axis = 0; axis < ndim; ++axis) {
             strides.at(axis) = tensor.shape[axis] > 1 ? tensor.strides[axis] : 1;
         }
@@ -67,6 +63,14 @@ std::array<int64_t, ANIRA_MAX_RANK> strides_of(const anira_tensor& tensor) noexc
     }
     if (planar && ndim > 0) { strides.at(0) = 0; }
     return strides;
+}
+
+bool has_strides(const anira_tensor& tensor) noexcept ANIRA_NONBLOCKING {
+    const uint32_t ndim = tensor.ndim < ANIRA_MAX_RANK ? tensor.ndim : ANIRA_MAX_RANK;
+    for (uint32_t axis = tensor_run::is_planar(tensor) ? 1U : 0U; axis < ndim; ++axis) {
+        if (tensor.strides[axis] != 0) { return true; }
+    }
+    return false;
 }
 
 bool conforms(const anira_tensor& tensor, size_t alignment) noexcept ANIRA_NONBLOCKING {
