@@ -3961,6 +3961,138 @@ TEST(AbiAsyncBesideHard, AReprepareKeepsItsPlacesInTheReserve) {
     }
 }
 
+// A re-prepare that fails before a new session takes the places over gives them back at the
+// hold's end: the job the reserve held back starts, and the count of Hard inferences is the other
+// handlers' alone. Two realtime threads, a Hard session of one inference, an Async handler of
+// parallel 2 with one job at the gate and a second held; the Hard handler's re-prepare is refused
+// (its host blocks unset) and leaves it unprepared.
+TEST(AbiAsyncBesideHard, AFailedReprepareGivesItsPlacesBack) {
+    ASSERT_TRUE(anira_test::fresh_core()) << "the groups' shape is the first context's";
+    const Context context(Context::Groups{.m_realtime = 2, .m_normal = 1});
+    HardHandler hard(context);
+    ASSERT_EQ(hard.m_status, ANIRA_OK) << hard.m_handler.m_err.message;
+    IdentityHandler async(context, async_contract(2), identity_model(2));
+    ASSERT_EQ(async.m_status, ANIRA_OK) << async.m_handler.m_err.message;
+    anira::scheduler::Reserve* const reserve = anira::Core::hard_reserve();
+    ASSERT_NE(reserve, nullptr);
+    EXPECT_EQ(reserve->limit(), 1U);
+    EnteringGate& gate = async.m_rig.m_engine;
+    gate.m_open.store(false);
+    AlignedFloats in(16);
+    std::array<AlignedFloats, 2> outs{AlignedFloats(16), AlignedFloats(16)};
+    std::array<anira_ticket, 2> tickets{};
+    for (size_t i = 0; i < tickets.size(); ++i) {
+        tickets.at(i) = submit_row(async.get(), row(in.data(), 16), row(outs.at(i).data(), 16));
+        ASSERT_NE(tickets.at(i), ANIRA_TICKET_INVALID);
+    }
+    ASSERT_TRUE(gate.wait_entered(1));
+    EXPECT_EQ(hard.m_handler.prepare(ContractHandle(anira::Hard{})), ANIRA_ERROR_CONFIG);
+    EXPECT_TRUE(gate.wait_entered(2)) << "the held job did not start on the place given back";
+    EXPECT_EQ(reserve->hard(), 0U);
+    EXPECT_EQ(reserve->limit(), 2U);
+    gate.m_open.store(true);
+    for (const anira_ticket ticket : tickets) {
+        EXPECT_EQ(wait_ended(async.get(), ticket), ANIRA_TICKET_DONE);
+    }
+}
+
+// Under ANIRA_EXECUTION_AUTO a re-prepare may build inline first and, where a figure does not fit,
+// build again as worker within the one call: the inline session holds no place, so the previous
+// session's places wait for the worker session through both builds. Four realtime threads, two
+// Hard sessions of one inference each (limit 2), an Async handler of parallel 3 with two jobs at
+// the gate and a third held by the reserve; the second Hard handler's engine takes 10 ms an
+// inference, which no inline period of 128 samples at 48 kHz fits. Given back at the inline
+// build, the place would let the third job start and hold its thread past the prepare, beside the
+// new worker session.
+TEST(AbiAsyncBesideHard, AnAutoReprepareKeepsItsPlacesThroughItsInlineBuild) {
+    ASSERT_TRUE(anira_test::fresh_core()) << "the groups' shape is the first context's";
+    anira_test::RecordCollector collector;
+    const Context context(Context::Groups{.m_realtime = 4, .m_normal = 1}, ANIRA_LOG_INFO);
+    const HardHandler first(context);
+    ASSERT_EQ(first.m_status, ANIRA_OK) << first.m_handler.m_err.message;
+    SlowEngine slow;
+    slow.m_hold = std::chrono::microseconds(10000);
+    slow.m_flags |= ANIRA_ENGINE_FLAG_REALTIME_SAFE;  // else AUTO builds no inline session
+    const std::vector<anira_backend_id> candidates = custom_candidates();
+    Handler second(context,
+                   anira_test::mono_stream_model(static_cast<int64_t>(k_hard_block), 1),
+                   candidates,
+                   {},
+                   slow.engine());
+    ASSERT_EQ(second.prepare(hard_worker_contract()), ANIRA_OK) << second.m_err.message;
+    IdentityHandler async(context, async_contract(3), identity_model(3));
+    ASSERT_EQ(async.m_status, ANIRA_OK) << async.m_handler.m_err.message;
+    anira::scheduler::Reserve* const reserve = anira::Core::hard_reserve();
+    ASSERT_NE(reserve, nullptr);
+    ASSERT_EQ(reserve->limit(), 2U);
+    EnteringGate& gate = async.m_rig.m_engine;
+    gate.m_open.store(false);
+    AlignedFloats in(16);
+    std::array<AlignedFloats, 3> outs{AlignedFloats(16), AlignedFloats(16), AlignedFloats(16)};
+    std::array<anira_ticket, 3> tickets{};
+    for (size_t i = 0; i < tickets.size(); ++i) {
+        tickets.at(i) = submit_row(async.get(), row(in.data(), 16), row(outs.at(i).data(), 16));
+        ASSERT_NE(tickets.at(i), ANIRA_TICKET_INVALID);
+    }
+    ASSERT_TRUE(gate.wait_entered(2));
+    anira::Hard auto_hard{.host_block_min = static_cast<double>(k_hard_block),
+                          .host_block_max = static_cast<double>(k_hard_block),
+                          .host_rate = k_hard_rate,
+                          .budget = std::chrono::duration<double, std::milli>(1e-6)};
+    auto_hard.warmup = ANIRA_WARMUP_FIXED;
+    auto_hard.warmup_iterations = 2;
+    auto_hard.on_miss = ANIRA_MISS_ZEROS;
+    auto_hard.execution = ANIRA_EXECUTION_AUTO;
+    ASSERT_EQ(second.prepare(ContractHandle(auto_hard)), ANIRA_OK) << second.m_err.message;
+    ASSERT_EQ(anira_handler_get_execution(second.m_handler), ANIRA_EXECUTION_WORKER);
+    ASSERT_EQ(anira_test::count_records(collector, "; built again as worker", "native"), 1U)
+        << "the inline build came first";
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    EXPECT_EQ(gate.m_in_process.load(), 2) << "a job started on a place the inline build gave back";
+    EXPECT_EQ(reserve->high_water(), 2U);
+    EXPECT_EQ(reserve->hard(), 2U) << "the places counted once";
+    gate.m_open.store(true);
+    for (const anira_ticket ticket : tickets) {
+        EXPECT_EQ(wait_ended(async.get(), ticket), ANIRA_TICKET_DONE);
+    }
+}
+
+// A reserve's Warning raised while a re-prepare holds a handler's places (Core::ReserveHold) names
+// that handler among the Hard ones: here a host thread's destroy, during the hold, leaves the held
+// place covering the one realtime thread. The hold's end gives the place back.
+TEST(AbiAsyncBesideHard, AWarningDuringAReprepareNamesTheHandlerWhosePlacesItHolds) {
+    ASSERT_TRUE(anira_test::fresh_core()) << "the groups' shape is the first context's";
+    anira_test::RecordCollector collector;
+    const Context context(Context::Groups{.m_realtime = 1, .m_normal = 1}, ANIRA_LOG_WARNING);
+    anira_inference_thread* host = nullptr;
+    anira_error err = ANIRA_ERROR_INIT;
+    ASSERT_EQ(anira_inference_thread_create(context.m_context, ANIRA_THREAD_REALTIME, &host, &err),
+              ANIRA_OK)
+        << err.message;
+    const HardHandler hard(context);
+    ASSERT_EQ(hard.m_status, ANIRA_OK) << hard.m_handler.m_err.message;
+    const IdentityHandler async(context, async_contract(1));
+    ASSERT_EQ(async.m_status, ANIRA_OK) << async.m_handler.m_err.message;
+    EXPECT_FALSE(collector.has("reserve all", "native")) << "one place on two threads";
+    anira::scheduler::Reserve* const reserve = anira::Core::hard_reserve();
+    ASSERT_NE(reserve, nullptr);
+    {
+        const anira::Core::ReserveHold hold(hard.get());
+        EXPECT_EQ(reserve->hard(), 1U) << "the hold keeps the place counted";
+        anira_inference_thread_destroy(host);
+        EXPECT_EQ(reserve->threads(), 1U);
+        EXPECT_EQ(anira_test::count_records(collector, "reserve all 1 realtime threads", "native"),
+                  1U);
+        std::array<char, 48> held{};
+        static_cast<void>(std::snprintf(held.data(),
+                                        held.size(),
+                                        "%p (re-preparing)",
+                                        static_cast<const void*>(hard.get())));
+        EXPECT_TRUE(collector.has(held.data(), "native")) << held.data();
+    }
+    EXPECT_EQ(reserve->hard(), 0U) << "the hold's end gave the place back";
+}
+
 // A hybrid Hard session holds its shared slots in the reserve, not the driver thread's own
 // executor: the plan rows' rt_parallel (k = 1 + the shared slots the pool runs) less one.
 TEST(AbiAsyncBesideHard, AHybridSessionReservesItsSharedSlots) {

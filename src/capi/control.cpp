@@ -5837,10 +5837,11 @@ void prepare_or_unprepare(anira_handler& handler, const anira_contract& contract
     // leaves it.
     refuse_reentry(handler, "anira_handler_prepare");
     const ControlScope control(handler);
-    // The Hard reserve's places of the previous session stay counted until the new session's
-    // prepare takes them over (Core::ReserveHold): no Async job starts on them in between.
-    const anira::Core::ReserveHold hold(&handler);
     try {
+        // The Hard reserve's places of the previous session stay counted until the new session's
+        // prepare takes them over (Core::ReserveHold): no Async job starts on them in between. A
+        // hold that cannot be made fails the prepare as any step does.
+        const anira::Core::ReserveHold hold(&handler);
         prepare_handler(handler, contract);
     } catch (...) {
         // A failed prepare leaves the handler unprepared whatever step failed: a refused

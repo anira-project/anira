@@ -1075,9 +1075,16 @@ public:
     int32_t m_nice = 0;
 
     /// The parallel inferences the session holds in the Hard reserve (scheduler::Reserve): a Hard
-    /// session's on the inference threads, set by its prepare and given back by its release or
-    /// its next prepare (Core::prepare_session). Control thread.
+    /// session's on the inference threads, set by its prepare (which first takes over the places
+    /// a re-prepare of its handler held, Core::ReserveHold) and given back by its release or its
+    /// next prepare (Core::prepare_session); a re-prepare's hold moves it out of the session
+    /// meanwhile. Control thread, under the lifecycle lock.
     uint32_t m_reserve_share = 0;
+    /// Whether the session's prepare put it on its run list, as the lifecycle lock sees it
+    /// (Core::prepare_session sets it under the lock, before the groups' start re-reads the
+    /// reserve's Warning): the reserve's facts read an Async session from then on
+    /// (Core::async_on_realtime_threads_locked). Under the lifecycle lock.
+    bool m_on_list = false;
 
     /** @brief Complete a task without running inference: zero its output tensors and signal
      * completion. Used when a chunk is dropped (its ring had no room, its session is being

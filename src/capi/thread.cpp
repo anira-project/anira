@@ -100,12 +100,6 @@ anira_bool ANIRA_CALL anira_inference_thread_is_running(const anira_inference_th
 
 void ANIRA_CALL anira_inference_thread_destroy(anira_inference_thread* thread) ANIRA_NOEXCEPT try {
     if (thread == nullptr) { return; }
-    // A wrapper without its object (an earlier destroy that failed after destroying it): only
-    // the wrapper is left to free.
-    if (thread->m_thread == nullptr) {
-        delete thread;
-        return;
-    }
 #ifdef __EMSCRIPTEN__
     // The main instance cannot join a Worker: the object goes only once the Worker has
     // left the loop (stop() requested it; has_exited reports it).
@@ -117,15 +111,9 @@ void ANIRA_CALL anira_inference_thread_destroy(anira_inference_thread* thread) A
         return;
     }
 #endif
-    // Natively the core's destroy joins it (a no-op when the caller stopped it already). A
-    // failure after the object went (the reserve's Warning could not be built) frees the wrapper
-    // too; one before it (the join) leaves both, for another destroy.
-    try {
-        anira::Core::destroy_inference_thread(thread->m_thread);
-    } catch (...) {
-        if (thread->m_thread == nullptr) { delete thread; }
-        throw;
-    }
+    // Natively the core's destroy joins it (a no-op when the caller stopped it already). Only the
+    // join can fail, and it leaves the object whole with its wrapper: the caller destroys again.
+    anira::Core::destroy_inference_thread(thread->m_thread);
     delete thread;
 } catch (...) { anira::capi::report_void_failure(__func__); }
 

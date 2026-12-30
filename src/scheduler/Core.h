@@ -1169,8 +1169,8 @@ public:
      * sessions covering every thread)
      *
      * @param thread The thread, reset here; nullptr does nothing. Natively stop() joins it, and a
-     *        join that throws leaves it with the caller; on WebAssembly the caller waited for its
-     *        Worker to leave the loop.
+     *        join that throws leaves it with the caller, whole (nothing behind the join throws);
+     *        on WebAssembly the caller waited for its Worker to leave the loop.
      */
     static void destroy_inference_thread(std::unique_ptr<scheduler::InferenceThread>& thread);
 
@@ -1181,8 +1181,11 @@ public:
      * warm-up): released with it, the places would let Async jobs the reserve held back start
      * on the threads the next session needs, and hold them to their ends (no job is
      * interrupted). Made ahead of the release (anira_handler_prepare), the hold keeps the places
-     * counted until the next session's prepare takes them over (adopt_held_share_locked()), or,
-     * when the prepare fails before, gives them back at its destruction. Control thread.
+     * counted until the prepare of the next Hard session on the inference threads takes them
+     * over (adopt_held_share_locked(); an inline build does not, since under
+     * ANIRA_EXECUTION_AUTO a worker build may follow it), or gives them back at its destruction
+     * when none did (the prepare built an inline or an Async session, or failed first). A
+     * reserve's Warning meanwhile names the handler among the Hard ones. Control thread.
      */
     class ReserveHold {
     public:
@@ -1358,21 +1361,24 @@ private:
      * (warn_reserve_covers_threads_locked): a prepare, a group's start, a host thread made or
      * destroyed. Called with the lifecycle lock held.
      */
-    static bool update_reserve_covers_threads_locked(State& state);
+    static bool update_reserve_covers_threads_locked(State& state) noexcept;
 
-    /// Whether a registered session is an Async one whose work runs on the threads that serve
-    /// REALTIME work: REALTIME work, or NORMAL work while it rides there
-    /// (scheduler::RunLists::normal_on_realtime). Called with the lifecycle lock held.
-    static bool async_on_realtime_threads_locked(const State& state, const SessionElement& session);
+    /// Whether a registered session is an Async one, prepared (SessionElement::m_on_list), whose
+    /// work runs on the threads that serve REALTIME work: REALTIME work, or NORMAL work while it
+    /// rides there (scheduler::RunLists::normal_on_realtime). Called with the lifecycle lock held.
+    static bool async_on_realtime_threads_locked(const State& state,
+                                                 const SessionElement& session) noexcept;
 
     /// The re-read of the reserve's Warning at a change of the counts:
     /// update_reserve_covers_threads_locked() and, when the change made the reserve cover every
     /// thread, its Warning. Called with the lifecycle lock held.
-    static void reread_reserve_warning_locked(State& state);
+    static void reread_reserve_warning_locked(State& state) noexcept;
 
-    /// The Warning of D15 for update_reserve_covers_threads_locked(): the Hard and Async sessions,
-    /// the threads, the remedy. Called with the lifecycle lock held.
-    static void warn_reserve_covers_threads_locked(const State& state);
+    /// The Warning of D15 for update_reserve_covers_threads_locked(): the Hard and Async handlers
+    /// with their sessions (a handler whose re-prepare holds its places, ReserveHold, among the
+    /// Hard ones), the threads, the remedy. Allocates nothing, so it cannot fail. Called with the
+    /// lifecycle lock held.
+    static void warn_reserve_covers_threads_locked(const State& state) noexcept;
 
     /// The configuration whose groups' shape (which one is SHARED) and idle waits are in
     /// effect: the core's while it has a user, else `context_config`, the first user's to be.
