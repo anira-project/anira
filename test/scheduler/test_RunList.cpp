@@ -384,10 +384,10 @@ TEST(RunList, ASecondUserOfOneSlotReadsNothingAndTheGracePeriodWaitsForTheFirst)
 #if defined(ANIRA_TEST_SEAMS)
 namespace {
 
-/// What the pick seam of the test below does: at the hold, it empties the held session's ring
+/// What the pick seam of the tests below does: at the hold, it empties the held session's ring
 /// as another holder would have; when the pick found it empty, it pushes a chunk on it, as a
-/// driver thread that finds the session held would (its look posts nothing), and one on a session
-/// of a higher priority, which the pick's scan then takes.
+/// driver thread that finds the session held would (its look posts nothing), and, with
+/// `m_higher`, one on a session of a higher priority, which the pick's scan then takes.
 struct AtTheHold {
     const StandIn* m_held = nullptr;
     const StandIn* m_higher = nullptr;
@@ -399,7 +399,8 @@ void at_the_hold(void* context, RunList::PickSeamPoint point) {
     if (point != RunList::PickSeamPoint::Held && point != RunList::PickSeamPoint::FoundEmpty) {
         return;
     }
-    ++at.m_points;
+    // Once each: the rescan behind the let-go passes Held again and takes what it finds.
+    if (++at.m_points > 2) { return; }
     if (point == RunList::PickSeamPoint::Held) {
         uint64_t head = 0;
         ChunkRef ref;
@@ -408,15 +409,16 @@ void at_the_hold(void* context, RunList::PickSeamPoint point) {
         return;
     }
     ASSERT_TRUE(at.m_held->push(1, 200));
-    ASSERT_TRUE(at.m_higher->push(0, 300));
+    if (at.m_higher != nullptr) { ASSERT_TRUE(at.m_higher->push(0, 300)); }
 }
 
 }  // namespace
 
-// A pick that lets a held session go because another holder ran the chunk its scan saw owes a
-// unit when the ring is not empty behind its let-go: a push that found the session held posted
-// nothing, and the pick takes another session's chunk.
-TEST(RunList, ALetGoInsideAPickOwesAUnitForTheChunkBehindIt) {
+// A pick that lets a held session go because another holder ran the chunk its scan saw, and then
+// takes another session's chunk, owes a unit for the chunk behind its let-go: a push that found
+// the session held posted nothing. The owe is the scan's (behind the let-go it counts the held
+// session's chunk beside the one it takes).
+TEST(RunList, APickThatLetsAHeldSessionGoAndTakesAnotherOwesForTheChunkBehindIt) {
     const StandIn held(80, 2, /*one_at_a_time=*/true);
     const StandIn higher(99, 1);
     RunList list;
@@ -439,6 +441,30 @@ TEST(RunList, ALetGoInsideAPickOwesAUnitForTheChunkBehindIt) {
     give_back(taken);
     list.remove(held.session());
     list.remove(higher.session());
+}
+
+// The complement: the chunk behind the let-go alone may start, and the pick's rescan takes it
+// itself (holding the session again) and owes nothing. #337's own owe at the let-go (a ring not
+// empty behind it) went with the scan's rule: it owed a spurious unit here.
+TEST(RunList, APickThatLetsAHeldSessionGoTakesTheChunkBehindItItself) {
+    const StandIn held(80, 2, /*one_at_a_time=*/true);
+    RunList list;
+    const RunList::Reader reader = list.acquire_reader();
+    list.add(held.session());
+    ASSERT_TRUE(held.push(0, 100));
+    AtTheHold at{.m_held = &held};
+    RunList::set_pick_seam(&at_the_hold, &at);
+    Taken taken;
+    const bool took = list.take(reader, taken);
+    RunList::set_pick_seam(nullptr, nullptr);
+    EXPECT_EQ(at.m_points, 2 + 1) << "the rescan's hold passes Held again";
+    ASSERT_TRUE(took);
+    EXPECT_EQ(taken.m_session, &held.session());
+    EXPECT_EQ(taken.m_entry, 1U);
+    EXPECT_TRUE(taken.m_held);
+    EXPECT_EQ(taken.m_owed, anira::scheduler::Owed::Nothing);
+    give_back(taken);
+    list.remove(held.session());
 }
 
 namespace {
@@ -686,8 +712,9 @@ namespace {
 struct BehindTheRead {
     RunList* m_list = nullptr;
     RunList::Reader m_reader;
-    const JobStandIn* m_late = nullptr;
-    anira::engine::Loaded* m_model = nullptr;
+    const SessionElement* m_late = nullptr;  ///< the session whose ring the push lands on
+    bool (*m_push)(const void* stand_in) = nullptr;
+    const void* m_stand_in = nullptr;
     bool m_done = false;
     bool m_took = false;
     Taken m_taken;
@@ -695,9 +722,9 @@ struct BehindTheRead {
 
 void behind_the_read(void* context, const SessionElement& session) {
     auto& at = *static_cast<BehindTheRead*>(context);
-    if (at.m_done || &session != &at.m_late->session()) { return; }
+    if (at.m_done || &session != at.m_late) { return; }
     at.m_done = true;
-    ASSERT_TRUE(at.m_late->push(1, INT64_MAX, at.m_model));
+    ASSERT_TRUE(at.m_push(at.m_stand_in));
     at.m_took = at.m_list->take(at.m_reader, at.m_taken);
 }
 
@@ -718,10 +745,15 @@ TEST(RunList, AJobPushedBehindAScansReadIsOwedByThePickThatTookAnother) {
     list.add(r.session());
     list.restart_turn();
     ASSERT_TRUE(r.push(0, INT64_MAX, model.get()));
-    BehindTheRead at{.m_list = &list,
-                     .m_reader = list.acquire_reader(),
-                     .m_late = &r2,
-                     .m_model = model.get()};
+    BehindTheRead at{
+        .m_list = &list,
+        .m_reader = list.acquire_reader(),
+        .m_late = &r2.session(),
+        .m_push =
+            [](const void* stand_in) {
+                return static_cast<const JobStandIn*>(stand_in)->push(1, INT64_MAX, nullptr);
+            },
+        .m_stand_in = &r2};
     RunList::set_scan_seam(&behind_the_read, &at);
     Taken taken;
     const bool took = list.take(first, taken);
@@ -735,6 +767,54 @@ TEST(RunList, AJobPushedBehindAScansReadIsOwedByThePickThatTookAnother) {
     while (list.take(first, taken)) { give_back_job(taken); }
     list.remove(r.session());
     list.remove(r2.session());
+}
+
+// The same with Hard chunks alone (interleaving B of the review: two plugin instances on one audio
+// callback): H1's chunk C is pushed and looked at; a pick reads H2's ring empty; then H2's driver
+// pushes J and its unit goes to a second pick, which takes C (H1 ranks first). C's look ran long
+// before: the second pick owes the unit it came with all the same, which stood for J.
+TEST(RunList, AHardChunkPushedBehindAScansReadIsOwedByThePickThatTookAnother) {
+    auto model = slots_only(1);
+    auto other_model = slots_only(1);
+    const StandIn h1(90, 2);
+    const StandIn h2(80, 2);
+    RunList list;
+    const RunList::Reader first = list.acquire_reader();
+    // The first pick's scan reads H2, then H1.
+    list.add(h2.session());
+    list.add(h1.session());
+    list.restart_turn();
+    ASSERT_TRUE(h1.push(0, 100, model.get()));
+    struct Late {
+        const StandIn* m_session;
+        anira::engine::Loaded* m_model;
+    };
+    const Late late{.m_session = &h2, .m_model = other_model.get()};
+    BehindTheRead at{.m_list = &list,
+                     .m_reader = list.acquire_reader(),
+                     .m_late = &h2.session(),
+                     .m_push =
+                         [](const void* stand_in) {
+                             const auto& pushed = *static_cast<const Late*>(stand_in);
+                             return pushed.m_session->push(0, 200, pushed.m_model);
+                         },
+                     .m_stand_in = &late};
+    RunList::set_scan_seam(&behind_the_read, &at);
+    Taken taken;
+    const bool took = list.take(first, taken);
+    RunList::set_scan_seam(nullptr, nullptr);
+    ASSERT_TRUE(at.m_done);
+    ASSERT_TRUE(at.m_took);
+    EXPECT_EQ(at.m_taken.m_session, &h1.session()) << "the second pick took H1's chunk";
+    EXPECT_EQ(at.m_taken.m_owed, anira::scheduler::Owed::Unit)
+        << "H2's chunk is left without a unit";
+    EXPECT_FALSE(took) << "the first pick read H2 ahead of the push and H1 behind the second pick";
+    EXPECT_EQ(taken.m_owed, anira::scheduler::Owed::Nothing)
+        << "the first pick drops its unit: the second pick's is H2's chunk's only one";
+    give_back(at.m_taken);
+    while (list.take(first, taken)) { give_back(taken); }
+    list.remove(h1.session());
+    list.remove(h2.session());
 }
 #endif
 

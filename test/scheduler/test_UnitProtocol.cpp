@@ -416,7 +416,7 @@ std::array<uint64_t, 6> g_passed{};
 std::array<uint64_t, 6> g_fired{};
 /// How often a pick that found the held ring of R2 or the stateful H empty let it go with work
 /// pushed on it meanwhile and no unit left on the REALTIME semaphore, the state in which the
-/// let-go's owed unit (RunList::take: `owes || !actor.empty()`) is that work's one.
+/// pick's rescan behind the let-go takes that work or owes for it (RunList::take).
 uint64_t g_let_go_refilled = 0;
 /// How often a pick took H's chunk between its push and its look, and the look posted nothing:
 /// one race the pick's owed unit is for (RunList::take).
@@ -1240,13 +1240,10 @@ TEST(UnitProtocol, EverySmallStateKeepsAUnitForWorkAThreadMayStart) {
         EXPECT_GT(g_fired.at(static_cast<size_t>(point)), 0U)
             << "nothing ran inside a pick at " << name_of(point);
     }
-    // The let-go behind FoundEmpty with a job on the ring and no unit left for it. Its owed unit
-    // is not needed within this search: the search's scans are atomic, and the holder's rescan
-    // behind its let-go takes the job (nothing in the window makes R's higher-ranked job
-    // startable); in the stateful Hard world likewise H's chunk, whose push posted nothing while
-    // H was held (H ranks first). It covers a rescan that takes a higher-ranked chunk whose unit a
-    // pick in the middle of a scan spent (a scan is no snapshot; RunList.ALetGoInsideAPickOwes-
-    // AUnitForTheChunkBehindIt), outside these searches.
+    // The let-go behind FoundEmpty with a job on the ring and no unit left for it: the rescan
+    // behind the let-go takes the job, or takes another and owes for it. #337's own owe behind
+    // that let-go went: with the torn scan, these searches and RunList.ALetGoInsideAPickOwesAUnit-
+    // ForTheChunkBehindIt pass without it (the stateful Hard world reaches the same window).
     EXPECT_GT(g_let_go_refilled, 0U)
         << "no pick let R2 go with a job pushed on its ring and no unit for it";
     RecordProperty("states", static_cast<int>(states));

@@ -439,21 +439,25 @@ bool RunList::take(Reader reader, Taken& out, Reserve* reserve) noexcept {
             pick_seam(PickSeamPoint::Held);
 #endif
             if (!actor.peek(chosen_head, chosen_ref)) {
-                // Another holder ran the chunk the scan saw. This let-go owes its look as a
-                // taker's does: a push that found the session held meanwhile posted nothing.
+                // Another holder ran the chunk the scan saw. A push that found the session held
+                // meanwhile posted nothing; the scan behind this let-go reads its chunk, and this
+                // pick takes it, or takes another and owes for it (the scan's count, as every take
+                // does), or runs out of attempts and owes; or another holder, whose peek follows
+                // the push, takes it; or it may not start, and whoever gives back what it waits
+                // for looks.
 #ifdef ANIRA_TEST_SEAMS
                 pick_seam(PickSeamPoint::FoundEmpty);
 #endif
                 actor.let_go();
-                owes = owes || !actor.empty();
                 continue;
             }
             // An Async job runs on a chunk of its session's pool: the holder before this one gave
-            // its chunk back ahead of its let-go, so one is free.
+            // its chunk back ahead of its let-go, so one is free. A claim that fails all the same
+            // lets go as behind FoundEmpty: the rescan takes the job or owes for it, or the job may
+            // not start and the thread that gives a chunk of the pool back looks.
             uint32_t job_chunk = 0;
             if (chosen_ref.job() && !chosen->claim_job_chunk(job_chunk)) {
                 actor.let_go();
-                owes = owes || !actor.empty();
                 continue;
             }
             // A place of the Hard reserve behind the pool's chunk: lost to another thread since
