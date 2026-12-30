@@ -3166,7 +3166,8 @@ public:
     [[nodiscard]] const char* c_str() const noexcept { return m_text.data(); }
 
 private:
-    /// One entry: a handle and its session, at most 42 characters.
+    /// One entry, a handle with its session or with its re-preparing mark: at most 42 characters,
+    /// the separator included.
     using Entry = std::array<char, 64>;
 
     const char* separator() const noexcept { return m_size == 0 ? "" : ", "; }
@@ -3230,7 +3231,8 @@ void Core::warn_reserve_covers_threads_locked(const State& state) noexcept {
     // The handlers (the C handles the host holds) with their sessions: the Hard ones that hold
     // the reserve, a handler whose re-prepare holds its places (ReserveHold) among them, and the
     // Async ones whose work takes the one thread anyway. The newest sessions first: a list cut
-    // short keeps the session whose prepare raised the Warning, the last one registered.
+    // short keeps the session whose prepare raised the Warning, registered last unless another
+    // handler's prepare registered one in between.
     HandlerNames hard;
     HandlerNames async;
     for (const std::shared_ptr<SessionElement>& session : std::views::reverse(state.m_sessions)) {

@@ -1140,7 +1140,9 @@ namespace {
 /// processor runner and plan record and made for `owner` (nullptr for none): registered
 /// (Core::create_session), its registered plan's handle prepared with the session's own executor as
 /// the handler prepares a registered engine's, and not yet prepared itself (Core::prepare_session);
-/// nullptr when the handler has no session.
+/// nullptr when the handler has no session. Its request is not marked Async (PlanRequest::m_async),
+/// so the session shares the Hard handler's loaded model, as a C Async handler never does; the
+/// tests that use it run no call on a shared slot.
 std::shared_ptr<SessionElement> session_without_hard_stream(anira_handler& prepared,
                                                             const anira_handler* owner) {
     const std::shared_ptr<SessionElement> hard_session = anira_test::session_of(&prepared);

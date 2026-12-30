@@ -4093,6 +4093,38 @@ TEST(AbiAsyncBesideHard, AWarningDuringAReprepareNamesTheHandlerWhosePlacesItHol
     EXPECT_EQ(reserve->hard(), 0U) << "the hold's end gave the place back";
 }
 
+// The reserve's Warning names the newest sessions first, so that a list too long for the record,
+// cut short with "...", keeps the session whose prepare raised it: seven realtime threads, an Async
+// handler on the REALTIME list, then seven Hard handlers of one inference each, the seventh of
+// which makes the reserve cover the threads. Six Hard entries fit the list (192 bytes): the
+// seventh handler's is the first, and the first handler's is the one cut.
+TEST(AbiAsyncBesideHard, TheWarningNamesTheNewestSessionsFirst) {
+    ASSERT_TRUE(anira_test::fresh_core()) << "the groups' shape is the first context's";
+    anira_test::RecordCollector collector;
+    const Context context(Context::Groups{.m_realtime = 7, .m_normal = 1}, ANIRA_LOG_WARNING);
+    const IdentityHandler async(context, async_contract(1));
+    ASSERT_EQ(async.m_status, ANIRA_OK) << async.m_handler.m_err.message;
+    std::vector<std::unique_ptr<HardHandler>> hard;
+    for (int i = 0; i < 7; ++i) {
+        hard.push_back(std::make_unique<HardHandler>(context));
+        ASSERT_EQ(hard.back()->m_status, ANIRA_OK) << hard.back()->m_handler.m_err.message;
+        EXPECT_EQ(anira_test::count_records(collector, "reserve all", "native"), i < 6 ? 0U : 1U)
+            << "after the Hard prepare " << i + 1;
+    }
+    const auto named = [&collector](const anira_handler* handler) {
+        std::array<char, 32> handle{};
+        static_cast<void>(std::snprintf(handle.data(),
+                                        handle.size(),
+                                        "%p (session",
+                                        static_cast<const void*>(handler)));
+        return collector.has(handle.data(), "native");
+    };
+    EXPECT_TRUE(named(hard.back()->get())) << "the prepare that raised the Warning was cut";
+    EXPECT_FALSE(named(hard.front()->get())) << "the oldest Hard session was not the one cut";
+    EXPECT_TRUE(collector.has(", ..., 7 parallel inferences", "native")) << "the list was not cut";
+    EXPECT_TRUE(named(async.get()));
+}
+
 // A hybrid Hard session holds its shared slots in the reserve, not the driver thread's own
 // executor: the plan rows' rt_parallel (k = 1 + the shared slots the pool runs) less one.
 TEST(AbiAsyncBesideHard, AHybridSessionReservesItsSharedSlots) {
