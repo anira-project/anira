@@ -4096,9 +4096,11 @@ TEST(AbiAsyncBesideHard, AWarningDuringAReprepareNamesTheHandlerWhosePlacesItHol
 // The reserve's Warning names the newest sessions first, so that a list too long for the record,
 // cut short with "...", keeps the session whose prepare raised it: nine realtime threads, an Async
 // handler on the REALTIME list, then nine Hard handlers of one inference each, the ninth of which
-// makes the reserve cover the threads. Nine entries never fit the list (192 bytes), however wide
-// the platform prints a handle (an entry takes 12 characters beside it, a separator 2 more, and a
-// handle at least 7): the ninth handler's is the first, and the first handler's is cut.
+// makes the reserve cover the threads. Nine entries never fit the list, however wide the platform
+// prints a handle: of its 192 bytes the list keeps 186 for entries (the rest is the room for
+// ", ..." and the terminator), and nine take at least 187 (an entry at least 12 characters beside
+// its handle, a separator 2 more, a handle at least 7). The ninth handler's is the first, and the
+// first handler's is cut.
 TEST(AbiAsyncBesideHard, TheWarningNamesTheNewestSessionsFirst) {
     constexpr uint32_t k_sessions = 9;
     ASSERT_TRUE(anira_test::fresh_core()) << "the groups' shape is the first context's";
@@ -4125,7 +4127,8 @@ TEST(AbiAsyncBesideHard, TheWarningNamesTheNewestSessionsFirst) {
     };
     EXPECT_TRUE(named(hard.back()->get())) << "the prepare that raised the Warning was cut";
     EXPECT_FALSE(named(hard.front()->get())) << "the oldest Hard session was not the one cut";
-    EXPECT_TRUE(collector.has(", ..., 9 parallel inferences", "native")) << "the list was not cut";
+    const std::string cut = ", ..., " + std::to_string(k_sessions) + " parallel inferences";
+    EXPECT_TRUE(collector.has(cut.c_str(), "native")) << "the list was not cut";
     EXPECT_TRUE(named(async.get()));
 }
 
