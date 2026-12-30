@@ -101,10 +101,11 @@ inline void give_back(const anira::scheduler::Taken& taken) {
 }
 
 /// An Async stand-in: a session of no tensors with a job table of `parallel` chunks and a
-/// multi-producer ring of `tickets` job references, prepared as the core prepares one.
+/// multi-producer ring of `tickets` job references, prepared as the core prepares one; its jobs
+/// run one at a time where `one_at_a_time` (a stateful model's, held by the pick that takes one).
 class JobStandIn {
 public:
-    JobStandIn(int32_t priority, uint32_t parallel, uint32_t tickets)
+    JobStandIn(int32_t priority, uint32_t parallel, uint32_t tickets, bool one_at_a_time = false)
         : m_session(std::make_shared<anira::SessionElement>(0,
                                                             nullptr,
                                                             m_runner,
@@ -119,7 +120,7 @@ public:
                                                          1));
         m_session->prepare();
         m_session->m_priority = priority;
-        m_session->m_actor.prepare(tickets, priority, false, /*multi_producer=*/true);
+        m_session->m_actor.prepare(tickets, priority, one_at_a_time, /*multi_producer=*/true);
     }
 
     anira::SessionElement& session() const { return *m_session; }
