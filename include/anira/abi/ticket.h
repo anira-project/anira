@@ -43,27 +43,27 @@
  * answers ANIRA_ERROR_TICKET_STALE, anira_handler_ticket_status answers ANIRA_TICKET_FAILED. A
  * ticket kept across 65535 reuses of its slot names the slot's job again (the generation
  * wraps). The tickets do not outlive the handler's session: a prepare or a destroy ends the
- * queued jobs ANIRA_TICKET_CANCELLED (ANIRA_ERROR_INVALID_STATE; their on_end runs on the
- * prepare's or the destroy's thread), waits for the running ones to end (their on_end on their
- * inference threads) and drops the table, and a ticket of it answers stale from then on (the
- * next prepare's table starts past every generation the dropped one handed out): a host reaps
- * what it wants of its jobs before it prepares the handler again. The jobs run on the inference
- * threads, from the run list of their class: a REALTIME Async handler's jobs on the threads
- * that serve REALTIME work, by its priority, then by their deadlines (earliest first, a job
- * without one last); a NORMAL one's on the normal threads, in a weighted fair share among the
- * NORMAL handlers by their nice values (nice 0 against nice 5 about three to one of the
- * threads' time; a deadline orders nothing). A handler's own jobs start in submit order; at
- * most parallel of them run at once (anira_contract_async_set_policy), each on a chunk of the
- * handler's pool of parallel chunks (anira_handler_num_entries) and an instance of the plan's
- * model; and on the threads that serve REALTIME work the Async jobs of every handler run at
- * most those threads minus the parallel inferences of the prepared Hard handlers that use them
- * (the Hard reserve), at least one. A tensor of a job is bound in place, the chunk's descriptor
- * pointing at the host's memory, where the plan binds the slot in place (its slot row
- * ANIRA_EDGE_ZERO_COPY, moved by nobody) and the tensor conforms: host memory, packed (all-zero
- * strides, or the packed strides), its data on the plan's buffer alignment (64 bytes for every
- * built-in engine), not ANIRA_TENSOR_PLANAR. Every other tensor is staged, copied by anira into
- * the chunk's own storage (an input ahead of the inference, an output back behind it) and
- * counted (anira_ticket_info.input_copies, output_copies); under the contract's edge cost
+ * queued jobs ANIRA_TICKET_CANCELLED (ANIRA_ERROR_INVALID_STATE, without their on_end), waits
+ * for the running ones to end (their on_end on their inference threads) and drops the table,
+ * and a ticket of it answers stale from then on (the next prepare's table starts past every
+ * generation the dropped one handed out): a host reaps what it wants of its jobs before it
+ * prepares the handler again. The jobs run on the inference threads, from the run list of their
+ * class: a REALTIME Async handler's jobs on the threads that serve REALTIME work, by its
+ * priority, then by their deadlines (earliest first, a job without one last); a NORMAL one's on
+ * the normal threads, in a weighted fair share among the NORMAL handlers by their nice values
+ * (nice 0 against nice 5 about three to one of the threads' time; a deadline orders nothing). A
+ * handler's own jobs start in submit order; at most parallel of them run at once
+ * (anira_contract_async_set_policy), each on a chunk of the handler's pool of parallel chunks
+ * (anira_handler_num_entries) and an instance of the plan's model; and on the threads that
+ * serve REALTIME work the Async jobs of every handler run at most those threads minus the
+ * parallel inferences of the prepared Hard handlers that use them (the Hard reserve), at least
+ * one. A tensor of a job is bound in place, the chunk's descriptor pointing at the host's
+ * memory, where the plan binds the slot in place (its slot row ANIRA_EDGE_ZERO_COPY, moved by
+ * nobody) and the tensor conforms: host memory, packed (all-zero strides, or the packed
+ * strides), its data on the plan's buffer alignment (64 bytes for every built-in engine), not
+ * ANIRA_TENSOR_PLANAR. Every other tensor is staged, copied by anira into the chunk's own
+ * storage (an input ahead of the inference, an output back behind it) and counted
+ * (anira_ticket_info.input_copies, output_copies); under the contract's edge cost
  * ANIRA_EDGE_ZERO_COPY a tensor that would be staged is refused at submit. When the pipeline's
  * processor fills before_inference, which sees the model inputs and may write them, every input
  * of a job is staged: the host's memory is never handed to it. A tensor of a job is borrowed:
@@ -178,22 +178,25 @@ typedef struct anira_job_counts {
 
 /**
  * @brief The optional wake of a job's end (anira_job_options_set_on_end): called once, behind
- * the job's end, on the thread that ended it: an inference thread of the group that runs
- * the handler's class (the thread inside anira_inference_thread_execute for a host's
- * thread), the thread of the anira_handler_prepare or anira_handler_destroy that
- * cancelled the job while it was queued, or, for a job its submit failed at once (an
- * extension nothing consumes), the submitter's inside anira_handler_submit. The ticket
- * may be closed already (by a thread that read its end first), and its slot taken by a
- * later job: the function reads the job through the ticket and the status it is handed,
- * and the host's own state; it touches no memory of the job's. It is real-time code: no
- * allocation, no lock, no wait, of anira the [callback-safe] entries alone
- * (anira_handler_ended and anira_handler_ticket_close among them); a control entry of
- * the handler from inside it is refused (anira_handler_prepare,
+ * the job's end, on the inference thread that ended it, one of the group that runs the
+ * handler's class (the thread inside anira_inference_thread_execute for a host's
+ * thread); a job cancelled before it started, and one whose extension nothing consumes,
+ * end on one too, never inside anira_handler_submit. A job a prepare or a destroy of the
+ * handler cancels while it is queued is not woken: its ticket goes stale with that call.
+ * The ticket may be closed already (by a thread that read its end first, or by the wake
+ * itself), and its slot taken by a later job: the function reads the job through the
+ * ticket and the status it is handed, and the host's own state; it touches no memory of
+ * the job's. It is real-time code: no allocation, no lock, no wait, of anira the
+ * [callback-safe] entries alone (anira_handler_ended and anira_handler_ticket_close
+ * among them; anira_handler_ended reads the whole ticket table per ticket it lists). A
+ * control entry of the handler from inside it is refused (anira_handler_prepare,
  * anira_handler_add_variant, anira_handler_remove_variant: ANIRA_ERROR_INVALID_STATE;
- * anira_handler_destroy does nothing) on an inference thread and inside a prepare or
- * destroy. What it is for is to wake someone: a CLAP plugin's host->request_callback(),
- * a condition the host's own thread waits on. Under clang a function converted to this
- * type must itself be declared ANIRA_NONBLOCKING. Not on WebAssembly.
+ * anira_handler_destroy does nothing), and so are the waits (anira_handler_ticket_wait
+ * answers ANIRA_TICKET_FAILED, anira_handler_wait_ended ANIRA_ERROR_INVALID_STATE): the
+ * thread holds what the handler's next job may need until the wake returns. What it is
+ * for is to wake someone: a CLAP plugin's host->request_callback(), a condition the
+ * host's own thread waits on. Under clang a function converted to this type must itself
+ * be declared ANIRA_NONBLOCKING. Not on WebAssembly.
  * @param handler The handler of the job.
  * @param ticket The job's ticket.
  * @param status The status the job ended with: DONE, LATE, CANCELLED or FAILED.
@@ -209,9 +212,12 @@ typedef void (ANIRA_CALL* anira_job_end_fn)(anira_handler* handler,
 /**
  * @brief The wake of the end of every job submitted with these options (anira_job_end_fn): the
  * pair is copied into the job's record at its submit, so the options may change
- * afterwards. Natively only: on WebAssembly no thread of the page may run it (a parked
- * Worker's realm is not the host's), and a host there looks with anira_handler_ended or
- * waits on its own schedule.
+ * afterwards. The wake runs behind the job's end, so a host that saw the end by a look
+ * or a wait may find it still running: fn and what user_data points to stay valid until
+ * the handler's next prepare or its destroy returns, which wait for every running job.
+ * Natively only: on WebAssembly no thread of the page may run it (a parked Worker's
+ * realm is not the host's), and a host there looks with anira_handler_ended or waits on
+ * its own schedule.
  * @param options The options.
  * @param fn The wake, or NULL for none (default).
  * @param user_data Handed to fn as it is; never read by anira.
@@ -345,13 +351,16 @@ ANIRA_API anira_ticket_status ANIRA_CALL anira_handler_ticket_status(const anira
 
 /**
  * @brief Waits for one job to end and answers its status, as anira_handler_ticket_status does.
- * Natively the wait is the one of ANIRA_WAIT_BLOCKING (a short spin, then a sleep on the
- * handler's end signal, which every end of its jobs wakes, a slice at a time); on
- * WebAssembly it polls, as the driver thread's wait does, and a page's main thread must
- * not wait. Any number of threads may wait at once, for one ticket or for several. Never
- * from a thread that pumps the inference (anira_inference_thread_execute), which would
- * wait for itself, nor from a callback of anira (on_end included), nor beside a prepare
- * or destroy of the handler, which are control entries. It neither closes nor cancels.
+ * Natively the wait is the one of ANIRA_WAIT_BLOCKING: a short spin, then a sleep on a
+ * semaphore of the waiting thread's own, which every end of the handler's jobs posts
+ * while the thread sleeps (up to 64 threads sleep on one handler at once; one beyond
+ * them polls). On WebAssembly it polls, as the driver thread's wait does, and a page's
+ * main thread must not wait. Any number of threads may wait at once, for one ticket or
+ * for several. Refused from inside a chunk of the handler (an on_end wake, an engine's
+ * call, a processor's hook, which hold what the job may wait for); never from a thread
+ * that pumps the inference (anira_inference_thread_execute), which would wait for
+ * itself, nor beside a prepare or destroy of the handler, which are control entries. It
+ * neither closes nor cancels.
  * @param handler A handler prepared under an Async contract.
  * @param ticket A ticket anira_handler_submit handed out.
  * @param timeout_ms How long to wait for the job's end, counted from the start of the call: 0
@@ -360,8 +369,8 @@ ANIRA_API anira_ticket_status ANIRA_CALL anira_handler_ticket_status(const anira
  *        NaN answer ANIRA_TICKET_FAILED.
  * @return The job's final status once it has ended; ANIRA_TICKET_PENDING at the timeout;
  *         ANIRA_TICKET_FAILED for a NULL or unprepared handler, a Hard handler,
- *         ANIRA_TICKET_INVALID, a stale ticket (closed, its slot taken by a later job), and a
- *         timeout the parameter refuses.
+ *         ANIRA_TICKET_INVALID, a stale ticket (closed, its slot taken by a later job), a
+ *         timeout the parameter refuses, and a call from inside a chunk of the handler.
  * @par Thread contract
  * [thread-safe]
  * @since ABI 0.5
@@ -578,13 +587,18 @@ ANIRA_API anira_status ANIRA_CALL anira_handler_ended(const anira_handler* handl
  * @brief Waits until an open ticket of the handler has ended: level-triggered, it returns at
  * once while such a ticket is open (listed by anira_handler_ended), so no end is lost to
  * a waiter that looked late, and a loop of wait_ended, ended and
- * anira_handler_ticket_close progresses by closing. Natively the wait is the one of
- * ANIRA_WAIT_BLOCKING (a short spin, then a sleep on the handler's end signal, a slice
- * at a time); on WebAssembly it polls, and a page's main thread must not wait. Any
- * number of threads may wait at once; one end wakes them all, and each that wakes finds
- * the ticket still open unless another closed it first. Never from a thread that pumps
- * the inference (anira_inference_thread_execute), from a callback of anira (on_end
- * included), or beside a prepare or destroy of the handler.
+ * anira_handler_ticket_close progresses by closing. An ANIRA_OK may find the list empty
+ * (another thread closed the ticket first, or a close is in flight): the loop waits
+ * again. Natively the wait is the one of ANIRA_WAIT_BLOCKING: a short spin, then a sleep
+ * on a semaphore of the waiting thread's own, which every end of the handler's jobs
+ * posts while the thread sleeps (up to 64 threads sleep on one handler at once; one
+ * beyond them polls); on WebAssembly it polls, and a page's main thread must not wait.
+ * Any number of threads may wait at once; one end wakes them all. A reaper that must
+ * stop while no job is pending waits with a finite timeout and looks at its own stop
+ * between two waits: only an end or the timeout ends a wait. Refused from inside a chunk
+ * of the handler (an on_end wake, an engine's call, a processor's hook); never from a
+ * thread that pumps the inference (anira_inference_thread_execute), or beside a prepare
+ * or destroy of the handler.
  * @param handler A handler prepared under an Async contract.
  * @param timeout_ms How long to wait for an end, counted from the start of the call: 0 or more
  *        milliseconds (0 looks once; a value at or above 1e12 is without limit), or
@@ -593,7 +607,8 @@ ANIRA_API anira_status ANIRA_CALL anira_handler_ended(const anira_handler* handl
  * @return ANIRA_OK while an ended ticket is open (at once, or when a job ends within the
  *         timeout); ANIRA_TIMEOUT at the timeout; ANIRA_ERROR_INVALID_ARGUMENT for a NULL
  *         handler or a timeout the parameter refuses; ANIRA_ERROR_NOT_PREPARED;
- *         ANIRA_ERROR_WRONG_CONTRACT.
+ *         ANIRA_ERROR_WRONG_CONTRACT; ANIRA_ERROR_INVALID_STATE from inside a chunk of the
+ *         handler.
  * @par Thread contract
  * [thread-safe]
  * @since ABI 0.5

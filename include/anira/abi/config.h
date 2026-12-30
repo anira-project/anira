@@ -2226,13 +2226,17 @@ ANIRA_API anira_status ANIRA_CALL anira_job_options_set_pad(anira_job_options* o
  * @brief Whether a job starts its handler's stream or continues it. A NEW job's declared state
  * starts from zeros (a stateful model's State pairs, its engine's own state, the
  * processor's reset before its inference); a CONTINUE job runs with the state the
- * stream's previous job left, the stream being the jobs from the handler's latest NEW
- * submit on. A stateful model's jobs run one at a time in submit order, so a stream's
- * state passes from one to the next in that order; submits of one stream from several
- * threads at once order themselves. A job the host cancelled before it ran leaves the
- * state as it was. Without declared state (a stateless model) the choice changes
- * nothing. A prepare starts the stream over. In this pre-release a stream carries the
- * declared state alone: a job has no Streamed slot, so no window spans two jobs
+ * stream's previous job left, the stream being the handler's jobs from its latest NEW
+ * one on, in the order they start. A stateful model's jobs start one at a time in submit
+ * order (the order of the handler's queue, which concurrent submits enter one at a
+ * time), so a stream's state passes from job to job in that order; the choice is taken
+ * when the job starts, so a job cancelled before it ran, or one that failed before its
+ * inference (an extension nothing consumes), leaves the stream as it was. Without
+ * declared state (a stateless model) the choice changes nothing. A prepare starts the
+ * stream over. A CONTINUE job whose plan differs from its stream's previous job's (a
+ * selection changed between their submits) carries the declared state; the new plan's
+ * engine starts its own state over. In this pre-release a stream carries the declared
+ * state alone: a job has no Streamed slot, so no window spans two jobs
  * (anira_ticket_info.sequence and discontinuity stay 0).
  * @param options The options.
  * @param stream ANIRA_JOB_STREAM_NEW (default) or ANIRA_JOB_STREAM_CONTINUE.

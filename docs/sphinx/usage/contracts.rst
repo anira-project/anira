@@ -817,36 +817,43 @@ learns of an end by looking, by waiting, or by an optional wake:
   status (``ANIRA_TICKET_PENDING`` at the timeout); ``anira_handler_wait_ended(handler,
   timeout_ms)`` for any, level-triggered: it returns ``ANIRA_OK`` at once while an ended ticket is
   open and otherwise waits for an end (``ANIRA_TIMEOUT`` at the timeout), so no end is lost to a
-  waiter that looked late. The timeout is the ``_wait`` twins' (0 or more milliseconds,
-  ``ANIRA_WAIT_FOREVER``). Natively a wait spins briefly, then sleeps until an end of the handler's
-  jobs wakes it (``ANIRA_WAIT_BLOCKING``'s wait); on WebAssembly it polls, and a page's main thread
-  must not wait. Never from a thread that pumps ``anira_inference_thread_execute``, from a callback
-  of anira, or beside a prepare or a destroy of the handler.
+  waiter that looked late; an ``ANIRA_OK`` may still find the list empty (another thread closed
+  first), and the loop waits again. The timeout is the ``_wait`` twins' (0 or more milliseconds,
+  ``ANIRA_WAIT_FOREVER``); a reaper that must stop while nothing is pending waits with a finite
+  timeout and looks at its own stop between two waits. Natively a wait spins briefly, then sleeps
+  on a semaphore of its own, which every end of the handler's jobs posts while it sleeps (up to 64
+  threads sleep on one handler at once, more poll); on WebAssembly it polls, and a page's main
+  thread must not wait. Refused from inside a chunk of the handler (an on_end wake, an engine's
+  call, a processor's hook); never from a thread that pumps ``anira_inference_thread_execute``, or
+  beside a prepare or a destroy of the handler.
 - **Wake** (natively): ``anira_job_options_set_on_end(options, fn, user_data)`` calls ``fn(handler,
-  ticket, status, user_data)`` once per job, behind its end, on the thread that ended it: an
-  inference thread of the group that runs the handler's class (a job cancelled before it started,
-  and one whose extension nothing consumes, end there too, never inside the submit), or the thread
-  of the prepare or destroy that cancelled a queued job. It is real-time code (``ANIRA_NONBLOCKING``;
-  the callback-safe entries alone, ``anira_handler_ended`` and ``anira_handler_ticket_close`` among
-  them), a control entry of the handler from inside it is refused (``ANIRA_ERROR_INVALID_STATE``;
-  ``anira_handler_destroy`` does nothing), and what it is for is to wake someone: a CLAP plugin's
-  ``host->request_callback()``, whose main-thread callback then calls ``anira_handler_ended`` and
-  closes. On WebAssembly ``set_on_end`` answers ``ANIRA_ERROR_NOT_SUPPORTED``.
+  ticket, status, user_data)`` once per job, behind its end, on the inference thread that ended it,
+  one of the group that runs the handler's class (a job cancelled before it started, and one whose
+  extension nothing consumes, end there too, never inside the submit). It is real-time code
+  (``ANIRA_NONBLOCKING``; the callback-safe entries alone, ``anira_handler_ended`` and
+  ``anira_handler_ticket_close`` among them); a control entry of the handler from inside it is
+  refused (``ANIRA_ERROR_INVALID_STATE``; ``anira_handler_destroy`` does nothing), and so are the
+  waits. What it is for is to wake someone: a CLAP plugin's ``host->request_callback()``, whose
+  main-thread callback then calls ``anira_handler_ended`` and closes. A wake may still run when a
+  look or a wait already saw its job's end: ``fn`` and what ``user_data`` points to stay valid until
+  the handler's next prepare or its destroy returns. On WebAssembly ``set_on_end`` answers
+  ``ANIRA_ERROR_NOT_SUPPORTED``.
 
 A prepare or a destroy of the handler ends its queued jobs ``ANIRA_TICKET_CANCELLED`` (with
-``ANIRA_ERROR_INVALID_STATE``; their wake runs on the prepare's or the destroy's thread), waits for
-the running ones to end, and drops the ticket table: the tickets do not outlive the session, and every
-one answers ``ANIRA_ERROR_TICKET_STALE`` after it. A host reaps what it wants before it prepares the
-handler again.
+``ANIRA_ERROR_INVALID_STATE``) without their wake, waits for the running ones to end (their wakes
+run on their inference threads before the call returns), and drops the ticket table: the tickets
+do not outlive the session, and every one answers ``ANIRA_ERROR_TICKET_STALE`` after it. A host
+reaps what it wants before it prepares the handler again.
 
 A stateful model's jobs run one at a time in submit order, and the job option
 ``anira_job_options_set_stream`` says where each one's declared state starts:
 ``ANIRA_JOB_STREAM_NEW``, the default, from zeros (the engine's own state and the processor's
 ``reset`` start over too); ``ANIRA_JOB_STREAM_CONTINUE`` with the state the handler's stream's
-previous job left, the stream being the jobs from the latest ``NEW`` submit on. A job cancelled
-before it ran leaves the state as it was; the first job of a prepare continues nothing. Without
-declared state the option changes nothing. In this pre-release a stream carries the declared state
-alone: no job has a Streamed slot, so no window spans two jobs.
+previous job left, the stream being the jobs from the latest ``NEW`` one on, in the order they
+start. The choice is taken when a job starts, so a job cancelled before it ran, or one that failed
+before its inference, leaves the stream as it was; the first job of a prepare continues nothing.
+Without declared state the option changes nothing. In this pre-release a stream carries the
+declared state alone: no job has a Streamed slot, so no window spans two jobs.
 
 .. code-block:: cpp
 

@@ -25,6 +25,7 @@
 
 #include "../engines/Adapter.h"  // IWYU pragma: keep (engine::Loaded::k_default_buffer_alignment)
 #include "../scheduler/Actor.h"
+#include "../scheduler/ChunkMark.h"
 #include "../scheduler/ChunkStorage.h"
 #include "../scheduler/Core.h"
 #include "../scheduler/JobTable.h"
@@ -734,9 +735,9 @@ anira_status ANIRA_CALL anira_handler_submit(anira_handler* handler,
         record.m_plan_slot = plan;
         record.m_model =
             session.inference_threads_run_own_executor() ? nullptr : plan->shared_model();
-        // The stream (anira_job_options_set_stream): from zeros, or the handler's stream's state.
-        record.m_stream =
-            table.stream_for(options != nullptr && options->m_stream == ANIRA_JOB_STREAM_CONTINUE);
+        // The stream (anira_job_options_set_stream): its stamp is taken when the job starts.
+        record.m_continue_stream =
+            options != nullptr && options->m_stream == ANIRA_JOB_STREAM_CONTINUE;
         record.m_on_end = options != nullptr ? options->m_on_end : nullptr;
         record.m_on_end_user_data = options != nullptr ? options->m_on_end_user_data : nullptr;
         record.m_user_data.store(job_user_data, std::memory_order::relaxed);
@@ -802,6 +803,9 @@ anira_ticket_status ANIRA_CALL anira_handler_ticket_wait(const anira_handler* ha
     if (jobs.m_session == nullptr || !anira::capi::accepted_timeout(timeout_ms)) {
         return ANIRA_TICKET_FAILED;
     }
+    // Inside a chunk of the handler (an on_end wake, an engine, a hook) the thread holds what the
+    // job may wait for.
+    if (anira::ChunkMark::runs_chunk_of(*handler)) { return ANIRA_TICKET_FAILED; }
     JobTable& table = jobs.m_session->jobs();
     // The job has ended, or its ticket names it no more (closed by another thread): the status
     // answers either.
@@ -1046,6 +1050,7 @@ anira_status ANIRA_CALL anira_handler_wait_ended(const anira_handler* handler,
     if (!anira::capi::accepted_timeout(timeout_ms)) { return ANIRA_ERROR_INVALID_ARGUMENT; }
     const JobsOf jobs = jobs_of(handler);
     if (jobs.m_session == nullptr) { return jobs.m_status; }
+    if (anira::ChunkMark::runs_chunk_of(*handler)) { return ANIRA_ERROR_INVALID_STATE; }
     JobTable& table = jobs.m_session->jobs();
     const bool any =
         table.wait_for_end([&table]() noexcept { return table.any_ended(); },

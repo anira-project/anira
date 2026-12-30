@@ -5,12 +5,12 @@
 #include <anira/abi/export.h>
 #include <anira/abi/status.h>
 #include <anira/abi/tensor.h>
-#include <anira/abi/ticket.h>
 #include <tanh/core/threading/RCU.h>
 
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
@@ -30,6 +30,10 @@
 #include "Core.h"
 #include "SessionElement.h"
 #include "TensorRun.h"
+
+#if !defined(__EMSCRIPTEN__)
+#include "../utils/NativeSemaphore.h"
+#endif
 
 namespace anira::scheduler {
 
@@ -328,6 +332,12 @@ JobTable::Start JobTable::start(uint32_t slot, uint32_t generation) noexcept ANI
 }
 
 void JobTable::end(uint32_t slot, anira_ticket_status status) noexcept ANIRA_NONBLOCKING {
+    const EndWake wake = end_record(slot, status);
+    if (wake.m_fn != nullptr) { wake.m_fn(m_handler, wake.m_ticket, status, wake.m_user_data); }
+}
+
+JobTable::EndWake JobTable::end_record(uint32_t slot,
+                                       anira_ticket_status status) noexcept ANIRA_NONBLOCKING {
     JobRecord& record = m_records[slot];
     record.m_status.store(static_cast<uint32_t>(status), std::memory_order::relaxed);
     record.m_end_ms.store(anira_now_ms(), std::memory_order::relaxed);
@@ -342,18 +352,15 @@ void JobTable::end(uint32_t slot, anira_ticket_status status) noexcept ANIRA_NON
     }
     // The wake and its pair, read now: behind the transition a close and a new submit may reuse
     // the record.
-    const anira_job_end_fn on_end = record.m_on_end;
-    void* const on_end_user_data = record.m_on_end_user_data;
+    EndWake wake{.m_fn = record.m_on_end, .m_user_data = record.m_on_end_user_data};
+    // The end order, released: a listing that reads it, then its acquire fence, finds the word
+    // moved on at its second look when the order is a later job's of the slot (ended()).
     record.m_end_order.store(m_next_end.fetch_add(1, std::memory_order::relaxed),
-                             std::memory_order::relaxed);
-    // Counted ended and open ahead of the transition: a close that reads it ended uncounts it, so
-    // the count never runs below 0 (a waiter that reads it a moment early finds the ticket a
-    // moment later).
-    m_ended_open.fetch_add(1, std::memory_order::seq_cst);
+                             std::memory_order::release);
     uint32_t word = record.m_word.load(std::memory_order::relaxed);
-    uint32_t generation = 0;
     for (;;) {
-        generation = generation_of_word(word);
+        const uint32_t generation = generation_of_word(word);
+        wake.m_ticket = (generation << k_generation_shift) | slot;
         if ((word & k_closed) != 0U) {
             // A ticket the host closed while its job was pending: its slot frees now.
             if (record.m_word.compare_exchange_weak(
@@ -361,7 +368,6 @@ void JobTable::end(uint32_t slot, anira_ticket_status status) noexcept ANIRA_NON
                     word_of(next_generation(generation), JobState::Free),
                     std::memory_order::acq_rel,
                     std::memory_order::relaxed)) {
-                m_ended_open.fetch_sub(1, std::memory_order::seq_cst);
                 free_slot(slot);
                 break;
             }
@@ -373,23 +379,69 @@ void JobTable::end(uint32_t slot, anira_ticket_status status) noexcept ANIRA_NON
                                                 word_of(generation, JobState::Ended),
                                                 std::memory_order::release,
                                                 std::memory_order::relaxed)) {
+            // Counted ended and open behind the transition, ahead of the signal: a waiter that
+            // read the level before the count is woken by the signal behind it.
+            m_ended_open.fetch_add(1, std::memory_order::seq_cst);
             break;
         }
     }
-    // The signal: the count of ends first, then the waiters (wait_for_end()). A unit per waiter
-    // registered, and the wake of those asleep: one system call while one sleeps, outside
-    // RealtimeSanitizer's scope (the call alone), none while nobody waits.
+    signal_end();
+    return wake;
+}
+
+void JobTable::signal_end() noexcept ANIRA_NONBLOCKING {
+    // The count of ends first, then the places asleep (wait_for_end()).
     m_end_count.fetch_add(1, std::memory_order::seq_cst);
 #if !defined(__EMSCRIPTEN__)
-    if (const uint32_t waiters = m_end_waiters.load(std::memory_order::seq_cst); waiters > 0) {
-        m_end_signal.add(waiters);
-        const anira::detail::RtsanExempt waking;
-        static_cast<void>(m_end_signal.wake(waiters));
+    uint64_t asleep = m_wait_asleep.load(std::memory_order::seq_cst);
+    if (asleep == 0) { return; }
+    // One post per waiter asleep, each on its own semaphore: a system call per sleeper, outside
+    // RealtimeSanitizer's scope (the posts alone).
+    const anira::detail::RtsanExempt waking;
+    for (; asleep != 0; asleep &= asleep - 1) {
+        const auto place = static_cast<size_t>(std::countr_zero(asleep));
+        if (anira::detail::NativeSemaphore* signal =
+                m_wait_signals.at(place).load(std::memory_order::acquire)) {
+            signal->release();
+        }
     }
 #endif
-    if (on_end != nullptr) {
-        on_end(m_handler, (generation << k_generation_shift) | slot, status, on_end_user_data);
+}
+
+std::optional<uint32_t> JobTable::claim_wait_place() noexcept {
+#if !defined(__EMSCRIPTEN__)
+    uint64_t owned = m_wait_owned.load(std::memory_order::relaxed);
+    for (;;) {
+        if (owned == ~uint64_t{0}) { return std::nullopt; }
+        const auto place = static_cast<uint32_t>(std::countr_one(owned));
+        if (!m_wait_owned.compare_exchange_weak(owned,
+                                                owned | (uint64_t{1} << place),
+                                                std::memory_order::acquire,
+                                                std::memory_order::relaxed)) {
+            continue;
+        }
+        // The place's first owner makes its semaphore; every later owner finds it (the
+        // previous owner's give-back released it).
+        if (m_wait_signals.at(place).load(std::memory_order::relaxed) == nullptr) {
+            try {
+                m_wait_storage.at(place) = std::make_unique<anira::detail::NativeSemaphore>(0);
+            } catch (...) {
+                give_back_wait_place(place);
+                return std::nullopt;
+            }
+            // Released for an end that reads the place asleep (signal_end()).
+            m_wait_signals.at(place).store(m_wait_storage.at(place).get(),
+                                           std::memory_order::release);
+        }
+        return place;
     }
+#else
+    return std::nullopt;
+#endif
+}
+
+void JobTable::give_back_wait_place(uint32_t place) noexcept {
+    m_wait_owned.fetch_and(~(uint64_t{1} << place), std::memory_order::release);
 }
 
 JobTable::Ended JobTable::ended(anira_ticket* out,
@@ -617,7 +669,9 @@ void JobTable::end_unstarted(uint32_t slot, uint32_t generation) noexcept ANIRA_
     if (SessionElement::PlanSlot* plan = record.m_plan_slot) { plan->release_chunk(); }
     record.m_error_status.store(ANIRA_ERROR_INVALID_STATE, std::memory_order::relaxed);
     record.m_error.store(static_cast<uint32_t>(JobError::Quiesced), std::memory_order::relaxed);
-    end(slot, ANIRA_TICKET_CANCELLED);
+    // No wake: the ticket goes stale with the prepare or the destroy that cancels it, on whose
+    // thread no function of the host's runs.
+    static_cast<void>(end_record(slot, ANIRA_TICKET_CANCELLED));
 }
 
 SessionElement::PlanSlot* JobTable::run(SessionElement& session,
@@ -656,9 +710,11 @@ SessionElement::PlanSlot* JobTable::run(SessionElement& session,
     // stamp copies it.
     SessionElement::stamp_counted_slot(chunk, record.m_plan, record.m_plan_slot);
     chunk.m_ticket = (generation << k_generation_shift) | slot;
-    // The job's stream stamp (stream_for()): a NEW job's starts the declared state, a stateful
-    // engine and the processor over at its inference, a CONTINUE job's carries them.
-    chunk.m_dispatch_generation = record.m_stream;
+    // The job's stream stamp, taken at its start (stream_for()): a NEW job's starts the declared
+    // state, a stateful engine and the processor over at its inference, a CONTINUE job's carries
+    // them. A stateful session's jobs start one at a time in submit order, so a job cancelled or
+    // failed before here leaves its stream as it was.
+    chunk.m_dispatch_generation = stream_for(record.m_continue_stream);
     chunk.m_state_epoch = 0;
     chunk.m_timed = false;
     chunk.m_completed_as_zeros = false;

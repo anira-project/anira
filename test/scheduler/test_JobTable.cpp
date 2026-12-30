@@ -312,6 +312,99 @@ TEST(JobTable, AnEndBetweenAWaitersLookAndItsRegistrationIsSeen) {
     EXPECT_LT(waited, std::chrono::seconds(5)) << "the sleep missed the end";
 }
 
+// Every waiter sleeps on a semaphore of its own: an end posts each one asleep, and no waiter takes
+// another's post. Three waiters whose condition the end does not meet sleep beside one that waits
+// for any end; the end wakes that one at once (a shared semaphore let a woken waiter take another's
+// post, which then slept to its deadline). Repeated, so that the waiters wake in many orders.
+TEST(JobTable, AnEndWakesEveryWaiterAndNoneTakesAnothersPost) {
+    using std::chrono::steady_clock;
+    JobTable table = table_of(4);
+    for (int round = 0; round < 50; ++round) {
+        const anira_ticket ticket = submit(table);
+        ASSERT_EQ(table.start(JobTable::slot_of(ticket), JobTable::generation_of(ticket)),
+                  JobTable::Start::Run);
+        std::atomic<bool> stop{false};
+        std::vector<std::thread> others;
+        others.reserve(3);
+        for (int i = 0; i < 3; ++i) {
+            others.emplace_back([&] {
+                static_cast<void>(
+                    table.wait_for_end([&stop] { return stop.load(); },
+                                       steady_clock::now() + std::chrono::seconds(10)));
+            });
+        }
+        std::thread reaper([&] {
+            EXPECT_TRUE(table.wait_for_end([&table] { return table.any_ended(); },
+                                           steady_clock::now() + std::chrono::seconds(10)));
+        });
+        // Every waiter past its spin and asleep, most of the time.
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        const auto ended = steady_clock::now();
+        table.end(JobTable::slot_of(ticket), ANIRA_TICKET_DONE);
+        reaper.join();
+        EXPECT_LT(steady_clock::now() - ended, std::chrono::seconds(1)) << "round " << round;
+        // The others: their condition met, and an end to wake them.
+        stop.store(true);
+        const anira_ticket wake = submit(table);
+        run(table, wake);
+        for (std::thread& other : others) { other.join(); }
+        EXPECT_EQ(table.close(ticket), ANIRA_OK);
+        EXPECT_EQ(table.close(wake), ANIRA_OK);
+    }
+}
+
+// The list holds while jobs end and close on other threads: a listing never names a ticket twice,
+// lists only ended tickets of the table, and every one it lists either is still open or was
+// closed by the closer.
+TEST(JobTable, TheEndedListHoldsWhileJobsEndAndClose) {
+    JobTable table = table_of(16);
+    std::atomic<bool> stop{false};
+    std::thread runner([&] {
+        while (!stop.load()) {
+            const std::optional<uint32_t> slot = table.claim();
+            if (!slot.has_value()) {
+                std::this_thread::yield();
+                continue;
+            }
+            const anira_ticket ticket = table.ticket_of_claimed(*slot);
+            table.publish(*slot);
+            run(table, ticket);
+        }
+    });
+    std::thread closer([&] {
+        std::array<anira_ticket, 16> listed{};
+        while (!stop.load()) {
+            const JobTable::Ended found = table.ended(listed.data(), 16);
+            for (uint32_t i = 0; i < found.m_written; ++i) {
+                const anira_status closed = table.close(listed.at(i));
+                EXPECT_TRUE(closed == ANIRA_OK || closed == ANIRA_ERROR_TICKET_STALE) << closed;
+            }
+        }
+    });
+    std::atomic<int> duplicates{0};
+    std::atomic<int> foreign{0};
+    const auto look = [&] {
+        std::array<anira_ticket, 16> listed{};
+        for (int i = 0; i < 5000; ++i) {
+            const JobTable::Ended found = table.ended(listed.data(), 16);
+            std::set<anira_ticket> seen;
+            for (uint32_t k = 0; k < found.m_written; ++k) {
+                if (!seen.insert(listed.at(k)).second) { duplicates.fetch_add(1); }
+                if (JobTable::slot_of(listed.at(k)) >= 16) { foreign.fetch_add(1); }
+            }
+        }
+    };
+    std::thread first(look);
+    std::thread second(look);
+    first.join();
+    second.join();
+    stop.store(true);
+    runner.join();
+    closer.join();
+    EXPECT_EQ(duplicates.load(), 0);
+    EXPECT_EQ(foreign.load(), 0);
+}
+
 // A NEW job takes a new stream stamp and makes it the table's; a CONTINUE job takes the table's,
 // a new one for the table's first job.
 TEST(JobTable, AContinueJobTakesTheStreamOfTheLatestNewOne) {
