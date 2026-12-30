@@ -230,9 +230,10 @@ typedef struct anira_job_counts {
  *         memory, a negative extent, a planar tensor whose plane count is not its shape[0], a
  *         negative stride, or a stride of 0 on an axis longer than 1 unless every stride is 0
  *         (in both, a planar tensor's strides[0] is ignored), extents or strides that address
- *         past int64 or whose largest offset passes ptrdiff_t in bytes, a byte_offset that,
- *         added to the largest offset in bytes, passes ptrdiff_t, memory or a plane that does
- *         not start on a multiple of the element size, or ANIRA_TENSOR_READ_ONLY on an output;
+ *         past int64 or whose largest offset in bytes passes the platform's pointer-difference
+ *         range (ptrdiff_t: 2 GiB on 32-bit targets), a byte_offset that, added to the largest
+ *         offset in bytes, passes that range, memory or a plane that does not start on a
+ *         multiple of the element size, or ANIRA_TENSOR_READ_ONLY on an output;
  *         ANIRA_ERROR_NOT_PREPARED before a successful prepare; ANIRA_ERROR_WRONG_CONTRACT on a
  *         handler prepared under a Hard contract; ANIRA_ERROR_NOT_SUPPORTED for a domain other
  *         than host memory, an acquire token of any kind but ANIRA_SYNC_NONE, or a flag bit

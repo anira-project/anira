@@ -219,12 +219,16 @@ anira_status host_tensor_status(const anira_tensor& tensor,
     }
     if (!any_stride) { reach = product - 1; }
     if (element_size > 0 && reach > static_cast<int64_t>(PTRDIFF_MAX) / element_size) {
-        why = "the tensor's largest element offset passes ptrdiff_t in bytes";
+        why =
+            "the tensor's largest element offset in bytes passes the platform's "
+            "pointer-difference range (ptrdiff_t)";
         return ANIRA_ERROR_INVALID_ARGUMENT;
     }
     if (std::cmp_greater(tensor.byte_offset,
                          static_cast<int64_t>(PTRDIFF_MAX) - (reach * element_size))) {
-        why = "the tensor's byte_offset with its largest element offset passes ptrdiff_t";
+        why =
+            "the tensor's byte_offset with its largest element offset passes the platform's "
+            "pointer-difference range (ptrdiff_t)";
         return ANIRA_ERROR_INVALID_ARGUMENT;
     }
     if (!planar &&
