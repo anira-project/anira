@@ -575,8 +575,8 @@ private:
     /// A unit the thread owes `route`'s semaphore (a pick's Taken::m_owed, the post behind a
     /// release or a let-go): added alone when it is the thread's own semaphore and its next look
     /// comes at once (`next_look_now`, and not told to stop), posted with a wake of a sleeper
-    /// otherwise; none while the semaphore holds a unit for every thread that takes units there
-    /// already (RunLists::takers_on).
+    /// otherwise. No unit while the semaphore holds one for every thread that takes units there
+    /// already (RunLists::takers_on), but the wake all the same (not for the own look).
     void owe_unit(RunList& route, bool next_look_now) noexcept;
 
     /**

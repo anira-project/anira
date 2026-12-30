@@ -103,7 +103,11 @@
  * posts, or the releaser sees the chunk and posts. A scan is no snapshot: it reads one ring after
  * the other, so a pick may miss a chunk pushed behind its read of that ring and find nothing,
  * while the chunk's unit went into a pick that took another; that taker saw the chunk beside its
- * own and owes for it.
+ * own and owes for it. A post refused at its cap stores nothing: there the chain is the release,
+ * the releaser's look, its load of the count (the refusal), a taker's compare-and-swap of one of
+ * the units that load counted (NativeSemaphore's take, sequentially consistent), and that
+ * taker's scan, all sequentially consistent: the release (a let-go, an instance or a place
+ * given back, a chunk of the pool) and every load of the look and of the scan must stay so.
  *
  * WebAssembly: no count. An idle Worker parks on the wake word (InferenceThread::notify_work)
  * and looks at the list each time it wakes.

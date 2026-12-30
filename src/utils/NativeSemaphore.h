@@ -451,10 +451,12 @@ private:
         uint32_t count = m_count.load(load_order);
         while (count != 0) {
             // Sequentially consistent: a post refused at its cap (add_one_below()) stores
-            // nothing, so the taker does not synchronize with it; the refuser's look loads,
-            // sequentially consistent, ahead of its load of the count, and the taker's loads
-            // behind this take then follow both in the single total order (the run list's
-            // units: a release before a refused post is seen by the scan behind the take).
+            // nothing, so the taker does not synchronize with it. A take whose write comes
+            // behind the refuser's load of the count in the count's order (one of the units that
+            // load counted, or a later one) follows that load in the single total order, and so
+            // do the taker's loads behind it: they see what the refuser's look saw, as long as
+            // the release before the look and every load of the look and of the taker's scan are
+            // sequentially consistent too (the run list's units, RunList.h: the pairs).
             if (m_count.compare_exchange_weak(count,
                                               count - 1,
                                               std::memory_order::seq_cst,
