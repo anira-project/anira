@@ -258,8 +258,8 @@ public:
      * The pool holds the table's parallel chunks; a job runs on one, claimed by the run list's
      * pick before it takes the job (scheduler::RunList::take), so that no job is taken without
      * one, and given back by the thread that ran it, behind the job's end, before it looks at the
-     * list again. The count is what the pick reads first (sequentially consistent: a submit's look
-     * and a release's look pair as the run list's posts do).
+     * list again. The count is what the pick reads first (sequentially consistent: a release's
+     * look and a pick pair as the run list's posts do).
      * @{
      */
     /// Claims a free chunk: its entry, or false when every chunk runs a job.

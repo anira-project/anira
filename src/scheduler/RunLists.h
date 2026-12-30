@@ -102,22 +102,23 @@ struct RunLists {
     }
 
     /**
-     * @brief The look behind an Async job's push (Core::push_job): a unit on the semaphore of the
-     * threads that take the session's class when the job may start now
+     * @brief The unit of an Async job's push (Core::push_job): one on the semaphore of the
+     * threads that take the session's class (route()), for every job, whether it may start now
+     * or not
      *
-     * From one read of the route (route()): the session not held, a free chunk of its pool, a
-     * place of the Hard reserve where the route has one, a free instance of the job's model.
-     * Behind the push (sequentially consistent, Actor::push_shared): a thread that lets the
-     * session go, gives a chunk of its pool, a place or an instance back after this look sees the
-     * job in its own look and posts for it (RunList.h). A job behind an earlier one of a session
-     * whose jobs run one at a time posts too while the session is not held: with several
-     * producers the earlier one's look may have come before this push, so the unit is never left
-     * to it (a spurious unit at worst, which its taker drops).
-     *
-     * @return Whether it posted (the caller then wakes a parked Worker)
+     * Behind the push (sequentially consistent, Actor::push_shared). A pick may take the job
+     * between its push and this post, holding a unit that stood for another chunk (it takes the
+     * job its order puts first, published and not yet posted for): this unit then stands for that
+     * chunk. A look behind the push would read the pick's own claims on the job (the session's
+     * hold, a chunk of its pool, a place of the reserve, an instance) and post nothing, and the
+     * other chunk would wait for a thread's look behind its own chunk; found by the exhaustive
+     * search of the units (test/scheduler/test_UnitProtocol.cpp). A job that may not start now
+     * (its session held, its pool's chunks running, the reserve full, its model's instances
+     * busy) makes the unit a spurious one, which its taker drops; the thread that gives back what
+     * the job waits for posts for it (RunList.h). The caller wakes a parked Worker
+     * (InferenceThread::notify_work).
      */
-    bool post_for_job(const SessionElement& session,
-                      const ChunkRef& ref) noexcept ANIRA_NONBLOCKING;
+    void post_for_job(const SessionElement& session) noexcept ANIRA_NONBLOCKING;
 
     /// The units a count's change owes, per semaphore (count_thread()).
     struct Posts {

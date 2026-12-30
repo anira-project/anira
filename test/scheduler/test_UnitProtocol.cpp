@@ -479,7 +479,7 @@ private:
             return false;
         }
         ++pending(session);
-        static_cast<void>(m_lists.post_for_job(element, ref));
+        m_lists.post_for_job(element);
         return true;
     }
 

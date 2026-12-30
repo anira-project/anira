@@ -55,9 +55,9 @@
  * - by the submitting call, for each chunk it pushed that may start now as the look behind that
  *   push reads it (each push its own look: an earlier push's says nothing of a let-go or a
  *   release since): a session not held, and a free instance of the chunk's model;
- * - by a submit, for its job, when the job may start as the look behind its push reads it
- *   (RunLists::post_for_job: the session not held, a free chunk of its pool, a place of the
- *   reserve where one applies, a free instance);
+ * - by a submit, for its job, always (RunLists::post_for_job): a pick may take the job between
+ *   its push and this post, holding a unit that stood for another chunk, which this unit then
+ *   stands for; a job that may not start now makes it a spurious one;
  * - by a thread behind every chunk it took, once it gave back what the pick took (the instance,
  *   the hold), when a chunk may start now that it finds anywhere on the list (any_startable(),
  *   release-then-look): the chunk its release or let-go made startable, and one whose unit its
@@ -81,8 +81,7 @@
  * may post two units, the second with a wake. A pick owes a unit too where it gave one back or
  * made a chunk startable that it did not take (Taken::m_owed); a Hard chunk whose ring holds an
  * earlier one gets no unit from its push when its session's chunks run one at a time (the
- * holder of the earlier one looks behind its let-go); a job's push posts whenever its session is
- * not held.
+ * holder of the earlier one looks behind its let-go); a job's push posts always.
  * Each pair is a store and a load on either side, all sequentially consistent: a push and the
  * pusher's look at the hold or the instances against a let-go or a release and that thread's
  * look at the list. Either the pusher sees the session free or the instance given back and

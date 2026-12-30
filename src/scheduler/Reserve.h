@@ -32,10 +32,11 @@ namespace anira::scheduler {
  * A pick claims a place (try_claim()) for an Async chunk it takes on such a thread, after the
  * chunk of its session's pool and before the instance, and gives it back on a lost race; the
  * chunk's taker gives it back behind the chunk (release()), before its look at the lists. Every
- * look that posts a unit for an Async chunk reads may_take() (RunList::any_startable, the
- * submit's look), so a unit stands for a chunk a thread may start. All sequentially consistent,
- * as the hold and the instances: a release and its thread's look against a look that read the
- * reserve full and posted nothing.
+ * look that posts a unit for an Async chunk reads may_take() (RunList::any_startable), so a unit
+ * stands for a chunk a thread may start; a submit posts its job's unit whatever the reserve
+ * (RunLists::post_for_job), a spurious one while the reserve is full. All sequentially
+ * consistent, as the hold and the instances: a release and its thread's look against a look that
+ * read the reserve full and posted nothing.
  */
 class Reserve {
 public:
