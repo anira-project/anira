@@ -224,6 +224,11 @@ struct Core::State {
      */
     scheduler::RunLists m_lists;
 
+    /// The Hard reserve's places of a handler's previous session that a re-prepare holds
+    /// (Core::ReserveHold) until its new session's prepare takes them over: the handler and the
+    /// places. Under the lifecycle lock.
+    std::vector<std::pair<const anira_handler*, uint32_t>> m_held_shares;
+
     /// Whether the Hard reserve covers every thread that serves REALTIME work while Async work
     /// runs on them (update_reserve_covers_threads_locked): the change that makes it so (a prepare,
     /// a group's start, a host thread made or destroyed) warns. Under the lifecycle lock.
@@ -1942,17 +1947,23 @@ void Core::prepare_session(const std::shared_ptr<SessionElement>& session,
         // own executor is not an inference thread's), one for a session whose chunks run one at
         // a time.
         const std::scoped_lock<detail::LifecycleMutex> lifecycle_lock(state.m_lifecycle_mutex);
+        // A re-prepare's places of the handler's previous session first (ReserveHold): the share
+        // below replaces them in one step, so no place opens between the two sessions.
+        adopt_held_share_locked(state, *session);
         if (!session->has_jobs()) {
             const bool driver_executor =
                 session->execution() == ANIRA_EXECUTION_HYBRID && !session->stateful();
             const uint32_t share =
                 std::max<uint32_t>(session->m_num_instances - (driver_executor ? 1U : 0U), 1U);
             set_reserve_share_locked(state, *session, share);
+        } else {
+            set_reserve_share_locked(state, *session, 0);
         }
         // The groups' start re-reads the reserve's Warning, the share included.
         start_groups_locked(state);
     } else {
         const std::scoped_lock<detail::LifecycleMutex> lifecycle_lock(state.m_lifecycle_mutex);
+        adopt_held_share_locked(state, *session);
         set_reserve_share_locked(state, *session, 0);
         static_cast<void>(update_reserve_covers_threads_locked(state));
     }
@@ -3051,6 +3062,49 @@ void Core::start_groups_locked(State& state) {
 #else
     static_cast<void>(starting);  // a Wasm Worker has no OS priority: nothing to report
 #endif
+}
+
+Core::ReserveHold::ReserveHold(const anira_handler* handler) : m_handler(handler) {
+    if (handler == nullptr || !has_core()) { return; }
+    State& state = existing_state();
+    const std::scoped_lock<detail::LifecycleMutex> lifecycle_lock(state.m_lifecycle_mutex);
+    // Room first: once a share moves here, nothing may fail and leave it nowhere.
+    state.m_held_shares.reserve(state.m_held_shares.size() + 1);
+    uint32_t held = 0;
+    for (const std::shared_ptr<SessionElement>& session : state.m_sessions) {
+        if (session->m_handler != handler) { continue; }
+        held += session->m_reserve_share;
+        session->m_reserve_share = 0;  // the reserve's count of Hard inferences keeps it
+    }
+    if (held > 0) { state.m_held_shares.emplace_back(handler, held); }
+}
+
+Core::ReserveHold::~ReserveHold() {
+    if (m_handler == nullptr || !has_core()) { return; }
+    State& state = existing_state();
+    const std::scoped_lock<detail::LifecycleMutex> lifecycle_lock(state.m_lifecycle_mutex);
+    // A prepare that failed before its new session took the places over: they go back, and a
+    // job the reserve held back may start (the count can only fall, so no Warning).
+    const auto held = std::ranges::find(state.m_held_shares, m_handler, [](const auto& entry) {
+        return entry.first;
+    });
+    if (held == state.m_held_shares.end()) { return; }
+    const uint32_t gained = state.m_lists.m_reserve.add_hard(-static_cast<int32_t>(held->second));
+    state.m_held_shares.erase(held);
+    if (gained > 0) {
+        state.m_lists.m_realtime.post(gained);
+        scheduler::InferenceThread::notify_work();
+    }
+    static_cast<void>(update_reserve_covers_threads_locked(state));
+}
+
+void Core::adopt_held_share_locked(State& state, SessionElement& session) {
+    const auto held = std::ranges::find(state.m_held_shares,
+                                        session.m_handler,
+                                        [](const auto& entry) { return entry.first; });
+    if (held == state.m_held_shares.end()) { return; }
+    session.m_reserve_share += held->second;
+    state.m_held_shares.erase(held);
 }
 
 void Core::set_reserve_share_locked(State& state, SessionElement& session, uint32_t share) {

@@ -1175,6 +1175,29 @@ public:
     static void destroy_inference_thread(std::unique_ptr<scheduler::InferenceThread>& thread);
 
     /**
+     * @brief A re-prepare's hold on the Hard reserve's places of the handler's previous session
+     *
+     * A re-prepare releases the previous session before it builds the next (a model load, a
+     * warm-up): released with it, the places would let Async jobs the reserve held back start
+     * on the threads the next session needs, and hold them to their ends (no job is
+     * interrupted). Made ahead of the release (anira_handler_prepare), the hold keeps the places
+     * counted until the next session's prepare takes them over (adopt_held_share_locked()), or,
+     * when the prepare fails before, gives them back at its destruction. Control thread.
+     */
+    class ReserveHold {
+    public:
+        explicit ReserveHold(const anira_handler* handler);
+        ~ReserveHold();
+        ReserveHold(const ReserveHold&) = delete;
+        ReserveHold& operator=(const ReserveHold&) = delete;
+        ReserveHold(ReserveHold&&) = delete;
+        ReserveHold& operator=(ReserveHold&&) = delete;
+
+    private:
+        const anira_handler* m_handler;
+    };
+
+    /**
      * @brief Number of inference threads currently active in the process.
      *
      * Native: threads currently executing their processing loop — the
@@ -1322,6 +1345,11 @@ private:
      * Async chunk the reserve held back may start). Called with the lifecycle lock held.
      */
     static void set_reserve_share_locked(State& state, SessionElement& session, uint32_t share);
+
+    /// Takes over the places a re-prepare of the session's handler holds (ReserveHold) into the
+    /// session's share, which set_reserve_share_locked() then replaces in one step. Called with
+    /// the lifecycle lock held.
+    static void adopt_held_share_locked(State& state, SessionElement& session);
 
     /**
      * @brief Updates State::m_reserve_covers_threads to the counts as they are, and says

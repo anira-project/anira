@@ -59,6 +59,24 @@ TEST(Reserve, AClaimTakesAPlaceBelowTheLimit) {
     EXPECT_EQ(reserve.high_water(), 0U);
 }
 
+// A limit that falls under running claims holds back new ones only: the running claims keep their
+// places until they give them back, and a claim succeeds again once they are below the new limit.
+TEST(Reserve, AFallingLimitHoldsBackNewClaimsOnly) {
+    Reserve reserve;
+    for (int i = 0; i < 3; ++i) { reserve.add_thread(true); }
+    ASSERT_TRUE(reserve.try_claim());
+    ASSERT_TRUE(reserve.try_claim());
+    reserve.add_hard(2);
+    EXPECT_EQ(reserve.limit(), 1U);
+    EXPECT_EQ(reserve.running(), 2U) << "no claim is taken away";
+    EXPECT_FALSE(reserve.try_claim());
+    reserve.release();
+    EXPECT_FALSE(reserve.try_claim()) << "one running, the limit one";
+    reserve.release();
+    EXPECT_TRUE(reserve.try_claim());
+    reserve.release();
+}
+
 // Several threads claim and give back at once while the control side moves the limit between
 // one and four: the places held never pass the largest limit, and every claim is given back once.
 // Run under ThreadSanitizer, this is the claim's race check.

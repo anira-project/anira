@@ -135,22 +135,6 @@ const char* thread_name(ThreadGroup group) noexcept {
     return group == ThreadGroup::Realtime ? "anira-realtime" : "anira-normal";
 }
 
-namespace {
-
-/// The object's reader slot of the NORMAL list, its second: a throw (no memory for the slot) gives
-/// the first one back before it leaves, since the destructor of an object whose constructor threw
-/// does not run.
-RunList::Reader acquire_second_reader(RunLists& lists, RunList::Reader first) {
-    try {
-        return lists.m_normal.acquire_reader();
-    } catch (...) {
-        lists.m_realtime.release_reader(first);
-        throw;
-    }
-}
-
-}  // namespace
-
 InferenceThread::InferenceThread(RunLists& lists,
                                  anira_wait_strategy wait_strategy,
                                  ThreadGroup group,
@@ -159,8 +143,8 @@ InferenceThread::InferenceThread(RunLists& lists,
                                  const detail::BackoffSchedule& backoff)
     : m_lists(lists)
     , m_object(lists)
-    , m_realtime_reader(lists.m_realtime.acquire_reader())
-    , m_normal_reader(acquire_second_reader(lists, m_realtime_reader))
+    , m_realtime_reader(lists.m_realtime)
+    , m_normal_reader(lists.m_normal)
     , m_wait_strategy(wait_strategy)
     , m_group(group)
     , m_policy(policy.value_or(capi::resolved_policy(ANIRA_THREAD_POLICY_INIT, group)))
@@ -170,10 +154,9 @@ InferenceThread::InferenceThread(RunLists& lists,
 InferenceThread::~InferenceThread() {
     stop();
     if (m_counted) { post(m_lists.count_thread(m_work_classes, /*joins=*/false)); }
-    // Behind the join: the slots' next users start after this one ended. The object's count in
-    // the lists' users goes last (m_object, a member declared ahead of the slots).
-    m_lists.m_realtime.release_reader(m_realtime_reader);
-    m_lists.m_normal.release_reader(m_normal_reader);
+    // Behind the join, the members: the reader slots go back (their next users start after this
+    // one ended), and last the object's count among the lists' users (m_object, declared ahead
+    // of them).
 }
 
 void InferenceThread::enter_lists() noexcept {
@@ -627,18 +610,18 @@ bool InferenceThread::pick_and_run(bool looping) {
         // Not after a pick refused for its busy reader slot (UnitToASleeper): the slot's other
         // user picks the NORMAL list next as well, and this loop sleeps through that pick, which
         // it must not do with a chunk in hand.
-        took = m_lists.m_realtime.take(m_realtime_reader, taken, &m_lists.m_reserve);
+        took = m_lists.m_realtime.take(m_realtime_reader.get(), taken, &m_lists.m_reserve);
         realtime_owed = taken.m_owed;
         realtime_across = taken.m_owed_across;
         if (!took && realtime_owed != Owed::UnitToASleeper && m_lists.normal_on_realtime()) {
-            took = m_lists.m_normal.take(m_normal_reader, taken, &m_lists.m_reserve);
+            took = m_lists.m_normal.take(m_normal_reader.get(), taken, &m_lists.m_reserve);
             normal_owed = taken.m_owed;
             normal_across = taken.m_owed_across;
         }
     } else {
         // A thread that takes NORMAL work alone: NORMAL units come to its semaphore while it is
         // counted, and no reserve holds its chunks.
-        took = m_lists.m_normal.take(m_normal_reader, taken, nullptr);
+        took = m_lists.m_normal.take(m_normal_reader.get(), taken, nullptr);
         normal_owed = taken.m_owed;
         normal_across = taken.m_owed_across;
     }
@@ -695,16 +678,17 @@ uint32_t InferenceThread::look_and_post(bool looping,
     bool realtime_posts = false;
     bool normal_posts = false;
     if (takes_realtime_work() || after_job) {
-        realtime_posts = m_lists.m_realtime.any_startable(m_realtime_reader, &m_lists.m_reserve);
+        realtime_posts =
+            m_lists.m_realtime.any_startable(m_realtime_reader.get(), &m_lists.m_reserve);
     }
     if (normal_on_realtime) {
         // NORMAL units ride on the REALTIME list's semaphore, within the reserve.
         if (takes_realtime_work() || after_job) {
-            realtime_posts = realtime_posts ||
-                             m_lists.m_normal.any_startable(m_normal_reader, &m_lists.m_reserve);
+            realtime_posts = realtime_posts || m_lists.m_normal.any_startable(m_normal_reader.get(),
+                                                                              &m_lists.m_reserve);
         }
     } else if (!takes_realtime_work() || after_job) {
-        normal_posts = m_lists.m_normal.any_startable(m_normal_reader, nullptr);
+        normal_posts = m_lists.m_normal.any_startable(m_normal_reader.get(), nullptr);
     }
     // A second post on a route this thread posted on behind the same job wakes a sleeper: the
     // first is the one the thread may take itself.

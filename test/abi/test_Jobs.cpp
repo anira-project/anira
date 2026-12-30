@@ -3922,6 +3922,45 @@ TEST(AbiAsyncBesideHard, ANewRealtimeThreadGivesAHeldJobItsPlace) {
     stop_host_thread(host);
 }
 
+// A Hard handler's re-prepare keeps its previous session's places counted until the new session
+// takes them over: two realtime threads, a Hard session of one inference, a job of an Async handler
+// of parallel 2 held at the gate on the one place and a second one held by the reserve. Released
+// with the previous session, the place would let the second job start during the re-prepare and
+// hold its thread past it, beside the new Hard session.
+TEST(AbiAsyncBesideHard, AReprepareKeepsItsPlacesInTheReserve) {
+    ASSERT_TRUE(anira_test::fresh_core()) << "the groups' shape is the first context's";
+    const Context context(Context::Groups{.m_realtime = 2, .m_normal = 1});
+    HardHandler hard(context);
+    ASSERT_EQ(hard.m_status, ANIRA_OK) << hard.m_handler.m_err.message;
+    IdentityHandler async(context, async_contract(2), identity_model(2));
+    ASSERT_EQ(async.m_status, ANIRA_OK) << async.m_handler.m_err.message;
+    anira::scheduler::Reserve* const reserve = anira::Core::hard_reserve();
+    ASSERT_NE(reserve, nullptr);
+    EXPECT_EQ(reserve->limit(), 1U);
+    EnteringGate& gate = async.m_rig.m_engine;
+    gate.m_open.store(false);
+    AlignedFloats in(16);
+    std::array<AlignedFloats, 2> outs{AlignedFloats(16), AlignedFloats(16)};
+    std::array<anira_ticket, 2> tickets{};
+    for (size_t i = 0; i < tickets.size(); ++i) {
+        tickets.at(i) = submit_row(async.get(), row(in.data(), 16), row(outs.at(i).data(), 16));
+        ASSERT_NE(tickets.at(i), ANIRA_TICKET_INVALID);
+    }
+    ASSERT_TRUE(gate.wait_entered(1));
+    for (int round = 0; round < 5; ++round) {
+        ASSERT_EQ(hard.m_handler.prepare(hard_worker_contract()), ANIRA_OK)
+            << hard.m_handler.m_err.message;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    EXPECT_EQ(gate.m_in_process.load(), 1) << "a job started on the re-prepared session's place";
+    EXPECT_EQ(reserve->high_water(), 1U);
+    EXPECT_EQ(reserve->hard(), 1U) << "the places counted once";
+    gate.m_open.store(true);
+    for (const anira_ticket ticket : tickets) {
+        EXPECT_EQ(wait_ended(async.get(), ticket), ANIRA_TICKET_DONE);
+    }
+}
+
 // A hybrid Hard session holds its shared slots in the reserve, not the driver thread's own
 // executor: the plan rows' rt_parallel (k = 1 + the shared slots the pool runs) less one.
 TEST(AbiAsyncBesideHard, AHybridSessionReservesItsSharedSlots) {

@@ -576,14 +576,33 @@ private:
         RunLists& m_lists;
     };
 
+    /// A reader slot of one list (RunList::acquire_reader), given back at its destruction: when
+    /// the object goes, or when a later member's construction throws (the destructor of an
+    /// object whose constructor threw does not run, its members' do).
+    class OwnedReader {
+    public:
+        explicit OwnedReader(RunList& list) : m_list(list), m_reader(list.acquire_reader()) {}
+        ~OwnedReader() { m_list.release_reader(m_reader); }
+        OwnedReader(const OwnedReader&) = delete;
+        OwnedReader& operator=(const OwnedReader&) = delete;
+        OwnedReader(OwnedReader&&) = delete;
+        OwnedReader& operator=(OwnedReader&&) = delete;
+
+        RunList::Reader get() const noexcept { return m_reader; }
+
+    private:
+        RunList& m_list;
+        RunList::Reader m_reader;
+    };
+
     /// Posts the units a count's change owes (RunLists::count_thread), with the wake word.
     void post(const RunLists::Posts& posts) noexcept;
 
     RunLists& m_lists;                    ///< The run lists whose chunks the thread takes
     ListsUser m_object;                   ///< The object among the lists' users
     bool m_counted = false;               ///< Counted in the lists (enter_lists())
-    RunList::Reader m_realtime_reader;    ///< Its reader slot of the REALTIME list
-    RunList::Reader m_normal_reader;      ///< Its reader slot of the NORMAL list
+    OwnedReader m_realtime_reader;        ///< Its reader slot of the REALTIME list
+    OwnedReader m_normal_reader;          ///< Its reader slot of the NORMAL list
     anira_wait_strategy m_wait_strategy;  ///< How run_loop() waits for work while no chunk may
                                           ///< start
     ThreadGroup m_group;                  ///< The thread's name
