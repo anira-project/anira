@@ -100,14 +100,16 @@
  * Each pair is a store and a load on either side, all sequentially consistent: a push and the
  * pusher's look at the hold or the instances against a let-go or a release and that thread's
  * look at the list. Either the pusher sees the session free or the instance given back and
- * posts, or the releaser sees the chunk and posts. A scan is no snapshot: it reads one ring after
- * the other, so a pick may miss a chunk pushed behind its read of that ring and find nothing,
- * while the chunk's unit went into a pick that took another; that taker saw the chunk beside its
- * own and owes for it. A post refused at its cap stores nothing: there the chain is the release,
- * the releaser's look, its load of the count (the refusal), a taker's compare-and-swap of one of
- * the units that load counted (NativeSemaphore's take, sequentially consistent), and that
- * taker's scan, all sequentially consistent: the release (a let-go, an instance or a place
- * given back, a chunk of the pool) and every load of the look and of the scan must stay so.
+ * posts, or the releaser sees the chunk and posts; a let-go inside a pick posts nothing of its
+ * own: the pick's rescan behind it sees the chunk, and takes it or owes for it. A scan is no
+ * snapshot: it reads one ring after the other, so a pick may miss a chunk pushed behind its read of
+ * that ring and find nothing, while the chunk's unit went into a pick that took another; that taker
+ * saw the chunk beside its own and owes for it. A post refused at its cap stores nothing: there the
+ * chain is the release, the releaser's look, its load of the count (the refusal), a taker's
+ * compare-and-swap of one of the units that load counted (NativeSemaphore's take, sequentially
+ * consistent), and that taker's scan, all sequentially consistent: the release (a let-go, an
+ * instance or a place given back, a chunk of the pool) and every load of the look and of the scan
+ * must stay so.
  *
  * WebAssembly: no count. An idle Worker parks on the wake word (InferenceThread::notify_work)
  * and looks at the list each time it wakes.
@@ -138,8 +140,9 @@ enum class Owed : uint8_t {
     /// Nothing.
     Nothing,
     /// A unit: one it gave back (out of attempts), one for a chunk it made startable that its
-    /// own scan did not take (a let-go with chunks behind it, an instance given back after a lost
-    /// race unless the chunk it took runs on it, a new head on another model behind its pop), or
+    /// own scan did not take (a place of the reserve given back after a lost claim, an instance
+    /// given back after a lost race unless the chunk it took runs on it, a new head on another
+    /// model behind its pop), or
     /// the one it came with, when its scan saw another session whose chunk may start beside the
     /// one it took (RunList.h: the posts). Its caller adds it alone when its own next look comes
     /// at once, and posts it with a wake otherwise (InferenceThread::pick_and_run), never above
