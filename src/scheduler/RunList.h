@@ -56,8 +56,8 @@
  *   push reads it (each push its own look: an earlier push's says nothing of a let-go or a
  *   release since): a session not held, and a free instance of the chunk's model;
  * - by a submit, for its job, when the job may start as the look behind its push reads it
- *   (Core::push_job: the session not held, a free chunk of its pool, a place of the reserve where
- *   one applies, a free instance);
+ *   (RunLists::post_for_job: the session not held, a free chunk of its pool, a place of the
+ *   reserve where one applies, a free instance);
  * - by a thread behind every chunk it took, once it gave back what the pick took (the instance,
  *   the hold), when a chunk may start now that it finds anywhere on the list (any_startable(),
  *   release-then-look): the chunk its release or let-go made startable, and one whose unit its

@@ -179,6 +179,30 @@ public:
     bool execute();
 
     /**
+     * @brief The pick of a step, without its run: takes what may start now (RunList::take on the
+     * lists the thread serves) and settles the units the pick owes, as pick_and_run() does
+     *
+     * pick_and_run() is this and then run_taken(); a white-box test calls the two halves of a
+     * job's step apart (pick() and finish_job()), with no thread and nothing run between them,
+     * to drive the units' protocol deterministically. The caller holds a unit of the thread's
+     * semaphore (sleep_list()), or none: a pick that takes nothing drops it.
+     *
+     * @param taken What the pick took, valid when it returns true
+     * @param looping Called from the object's own loop, whose next look comes at once
+     * @return Whether it took a chunk
+     */
+    bool pick(Taken& taken, bool looping);
+
+    /**
+     * @brief The end of a job a pick took, behind its run (run_job() after the job ran and
+     * charged its time): gives back the chunk of the session's pool, the place of the Hard
+     * reserve and the hold and looks at both lists (look_and_post), then the instance and looks
+     * again, then `counted` (the job's count on its plan slot, null for none) and last the
+     * session's in-flight count
+     */
+    void finish_job(const Taken& taken, bool looping, SessionElement::PlanSlot* counted) noexcept;
+
+    /**
      * @brief Run the main processing loop.
      *
      * Natively, this is invoked by the inherited HighPriorityThread via the

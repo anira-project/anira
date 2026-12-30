@@ -596,6 +596,12 @@ bool InferenceThread::run_next_chunk(bool looping) {
 
 bool InferenceThread::pick_and_run(bool looping) {
     Taken taken;
+    if (!pick(taken, looping)) { return false; }
+    run_taken(taken, looping);
+    return true;
+}
+
+bool InferenceThread::pick(Taken& taken, bool looping) {
     bool took = false;
     // What each pick owes the units' count (Owed) and whether it may stand for the other
     // class's work (Taken::m_owed_across), settled once both picks are done: a unit the REALTIME
@@ -654,9 +660,7 @@ bool InferenceThread::pick_and_run(bool looping) {
     settle(realtime_owed, realtime_across, realtime_route, normal_route);
     settle(normal_owed, normal_across, normal_route, realtime_route);
     if (pause && looping) { std::this_thread::sleep_for(k_busy_slot_pause); }
-    if (!took) { return false; }
-    run_taken(taken, looping);
-    return true;
+    return took;
 }
 
 void InferenceThread::owe_unit(RunList& route, bool next_look_now) noexcept {
@@ -737,9 +741,9 @@ uint32_t executor_of(const Taken& taken, const SessionElement& session) noexcept
 
 void InferenceThread::run_job(const Taken& taken, bool looping) noexcept {
     const InFlight in_flight;
-    // The session lives while its in-flight count holds this job (the pick took it).
+    // The session lives while its in-flight count holds this job (the pick took it); the count
+    // goes back last (finish_job).
     SessionElement& session = *taken.m_session;
-    std::atomic<int>& active = *session.m_active_inferences;
     SessionElement::ThreadSafeStruct& chunk = *session.m_struct_pool[taken.m_entry];
     const engine::StopSignal stop = stop_signal_of(this);
     const uint32_t executor = executor_of(taken, session);
@@ -768,6 +772,14 @@ void InferenceThread::run_job(const Taken& taken, bool looping) noexcept {
                                       std::chrono::steady_clock::now() - started)
                                       .count()));
     }
+    finish_job(taken, looping, counted);
+}
+
+void InferenceThread::finish_job(const Taken& taken,
+                                 bool looping,
+                                 SessionElement::PlanSlot* counted) noexcept {
+    SessionElement& session = *taken.m_session;
+    std::atomic<int>& active = *session.m_active_inferences;
     // Behind the job's end, what the pick took goes back, and the thread looks at the lists
     // behind every job it took, as behind a chunk (run_taken, RunList.h: the posts; #337): the
     // unit its pick consumed may stand for a chunk a push or another pick's scan left to this

@@ -2511,25 +2511,10 @@ bool Core::push_chunk(const std::shared_ptr<SessionElement>& session,
 
 bool Core::push_job(SessionElement& session,
                     const scheduler::ChunkRef& ref) noexcept ANIRA_NONBLOCKING {
-    scheduler::Actor& actor = session.m_actor;
-    if (!actor.push_shared(ref)) { return false; }
+    if (!session.m_actor.push_shared(ref)) { return false; }
     // Behind the push (sequentially consistent, Actor::push_shared), the push's own look whether
-    // the job may start now: a thread that lets the session go, gives a chunk of its pool back or
-    // an instance of its model after this look sees the job in its own look and posts for it
-    // (scheduler::RunList.h). A job behind an earlier one of a session whose jobs run one at a
-    // time posts too while the session is not held: with several producers the earlier one's
-    // look may have come before this push, so the unit is never left to it (a spurious unit at
-    // worst, which its taker drops).
-    // The Hard reserve too where the job runs on threads that serve REALTIME work; the unit on
-    // the semaphore of the threads that take the session's class, both from one read of the
-    // route (RunLists::route).
-    const scheduler::RunLists::Route route = existing_state().m_lists.route(session.m_work_class);
-    bool may_start = !(actor.one_at_a_time() && actor.held()) && session.free_job_chunks() > 0;
-    if (may_start && route.m_reserve != nullptr) { may_start = route.m_reserve->may_take(); }
-    if (may_start && ref.m_model != nullptr) { may_start = ref.m_model->free_instances() > 0; }
-    if (may_start) {
-        route.m_list->add_units(1);
-        route.m_list->wake(1);
+    // the job may start now, and its unit (RunLists::post_for_job).
+    if (existing_state().m_lists.post_for_job(session, ref)) {
         scheduler::InferenceThread::notify_work();
     }
     return true;

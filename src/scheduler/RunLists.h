@@ -86,6 +86,39 @@ struct RunLists {
         return work_class == ANIRA_THREAD_NORMAL ? m_normal : m_realtime;
     }
 
+    /**
+     * @brief The Hard sessions' parallel inferences changed by `delta` (Reserve::add_hard: a Hard
+     * session's prepare, release or re-prepare, scheduler::HardShares), and a unit on the REALTIME
+     * semaphore for each place the reserve's limit gained: an Async chunk the reserve held back may
+     * start (every chunk it holds runs on that semaphore's threads; a spurious unit at worst)
+     *
+     * Control thread, under the core's lifecycle lock. Returns the places gained: the caller wakes
+     * a parked Worker (InferenceThread::notify_work) when there are any.
+     */
+    uint32_t add_hard(int32_t delta) noexcept {
+        const uint32_t gained = m_reserve.add_hard(delta);
+        m_realtime.post(gained);
+        return gained;
+    }
+
+    /**
+     * @brief The look behind an Async job's push (Core::push_job): a unit on the semaphore of the
+     * threads that take the session's class when the job may start now
+     *
+     * From one read of the route (route()): the session not held, a free chunk of its pool, a
+     * place of the Hard reserve where the route has one, a free instance of the job's model.
+     * Behind the push (sequentially consistent, Actor::push_shared): a thread that lets the
+     * session go, gives a chunk of its pool, a place or an instance back after this look sees the
+     * job in its own look and posts for it (RunList.h). A job behind an earlier one of a session
+     * whose jobs run one at a time posts too while the session is not held: with several
+     * producers the earlier one's look may have come before this push, so the unit is never left
+     * to it (a spurious unit at worst, which its taker drops).
+     *
+     * @return Whether it posted (the caller then wakes a parked Worker)
+     */
+    bool post_for_job(const SessionElement& session,
+                      const ChunkRef& ref) noexcept ANIRA_NONBLOCKING;
+
     /// The units a count's change owes, per semaphore (count_thread()).
     struct Posts {
         uint32_t m_realtime = 0;
