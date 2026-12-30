@@ -106,10 +106,11 @@ In C: ``anira_context_config_set_realtime_threads``, ``_set_realtime_idle_wait``
   the right to them, an offline tool): every Hard handler's work runs on the normal threads, which
   the kernel schedules as any other thread, while its latency is sized with the pickup margin of the
   normal threads' idle wait, which counts an idle thread that wakes at once, so its prepare logs a
-  Warning. **A normal** ``SHARED`` saves threads (the default
-  on WebAssembly, where a Worker has no OS class to tell the groups apart) and runs NORMAL work on
-  the realtime threads, at the real-time OS class, within the threads the Hard reserve leaves
-  (:ref:`scheduling-reserve`).
+  Warning; every thread that serves NORMAL work then serves REALTIME work too, and NORMAL work
+  keeps to the Hard reserve (:ref:`scheduling-reserve`). **A normal** ``SHARED`` saves threads (the
+  default on WebAssembly, where a Worker has no OS class to tell the groups apart) and runs NORMAL
+  work on the realtime threads, at the real-time OS class, within the threads the Hard reserve
+  leaves (:ref:`scheduling-reserve`).
 - **A group starts** at the first ``prepare`` of a handler whose work it runs, and stops with the
   last session: a host of Hard handlers never has normal threads (unless the realtime group is
   ``SHARED``, when the normal threads run their work). ``anira::num_realtime_threads()`` and

@@ -866,9 +866,10 @@ typedef enum anira_scheduling {
      * ahead for the time it was away. Where no thread serves NORMAL work alone (the normal
      * threads ANIRA_THREADS_SHARED; the realtime threads ANIRA_THREADS_SHARED, under which
      * every thread that serves NORMAL work serves REALTIME work too; or the normal threads 0
-     * with a host's threads of both classes), NORMAL work runs on the threads that serve
-     * REALTIME work, behind it and within the Hard reserve, at their OS class. An Async
-     * contract's only; a Hard contract refuses it (ANIRA_ERROR_CONFIG).
+     * with a host's threads of both classes and none of ANIRA_THREAD_NORMAL alone), NORMAL work
+     * runs on the threads that serve REALTIME work, behind it and within the Hard reserve, at
+     * their OS class. An Async contract's only; a Hard contract refuses it
+     * (ANIRA_ERROR_CONFIG).
      */
     ANIRA_SCHEDULING_NORMAL = 2,
     ANIRA_SCHEDULING_FORCE32 = 0x7fffffff

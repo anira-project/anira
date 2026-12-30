@@ -1935,7 +1935,9 @@ export class AniraBindings {
    *   threads minus the parallel inferences of the prepared Hard handlers that use them
    *   (worker: their instances; hybrid: their shared slots), and one when that leaves none,
    *   which the change that makes it so (a prepare, a group's start, a host thread made or
-   *   destroyed) logs as a Warning naming the handlers.
+   *   destroyed) logs as a Warning naming the handlers. The reserve holds back the jobs
+   *   that would start; one already running when a Hard prepare lowers the limit runs to
+   *   its end (no job is interrupted).
    * @param max_tickets The most tickets the handler holds open: a ticket is open from its
    *   submit to its close (anira_handler_ticket_close), and one closed while its job is
    *   pending counts until the job ends; a submit with none free is ANIRA_ERROR_CAPACITY. 0
@@ -5388,18 +5390,19 @@ export class AniraBindings {
    * covering every such thread logs the reserve's Warning,
    * anira_contract_async_set_policy) and keeping the core until its destroy: the realtime
    * group's for a thread that serves REALTIME work (alone or with NORMAL), the normal
-   * group's for NORMAL alone. It waits for work by that group's idle wait as the core
-   * reconciled it (the first user's), and anira_inference_thread_start gives it the
-   * group's name and OS class. The classes are read against the core's groups as they are
-   * now. Nothing runs until anira_inference_thread_start or
-   * anira_inference_thread_run_loop. Every Hard handler's work is REALTIME; NORMAL work
-   * is the Async NORMAL handlers' jobs, which a thread that serves NORMAL alone takes. A
-   * thread of both classes takes REALTIME work first, and NORMAL work only while no
-   * thread serves NORMAL alone (anira's normal threads, a host's NORMAL thread; under a
-   * realtime ANIRA_THREADS_SHARED none does, since such a thread takes the REALTIME work
-   * too): then every thread that serves REALTIME work takes NORMAL work behind it, within
-   * the Hard reserve (anira_contract_async_set_policy), so that a thread woken for a job
-   * always finds one it may run.
+   * group's for a thread of ANIRA_THREAD_NORMAL alone. It waits for work by that group's
+   * idle wait as the core reconciled it (the first user's), and
+   * anira_inference_thread_start gives it the group's name and OS class. The classes are
+   * read against the core's groups as they are now. Nothing runs until
+   * anira_inference_thread_start or anira_inference_thread_run_loop. Every Hard handler's
+   * work is REALTIME; NORMAL work is the Async NORMAL handlers' jobs, which a thread that
+   * serves NORMAL alone takes. A thread of both classes takes REALTIME work first, and
+   * NORMAL work only while no thread serves NORMAL alone (anira's normal threads, a
+   * host's NORMAL thread; under a realtime ANIRA_THREADS_SHARED none does, since such a
+   * thread takes the REALTIME work too): then every thread that serves REALTIME work
+   * takes NORMAL work behind it, within the Hard reserve
+   * (anira_contract_async_set_policy), so that a thread woken for a job always finds one
+   * it may run.
    *
    * @param context The context whose core the thread serves.
    * @param classes The work the thread serves: ANIRA_THREAD_REALTIME,
