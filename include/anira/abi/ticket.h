@@ -228,8 +228,10 @@ typedef struct anira_job_counts {
  *         NULL array with a length above 0, a length other than the list's, a deadline_ms that
  *         is not finite, a non-empty tensor of a State slot, an empty Buffer input, NULL
  *         memory, a negative extent, a planar tensor whose plane count is not its shape[0], a
- *         negative stride, extents or strides that address past int64, memory that does not
- *         start on a multiple of the element size, or ANIRA_TENSOR_READ_ONLY on an output;
+ *         negative stride (a planar tensor's ignored strides[0] aside) or a stride of 0 on an
+ *         axis above 1, extents or strides that address past int64 or whose largest offset
+ *         passes ptrdiff_t in bytes, a byte_offset past ptrdiff_t, memory or a plane that does
+ *         not start on a multiple of the element size, or ANIRA_TENSOR_READ_ONLY on an output;
  *         ANIRA_ERROR_NOT_PREPARED before a successful prepare; ANIRA_ERROR_WRONG_CONTRACT on a
  *         handler prepared under a Hard contract; ANIRA_ERROR_NOT_SUPPORTED for a domain other
  *         than host memory, an acquire token of any kind but ANIRA_SYNC_NONE, or a flag bit
