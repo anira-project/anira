@@ -333,8 +333,9 @@ bool RunList::take(Reader reader, Taken& out, Reserve* reserve) noexcept {
     // read of `looked`, before this pick's claim: the look may still be ahead of the claim. A
     // mark read there (release, acquire) puts the look's loads before the claim, so they read
     // nothing it wrote. A mark read behind the claim proves nothing: the look may have read the
-    // claim and marked behind it. The mark only grows, so a read for the scan's head holds for a
-    // later one (a holder ran the scan's).
+    // claim and marked behind it. The hold path compares the value read before the claim with the
+    // head it finds behind the hold (a holder ran the scan's): the value covers that head only
+    // when it lies above it.
     const auto look_pending = [](uint64_t head, uint64_t looked) noexcept {
         return looked <= head;
     };
@@ -404,8 +405,9 @@ bool RunList::take(Reader reader, Taken& out, Reserve* reserve) noexcept {
         pick_seam(PickSeamPoint::Chosen);
 #endif
         Actor& actor = chosen->m_actor;
-        // The look's mark, read before the claims below (look_pending).
-        const uint64_t chosen_looked = actor.looked();
+        // The look's mark, read before the claims below (look_pending); none for a job, whose push
+        // posts always (its ring of several producers is never marked).
+        const uint64_t chosen_looked = chosen_ref.job() ? 0 : actor.looked();
         // The chosen session, counted at the floor when it was below (back from idle), is
         // charged from there; the floor rises to the least virtual time of the sessions with
         // work, never lowered (the kernel's minimum virtual time): a session's own running chunk

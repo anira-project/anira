@@ -640,6 +640,7 @@ TEST(RunList, APickThatTakesAChunkItsPushsLookReadsOwesWhenAnotherMayStart) {
         bool m_held = false;    ///< the chunk's session runs one chunk at a time
         bool m_model = false;   ///< the chunk claims an instance
         bool m_marked = false;  ///< its push's look marked before the pick
+        bool m_behind = false;  ///< a chunk of its session behind it, its look not marked
         bool m_job = false;    ///< the other session's head is a job (else a chunk without a model)
         bool m_other = false;  ///< the other session has work
         bool m_looks = false;  ///< Taken::m_push_looks_at_claim
@@ -671,6 +672,11 @@ TEST(RunList, APickThatTakesAChunkItsPushsLookReadsOwesWhenAnotherMayStart) {
                   .m_held = true,
                   .m_marked = true,
                   .m_other = true},
+             Case{.m_what = "an instance, its look marked, one unmarked behind it",
+                  .m_model = true,
+                  .m_marked = true,
+                  .m_behind = true,
+                  .m_other = true},
              Case{.m_what = "no claim the look reads", .m_other = true},
          }) {
         SCOPED_TRACE(c.m_what);
@@ -685,6 +691,7 @@ TEST(RunList, APickThatTakesAChunkItsPushsLookReadsOwesWhenAnotherMayStart) {
         list.add(c.m_job ? jobs.session() : other.session());
         ASSERT_TRUE(hard.push(0, 100, c.m_model ? model.get() : nullptr));
         if (c.m_marked) { hard.actor().mark_looked(); }
+        if (c.m_behind) { ASSERT_TRUE(hard.push(1, 200, c.m_model ? model.get() : nullptr)); }
         if (c.m_other) {
             ASSERT_TRUE(c.m_job ? jobs.push(0, INT64_MAX, other_model.get()) : other.push(0, 900));
         }
@@ -710,9 +717,9 @@ TEST(RunList, APickThatTakesAChunkItsPushsLookReadsOwesWhenAnotherMayStart) {
 #if defined(ANIRA_TEST_SEAMS)
 namespace {
 
-/// What the pick seam of the test below does once, at `m_point`: the driver's look at the chunk
-/// the pick chose and its mark (the look read the pick's claim and posted nothing), then its next
-/// push and that one's mark.
+/// What the pick seam of the test below does once, at `m_point`: stands in for the driver's look
+/// at the chunk the pick chose by its mark (the look read the pick's claim and posted nothing),
+/// then its next push and that one's mark.
 struct LookInside {
     const StandIn* m_session = nullptr;
     anira::engine::Loaded* m_model = nullptr;

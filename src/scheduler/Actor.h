@@ -4,6 +4,7 @@
 #include <anira/abi/export.h>
 
 #include <atomic>
+#include <cassert>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -141,6 +142,7 @@ public:
      * several producers (an Async job's push posts always).
      */
     void mark_looked() noexcept ANIRA_NONBLOCKING {
+        assert(!m_multi_producer && "a ring of several producers has no look to mark");
         m_looked.store(m_tail.load(std::memory_order::relaxed), std::memory_order::release);
     }
 
@@ -259,7 +261,8 @@ private:
                   "lock-free 64-bit atomics");
 
     /// The next entry to pop: the consumers' (compare-and-swap). On the consumers' line, beside
-    /// what a pick reads with it and the hold it takes; the producer's tail on a line of its own.
+    /// what a pick reads with it and the hold it takes; the producer's tail and the look's mark on
+    /// a line of their own.
     alignas(k_false_sharing_span) std::atomic<uint64_t> m_head{0};
     std::unique_ptr<Slot[]> m_slots;  // NOLINT(modernize-avoid-c-arrays) sized at prepare
     size_t m_capacity = 0;
