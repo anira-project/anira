@@ -107,10 +107,11 @@ anira_status refuse(anira_handler& handler,
 }
 
 // Whether memory at `base` plus `byte_offset` starts off a multiple of `element_size`, in unsigned
-// arithmetic: no pointer is formed (the offset is checked against the address space after).
-bool off_element_size(const void* base,
-                      uint64_t byte_offset,
-                      int64_t element_size) noexcept ANIRA_NONBLOCKING {
+// arithmetic: no pointer is formed (host_tensor_status checks the offset against the address
+// space, before or after this).
+bool misaligned_to_element(const void* base,
+                           uint64_t byte_offset,
+                           int64_t element_size) noexcept ANIRA_NONBLOCKING {
     if (element_size <= 1) { return false; }
     const uint64_t first =
         static_cast<uint64_t>(reinterpret_cast<uintptr_t>(base)) + byte_offset;  // NOLINT
@@ -178,9 +179,9 @@ anira_status host_tensor_status(const anira_tensor& tensor,
                 why = "a plane of the tensor names no memory";
                 return ANIRA_ERROR_INVALID_ARGUMENT;
             }
-            if (off_element_size(tensor.handle.planes.ptrs[plane],
-                                 tensor.byte_offset,
-                                 element_size)) {
+            if (misaligned_to_element(tensor.handle.planes.ptrs[plane],
+                                      tensor.byte_offset,
+                                      element_size)) {
                 why = "a plane of the tensor does not start on a multiple of its element size";
                 return ANIRA_ERROR_INVALID_ARGUMENT;
             }
@@ -226,7 +227,8 @@ anira_status host_tensor_status(const anira_tensor& tensor,
         why = "the tensor's byte_offset with its largest element offset passes ptrdiff_t";
         return ANIRA_ERROR_INVALID_ARGUMENT;
     }
-    if (!planar && off_element_size(tensor.handle.host.ptr, tensor.byte_offset, element_size)) {
+    if (!planar &&
+        misaligned_to_element(tensor.handle.host.ptr, tensor.byte_offset, element_size)) {
         why = "the tensor's memory does not start on a multiple of its element size";
         return ANIRA_ERROR_INVALID_ARGUMENT;
     }

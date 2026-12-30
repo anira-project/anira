@@ -1862,6 +1862,31 @@ TEST(AbiJobs, ADescriptorReachingPastItsBoundsIsRefused) {
     EXPECT_EQ(ticket, ANIRA_TICKET_INVALID);
 }
 
+// A descriptor whose memory or strides cannot address it is refused at submit, no ticket: packed
+// memory two bytes off its element size (by its byte_offset), a stride of 0 on an axis longer
+// than 1 beside a stride given, and a negative stride.
+TEST(AbiJobs, ADescriptorThatCannotAddressItsElementsIsRefused) {
+    const Context context;
+    const IdentityHandler handler(context, async_contract());
+    ASSERT_EQ(handler.m_status, ANIRA_OK) << handler.m_handler.m_err.message;
+    AlignedFloats data(32);
+    AlignedFloats made(16);
+    anira_status status = ANIRA_OK;
+    anira_tensor in = row(data.data(), 16);
+    in.byte_offset = 2;
+    EXPECT_EQ(submit_row(handler.get(), in, row(made.data(), 16), &status), ANIRA_TICKET_INVALID);
+    EXPECT_EQ(status, ANIRA_ERROR_INVALID_ARGUMENT) << "two bytes off a float";
+    for (const int64_t stride : {int64_t{0}, int64_t{-1}}) {
+        anira_tensor strided = row(data.data(), 16);
+        strided.strides[0] = 16;
+        strided.strides[1] = stride;
+        EXPECT_EQ(submit_row(handler.get(), strided, row(made.data(), 16), &status),
+                  ANIRA_TICKET_INVALID)
+            << stride;
+        EXPECT_EQ(status, ANIRA_ERROR_INVALID_ARGUMENT) << stride;
+    }
+}
+
 // A planar tensor as tensor.h describes it: its plane count is its shape[0] (a count that differs
 // is refused before a plane is read), strides[0] is ignored (strides {k, 0} are packed planes),
 // and an axis of one element is never stepped, whatever its stride: the copy of such a job is
