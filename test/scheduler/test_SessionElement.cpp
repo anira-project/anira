@@ -46,6 +46,7 @@
 #include <vector>
 
 #include "../abi/handler_support.h"
+#include "../support/log_record_collector.h"
 #include "../support/session_cases.h"
 #include "gtest/gtest.h"
 
@@ -1230,6 +1231,78 @@ TEST(SessionWithoutHardStream, AStatefulOneRunsItsChunkOnItsOwnExecutor) {
 
     Core::release_session(session);
     EXPECT_EQ(Core::get_num_sessions(), 1);
+}
+
+// An Async session counts in the Hard reserve's facts from its prepare on, not from its
+// registration (Core::create_session), so that the reserve's Warning is the prepare's that makes
+// the reserve cover the threads (#342: "that prepare logs a Warning"). Two realtime threads and
+// three Hard sessions of one inference each; an Async session built through the core over the first
+// Hard handler's form, processor runner and plan record (as above) is registered and not yet
+// prepared while the third Hard handler's destroy leaves the other two reserving both threads:
+// that destroy finds no Async work there and stays silent, and the Async session's prepare warns.
+// No user code runs between a C handler's registration and its prepare, so only a session built
+// by hand holds that window open.
+TEST(SessionWithoutHardStream, CountsInTheReserveFromItsPrepareOn) {
+    ASSERT_TRUE(anira_test::fresh_core());
+    anira_test::RecordCollector collector;
+    const anira_test::Context context(anira_test::Context::Groups{.m_realtime = 2, .m_normal = 1},
+                                      ANIRA_LOG_WARNING);
+    anira::ModelConfig stateful = anira_test::mono_stream_model();
+    stateful.state(ANIRA_MODEL_STATEFUL);
+    anira_test::Handler first(context, stateful);
+    ASSERT_EQ(first.prepare(anira_test::explicit_contract()), ANIRA_OK) << first.m_err.message;
+    anira_test::Handler second(context, anira_test::mono_stream_model(anira_test::k_block, 1));
+    ASSERT_EQ(second.prepare(anira_test::explicit_contract()), ANIRA_OK) << second.m_err.message;
+    std::optional<anira_test::Handler> third;
+    third.emplace(context, anira_test::mono_stream_model(anira_test::k_block, 1));
+    ASSERT_EQ(third->prepare(anira_test::explicit_contract()), ANIRA_OK) << third->m_err.message;
+    ASSERT_NE(Core::hard_reserve(), nullptr);
+    ASSERT_EQ(Core::hard_reserve()->hard(), 3U);
+
+    anira_handler& prepared = *first.m_handler;
+    const std::shared_ptr<SessionElement> hard_session = anira_test::session_of(&prepared);
+    ASSERT_NE(hard_session, nullptr);
+    const SessionElement::PlanSlot& hard_plan = *hard_session->m_plans.front();
+    engine::PlanRequest request;
+    request.m_source = engine::Source::Registered;
+    request.m_variant = hard_plan.m_variant;
+    request.m_model = hard_plan.m_loaded->model();
+    request.m_carrier = prepared.m_pipeline.m_engines.front();
+    request.m_context = prepared.m_context;
+    request.m_loaded = std::make_shared<engine::DescriptorLoaded>(
+        request.m_carrier,
+        0U,
+        std::make_shared<const anira_model_config>(
+            capi::clone_model_config(prepared.m_pipeline.m_variants.front())));
+    std::vector<engine::PlanRequest> requests;
+    requests.push_back(std::move(request));
+    const VariantBounds bounds{
+        .m_internal_latency = std::vector<size_t>(hard_session->num_outputs(), 0),
+        .m_max_instances = ANIRA_INSTANCES_AUTO};
+    const std::shared_ptr<SessionElement> session =
+        Core::create_session(nullptr,
+                             *prepared.m_pp,
+                             bounds,
+                             prepared.m_derived,
+                             nullptr,
+                             std::move(requests),
+                             prepared.m_context->m_config);
+    ASSERT_NE(session, nullptr);
+    ASSERT_FALSE(session->has_hard_stream());
+
+    third.reset();
+    EXPECT_EQ(Core::hard_reserve()->hard(), 2U);
+    EXPECT_FALSE(collector.has("reserve all", "native"))
+        << "a change before the Async session's prepare warned for it";
+
+    SessionElement::PlanSlot& plan = *session->m_plans.front();
+    plan.m_prepared = plan.m_loaded->prepare(
+        engine::PrepareRequest{.m_exclusive = true, .m_own_executor = true, .m_info = nullptr});
+    session->install_jobs(std::make_unique<scheduler::JobTable>(scheduler::JobForm{}, 1, 2, 1));
+    Core::prepare_session(session);
+    EXPECT_EQ(anira_test::count_records(collector, "reserve all 2 realtime threads", "native"), 1U)
+        << "the Async session's prepare made the reserve cover the threads";
+    Core::release_session(session);
 }
 
 // The mark of a thread that runs a chunk (#307, #319): a session names the C handler it was made

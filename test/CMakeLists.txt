@@ -290,8 +290,9 @@ add_subdirectory(abi)
 
 # What a call allocates and what an allocation that fails does to it: a control entry's
 # (anira_handler_add_variant, anira_handler_remove_variant), a Hard entry's (none) and the run
-# list's add and removal (scheduler/test_RunListAllocation.cpp), and a log record's dispatch to
-# the sinks (utils/test_LogSinkAllocation.cpp). An
+# list's add and removal (scheduler/test_RunListAllocation.cpp), the Hard reserve's re-prepare and
+# a host thread's destroy that warns (abi/test_ReserveAllocation.cpp), and a log record's dispatch
+# to the sinks (utils/test_LogSinkAllocation.cpp). An
 # executable of its own: support/allocation_probe.cpp replaces
 # the global operator new and operator delete, to count the requests of a call and to make the
 # n-th one fail, which no other test should run under.
@@ -312,6 +313,7 @@ if(TANH_OPERATING_SYSTEM MATCHES "^(Linux|macOS)$" AND NOT ANIRA_WITH_TSAN AND N
     anira_add_test_binary(test_allocation WHITE_BOX
         abi/test_VariantSetAllocation.cpp
         abi/test_HardEntryAllocation.cpp
+        abi/test_ReserveAllocation.cpp
         scheduler/test_RunListAllocation.cpp
         utils/test_LogSinkAllocation.cpp
         support/allocation_probe.cpp

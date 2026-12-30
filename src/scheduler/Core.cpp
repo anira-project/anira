@@ -1711,7 +1711,7 @@ void Core::release_session(const std::shared_ptr<SessionElement>& session) {
         // Its places in the Hard reserve back (an Async chunk the reserve held may start).
         set_reserve_share_locked(state, *session, 0);
         unregister_session_locked(state, session);
-        static_cast<void>(update_reserve_covers_threads_locked(state));
+        reread_reserve_warning_locked(state);
         was_last_user = !has_users_locked(state);
         if (was_last_user) { log_drain_to_stop = take_log_drain_locked(state); }
     }
@@ -1948,26 +1948,31 @@ void Core::prepare_session(const std::shared_ptr<SessionElement>& session,
         // own executor is not an inference thread's), one for a session whose chunks run one at
         // a time.
         const std::scoped_lock<detail::LifecycleMutex> lifecycle_lock(state.m_lifecycle_mutex);
+        // A re-prepare's places of the handler's previous session first (ReserveHold): a Hard
+        // session's share below replaces them in one step, so no place opens between the two
+        // sessions; an Async session takes none, and they go back before its start re-reads the
+        // Warning.
+        adopt_held_share_locked(state, *session);
         if (!session->has_jobs()) {
-            // A re-prepare's places of the handler's previous session first (ReserveHold): the
-            // share below replaces them in one step, so no place opens between the two sessions.
-            adopt_held_share_locked(state, *session);
             const bool driver_executor =
                 session->execution() == ANIRA_EXECUTION_HYBRID && !session->stateful();
             const uint32_t share =
                 std::max<uint32_t>(session->m_num_instances - (driver_executor ? 1U : 0U), 1U);
             set_reserve_share_locked(state, *session, share);
+        } else {
+            set_reserve_share_locked(state, *session, 0);
         }
         // From here on the reserve's facts read the session (async_on_realtime_threads_locked),
-        // and the groups' start re-reads the Warning, the share included.
-        session->m_on_list = true;
+        // and the groups' start re-reads the Warning, the share included (a start that throws
+        // leaves the re-read to the release that follows, which re-reads it as every change).
+        session->m_prepared_on_threads = true;
         start_groups_locked(state);
     } else {
         // An inline session holds no place: a re-prepare's held places wait for the worker build
         // that may follow it (ANIRA_EXECUTION_AUTO), or go back at the hold's end.
         const std::scoped_lock<detail::LifecycleMutex> lifecycle_lock(state.m_lifecycle_mutex);
         set_reserve_share_locked(state, *session, 0);
-        static_cast<void>(update_reserve_covers_threads_locked(state));
+        reread_reserve_warning_locked(state);
     }
 
     session->m_initialized.store(true, std::memory_order::release);
@@ -3070,23 +3075,26 @@ Core::ReserveHold::ReserveHold(const anira_handler* handler) : m_handler(handler
     if (handler == nullptr || !has_core()) { return; }
     State& state = existing_state();
     const std::scoped_lock<detail::LifecycleMutex> lifecycle_lock(state.m_lifecycle_mutex);
-    // Room first: once a share moves here, nothing may fail and leave it nowhere.
-    state.m_held_shares.reserve(state.m_held_shares.size() + 1);
-    uint32_t held = 0;
+    const auto holds_places = [handler](const std::shared_ptr<SessionElement>& session) {
+        return session->m_handler == handler && session->m_reserve_share > 0;
+    };
+    if (std::ranges::none_of(state.m_sessions, holds_places)) { return; }
+    // The entry first: once a share moves into it, nothing may fail and leave the share nowhere.
+    std::pair<const anira_handler*, uint32_t>& held = state.m_held_shares.emplace_back(handler, 0);
     for (const std::shared_ptr<SessionElement>& session : state.m_sessions) {
         if (session->m_handler != handler) { continue; }
-        held += session->m_reserve_share;
+        held.second += session->m_reserve_share;
         session->m_reserve_share = 0;  // the reserve's count of Hard inferences keeps it
     }
-    if (held > 0) { state.m_held_shares.emplace_back(handler, held); }
 }
 
 Core::ReserveHold::~ReserveHold() {
     if (m_handler == nullptr || !has_core()) { return; }
     State& state = existing_state();
     const std::scoped_lock<detail::LifecycleMutex> lifecycle_lock(state.m_lifecycle_mutex);
-    // A prepare that failed before its new session took the places over: they go back, and a
-    // job the reserve held back may start (the count can only fall, so no Warning).
+    // No session took the places over (the prepare built an inline session, or failed first):
+    // they go back, a job the reserve held back may start, and the Warning is re-read, as at
+    // every change of the counts.
     const auto held = std::ranges::find(state.m_held_shares, m_handler, [](const auto& entry) {
         return entry.first;
     });
@@ -3097,7 +3105,7 @@ Core::ReserveHold::~ReserveHold() {
         state.m_lists.m_realtime.post(gained);
         scheduler::InferenceThread::notify_work();
     }
-    static_cast<void>(update_reserve_covers_threads_locked(state));
+    reread_reserve_warning_locked(state);
 }
 
 void Core::adopt_held_share_locked(State& state, SessionElement& session) {
@@ -3124,30 +3132,43 @@ void Core::set_reserve_share_locked(State& state, SessionElement& session, uint3
 
 namespace {
 
-/// The handlers a reserve's Warning names, written into a buffer of its own: the Warning allocates
-/// nothing, so no step behind a count's change fails on it (a host thread's destroy behind its
-/// join, Core::destroy_inference_thread). A list too long for the buffer ends in "...".
+/// The handlers a reserve's Warning names, written into a buffer of its own, which no request to
+/// the allocator can fail; a list too long for it ends in "...". 192 bytes a list keep the Warning,
+/// both lists at their longest, within the 1024 bytes tanh-lib formats a record in, so that a long
+/// list never cuts the remedy off.
 class HandlerNames {
 public:
-    /// Adds `handler` with its session's id, or, for the places a re-prepare of it holds
-    /// (Core::ReserveHold), without one.
-    void add(const anira_handler* handler, std::optional<int> session) noexcept {
-        if (m_cut) { return; }
+    /// Adds a handler with one of its sessions.
+    void add_session(const anira_handler* handler, int session) noexcept {
         std::array<char, 64> entry{};
-        const char* const separator = m_size == 0 ? "" : ", ";
-        const void* const handle = static_cast<const void*>(handler);
-        const int length = session.has_value() ? std::snprintf(entry.data(),
-                                                               entry.size(),
-                                                               "%s%p (session %d)",
-                                                               separator,
-                                                               handle,
-                                                               *session)
-                                               : std::snprintf(entry.data(),
-                                                               entry.size(),
-                                                               "%s%p (re-preparing)",
-                                                               separator,
-                                                               handle);
-        if (length < 0) { return; }
+        const int length = std::snprintf(entry.data(),
+                                         entry.size(),
+                                         "%s%p (session %d)",
+                                         separator(),
+                                         static_cast<const void*>(handler),
+                                         session);
+        append(entry, length);
+    }
+
+    /// Adds a handler whose re-prepare holds its places (Core::ReserveHold).
+    void add_held(const anira_handler* handler) noexcept {
+        std::array<char, 64> entry{};
+        const int length = std::snprintf(entry.data(),
+                                         entry.size(),
+                                         "%s%p (re-preparing)",
+                                         separator(),
+                                         static_cast<const void*>(handler));
+        append(entry, length);
+    }
+
+    /// The list, ", "-separated; empty for none.
+    [[nodiscard]] const char* c_str() const noexcept { return m_text.data(); }
+
+private:
+    const char* separator() const noexcept { return m_size == 0 ? "" : ", "; }
+
+    void append(const std::array<char, 64>& entry, int length) noexcept {
+        if (m_cut || length < 0) { return; }
         const size_t size = std::min(static_cast<size_t>(length), entry.size() - 1);
         // Room for the mark is always kept: an entry that would take it ends the list instead.
         if (m_size + size + k_cut.size() >= m_text.size()) {
@@ -3161,12 +3182,8 @@ public:
         m_size += size;
     }
 
-    /// The list, ", "-separated; empty for none.
-    [[nodiscard]] const char* c_str() const noexcept { return m_text.data(); }
-
-private:
     static constexpr std::string_view k_cut = ", ...";
-    std::array<char, 512> m_text{};  ///< Zeros past m_size: the text ends there
+    std::array<char, 192> m_text{};  ///< Zeros past m_size: the text ends there
     size_t m_size = 0;
     bool m_cut = false;
 };
@@ -3177,10 +3194,10 @@ bool Core::async_on_realtime_threads_locked(const State& state,
                                             const SessionElement& session) noexcept {
     // An Async session is one without a Hard stream, a fact of its construction, read under the
     // lock that published it (its job table comes later, unlocked: SessionElement::install_jobs).
-    // It counts from its prepare on (SessionElement::m_on_list), which re-reads the Warning: the
-    // facts change only where the Warning is re-read, so a change that only lowers the count of
-    // Hard inferences (a release, a hold's end) cannot make the reserve cover the threads.
-    return session.m_on_list && !session.has_hard_stream() &&
+    // It counts from its prepare on (SessionElement::m_prepared_on_threads), whose re-read of the
+    // Warning then finds the reserve covering the threads it made so, and warns: the Warning is
+    // that prepare's, not an earlier change's that found the session registered.
+    return session.m_prepared_on_threads && !session.has_hard_stream() &&
            (session.m_work_class == ANIRA_THREAD_REALTIME || state.m_lists.normal_on_realtime());
 }
 
@@ -3214,15 +3231,16 @@ void Core::warn_reserve_covers_threads_locked(const State& state) noexcept {
     for (const std::shared_ptr<SessionElement>& session : state.m_sessions) {
         const bool is_hard = session->m_reserve_share > 0;
         if (!is_hard && !async_on_realtime_threads_locked(state, *session)) { continue; }
-        (is_hard ? hard : async).add(session->m_handler, session->m_session_id);
+        (is_hard ? hard : async).add_session(session->m_handler, session->m_session_id);
     }
-    for (const auto& held : state.m_held_shares) { hard.add(held.first, std::nullopt); }
+    for (const auto& held : state.m_held_shares) { hard.add_held(held.first); }
     // The remedies: more threads that serve REALTIME work (the realtime count, the normal count
     // when the realtime threads are SHARED, or a host thread), which holds for every shape of the
     // groups; or the Async work on threads of its own (NORMAL on normal threads that serve it
     // alone: a REALTIME handler made NORMAL, or NORMAL work that rode here given its threads),
     // which no shape has under a realtime SHARED, where every thread that serves NORMAL work
-    // serves REALTIME work too.
+    // serves REALTIME work too. The record cannot fail: the names took no memory, and tanh-lib's
+    // logger writes a record it cannot make to stderr instead (thl::Logger::log_with_source).
     ANIRA_LOG_WARNING(log_group::k_scheduler,
                       "Hard sessions reserve all %u realtime threads (handlers %s, %u parallel "
                       "inferences); Async work takes one anyway (handlers %s) and a Hard latency "
@@ -3381,16 +3399,7 @@ std::unique_ptr<scheduler::InferenceThread> Core::make_inference_thread(uint32_t
         // the lock, as every count's change: the reserve's Warning reads the counts there.
         const std::scoped_lock<detail::LifecycleMutex> lifecycle_lock(state.m_lifecycle_mutex);
         thread->enter_lists();
-        try {
-            reread_reserve_warning_locked(state);
-        } catch (...) {
-            // A Warning that could not be built (no memory for its text): the object goes, its
-            // count out under the lock as its count in was, the flag re-read for the counts as
-            // they are again, and the caller learns why.
-            thread.reset();
-            static_cast<void>(update_reserve_covers_threads_locked(state));
-            throw;
-        }
+        reread_reserve_warning_locked(state);
     }
 #ifdef __EMSCRIPTEN__
     thread->set_worker_module(std::move(worker_module));
@@ -3404,9 +3413,10 @@ void Core::destroy_inference_thread(std::unique_ptr<scheduler::InferenceThread>&
     // leave its loop), while the caller still owns the object: a join that throws leaves it
     // there, whole. Then the object's count out of the lists under the lock, as every count's
     // change, and the reserve's Warning re-read: a thread that served REALTIME work may leave
-    // the Hard sessions covering every thread. Nothing behind the join throws (the Warning
-    // allocates nothing): a destroy that fails fails there. The core lives meanwhile: the object
-    // is among the lists' users until its destructor's end.
+    // the Hard sessions covering every thread. Nothing behind the join throws (the re-read is
+    // noexcept: the Warning's names take no memory, and its record falls back to stderr): a
+    // destroy that fails fails there. The core lives meanwhile: the object is among the lists'
+    // users until its destructor's end.
     thread->stop();
     State& state = existing_state();
     const std::scoped_lock<detail::LifecycleMutex> lifecycle_lock(state.m_lifecycle_mutex);

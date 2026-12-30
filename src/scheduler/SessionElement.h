@@ -1080,11 +1080,12 @@ public:
     /// next prepare (Core::prepare_session); a re-prepare's hold moves it out of the session
     /// meanwhile. Control thread, under the lifecycle lock.
     uint32_t m_reserve_share = 0;
-    /// Whether the session's prepare put it on its run list, as the lifecycle lock sees it
-    /// (Core::prepare_session sets it under the lock, before the groups' start re-reads the
-    /// reserve's Warning): the reserve's facts read an Async session from then on
+    /// Whether the session's prepare ran its part on the inference threads (Core::prepare_session
+    /// sets it under the lifecycle lock, before the groups' start re-reads the reserve's Warning,
+    /// and nothing clears it: the release unregisters the session in the same critical section):
+    /// the reserve's facts read an Async session from then on
     /// (Core::async_on_realtime_threads_locked). Under the lifecycle lock.
-    bool m_on_list = false;
+    bool m_prepared_on_threads = false;
 
     /** @brief Complete a task without running inference: zero its output tensors and signal
      * completion. Used when a chunk is dropped (its ring had no room, its session is being

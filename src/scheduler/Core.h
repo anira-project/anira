@@ -1183,8 +1183,9 @@ public:
      * interrupted). Made ahead of the release (anira_handler_prepare), the hold keeps the places
      * counted until the prepare of the next Hard session on the inference threads takes them
      * over (adopt_held_share_locked(); an inline build does not, since under
-     * ANIRA_EXECUTION_AUTO a worker build may follow it), or gives them back at its destruction
-     * when none did (the prepare built an inline or an Async session, or failed first). A
+     * ANIRA_EXECUTION_AUTO a worker build may follow it, and an Async build gives them back at
+     * its own prepare), or gives them back at its destruction when none did (the prepare built
+     * an inline session, or failed first). Only a handler with places makes an entry. A
      * reserve's Warning meanwhile names the handler among the Hard ones. Control thread.
      */
     class ReserveHold {
@@ -1363,9 +1364,10 @@ private:
      */
     static bool update_reserve_covers_threads_locked(State& state) noexcept;
 
-    /// Whether a registered session is an Async one, prepared (SessionElement::m_on_list), whose
-    /// work runs on the threads that serve REALTIME work: REALTIME work, or NORMAL work while it
-    /// rides there (scheduler::RunLists::normal_on_realtime). Called with the lifecycle lock held.
+    /// Whether a registered session is an Async one, prepared
+    /// (SessionElement::m_prepared_on_threads), whose work runs on the threads that serve REALTIME
+    /// work: REALTIME work, or NORMAL work while it rides there
+    /// (scheduler::RunLists::normal_on_realtime). Called with the lifecycle lock held.
     static bool async_on_realtime_threads_locked(const State& state,
                                                  const SessionElement& session) noexcept;
 
@@ -1376,8 +1378,9 @@ private:
 
     /// The Warning of D15 for update_reserve_covers_threads_locked(): the Hard and Async handlers
     /// with their sessions (a handler whose re-prepare holds its places, ReserveHold, among the
-    /// Hard ones), the threads, the remedy. Allocates nothing, so it cannot fail. Called with the
-    /// lifecycle lock held.
+    /// Hard ones), the threads, the remedy. It cannot fail: the names are written into fixed
+    /// buffers, and tanh-lib's logger writes a record it cannot make to stderr instead. Called
+    /// with the lifecycle lock held.
     static void warn_reserve_covers_threads_locked(const State& state) noexcept;
 
     /// The configuration whose groups' shape (which one is SHARED) and idle waits are in
