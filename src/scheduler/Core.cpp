@@ -225,8 +225,8 @@ struct Core::State {
     scheduler::RunLists m_lists;
 
     /// Whether the Hard reserve covers every thread that serves REALTIME work while Async work
-    /// runs on them (update_reserve_covers_locked): the change that makes it so (a prepare, a
-    /// group's start, a host thread made or destroyed) warns. Under the lifecycle lock.
+    /// runs on them (update_reserve_covers_threads_locked): the change that makes it so (a prepare,
+    /// a group's start, a host thread made or destroyed) warns. Under the lifecycle lock.
     bool m_reserve_covers_threads = false;
 
     /**
@@ -1705,7 +1705,7 @@ void Core::release_session(const std::shared_ptr<SessionElement>& session) {
         // Its places in the Hard reserve back (an Async chunk the reserve held may start).
         set_reserve_share_locked(state, *session, 0);
         unregister_session_locked(state, session);
-        static_cast<void>(update_reserve_covers_locked(state));
+        static_cast<void>(update_reserve_covers_threads_locked(state));
         was_last_user = !has_users_locked(state);
         if (was_last_user) { log_drain_to_stop = take_log_drain_locked(state); }
     }
@@ -1954,7 +1954,7 @@ void Core::prepare_session(const std::shared_ptr<SessionElement>& session,
     } else {
         const std::scoped_lock<detail::LifecycleMutex> lifecycle_lock(state.m_lifecycle_mutex);
         set_reserve_share_locked(state, *session, 0);
-        static_cast<void>(update_reserve_covers_locked(state));
+        static_cast<void>(update_reserve_covers_threads_locked(state));
     }
 
     session->m_initialized.store(true, std::memory_order::release);
@@ -3073,7 +3073,7 @@ bool Core::async_on_realtime_threads_locked(const State& state, const SessionEle
            (session.m_work_class == ANIRA_THREAD_REALTIME || state.m_lists.normal_on_realtime());
 }
 
-bool Core::update_reserve_covers_locked(State& state) {
+bool Core::update_reserve_covers_threads_locked(State& state) {
     const scheduler::RunLists& lists = state.m_lists;
     const bool async_on_realtime_threads =
         std::ranges::any_of(state.m_sessions, [&state](const auto& session) {
@@ -3091,7 +3091,7 @@ bool Core::update_reserve_covers_locked(State& state) {
 }
 
 void Core::reread_reserve_warning_locked(State& state) {
-    if (update_reserve_covers_locked(state)) { warn_reserve_covers_threads_locked(state); }
+    if (update_reserve_covers_threads_locked(state)) { warn_reserve_covers_threads_locked(state); }
 }
 
 void Core::warn_reserve_covers_threads_locked(const State& state) {
@@ -3116,7 +3116,8 @@ void Core::warn_reserve_covers_threads_locked(const State& state) {
     // when the realtime threads are SHARED, or a host thread), which holds for every shape of the
     // groups; or the Async work on threads of its own (NORMAL on normal threads that serve it
     // alone: a REALTIME handler made NORMAL, or NORMAL work that rode here given its threads),
-    // which no shape has under a realtime SHARED, where every thread serves both classes.
+    // which no shape has under a realtime SHARED, where every thread that serves NORMAL work
+    // serves REALTIME work too.
     ANIRA_LOG_WARNING(log_group::k_scheduler,
                       "Hard sessions reserve all %u realtime threads (handlers %s, %u parallel "
                       "inferences); Async work takes one anyway (handlers %s) and a Hard latency "
@@ -3126,7 +3127,7 @@ void Core::warn_reserve_covers_threads_locked(const State& state) {
                       "ANIRA_THREAD_REALTIME), or run the Async work as NORMAL on threads of its "
                       "own (anira_context_config_set_normal_threads, or a host thread of "
                       "ANIRA_THREAD_NORMAL; not under a realtime ANIRA_THREADS_SHARED, where every "
-                      "thread serves both classes)",
+                      "thread that serves NORMAL work serves REALTIME work too)",
                       state.m_lists.m_reserve.threads(),
                       hard.c_str(),
                       state.m_lists.m_reserve.hard(),
@@ -3282,7 +3283,7 @@ std::unique_ptr<scheduler::InferenceThread> Core::make_inference_thread(uint32_t
             // count out under the lock as its count in was, the flag re-read for the counts as
             // they are again, and the caller learns why.
             thread.reset();
-            static_cast<void>(update_reserve_covers_locked(state));
+            static_cast<void>(update_reserve_covers_threads_locked(state));
             throw;
         }
     }

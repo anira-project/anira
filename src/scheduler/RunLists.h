@@ -26,8 +26,8 @@ namespace anira::scheduler {
  * go to the NORMAL list's semaphore while a thread serves NORMAL work alone (anira's normal
  * threads, a host's normal-only threads), and every thread there can run them. Without such a
  * thread but with one that serves both classes (the realtime threads under a normal
- * ANIRA_THREADS_SHARED, the normal threads and every host thread under a realtime one, a host's
- * threads of both classes), they go to the REALTIME list's
+ * ANIRA_THREADS_SHARED, the normal threads and a host's thread of ANIRA_THREAD_NORMAL under a
+ * realtime one, a host's threads of both classes), they go to the REALTIME list's
  * semaphore (normal_on_realtime()), and then every thread asleep there takes NORMAL work behind
  * REALTIME work, within the Hard reserve, so that a unit posted there for a NORMAL chunk never
  * meets a thread that cannot run it. With no thread that serves NORMAL work at all they go to

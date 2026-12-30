@@ -378,8 +378,10 @@ public:
     /**
      * @brief Frees the core if nothing uses it
      *
-     * Deletes the core when no session is registered, no pool thread exists and no
-     * user-managed inference thread is active (see make_inference_thread()). The next call
+     * Deletes the core when no session is registered, no pool thread exists, no user-managed
+     * inference thread object exists (make_inference_thread(): from its making to its
+     * destruction, started or not, RunLists::m_objects) and no thread is inside its loop. The
+     * next call
      * into the core creates a fresh core. Called from the library-unload hook after
      * shutdown(), so that a plugin's load/unload cycle leaves no memory behind.
      *
@@ -1150,8 +1152,9 @@ public:
      * the idle wait of the group that runs its group's work: its own group's, or the other's
      * when its own is SHARED.
      *
-     * The returned thread references the core's run list, which lives in the immortal core —
-     * so the thread remains valid even after all sessions have been released.
+     * The returned thread references the core's run lists, and counts among their users until
+     * its destruction (RunLists::m_objects): the core is not released under it, even after
+     * every session and context is gone.
      *
      * @param classes ANIRA_THREAD_REALTIME, ANIRA_THREAD_NORMAL or both, nothing else (the C
      *        entry checks)
@@ -1321,13 +1324,13 @@ private:
     static void set_reserve_share_locked(State& state, SessionElement& session, uint32_t share);
 
     /**
-     * @brief Updates State::m_reserve_covers_threads to the counts as they are: whether the
-     * reserve now covers every thread that serves REALTIME work while Async work runs on them,
-     * and did not before (the update made it so): the change that made it so warns
+     * @brief Updates State::m_reserve_covers_threads to the counts as they are, and says
+     * whether this update made it true: the reserve now covers every thread that serves REALTIME
+     * work while Async work runs on them, and did not before. The change that made it so warns
      * (warn_reserve_covers_threads_locked): a prepare, a group's start, a host thread made or
-     * destroyed. Keeps State::m_reserve_covers_threads. Called with the lifecycle lock held.
+     * destroyed. Called with the lifecycle lock held.
      */
-    static bool update_reserve_covers_locked(State& state);
+    static bool update_reserve_covers_threads_locked(State& state);
 
     /// Whether a registered session is an Async one whose work runs on the threads that serve
     /// REALTIME work: REALTIME work, or NORMAL work while it rides there
@@ -1335,12 +1338,12 @@ private:
     static bool async_on_realtime_threads_locked(const State& state, const SessionElement& session);
 
     /// The re-read of the reserve's Warning at a change of the counts:
-    /// update_reserve_covers_locked() and, when the change made the reserve cover every thread, its
-    /// Warning. Called with the lifecycle lock held.
+    /// update_reserve_covers_threads_locked() and, when the change made the reserve cover every
+    /// thread, its Warning. Called with the lifecycle lock held.
     static void reread_reserve_warning_locked(State& state);
 
-    /// The Warning of D15 for update_reserve_covers_locked(): the Hard and Async sessions, the
-    /// threads, the remedy. Called with the lifecycle lock held.
+    /// The Warning of D15 for update_reserve_covers_threads_locked(): the Hard and Async sessions,
+    /// the threads, the remedy. Called with the lifecycle lock held.
     static void warn_reserve_covers_threads_locked(const State& state);
 
     /// The configuration whose groups' shape (which one is SHARED) and idle waits are in

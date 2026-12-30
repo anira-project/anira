@@ -307,7 +307,7 @@ bool RunList::take(Reader reader, Taken& out, Reserve* reserve) noexcept {
     // no model; a second lost race on another model owes for the first one's.
     const engine::Loaded* released = nullptr;
     // Whether what this pick gave back may serve the other class's work (Taken::m_owed_across):
-    // an instance of an Async load, a place of the reserve.
+    // an instance of an Async load, a place of the reserve on the NORMAL list.
     bool owes_across = false;
     bool released_async = false;
     // Whether the instance given back inside this pick is owed for, the chunk the pick takes
@@ -558,9 +558,9 @@ bool RunList::take(Reader reader, Taken& out, Reserve* reserve) noexcept {
     }
     // Out of attempts with a chunk perhaps startable: the pick owes the unit it came with, so
     // that a chunk whose post it consumed is not left without one (and for what it gave back).
-    out.m_owed = Owed::Unit;
     owes = true;
-    owes_across = owes_across || (released != nullptr && released_async);
+    charge_released(nullptr);
+    out.m_owed = owed();
     out.m_owed_across = owed_across();
     return false;
 }

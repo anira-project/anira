@@ -3722,12 +3722,13 @@ struct ThreadConfiguration {
 // takes it beside them). The normal threads SHARED: NORMAL work rides the realtime threads within
 // the reserve. Host threads of both classes alone: they take both. anira's realtime threads beside
 // a host thread of both classes, no normal-only thread: every thread on the realtime semaphore
-// takes NORMAL work (the judgement call of the mixed case). No configuration runs REALTIME work on
-// a normal-only thread. Run under ThreadSanitizer, the race check of the two lists and their
-// routes.
+// takes NORMAL work (the judgement call of the mixed case). The realtime threads SHARED: the
+// normal threads serve both classes, NORMAL work within the reserve. No configuration runs
+// REALTIME work on a normal-only thread. Run under ThreadSanitizer, the race check of the two lists
+// and their routes.
 TEST(AbiAsyncBesideHard, EveryJobEndsUnderEachThreadConfiguration) {
     constexpr uint32_t k_both = ANIRA_THREAD_REALTIME | ANIRA_THREAD_NORMAL;
-    const std::array<ThreadConfiguration, 4> configurations{{
+    const std::array<ThreadConfiguration, 5> configurations{{
         {.m_name = "normal-only threads beside host threads of both classes",
          .m_realtime = 0,
          .m_normal = 2,
@@ -3747,6 +3748,11 @@ TEST(AbiAsyncBesideHard, EveryJobEndsUnderEachThreadConfiguration) {
          .m_realtime = 1,
          .m_normal = 0,
          .m_host_threads = {k_both},
+         .m_normal_on_normal_threads = false},
+        {.m_name = "the realtime threads SHARED",
+         .m_realtime = ANIRA_THREADS_SHARED,
+         .m_normal = 2,
+         .m_host_threads = {},
          .m_normal_on_normal_threads = false},
     }};
     for (const ThreadConfiguration& configuration : configurations) {
@@ -3822,8 +3828,12 @@ TEST(AbiAsyncBesideHard, EveryJobEndsUnderEachThreadConfiguration) {
                     EXPECT_EQ(anira_handler_ticket_close(handler->m_handler, ticket), ANIRA_OK);
                 }
             }
-            EXPECT_EQ(realtime_engine.m_on_normal.load(), 0)
-                << "REALTIME work ran on a normal-only thread";
+            // Under a realtime SHARED the normal threads, named "anira-normal", serve both
+            // classes: REALTIME work runs there by design.
+            if (configuration.m_realtime != ANIRA_THREADS_SHARED) {
+                EXPECT_EQ(realtime_engine.m_on_normal.load(), 0)
+                    << "REALTIME work ran on a normal-only thread";
+            }
 #if defined(__linux__)
             if (configuration.m_normal_on_normal_threads) {
                 EXPECT_EQ(normal_engine.m_elsewhere.load(), 0)

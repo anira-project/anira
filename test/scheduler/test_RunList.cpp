@@ -720,6 +720,7 @@ void take_at_choice(void* context, RunList::PickSeamPoint point) {
 TEST(RunList, APickThatLosesThePlaceOrTheInstanceGivesBackWhatItClaimed) {
     for (const auto& [lose_place, order] : {std::pair{true, RunList::Order::Priority},
                                             std::pair{false, RunList::Order::Priority},
+                                            std::pair{true, RunList::Order::FairShare},
                                             std::pair{false, RunList::Order::FairShare}}) {
         SCOPED_TRACE(lose_place ? "the place lost" : "the instance lost");
         SCOPED_TRACE(order == RunList::Order::FairShare ? "the NORMAL list" : "the REALTIME list");
