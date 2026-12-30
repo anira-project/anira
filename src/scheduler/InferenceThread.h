@@ -182,9 +182,9 @@ public:
      * @brief The pick of a step, without its run: takes what may start now (RunList::take on the
      * lists the thread serves) and settles the units the pick owes, as pick_and_run() does
      *
-     * Beside what RunList::take owes, a REALTIME pick that took a chunk whose push's look reads
-     * its claim (Taken::m_push_looks_at_claim) owes the unit it came with while NORMAL work rides
-     * on its semaphore and may start (one look at the NORMAL list, RunList::any_startable).
+     * Beside what RunList::take owes, a REALTIME pick that took a chunk and owes nothing owes the
+     * unit it came with while NORMAL work rides on its semaphore and may start (one look at the
+     * NORMAL list, RunList::any_startable): the REALTIME scan does not read it.
      * pick_and_run() is this and then run_taken(); a white-box test calls the two halves of a
      * step apart (pick(), then finish_job() or finish_chunk()), with no thread and nothing run
      * between them, to drive the units' protocol deterministically. The caller holds a unit of
@@ -575,7 +575,8 @@ private:
     /// A unit the thread owes `route`'s semaphore (a pick's Taken::m_owed, the post behind a
     /// release or a let-go): added alone when it is the thread's own semaphore and its next look
     /// comes at once (`next_look_now`, and not told to stop), posted with a wake of a sleeper
-    /// otherwise.
+    /// otherwise. No unit while the semaphore holds one for every thread that takes units there
+    /// already (RunLists::takers_on), but the wake all the same (not for the own look).
     void owe_unit(RunList& route, bool next_look_now) noexcept;
 
     /**

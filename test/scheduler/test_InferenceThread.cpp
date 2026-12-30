@@ -641,6 +641,40 @@ TEST(InferenceThreadLists, AnObjectCountsInOnceEnteredAndOutAtItsDestruction) {
     EXPECT_EQ(lists.normal_takers(), 0U);
 }
 
+// The cap of an inference thread's post (InferenceThread::owe_unit) is the thread objects that take
+// units on the semaphore, one at least: on the REALTIME list's those that serve REALTIME work, on
+// the NORMAL list's those that serve NORMAL work alone. One at least: a unit stays for a thread
+// counted in later.
+TEST(InferenceThreadLists, ThePostsCapIsTheTakersOfTheSemaphoreOneAtLeast) {
+    scheduler::RunLists lists;
+    EXPECT_EQ(lists.takers_on(lists.m_realtime), 1U) << "none counted: one";
+    EXPECT_EQ(lists.takers_on(lists.m_normal), 1U);
+    scheduler::InferenceThread both(lists,
+                                    ANIRA_WAIT_BLOCKING,
+                                    scheduler::ThreadGroup::Realtime,
+                                    ANIRA_THREAD_REALTIME | ANIRA_THREAD_NORMAL);
+    scheduler::InferenceThread realtime(lists,
+                                        ANIRA_WAIT_BLOCKING,
+                                        scheduler::ThreadGroup::Realtime,
+                                        ANIRA_THREAD_REALTIME);
+    scheduler::InferenceThread first(lists,
+                                     ANIRA_WAIT_BLOCKING,
+                                     scheduler::ThreadGroup::Normal,
+                                     ANIRA_THREAD_NORMAL);
+    scheduler::InferenceThread second(lists,
+                                      ANIRA_WAIT_BLOCKING,
+                                      scheduler::ThreadGroup::Normal,
+                                      ANIRA_THREAD_NORMAL);
+    both.enter_lists();
+    realtime.enter_lists();
+    EXPECT_EQ(lists.takers_on(lists.m_realtime), 2U) << "both threads serve REALTIME work";
+    EXPECT_EQ(lists.takers_on(lists.m_normal), 1U) << "none serves NORMAL work alone: one";
+    first.enter_lists();
+    second.enter_lists();
+    EXPECT_EQ(lists.takers_on(lists.m_normal), 2U);
+    EXPECT_EQ(lists.takers_on(lists.m_realtime), 2U);
+}
+
 #if !defined(__EMSCRIPTEN__)
 // An inference thread under ANIRA_WAIT_BLOCKING sleeps on the run list's semaphore between
 // chunks and sees its stop within a slice of its wait (5 ms, as late as the kernel's own timeout
@@ -816,6 +850,51 @@ TEST(InferenceThreadUnits, AHostsPickThatOwesAUnitWakesASleeper) {
         EXPECT_TRUE(host.execute()) << "the chunk without a model";
         EXPECT_GE(list.wake_calls() - wakes, 1U) << "the owed unit woke nobody";
         EXPECT_TRUE(waiter.took());
+    }
+    list.remove(session.session());
+}
+
+// A unit owed behind a chunk and refused at the cap (the semaphore holds a unit for every thread
+// that takes units there: units a driver added and wakes for only behind its call) still wakes a
+// sleeper, which takes one of them; the thread's own next look wakes nobody. One realtime thread
+// object, so the cap is one; two chunks of a session, the look behind the first finds the second.
+TEST(InferenceThreadUnits, AUnitRefusedAtTheCapStillWakesASleeper) {
+    const anira_test::StandIn session(80, 2);
+    scheduler::RunLists lists;
+    scheduler::RunList& list = lists.m_realtime;
+    list.add(session.session());
+    {
+        scheduler::InferenceThread thread(lists,
+                                          ANIRA_WAIT_BLOCKING,
+                                          scheduler::ThreadGroup::Realtime,
+                                          ANIRA_THREAD_REALTIME);
+        thread.enter_lists();
+        while (list.try_take_unit()) {}  // the join's own unit
+        ASSERT_EQ(lists.takers_on(list), 1U);
+        for (const bool own_look : {false, true}) {
+            SCOPED_TRACE(own_look ? "the own next look" : "a post with a wake");
+            ASSERT_TRUE(session.push(0, 100));
+            ASSERT_TRUE(session.push(1, 200));
+            scheduler::Taken taken;  // pick() takes no unit: its caller holds one
+            ASSERT_TRUE(thread.pick(taken, /*looping=*/false));
+            EXPECT_EQ(taken.m_owed, scheduler::Owed::Nothing) << "one session on the list";
+            Waiter waiter(list);
+            ASSERT_TRUE(asleep(list, 1));
+            list.add_units(1);  // a driver's unit, its wake not yet made: the count at the cap
+            const uint32_t wakes = list.wake_calls();
+            thread.finish_chunk(taken, /*looping=*/own_look, nullptr, false);
+            if (own_look) {
+                EXPECT_EQ(list.wake_calls(), wakes) << "the own next look woke a sleeper";
+                list.wake(1);  // the driver's wake, behind its call
+            } else {
+                EXPECT_EQ(list.wake_calls() - wakes, 1U) << "the refused post woke nobody";
+            }
+            EXPECT_TRUE(waiter.took());
+            EXPECT_FALSE(list.try_take_unit()) << "the refused post added a unit";
+            ASSERT_TRUE(thread.pick(taken, /*looping=*/false));
+            anira_test::give_back(taken);
+            while (list.try_take_unit()) {}
+        }
     }
     list.remove(session.session());
 }
@@ -1008,7 +1087,6 @@ TEST(InferenceThreadUnits, APickThatTakesAHardChunkAheadOfItsPushsLookOwesTheUni
             scheduler::Taken taken;
             ASSERT_TRUE(thread.pick(taken, /*looping=*/false));
             EXPECT_FALSE(taken.m_job) << "the pick took the Hard chunk";
-            EXPECT_TRUE(taken.m_push_looks_at_claim);
             EXPECT_FALSE(lists.post_for_chunk(hard.actor(), looked))
                 << "the look reads the pick's claim";
             EXPECT_EQ(units_on(list), 1U) << "no unit left for the job";

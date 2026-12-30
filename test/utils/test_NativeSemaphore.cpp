@@ -126,6 +126,26 @@ void until_waiters_sleep(const Semaphore& sem, uint32_t count) {
 
 }  // namespace
 
+// An add below a cap (an inference thread's post on the run list, InferenceThread::owe_unit) adds
+// one unit while the count holds less than the cap, and nothing once it holds that many or more;
+// it wakes nobody.
+TEST(NativeSemaphoreTest, AnAddBelowACapStopsAtTheCap) {
+    CountingSemaphore sem{0};
+    EXPECT_FALSE(sem.add_one_below(0)) << "a cap of none";
+    EXPECT_TRUE(sem.add_one_below(2));
+    EXPECT_TRUE(sem.add_one_below(2));
+    EXPECT_FALSE(sem.add_one_below(2)) << "at the cap";
+    EXPECT_TRUE(sem.try_acquire());
+    EXPECT_TRUE(sem.add_one_below(2)) << "below the cap again";
+    EXPECT_TRUE(sem.try_acquire());
+    EXPECT_TRUE(sem.try_acquire());
+    EXPECT_FALSE(sem.try_acquire());
+    CountingSemaphore above{5};
+    EXPECT_FALSE(above.add_one_below(3)) << "above the cap";
+    EXPECT_EQ(sem.kernel().wakes(), 0U);
+    EXPECT_EQ(above.kernel().wakes(), 0U);
+}
+
 // Nobody waits: a release is an add, no wake's system call.
 TEST(NativeSemaphoreTest, AReleaseWithoutAWaiterMakesNoSystemCall) {
     CountingSemaphore sem{0};

@@ -576,8 +576,7 @@ TEST(RunList, APopThatLeavesAHeadOnAnotherFreeModelOwesAUnit) {
 // The look behind a Hard chunk's push (RunLists::post_for_chunk, Core::push_chunk and push_offers):
 // one unit on the REALTIME semaphore, without a wake, exactly when the chunk may start: a free
 // instance of its model (none needed without one); for a session whose chunks run one at a time,
-// the session not held and nothing ahead of the chunk on its ring. Behind it, its mark on the ring
-// (Actor::looked), whatever it posted.
+// the session not held and nothing ahead of the chunk on its ring.
 TEST(RunList, APushsLookPostsOnlyForAChunkThatMayStart) {
     anira::scheduler::RunLists lists;
     RunList& list = lists.m_realtime;
@@ -590,15 +589,12 @@ TEST(RunList, APushsLookPostsOnlyForAChunkThatMayStart) {
     const StandIn pooled(80, 2);
     list.add(pooled.session());
     ASSERT_TRUE(pooled.push(0, 100, model.get()));
-    EXPECT_EQ(pooled.actor().looked(), 0U);
     EXPECT_TRUE(lists.post_for_chunk(pooled.actor(), model.get())) << "an instance free";
-    EXPECT_EQ(pooled.actor().looked(), 1U) << "the look's mark";
     EXPECT_EQ(units(), 1U);
     uint32_t instance = 0;
     ASSERT_TRUE(model->try_claim(instance));
     ASSERT_TRUE(pooled.push(1, 200, model.get()));
     EXPECT_FALSE(lists.post_for_chunk(pooled.actor(), model.get())) << "every instance busy";
-    EXPECT_EQ(pooled.actor().looked(), 2U) << "marked without a unit too";
     EXPECT_TRUE(lists.post_for_chunk(pooled.actor(), nullptr)) << "no instance to claim";
     EXPECT_EQ(units(), 1U);
     model->release(instance);
@@ -627,57 +623,28 @@ TEST(RunList, APushsLookPostsOnlyForAChunkThatMayStart) {
     list.remove(stateful.session());
 }
 
-// A pick that takes a chunk whose push's look reads its claim (Taken::m_push_looks_at_claim: the
-// last instance of its model, the hold of a session whose chunks run one at a time) owes a unit
-// when its scan saw another session whose chunk may start: taken between its push and that look,
-// the look posts nothing, and the unit the pick came with may have stood for that other chunk.
-// Not alone on the list; not for a chunk whose look's mark (Actor::mark_looked) the pick read
-// before its claim (the look came first); not for a chunk whose push posts whatever the pick claims
-// (no instance to claim), nor for a job (a submit posts always).
-TEST(RunList, APickThatTakesAChunkItsPushsLookReadsOwesWhenAnotherMayStart) {
+// Whatever it takes, a pick whose scan saw another session whose chunk may start owes the unit it
+// came with (RunList.h: the posts): that unit may have stood for the other chunk. A Hard chunk on
+// an instance or a hold, or a chunk that claims nothing, beside another chunk or a job; alone on
+// the list it owes nothing.
+TEST(RunList, APickWhoseScanSawAnotherSessionThatMayStartOwesItsUnit) {
     struct Case {
         const char* m_what = "";
-        bool m_held = false;    ///< the chunk's session runs one chunk at a time
-        bool m_model = false;   ///< the chunk claims an instance
-        bool m_marked = false;  ///< its push's look marked before the pick
-        bool m_behind = false;  ///< a chunk of its session behind it, its look not marked
+        bool m_held = false;   ///< the chunk's session runs one chunk at a time
+        bool m_model = false;  ///< the chunk claims an instance
         bool m_job = false;    ///< the other session's head is a job (else a chunk without a model)
         bool m_other = false;  ///< the other session has work
-        bool m_looks = false;  ///< Taken::m_push_looks_at_claim
-        bool m_owes = false;   ///< Owed::Unit
     };
     for (const Case& c : {
-             Case{.m_what = "an instance, another chunk",
-                  .m_model = true,
-                  .m_other = true,
-                  .m_looks = true,
-                  .m_owes = true},
+             Case{.m_what = "an instance, another chunk", .m_model = true, .m_other = true},
              Case{.m_what = "an instance, another job",
                   .m_model = true,
                   .m_job = true,
-                  .m_other = true,
-                  .m_looks = true,
-                  .m_owes = true},
-             Case{.m_what = "an instance, alone", .m_model = true, .m_looks = true},
-             Case{.m_what = "a hold, another chunk",
-                  .m_held = true,
-                  .m_other = true,
-                  .m_looks = true,
-                  .m_owes = true},
-             Case{.m_what = "an instance, its look marked",
-                  .m_model = true,
-                  .m_marked = true,
                   .m_other = true},
-             Case{.m_what = "a hold, its look marked",
-                  .m_held = true,
-                  .m_marked = true,
-                  .m_other = true},
-             Case{.m_what = "an instance, its look marked, one unmarked behind it",
-                  .m_model = true,
-                  .m_marked = true,
-                  .m_behind = true,
-                  .m_other = true},
-             Case{.m_what = "no claim the look reads", .m_other = true},
+             Case{.m_what = "an instance, alone", .m_model = true},
+             Case{.m_what = "a hold, another chunk", .m_held = true, .m_other = true},
+             Case{.m_what = "a hold, alone", .m_held = true},
+             Case{.m_what = "no claim, another chunk", .m_other = true},
          }) {
         SCOPED_TRACE(c.m_what);
         auto model = slots_only(1);
@@ -690,17 +657,14 @@ TEST(RunList, APickThatTakesAChunkItsPushsLookReadsOwesWhenAnotherMayStart) {
         list.add(hard.session());
         list.add(c.m_job ? jobs.session() : other.session());
         ASSERT_TRUE(hard.push(0, 100, c.m_model ? model.get() : nullptr));
-        if (c.m_marked) { hard.actor().mark_looked(); }
-        if (c.m_behind) { ASSERT_TRUE(hard.push(1, 200, c.m_model ? model.get() : nullptr)); }
         if (c.m_other) {
             ASSERT_TRUE(c.m_job ? jobs.push(0, INT64_MAX, other_model.get()) : other.push(0, 900));
         }
         Taken taken;
         ASSERT_TRUE(list.take(reader, taken));
         EXPECT_EQ(taken.m_session, &hard.session());
-        EXPECT_EQ(taken.m_push_looks_at_claim, c.m_looks);
         EXPECT_EQ(taken.m_owed,
-                  c.m_owes ? anira::scheduler::Owed::Unit : anira::scheduler::Owed::Nothing);
+                  c.m_other ? anira::scheduler::Owed::Unit : anira::scheduler::Owed::Nothing);
         give_back(taken);
         while (list.take(reader, taken)) {
             if (taken.m_job) {
@@ -717,64 +681,60 @@ TEST(RunList, APickThatTakesAChunkItsPushsLookReadsOwesWhenAnotherMayStart) {
 #if defined(ANIRA_TEST_SEAMS)
 namespace {
 
-/// What the pick seam of the test below does once, at `m_point`: stands in for the driver's look
-/// at the chunk the pick chose by its mark (the look read the pick's claim and posted nothing),
-/// then its next push and that one's mark.
-struct LookInside {
-    const StandIn* m_session = nullptr;
+/// What the scan seam of the test below does once, behind the first pick's read of `m_late`'s
+/// ring: a job of `m_late` submitted there, and a second pick (another thread's) on the list.
+struct BehindTheRead {
+    RunList* m_list = nullptr;
+    RunList::Reader m_reader;
+    const JobStandIn* m_late = nullptr;
     anira::engine::Loaded* m_model = nullptr;
-    RunList::PickSeamPoint m_point = RunList::PickSeamPoint::Held;
     bool m_done = false;
+    bool m_took = false;
+    Taken m_taken;
 };
 
-void look_inside(void* context, RunList::PickSeamPoint point) {
-    auto& at = *static_cast<LookInside*>(context);
-    if (point != at.m_point || at.m_done) { return; }
+void behind_the_read(void* context, const SessionElement& session) {
+    auto& at = *static_cast<BehindTheRead*>(context);
+    if (at.m_done || &session != &at.m_late->session()) { return; }
     at.m_done = true;
-    at.m_session->actor().mark_looked();
-    ASSERT_TRUE(at.m_session->push(1, 200, at.m_model));
-    at.m_session->actor().mark_looked();
+    ASSERT_TRUE(at.m_late->push(1, INT64_MAX, at.m_model));
+    at.m_took = at.m_list->take(at.m_reader, at.m_taken);
 }
 
 }  // namespace
 
-// The pick's owe for a push's look reads the look's mark before its claim: a look that runs and
-// marks behind the claim (it read the claim), with the driver's next push behind it, leaves the
-// owe. Both claims: the hold of a session whose chunks run one at a time and an instance; the mark
-// read again behind the claim would read the look done and owe nothing.
-TEST(RunList, ALookMarkedInsideThePickLeavesItsOwe) {
-    for (const bool held : {true, false}) {
-        SCOPED_TRACE(held ? "a hold" : "an instance");
-        auto model = slots_only(1);
-        anira::engine::Loaded* const claimed = held ? nullptr : model.get();
-        const StandIn hard(90, 2, held);
-        const StandIn other(50, 1);
-        RunList list;
-        const RunList::Reader reader = list.acquire_reader();
-        list.add(hard.session());
-        list.add(other.session());
-        ASSERT_TRUE(hard.push(0, 100, claimed));
-        ASSERT_TRUE(other.push(0, 900));
-        LookInside at{
-            .m_session = &hard,
-            .m_model = claimed,
-            .m_point = held ? RunList::PickSeamPoint::Held : RunList::PickSeamPoint::Claimed};
-        RunList::set_pick_seam(&look_inside, &at);
-        Taken taken;
-        const bool took = list.take(reader, taken);
-        RunList::set_pick_seam(nullptr, nullptr);
-        ASSERT_TRUE(took);
-        EXPECT_TRUE(at.m_done);
-        EXPECT_EQ(taken.m_session, &hard.session());
-        EXPECT_EQ(taken.m_entry, 0U);
-        EXPECT_TRUE(taken.m_push_looks_at_claim);
-        EXPECT_EQ(taken.m_owed, anira::scheduler::Owed::Unit)
-            << "the chunk's look read the claim: the other session's chunk has no unit";
-        give_back(taken);
-        while (list.take(reader, taken)) { give_back(taken); }
-        list.remove(hard.session());
-        list.remove(other.session());
-    }
+// A scan is no snapshot (#337's follow-up, the real-time review's finding 1): a pick reads R2's
+// ring empty; then a job of R2 is submitted and its unit goes to a second pick, which takes R's job
+// (a higher priority) instead; the first pick reads R's ring empty and drops its unit. The second
+// pick saw R2's job beside the one it took: it owes the unit it came with, which stood for R2's.
+TEST(RunList, AJobPushedBehindAScansReadIsOwedByThePickThatTookAnother) {
+    auto model = slots_only(2);
+    const JobStandIn r(60, 2, 4);
+    const JobStandIn r2(50, 2, 4);
+    RunList list;
+    const RunList::Reader first = list.acquire_reader();
+    // The first pick's scan reads R2, then R.
+    list.add(r2.session());
+    list.add(r.session());
+    list.restart_turn();
+    ASSERT_TRUE(r.push(0, INT64_MAX, model.get()));
+    BehindTheRead at{.m_list = &list,
+                     .m_reader = list.acquire_reader(),
+                     .m_late = &r2,
+                     .m_model = model.get()};
+    RunList::set_scan_seam(&behind_the_read, &at);
+    Taken taken;
+    const bool took = list.take(first, taken);
+    RunList::set_scan_seam(nullptr, nullptr);
+    ASSERT_TRUE(at.m_done);
+    ASSERT_TRUE(at.m_took);
+    EXPECT_EQ(at.m_taken.m_session, &r.session()) << "the second pick took R's job";
+    EXPECT_EQ(at.m_taken.m_owed, anira::scheduler::Owed::Unit) << "R2's job is left without a unit";
+    EXPECT_FALSE(took) << "the first pick read R2 ahead of the push and R behind the second pick";
+    give_back_job(at.m_taken);
+    while (list.take(first, taken)) { give_back_job(taken); }
+    list.remove(r.session());
+    list.remove(r2.session());
 }
 #endif
 
