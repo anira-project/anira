@@ -2240,7 +2240,8 @@ public:
     /// contract's background jobs) at the normal OS class: a count, ANIRA_THREADS_AUTO (the
     /// default: half the hardware threads natively, ANIRA_THREADS_SHARED on WebAssembly), 0
     /// (the host brings them) or ANIRA_THREADS_SHARED (NORMAL work runs on the realtime
-    /// threads). The group starts with the first handler whose work it runs, so a host of Hard
+    /// threads, within the threads the Hard reserve leaves). The group starts with the first
+    /// handler whose work it runs, so a host of Hard
     /// handlers never has normal threads unless the realtime group is ANIRA_THREADS_SHARED.
     /// Both groups ANIRA_THREADS_SHARED is refused by the Context.
     ContextConfig& normal_threads(uint32_t count) {

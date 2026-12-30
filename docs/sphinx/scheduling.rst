@@ -134,8 +134,8 @@ realtime threads hold two of them at most, and the Hard handler keeps the other 
 Async load.
 
 When the Hard handlers reserve every realtime thread, the Async jobs still take one, so that they
-run at all. The prepare that makes it so, whichever handler's it is, logs a Warning naming the
-handlers by their handles: ``Hard sessions reserve all 2 realtime threads (handlers 0x5571a0
+run at all. The prepare that makes it so, whichever handler's it is (or a host thread made or
+destroyed), logs a Warning naming the handlers by their handles: ``Hard sessions reserve all 2 realtime threads (handlers 0x5571a0
 (session 0), 2 parallel inferences); Async work takes one anyway (handlers 0x5572f0 (session 1))
 and a Hard latency may miss while it runs: raise the realtime thread count ...``. Raise the
 realtime threads, or run the Async work as ``NORMAL``.
@@ -163,8 +163,10 @@ behind the ``REALTIME`` work and within the Hard reserve, **at the real-time OS 
 jobs there set aside every non-real-time thread on their core, and on Apple platforms a long one may
 be demoted by the time-constraint fail-safe. To keep ``NORMAL`` work off the real-time class, give
 the context normal threads (``normal_threads(N)``) or start a host thread of
-``ANIRA_THREAD_NORMAL``. With no thread that serves ``NORMAL`` work at all, a ``NORMAL`` prepare logs
-a Warning and its jobs wait for one.
+``ANIRA_THREAD_NORMAL``. There ``NORMAL`` jobs also share the reserve's places with the ``REALTIME``
+Async jobs: a running background job holds its place to its end, so a ``REALTIME`` Async job may
+wait a whole background job for one. With no thread that serves ``NORMAL`` work at all, a
+``NORMAL`` prepare logs a Warning and its jobs wait for one.
 
 Once both groups have threads, anira compares what the system granted them: when the realtime
 threads are not scheduled above the normal ones (on Linux a nice the user may not lower, a refused
