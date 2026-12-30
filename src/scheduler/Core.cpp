@@ -2161,8 +2161,8 @@ void Core::push_offers(const std::shared_ptr<SessionElement>& session,
     scheduler::Actor& actor = session->m_actor;
     scheduler::RunLists& lists = existing_state().m_lists;
     // A unit per offer that may start now (an instance of its model free, the look behind its
-    // own push, and its mark: scheduler::RunLists::post_for_chunk; a hybrid session's chunks never
-    // run one at a time), each added at once, and one wake for all of them behind the loop. An
+    // own push: scheduler::RunLists::post_for_chunk; a hybrid session's chunks never run one at a
+    // time), each added at once, and one wake for all of them behind the loop. An
     // offer without one waits for a thread's release and its look; the driver thread runs whatever
     // nobody claimed in any case.
     uint32_t units = 0;
@@ -2496,10 +2496,10 @@ bool Core::push_chunk(const std::shared_ptr<SessionElement>& session,
         return false;
     }
     // Behind the push (sequentially consistent, Actor::push), this push's own look whether the
-    // chunk may start now, its unit and its mark (scheduler::RunLists::post_for_chunk): a thread
-    // that lets the session go or gives an instance back after this look sees the chunk in its own
-    // look and posts for it, and a pick that took the chunk ahead of the look's mark owes for what
-    // else may start (scheduler::RunList.h).
+    // chunk may start now, and its unit (scheduler::RunLists::post_for_chunk): a thread that lets
+    // the session go or gives an instance back after this look sees the chunk in its own look and
+    // posts for it, and a pick that took the chunk ahead of the look owes for what else may start
+    // (scheduler::RunList.h).
     if (existing_state().m_lists.post_for_chunk(actor, model)) { ++units; }
     return true;
 }

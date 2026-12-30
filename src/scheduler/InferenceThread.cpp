@@ -619,12 +619,10 @@ bool InferenceThread::pick(Taken& taken, bool looping) {
         took = m_lists.m_realtime.take(m_realtime_reader.get(), taken, &m_lists.m_reserve);
         realtime_owed = taken.m_owed;
         realtime_across = taken.m_owed_across;
-        // A chunk whose push's look reads this pick's claim, taken while the REALTIME list showed
-        // nothing else that may start (Taken::m_push_looks_at_claim): the unit this pick came
-        // with may have stood for NORMAL work that rides on this semaphore, and is owed while
-        // such work may start.
-        if (took && taken.m_push_looks_at_claim && realtime_owed == Owed::Nothing &&
-            m_lists.normal_on_realtime() &&
+        // A take while the REALTIME list showed nothing else that may start: the unit this pick
+        // came with may have stood for NORMAL work that rides on this semaphore, which the
+        // REALTIME scan does not read, and is owed while such work may start.
+        if (took && realtime_owed == Owed::Nothing && m_lists.normal_on_realtime() &&
             m_lists.m_normal.any_startable(m_normal_reader.get(), &m_lists.m_reserve)) {
             realtime_owed = Owed::Unit;
         }
@@ -673,14 +671,15 @@ bool InferenceThread::pick(Taken& taken, bool looping) {
 }
 
 void InferenceThread::owe_unit(RunList& route, bool next_look_now) noexcept {
-    // A thread whose own next look comes at once takes a unit of its own semaphore itself: it
-    // adds it and wakes nobody (no system call). Any other (one that runs a chunk now, a host's
-    // execute(), one told to stop, a unit of another semaphore) wakes a thread asleep there.
-    if (next_look_now && &route == &sleep_list() && !should_exit()) {
-        route.add_units(1);
-    } else {
-        route.post(1);
-    }
+    // Never above the threads that take units there (one at least): every thread that looks
+    // finds one then, and each looks again behind every chunk it takes and owes for what it saw
+    // beside it, so a further unit would only cost an empty pick (a surplus that a backlog would
+    // grow, one per chunk). A thread whose own next look comes at once takes a unit of its own
+    // semaphore itself: it adds it and wakes nobody (no system call). Any other (one that runs a
+    // chunk now, a host's execute(), one told to stop, a unit of another semaphore) wakes a
+    // thread asleep there.
+    const bool added = route.add_unit_below(m_lists.takers_on(route));
+    if (added && !(next_look_now && &route == &sleep_list() && !should_exit())) { route.wake(1); }
     notify_work();
 }
 

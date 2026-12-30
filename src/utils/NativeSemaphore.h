@@ -385,6 +385,21 @@ public:
     /// one asleep sleeps on until the wake() the caller owes for its adds.
     void add(uint32_t count) noexcept { m_count.fetch_add(count, std::memory_order::seq_cst); }
 
+    /// add() of one unit unless the count holds `cap` already (a compare-and-swap loop,
+    /// sequentially consistent as add()): whether it added one.
+    [[nodiscard]] bool add_one_below(uint32_t cap) noexcept {
+        uint32_t count = m_count.load(std::memory_order::seq_cst);
+        while (count < cap) {
+            if (m_count.compare_exchange_weak(count,
+                                              count + 1,
+                                              std::memory_order::seq_cst,
+                                              std::memory_order::seq_cst)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     /// The wake owed for `count` units added (add()) since the caller's last wake: as many
     /// sleeping waiters as that, at most as many as are registered, in one call into the kernel
     /// (on Apple platforms one semaphore_signal per sleeper woken), and none without a

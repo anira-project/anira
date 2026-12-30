@@ -67,8 +67,10 @@ directory decides the binary (``test/CMakeLists.txt``).
   pushed by its driver, on an instance or one at a time; picks, races of two and three picks
   through the pick seam, and inside a pick at each seam point a thread object made or destroyed, a
   Hard place, a job submitted or a chunk pushed, or another thread's pick and the end of what it
-  took; a pick between a submit's or a driver's push and its look, and a driver's look inside a
-  pick where its scan chose a session, took a hold or claimed an instance; ends, the Hard places)
+  took; a pick between a submit's or a driver's push and its look, a driver's look inside a pick
+  where its scan chose a session, took a hold or claimed an instance, and work pushed behind a
+  scan's read of its ring with another thread's pick there (a scan is no snapshot); ends, the Hard
+  places)
   and of the Hard places across prepares (two handlers' prepares, builds of each kind, failures,
   destroys, beside threads and Async places), on the production objects without a thread, each
   state by replaying the events that reached it.

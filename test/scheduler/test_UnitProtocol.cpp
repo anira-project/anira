@@ -26,7 +26,11 @@
 //               instance or the hold the look reads, #337's follow-up); a chunk of H pushed and an
 //               idle thread's pick with that push's look inside it, where its scan chose a session,
 //               took a hold or claimed an instance, and optionally the driver's next push behind
-//               the look; an idle thread's wake (a unit of its semaphore taken, then its pick); a
+//               the look; a pick's scan torn (the scan seam: behind its read of a session's ring,
+//               work of that session is pushed and another idle thread picks, so the scan misses
+//               it while that work's unit goes into the other pick, the real-time review's finding
+//               1 of #337's follow-up); an idle thread's wake (a unit of its semaphore taken, then
+//               its pick); a
 //               race: idle threads woken at once, one or two of them picking inside the first's
 //               pick (the pick seam: where its scan chose a session, took the hold of a
 //               one-at-a-time session, found the held ring empty, or claimed an instance), as
@@ -41,6 +45,9 @@
 //               on its ring; a race or a single step armed at FoundEmpty reaches it only so, and
 //               runs behind the pick otherwise); a job's or a chunk's end; a Hard session's places
 //               added or taken back (RunLists::add_hard), at most two;
+//   the units   on each semaphore after every event, three at most (three wake every thread):
+//               an inference thread's post never raises the count above the threads that take
+//               units there (InferenceThread::owe_unit), a driver's or a submit's may;
 //   after each  the invariant of the units (spurious ones allowed, a missing one never): a
 //               semaphore with an idle thread object asleep on it and a job or a chunk its threads
 //               may start now holds a unit; and a place of the Hard reserve claimed only within its
@@ -126,6 +133,7 @@ const char* name_of(PickSeamPoint point) {
         case PickSeamPoint::FoundEmpty: return "FoundEmpty";
         case PickSeamPoint::Claimed: return "Claimed";
         case PickSeamPoint::OfferPopped: return "OfferPopped";
+        case PickSeamPoint::Scanned: return "Scanned";
     }
     return "?";
 }
@@ -169,6 +177,9 @@ struct Event {
         LateLook,          ///< a chunk of H pushed; m_kind picks; inside it at m_point the
                            ///< push's look, then with m_three another chunk of H pushed
         Look,              ///< (a step only) the look of H's last push
+        InsideScan,        ///< m_kind picks; behind its scan's read of m_session's ring, work
+                           ///< of m_session is pushed (and posted or looked at) and an idle
+                           ///< m_second thread picks
         End,               ///< a job or chunk of m_session on an m_kind thread ends
         HardUp,            ///< a Hard place added
         HardDown,          ///< a Hard place taken back
@@ -235,6 +246,11 @@ std::string text_of(const Event& event) {
             if (event.m_three) { text << ", push H"; }
             break;
         case Event::Type::Look: text << "H's look"; break;
+        case Event::Type::InsideScan:
+            text << name_of(event.m_kind) << " picks; its scan read " << name_of(event.m_session)
+                 << ", then " << verb_of(event.m_session) << name_of(event.m_session) << ", "
+                 << name_of(event.m_second) << " picks";
+            break;
         case Event::Type::End:
             text << "end " << name_of(event.m_session) << " on " << name_of(event.m_kind);
             break;
@@ -315,6 +331,16 @@ std::vector<Event> every_event() {
                                   .m_inner = inner});
             }
         }
+        // A scan is no snapshot: work pushed on a ring the scan has read, and another thread's
+        // pick, behind that read.
+        for (const Session scanned : k_sessions) {
+            for (const Kind other : k_kinds) {
+                events.push_back({.m_type = Event::Type::InsideScan,
+                                  .m_kind = kind,
+                                  .m_second = other,
+                                  .m_session = scanned});
+            }
+        }
         // H's chunks run on the threads that serve REALTIME work, and so does the work of R2 or
         // of the stateful H that FoundEmpty's window runs, the picker's and the others' alike.
         if (kind == Kind::Normal) { continue; }
@@ -373,6 +399,7 @@ struct Inside {
     size_t m_num_steps = 0;
     size_t m_next_step = 0;
     const InferenceThread* m_picker = nullptr;
+    const anira::SessionElement* m_scanned = nullptr;  ///< Scanned: the session read
     bool m_ran_ahead = false;    ///< a step ran ahead of the pick's claim of a place
     bool m_look_inside = false;  ///< a Look step ran inside the pick, at its point
 
@@ -385,14 +412,14 @@ struct Inside {
 /// something ran there (a race's other picks, a step that applied), over the search: each point
 /// must have had both, or the search did not reach that leg of RunList::take with something that
 /// can break it.
-std::array<uint64_t, 5> g_passed{};
-std::array<uint64_t, 5> g_fired{};
+std::array<uint64_t, 6> g_passed{};
+std::array<uint64_t, 6> g_fired{};
 /// How often a pick that found the held ring of R2 or the stateful H empty let it go with work
 /// pushed on it meanwhile and no unit left on the REALTIME semaphore, the state in which the
 /// let-go's owed unit (RunList::take: `owes || !actor.empty()`) is that work's one.
 uint64_t g_let_go_refilled = 0;
 /// How often a pick took H's chunk between its push and its look, and the look posted nothing:
-/// the race the pick's owed unit is for (Taken::m_push_looks_at_claim).
+/// one race the pick's owed unit is for (RunList::take).
 uint64_t g_push_look_spent = 0;
 /// How often the look of a LateLook event ran inside the pick, at its point, and posted nothing,
 /// the pick taking H's chunk: the look that read the pick's claim.
@@ -408,6 +435,17 @@ void run_inside(void* context, PickSeamPoint point) {
     if (point == PickSeamPoint::FoundEmpty && held_queued_without_unit(*inside.m_world)) {
         ++g_let_go_refilled;
     }
+}
+
+/// The scan seam: the steps armed at Scanned run behind the scan's read of their session's ring.
+void run_scanned(void* context, const anira::SessionElement& session) {
+    ++g_passed.at(static_cast<size_t>(PickSeamPoint::Scanned));
+    auto& inside = *static_cast<Inside*>(context);
+    if (!inside.m_armed || inside.m_point != PickSeamPoint::Scanned ||
+        &session != inside.m_scanned) {
+        return;
+    }
+    inside.run(PickSeamPoint::Scanned);
 }
 
 /// The sessions a world holds: the Async world R, R2 and N; the Hard worlds H, R and N, H's
@@ -453,6 +491,7 @@ public:
         }
         for (RunList* list : {&m_lists.m_realtime, &m_lists.m_normal}) {
             while (list->try_take_unit()) {}
+            list->restart_turn();  // a replay reads the sessions in the order the path did
         }
         m_reserve_overrun = false;
     }
@@ -507,6 +546,12 @@ public:
                        may_submit(Session::H) &&
                        pending(Session::H) + pushes <=
                            k_most_pending.at(static_cast<size_t>(Session::H));
+            }
+            case Event::Type::InsideScan: {
+                const Thread* const picker = find(event.m_kind, /*idle=*/true);
+                return picker != nullptr && units(picker->m_object->sleep_list()) > 0 &&
+                       may_submit(event.m_session) &&
+                       find(event.m_second, /*idle=*/true, picker->m_object.get()) != nullptr;
             }
             case Event::Type::Picks:
             case Event::Type::Look: return false;  // a step inside a pick only
@@ -653,7 +698,8 @@ private:
             case Event::Type::Race: return race(event);
             case Event::Type::Inside:
             case Event::Type::InsideFoundEmpty:
-            case Event::Type::LateLook: return inside(event);
+            case Event::Type::LateLook:
+            case Event::Type::InsideScan: return inside(event);
             case Event::Type::End: return end(event.m_kind, event.m_session);
             case Event::Type::HardUp: return hard(1);
             case Event::Type::HardDown: return hard(-1);
@@ -899,7 +945,7 @@ private:
     /// the chunk may start (woken for at once: the driver's wake behind its call). Whether it
     /// posted.
     bool look_after_push(Session session) {
-        anira::SessionElement& pushed = element(session);
+        const anira::SessionElement& pushed = element(session);
         if (session != Session::H) {
             m_lists.post_for_job(pushed);
             return true;
@@ -996,6 +1042,14 @@ private:
         Inside inside{.m_world = this, .m_armed = true, .m_picker = object};
         if (event.m_type == Event::Type::Inside) {
             inside.m_steps.at(inside.m_num_steps++) = {event.m_point, inner_of(event)};
+        } else if (event.m_type == Event::Type::InsideScan) {
+            inside.m_scanned = &element(event.m_session);
+            inside.m_steps.at(inside.m_num_steps++) = {
+                PickSeamPoint::Scanned,
+                Event{.m_type = Event::Type::Submit, .m_session = event.m_session}};
+            inside.m_steps.at(inside.m_num_steps++) = {
+                PickSeamPoint::Scanned,
+                Event{.m_type = Event::Type::Picks, .m_kind = event.m_second}};
         } else if (event.m_type == Event::Type::LateLook) {
             // The push ahead of the pick (the picker holds its unit already); its look inside.
             if (!push(Session::H)) { return false; }
@@ -1021,8 +1075,10 @@ private:
         }
         inside.m_point = inside.m_steps.at(0).first;
         RunList::set_pick_seam(&run_inside, &inside);
+        RunList::set_scan_seam(&run_scanned, &inside);
         Taken taken;
         const bool picked = object->pick(taken, /*looping=*/false);
+        RunList::set_scan_seam(nullptr, nullptr);
         RunList::set_pick_seam(nullptr, nullptr);
         // A step that ran ahead of the pick's claim of a place (a scan's choice, a hold, an empty
         // ring found): the claim read the limit after it. At Claimed, or behind a pick that never
@@ -1177,7 +1233,8 @@ TEST(UnitProtocol, EverySmallStateKeepsAUnitForWorkAThreadMayStart) {
     for (const PickSeamPoint point : {PickSeamPoint::Chosen,
                                       PickSeamPoint::Held,
                                       PickSeamPoint::FoundEmpty,
-                                      PickSeamPoint::Claimed}) {
+                                      PickSeamPoint::Claimed,
+                                      PickSeamPoint::Scanned}) {
         EXPECT_GT(g_passed.at(static_cast<size_t>(point)), 0U)
             << "no pick passed " << name_of(point);
         EXPECT_GT(g_fired.at(static_cast<size_t>(point)), 0U)
@@ -1217,7 +1274,8 @@ TEST(UnitProtocol, EverySmallStateWithAHardSessionKeepsAUnitForWorkAThreadMaySta
     size_t states = 0;
     search(world, states);
     if (HasFatalFailure()) { return; }
-    for (const PickSeamPoint point : {PickSeamPoint::Chosen, PickSeamPoint::Claimed}) {
+    for (const PickSeamPoint point :
+         {PickSeamPoint::Chosen, PickSeamPoint::Claimed, PickSeamPoint::Scanned}) {
         EXPECT_GT(g_fired.at(static_cast<size_t>(point)), 0U)
             << "nothing ran inside a pick at " << name_of(point);
     }
@@ -1253,7 +1311,8 @@ TEST(UnitProtocol, EverySmallStateWithAStatefulHardSessionKeepsAUnitForWorkAThre
     for (const PickSeamPoint point : {PickSeamPoint::Chosen,
                                       PickSeamPoint::Held,
                                       PickSeamPoint::FoundEmpty,
-                                      PickSeamPoint::Claimed}) {
+                                      PickSeamPoint::Claimed,
+                                      PickSeamPoint::Scanned}) {
         EXPECT_GT(g_passed.at(static_cast<size_t>(point)), 0U)
             << "no pick passed " << name_of(point);
         EXPECT_GT(g_fired.at(static_cast<size_t>(point)), 0U)

@@ -1008,7 +1008,6 @@ TEST(InferenceThreadUnits, APickThatTakesAHardChunkAheadOfItsPushsLookOwesTheUni
             scheduler::Taken taken;
             ASSERT_TRUE(thread.pick(taken, /*looping=*/false));
             EXPECT_FALSE(taken.m_job) << "the pick took the Hard chunk";
-            EXPECT_TRUE(taken.m_push_looks_at_claim);
             EXPECT_FALSE(lists.post_for_chunk(hard.actor(), looked))
                 << "the look reads the pick's claim";
             EXPECT_EQ(units_on(list), 1U) << "no unit left for the job";

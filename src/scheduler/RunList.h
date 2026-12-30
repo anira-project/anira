@@ -82,22 +82,27 @@
  * wakes one. A job's taker gives back two things, each followed by a look: its session's chunk
  * of the pool with the hold, and an instance (another handler's chunk may start on it), so it
  * may post two units, the second with a wake. A pick owes a unit too where it gave one back or
- * made a chunk startable that it did not take (Taken::m_owed), and where it took a chunk whose
- * push's look reads what it claimed (the hold, an instance) and may still be ahead of it (its
- * mark, Actor::mark_looked, not read before the claim: Taken::m_push_looks_at_claim) while its
- * scan saw another session whose chunk may start, or NORMAL work riding on its semaphore may start
- * (InferenceThread::pick): the unit it came with may have stood for that chunk, and the push's
- * look, behind the claim, posted none for the chunk taken (#337's follow-up; spurious when the
- * look came first). A Hard chunk whose ring holds an earlier one gets no unit from its
- * push when its session's chunks run one at a time (the holder of the earlier one looks behind
- * its let-go); a job's push posts always.
+ * made a chunk startable that it did not take (Taken::m_owed), and, whatever it took, where its
+ * scan saw another session whose chunk may start, or, on the REALTIME list, NORMAL work riding on
+ * its semaphore may start (InferenceThread::pick): the unit it came with may have stood for that
+ * chunk (#337's follow-up). Two ways: the chunk was pushed behind another pick's read of its ring
+ * (a scan is no snapshot, below), and that pick drops its own unit, which stood for the chunk
+ * this one took; or the pick took a chunk between its push and the push's look, which then reads
+ * the pick's claim (the hold, the last instance) and posts nothing. Spurious when that chunk had
+ * a unit of its own. Every unit a thread takes is taken by one atomic read-modify-write of the
+ * count, behind the post that stood for the chunk, so the scan behind the take sees that chunk
+ * unless another pick took it, and that pick saw it beside the one it took, or took it. An
+ * inference thread's post never raises the count above the threads that take units there
+ * (InferenceThread::owe_unit): each looks behind every chunk it takes. A Hard chunk whose ring
+ * holds an earlier one gets no unit from its push when its session's chunks run one at a time
+ * (the holder of the earlier one looks behind its let-go); a job's push posts always.
  * Each pair is a store and a load on either side, all sequentially consistent: a push and the
  * pusher's look at the hold or the instances against a let-go or a release and that thread's
  * look at the list. Either the pusher sees the session free or the instance given back and
  * posts, or the releaser sees the chunk and posts. A scan is no snapshot: it reads one ring after
  * the other, so a pick may miss a chunk pushed behind its read of that ring and find nothing,
- * while the chunk's unit went into a pick that took another; that taker's look behind its chunk
- * posts for it.
+ * while the chunk's unit went into a pick that took another; that taker saw the chunk beside its
+ * own and owes for it.
  *
  * WebAssembly: no count. An idle Worker parks on the wake word (InferenceThread::notify_work)
  * and looks at the list each time it wakes.
@@ -130,10 +135,10 @@ enum class Owed : uint8_t {
     /// A unit: one it gave back (out of attempts), one for a chunk it made startable that its
     /// own scan did not take (a let-go with chunks behind it, an instance given back after a lost
     /// race unless the chunk it took runs on it, a new head on another model behind its pop), or
-    /// the one it came with, spent on a chunk whose push's look reads its claim, while its scan
-    /// saw another chunk that may start (Taken::m_push_looks_at_claim). Its
-    /// caller adds it alone when its own next look comes at once, and posts it with a wake
-    /// otherwise (InferenceThread::pick_and_run).
+    /// the one it came with, when its scan saw another session whose chunk may start beside the
+    /// one it took (RunList.h: the posts). Its caller adds it alone when its own next look comes
+    /// at once, and posts it with a wake otherwise (InferenceThread::pick_and_run), never above
+    /// the threads that take units there (InferenceThread::owe_unit).
     Unit,
     /// A unit to a sleeper, posted with a wake whatever the caller: the caller's reader slot had
     /// another user inside a section (a host's execute() beside a loop that is starting), so its
@@ -174,16 +179,6 @@ struct Taken {
     /// stands for the list's own work (the picked session's next chunk, the unit the pick came
     /// with).
     bool m_owed_across = false;
-    /// The chunk's push posts its unit only by a look at what this pick claimed
-    /// (RunLists::post_for_chunk), and that look may still be ahead of the pick: a Hard chunk or
-    /// an offer that took the hold of its session (one at a time) or an instance of its model,
-    /// never a job (whose push posts always), whose look's mark (Actor::mark_looked) the pick did
-    /// not read before its claim. Taken between its push and that look, the look reads the claim
-    /// and posts nothing, and the unit this pick came with, which may have stood for another
-    /// chunk, is spent on this one: the pick owes it when its scan saw another session whose chunk
-    /// may start (m_owed), and its caller when NORMAL work that rides on the REALTIME semaphore may
-    /// start (InferenceThread::pick).
-    bool m_push_looks_at_claim = false;
 };
 
 /**
@@ -317,6 +312,16 @@ public:
      */
     void wake(uint32_t count) noexcept ANIRA_NONBLOCKING;
 
+    /// add_units() of one unit unless `cap` units are posted already (an inference thread's post,
+    /// InferenceThread::owe_unit): whether it added one. True on WebAssembly, which counts none.
+    bool add_unit_below([[maybe_unused]] uint32_t cap) noexcept ANIRA_NONBLOCKING {
+#if !defined(__EMSCRIPTEN__)
+        return m_units.add_one_below(cap);
+#else
+        return true;
+#endif
+    }
+
     /// add_units() and wake() in one: a thread's own post of one unit.
     void post(uint32_t count) noexcept ANIRA_NONBLOCKING {
         add_units(count);
@@ -370,6 +375,7 @@ public:
         FoundEmpty,   ///< ... and then found its ring empty, before it lets go
         Claimed,      ///< the pick claimed an instance of the chunk's model, before its pop
         OfferPopped,  ///< the pick popped an offer, before it claims the offer's chunk
+        Scanned,      ///< the pick's scan read a session's ring (the scan seam, set_scan_seam())
     };
 
     /**
@@ -386,6 +392,23 @@ public:
      */
     static void set_pick_seam(void (*seam)(void* context, PickSeamPoint point),
                               void* context) noexcept;
+
+    /**
+     * @brief A test seam inside take()'s scan: `seam(context, session)` is called on the picking
+     * thread behind the scan's read of each session's ring (whether its head may start or not),
+     * before the next; nullptr removes it
+     *
+     * A scan is no snapshot: the white-box tests act there as a driver that pushes onto a ring
+     * the scan has read and as the threads that pick meanwhile. As set_pick_seam(): inside the
+     * pick's read section, only in a build with tests (ANIRA_TEST_SEAMS), set and removed while
+     * no thread picks.
+     */
+    static void set_scan_seam(void (*seam)(void* context, const SessionElement& session),
+                              void* context) noexcept;
+
+    /// Where the next pick's scan starts again at the table's first entry (a test seam: a search
+    /// that replays its paths reads the sessions in one order). Only while no thread picks.
+    void restart_turn() noexcept { m_turn.store(0, std::memory_order::relaxed); }
 
 private:
     /// One entry of the table: the session it names, none while free. Owned by the list, never
