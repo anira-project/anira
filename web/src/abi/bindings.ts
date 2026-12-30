@@ -1930,7 +1930,11 @@ export class AniraBindings {
    *   handler runs on (max_instances), so a stateless job's chunks fill every instance. A
    *   stateful handler runs one at a time on its own executor, and above 1 it is
    *   ANIRA_ERROR_NOT_SUPPORTED at prepare. A value below auto leaves threads to everything
-   *   else (an offline render beside a stream).
+   *   else (an offline render beside a stream). On the threads that serve REALTIME work the
+   *   Hard reserve bounds every Async handler's jobs together as well: at most those
+   *   threads minus the parallel inferences of the prepared Hard handlers that use them
+   *   (worker: their instances; hybrid: their shared slots), and one when that leaves none,
+   *   which the prepare that makes it so logs as a Warning naming the sessions.
    * @param max_tickets The most tickets the handler holds open: a ticket is open from its
    *   submit to its close (anira_handler_ticket_close), and one closed while its job is
    *   pending counts until the job ends; a submit with none free is ANIRA_ERROR_CAPACITY. 0
@@ -5384,9 +5388,12 @@ export class AniraBindings {
    * anira_inference_thread_start gives it the group's name and OS class. The classes are
    * read against the core's groups as they are now. Nothing runs until
    * anira_inference_thread_start or anira_inference_thread_run_loop. Every Hard handler's
-   * work is REALTIME and NORMAL work comes with the Async contract, so until then a
-   * thread that serves NORMAL alone, the realtime group not SHARED, takes no work:
-   * anira_inference_thread_execute returns 0 and its loop waits for its stop.
+   * work is REALTIME; NORMAL work is the Async NORMAL handlers' jobs, which a thread that
+   * serves NORMAL alone takes. A thread of both classes takes REALTIME work first, and
+   * NORMAL work only while no thread serves NORMAL alone (anira's normal threads, a
+   * host's NORMAL thread): then every thread that serves REALTIME work takes NORMAL work
+   * behind it, within the Hard reserve (anira_contract_async_set_policy), so that a
+   * thread woken for a job always finds one it may run.
    *
    * @param context The context whose core the thread serves.
    * @param classes The work the thread serves: ANIRA_THREAD_REALTIME,
@@ -8175,9 +8182,10 @@ export class AniraBindings {
    * @param deadline_ms The job's absolute deadline in anira_now_ms; negative for the
    *   contract's relative deadline from now (anira_contract_async_set_deadline), or none
    *   without one. It orders the job among its handler's priority's jobs (earliest first)
-   *   under REALTIME, and nothing under NORMAL (submit order); one past the clock's range
-   *   (about 292 years) is none; not finite is refused. In this pre-release a job past it
-   *   still ends ANIRA_TICKET_DONE.
+   *   under REALTIME, and nothing under NORMAL (a handler's jobs start in submit order, the
+   *   handlers by their fair share); one past the clock's range (about 292 years) is none;
+   *   not finite is refused. In this pre-release a job past it still ends
+   *   ANIRA_TICKET_DONE.
    * @param job_user_data The host's pointer for the job, read back by
    *   anira_handler_ticket_user_data; never dereferenced.
    * @returns What the entry writes to out. A failed status throws an AniraError.

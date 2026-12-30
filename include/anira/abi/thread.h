@@ -12,7 +12,7 @@
  * A host that configured a thread group with a count of 0 (the realtime threads,
  * anira_context_config_set_realtime_threads, or the normal threads) drives that group's work
  * itself: it creates anira_inference_thread objects for the classes of work they serve
- * (ANIRA_THREAD_REALTIME, ANIRA_THREAD_NORMAL), bound to the core's run list, and either lets
+ * (ANIRA_THREAD_REALTIME, ANIRA_THREAD_NORMAL), bound to the core's run lists, and either lets
  * anira start a thread for each (anira_inference_thread_start: an OS thread natively, a Wasm
  * Worker on WebAssembly) or runs the loop on a thread of its own
  * (anira_inference_thread_run_loop). A host thread may also serve beside anira's own. The
@@ -52,9 +52,12 @@ extern "C" {
  * anira_inference_thread_start gives it the group's name and OS class. The classes are
  * read against the core's groups as they are now. Nothing runs until
  * anira_inference_thread_start or anira_inference_thread_run_loop. Every Hard handler's
- * work is REALTIME and NORMAL work comes with the Async contract, so until then a thread
- * that serves NORMAL alone, the realtime group not SHARED, takes no work:
- * anira_inference_thread_execute returns 0 and its loop waits for its stop.
+ * work is REALTIME; NORMAL work is the Async NORMAL handlers' jobs, which a thread that
+ * serves NORMAL alone takes. A thread of both classes takes REALTIME work first, and
+ * NORMAL work only while no thread serves NORMAL alone (anira's normal threads, a host's
+ * NORMAL thread): then every thread that serves REALTIME work takes NORMAL work behind
+ * it, within the Hard reserve (anira_contract_async_set_policy), so that a thread woken
+ * for a job always finds one it may run.
  * @param context The context whose core the thread serves.
  * @param classes The work the thread serves: ANIRA_THREAD_REALTIME, ANIRA_THREAD_NORMAL, or
  *        both ORed (REALTIME work first); never implied. The class of a group set to

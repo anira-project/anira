@@ -108,7 +108,8 @@ In C: ``anira_context_config_set_realtime_threads``, ``_set_realtime_idle_wait``
   normal threads' idle wait, which counts an idle thread that wakes at once, so its prepare logs a
   Warning. **A normal** ``SHARED`` saves threads (the default
   on WebAssembly, where a Worker has no OS class to tell the groups apart) and runs NORMAL work on
-  the realtime threads, at the real-time OS class.
+  the realtime threads, at the real-time OS class, within the threads the Hard reserve leaves
+  (:ref:`scheduling-reserve`).
 - **A group starts** at the first ``prepare`` of a handler whose work it runs, and stops with the
   last session: a host of Hard handlers never has normal threads (unless the realtime group is
   ``SHARED``, when the normal threads run their work). ``anira::num_realtime_threads()`` and
@@ -891,10 +892,12 @@ takes nothing and returns 0) and ``_destroy``. ``anira_num_realtime_threads`` is
   work first); ``0`` is ``ANIRA_ERROR_INVALID_ARGUMENT``. A thread is of the group of its classes:
   it waits by that group's idle wait, and ``_start`` gives it the group's name and OS class (one of
   both classes the realtime group's); a loop on the host's own thread keeps the host's.
-- **The work it takes:** every Hard handler's work is REALTIME, and NORMAL work comes with the Async
-  contract, so a thread of ``ANIRA_THREAD_NORMAL`` alone takes none of it unless the realtime group
-  is ``ANIRA_THREADS_SHARED`` (then the normal threads run REALTIME work, a host's among them): its
-  ``execute()`` returns false and its loop waits for its stop.
+- **The work it takes:** every Hard handler's work is REALTIME; NORMAL work is the Async
+  ``NORMAL`` handlers' jobs. A thread of ``ANIRA_THREAD_NORMAL`` alone takes NORMAL work (REALTIME
+  work too under a realtime ``ANIRA_THREADS_SHARED``, when the normal threads run it). A thread of
+  both classes takes REALTIME work first, and NORMAL work only while no thread serves NORMAL alone;
+  then every thread that serves REALTIME work takes it, within the Hard reserve
+  (:ref:`scheduling-threads`).
 - A ``prepare`` whose work no thread serves yet (the group's count is ``0`` and no host thread of
   the class exists) logs a Warning; the host may start one later.
 

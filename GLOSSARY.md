@@ -31,9 +31,22 @@ _Avoid_: scheduling class (the class of work is REALTIME or NORMAL)
 **Scheduling class**:
 A handler's class of work and its value, set on its contract: REALTIME with a priority from 1 to 99
 (every Hard handler; AUTO resolves to 80) or NORMAL with a nice value (an Async contract's). It picks
-the thread group and orders the run list, and never reaches the kernel: the threads' OS priority is
-their group's thread policy.
+the thread group and the run list, orders the handler there, and never reaches the kernel: the
+threads' OS priority is their group's thread policy.
 _Avoid_: thread priority, OS priority (the thread policy's)
+
+**Fair share**:
+The NORMAL run list's order: each NORMAL Async handler gets the normal threads' time in proportion to
+its weight, the kernel's weight of its nice value (nice 0 1024, nice 5 335, about a third). The
+handler furthest behind in run time over weight goes next; one back from idle starts level with the
+others.
+_Avoid_: round robin, CFS (the kernel's), quota
+
+**Hard reserve**:
+The threads that serve REALTIME work which the prepared Hard handlers' parallel inferences keep from
+Async work: Async jobs there hold at most those threads minus the Hard handlers' parallel inferences,
+and one when that leaves none.
+_Avoid_: reservation, quota, Hard pool
 
 ## Execution
 
@@ -60,9 +73,10 @@ names one offered chunk, and the call takes back every offer nobody claimed befo
 _Avoid_: ticket (the Async contract's handle of a submitted job), shared chunk
 
 **Run list**:
-The core's list of the sessions whose inferences run on the inference threads, each with a ring of
-the chunks it handed them; an inference thread takes the chunk of the highest priority first, then
-the one due first, then the sessions in turn. A chunk whose block was already missed, of a stateless
+The core's list of the sessions of one scheduling class whose inferences run on the inference
+threads, each with a ring of the chunks it handed them. On the REALTIME list (every Hard handler's,
+the REALTIME Async handlers') an inference thread takes the chunk of the highest priority first, then
+the one due first, then the sessions in turn; on the NORMAL list the session of the fair share's. A chunk whose block was already missed, of a stateless
 session under worker execution whose outputs all stream and whose processor fills no phase after
 pre_process, is passed over: zeros, unrun.
 _Avoid_: job queue, inference queue, dispatch gate
@@ -94,7 +108,7 @@ When a Hard chunk is due: the start of the first call that pops one of its sampl
 wait share under its driver ratio, for the earliest any host of its contract's grid of blocks may
 need it. A job's deadline is the submit's, or the contract's counted from the submit. Within one
 priority the run list takes the chunk or the job due first (a NORMAL handler's jobs in submit
-order).
+order, the handlers by their fair share).
 _Avoid_: due time, expiry
 
 **Pickup margin**:

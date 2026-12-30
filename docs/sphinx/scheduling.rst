@@ -4,14 +4,14 @@ Scheduling
 Two orders decide when an inference runs, and they are set in two places:
 
 - **anira's order** decides which chunk a free inference thread takes next. It is the core's run
-  list (:doc:`architecture`), ordered per handler by the scheduling class and value of the
-  handler's contract (below).
+  lists (:doc:`architecture`), one per scheduling class, ordered per handler by the class and value
+  of the handler's contract (below).
 - **The OS's order** decides when an inference thread runs at all, against the host's audio thread
   and every other thread of the machine. It is the thread policy of the context's thread groups
   (:ref:`usage-thread-scheduling`).
 
 Neither reaches the other: a handler's priority never changes a thread's OS priority, and a thread
-policy never reorders the run list.
+policy never reorders a run list.
 
 .. _scheduling-classes:
 
@@ -50,26 +50,29 @@ A handler's contract carries a scheduling class and a value (``contract.scheduli
      - ``NORMAL`` 0
      - the same
 
-An Async handler's jobs join the same list: a ``REALTIME`` one by its priority, its jobs by their
-deadlines within it (a job without one last), its own jobs in submit order. In this pre-release a
-``NORMAL`` Async handler's jobs run on the realtime threads too, behind every ``REALTIME``
-priority; the normal threads and their fair share take them later in M3. ``AUTO``, the default, resolves once, at prepare, from the contract
-alone. The prepare's Info record names the pair (``scheduling realtime, priority 80 (auto resolves
-the contract to it)``), and ``get_scheduling()`` (``anira_handler_get_scheduling``) answers it once
-the handler is prepared.
+An Async handler's jobs join the run list of their class. A ``REALTIME`` one joins the Hard
+handlers' list by its priority, its jobs by their deadlines within it (a job without one last),
+within the Hard reserve (:ref:`scheduling-reserve`). A ``NORMAL`` one joins the ``NORMAL`` list,
+whose fair share weighs it by its nice value (:ref:`scheduling-fair-share`). A handler's own jobs
+start in submit order. ``AUTO``, the default, resolves once, at prepare, from the contract alone.
+The prepare's Info record names the pair (``scheduling realtime, priority 80 (auto resolves the
+contract to it)``), and ``get_scheduling()`` (``anira_handler_get_scheduling``) answers it once the
+handler is prepared.
 
 The class also chooses the thread group: ``REALTIME`` work runs on the realtime threads and
-``NORMAL`` work on the normal threads. A group set to ``ANIRA_THREADS_SHARED`` runs its work on the
-other group's threads, ``REALTIME`` work first (:ref:`usage-thread-groups`).
+``NORMAL`` work on the normal threads, which start at the first ``NORMAL`` prepare. A group set to
+``ANIRA_THREADS_SHARED`` runs its work on the other group's threads, ``REALTIME`` work first
+(:ref:`usage-thread-groups`; which thread takes which work: :ref:`scheduling-threads`).
 
 .. _scheduling-order:
 
-The order of the run list
--------------------------
+The order of the ``REALTIME`` list
+----------------------------------
 
 A free inference thread looks at every session whose next chunk may start now. A chunk may start
-when its session is not held by another of its chunks and a shared instance of its model is free.
-Of these sessions it takes:
+when its session is not held by another of its chunks and a shared instance of its model is free
+(an Async job also needs a chunk of its handler's pool of ``parallel`` and a place in the Hard
+reserve). Of these sessions it takes:
 
 1. the session of the highest priority;
 2. within one priority, the session whose chunk is due first (below);
@@ -81,9 +84,9 @@ instance stays on its session's ring while the thread takes another session's ch
 that gives an instance back wakes a thread for it.
 
 The priorities order the handlers of one process, every context included: the core, one per
-process for every handler of this copy of anira, keeps the run list. It is built for one list per
-scheduling class; so far there is one, the ``REALTIME`` class's, which both thread groups take
-from.
+process for every handler of this copy of anira, keeps the run lists, one per scheduling class:
+the ``REALTIME`` list, every Hard handler's and the ``REALTIME`` Async handlers', and the
+``NORMAL`` list, the ``NORMAL`` Async handlers'.
 
 What the order costs was measured on the run list (#338, Linux x86_64, the threads in the normal
 class):
@@ -95,6 +98,73 @@ class):
   1 to 4 ns a session;
 - each session's ring holds a reference to every chunk of its pool, 24 bytes a chunk, allocated at
   prepare.
+
+.. _scheduling-fair-share:
+
+The fair share of the ``NORMAL`` list
+-------------------------------------
+
+The ``NORMAL`` list orders its handlers as the kernel's fair class orders threads by their nice
+values: each gets the normal threads' time in proportion to its weight, the kernel's weight of its
+nice (nice 0 weighs 1024, each step about 1.25 times less, nice 5 335). A free normal thread takes
+the job of the handler furthest behind, counted in run time over weight: each nanosecond a job of
+nice 0 ran counts once, one of nice 5 about three times.
+
+**For example**, two handlers with jobs queued, one at nice 0 and one at nice 5, on one normal
+thread: of every four jobs of the same length about three are the nice-0 handler's. A handler that
+had nothing queued for a while starts level with those that ran meanwhile: it does not run ahead for
+the time it was away. A job is counted when it ends, and none is interrupted, so the share holds
+over many jobs, within one job of each handler at any moment.
+
+.. _scheduling-reserve:
+
+The Hard reserve
+----------------
+
+anira never interrupts a running chunk, so a priority alone cannot keep a Hard latency's threads
+free: an Async job that holds a realtime thread for its whole inference holds it from the Hard
+handlers. Async jobs on the threads that serve ``REALTIME`` work therefore hold at most those
+threads minus the parallel inferences of the prepared Hard handlers that use them: a worker
+handler's instances, a hybrid handler's shared slots. Every Async handler's jobs count together,
+each handler's within its own ``parallel`` (``anira_contract_async_set_policy``); the normal threads
+carry ``NORMAL`` work alone and need no reserve.
+
+**For example**, four realtime threads and a Hard handler of two instances: the Async jobs on the
+realtime threads hold two of them at most, and the Hard handler keeps the other two whatever the
+Async load.
+
+When the Hard handlers reserve every realtime thread, the Async jobs still take one, so that they
+run at all. The prepare that makes it so, whichever handler's it is, logs a Warning naming the
+sessions: ``Hard sessions reserve all 2 realtime threads (sessions 0, 2 parallel inferences); Async
+work takes one anyway (sessions 1) and a Hard latency may miss while it runs: raise the realtime
+thread count ...``. Raise the realtime threads, or run the Async work as ``NORMAL``.
+
+.. _scheduling-threads:
+
+Which thread takes which work
+-----------------------------
+
+A thread that serves ``REALTIME`` work (the realtime threads, a host thread of
+``ANIRA_THREAD_REALTIME``) sleeps on the ``REALTIME`` list's semaphore and takes ``REALTIME`` work
+first. A thread that serves ``NORMAL`` work alone (the normal threads, a host thread of
+``ANIRA_THREAD_NORMAL``) sleeps on the ``NORMAL`` list's and takes ``NORMAL`` work. Each semaphore
+counts the chunks that may start: a thread woken by it always finds work it may run.
+
+So where a thread serves ``NORMAL`` work alone, ``NORMAL`` work runs there, and a thread of both
+classes (a host thread of ``ANIRA_THREAD_REALTIME | ANIRA_THREAD_NORMAL``) never takes it. Where none
+does (the normal threads ``ANIRA_THREADS_SHARED``, or the normal threads ``0`` with host threads of
+both classes), ``NORMAL`` work runs on the threads that serve ``REALTIME`` work, every one of them,
+behind the ``REALTIME`` work and within the Hard reserve, **at the real-time OS class**: background
+jobs there set aside every non-real-time thread on their core, and on Apple platforms a long one may
+be demoted by the time-constraint fail-safe. To keep ``NORMAL`` work off the real-time class, give
+the context normal threads (``normal_threads(N)``) or start a host thread of
+``ANIRA_THREAD_NORMAL``. With no thread that serves ``NORMAL`` work at all, a ``NORMAL`` prepare logs
+a Warning and its jobs wait for one.
+
+Once both groups have threads, anira compares what the system granted them: when the realtime
+threads are not scheduled above the normal ones (on Linux a nice the user may not lower, a refused
+``SCHED_FIFO``), it logs a Warning naming both, once per pair of groups
+(:ref:`troubleshooting-thread-order`).
 
 .. _scheduling-sched-fifo:
 

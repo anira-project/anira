@@ -228,6 +228,18 @@ declared (``anira-realtime`` for one that serves REALTIME work) and the policy o
 runs its work: under a realtime ``ANIRA_THREADS_SHARED`` an ``anira-realtime`` host thread runs the
 normal threads' policy.
 
+Once both groups have threads, the prepare that starts them compares what each got. A Warning
+``the realtime threads (...) are not scheduled above the normal threads (...)`` says the system
+granted the realtime threads no more than the normal ones (both at nice 0 where neither rtprio nor
+a negative nice was granted): NORMAL work then competes with REALTIME work for the cores, and a Hard
+latency may miss under an Async flood. Grant the rights above, or give the normal threads a lower
+level (``normal_thread_policy({.priority = ANIRA_THREAD_PRIORITY_LOW})``).
+
+A Warning ``Hard sessions reserve all N realtime threads`` says the Hard handlers' parallel
+inferences cover every realtime thread while Async jobs run there: the Async jobs take one anyway,
+and a Hard latency may miss while one runs. Raise the realtime threads, or make the Async work
+``NORMAL`` (:ref:`scheduling-reserve`).
+
 The ``_wait`` entries (``anira_handler_process_wait``, ``anira_handler_pop_data_wait``, ...) and the
 compatibility layer's ``blocking_ratio`` above 0 (``anira/compat/v2.hpp``, :doc:`migration/compat`)
 make the audio thread wait for an inference

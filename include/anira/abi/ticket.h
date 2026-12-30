@@ -38,17 +38,20 @@
  * tickets do not outlive the handler's session in this pre-release: a prepare or a destroy
  * cancels the queued jobs, waits for the running ones and drops the table, and a ticket of it
  * answers stale from then on (the next prepare's table starts past every generation the dropped
- * one handed out). The jobs run on the inference threads, from the run list every prepared
- * session is on: a REALTIME Async handler's jobs by its priority, then by their deadlines
- * (earliest first, a job without one last), a handler's own jobs starting in submit order; at
- * most parallel of them at once (anira_contract_async_set_policy), each on a chunk of the
- * handler's pool of parallel chunks (anira_handler_num_entries) and an instance of the plan's
- * model. In this pre-release a NORMAL Async handler's jobs run on the realtime threads too,
- * behind every REALTIME handler's, in submit order (under NORMAL a deadline orders nothing). A
- * tensor of a job is bound in place, the chunk's descriptor pointing at the host's memory,
- * where the plan binds the slot in place (its slot row ANIRA_EDGE_ZERO_COPY, moved by nobody)
- * and the tensor conforms: host memory, packed (all-zero strides, or the packed strides), its
- * data on the plan's buffer alignment (64 bytes for every built-in engine), not
+ * one handed out). The jobs run on the inference threads, from the run list of their class: a
+ * REALTIME Async handler's jobs on the threads that serve REALTIME work, by its priority, then
+ * by their deadlines (earliest first, a job without one last); a NORMAL one's on the normal
+ * threads, in a weighted fair share among the NORMAL handlers by their nice values (nice 0
+ * against nice 5 about three to one of the threads' time; a deadline orders nothing). A
+ * handler's own jobs start in submit order; at most parallel of them run at once
+ * (anira_contract_async_set_policy), each on a chunk of the handler's pool of parallel chunks
+ * (anira_handler_num_entries) and an instance of the plan's model; and on the threads that
+ * serve REALTIME work the Async jobs of every handler run at most those threads minus the
+ * parallel inferences of the prepared Hard handlers that use them (the Hard reserve), at least
+ * one. A tensor of a job is bound in place, the chunk's descriptor pointing at the host's
+ * memory, where the plan binds the slot in place (its slot row ANIRA_EDGE_ZERO_COPY, moved by
+ * nobody) and the tensor conforms: host memory, packed (all-zero strides, or the packed
+ * strides), its data on the plan's buffer alignment (64 bytes for every built-in engine), not
  * ANIRA_TENSOR_PLANAR. Every other tensor is staged, copied by anira into the chunk's own
  * storage (an input ahead of the inference, an output back behind it) and counted
  * (anira_ticket_info.input_copies, output_copies); under the contract's edge cost
@@ -218,9 +221,10 @@ typedef struct anira_job_counts {
  * @param deadline_ms The job's absolute deadline in anira_now_ms; negative for the contract's
  *        relative deadline from now (anira_contract_async_set_deadline), or none
  *        without one. It orders the job among its handler's priority's jobs
- *        (earliest first) under REALTIME, and nothing under NORMAL (submit order);
- *        one past the clock's range (about 292 years) is none; not finite is
- *        refused. In this pre-release a job past it still ends ANIRA_TICKET_DONE.
+ *        (earliest first) under REALTIME, and nothing under NORMAL (a handler's
+ *        jobs start in submit order, the handlers by their fair share); one past
+ *        the clock's range (about 292 years) is none; not finite is refused. In
+ *        this pre-release a job past it still ends ANIRA_TICKET_DONE.
  * @param job_user_data The host's pointer for the job, read back by
  *        anira_handler_ticket_user_data; never dereferenced.
  * @param out Receives the ticket; ANIRA_TICKET_INVALID on every failure.
