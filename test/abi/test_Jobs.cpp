@@ -1796,7 +1796,8 @@ TEST(AbiJobs, AFollowerOfAReducedRatioRunsOnlyOnMultiplesOfItsDenominator) {
 // address over it (the packed strides, the conformance check, the copies), under an unbounded
 // window that bounds no extent: extents whose count passes int64 ([2, 2^62] floats), a stride
 // whose largest offset passes ptrdiff_t in bytes, strides whose sum passes int64, and a
-// byte_offset that with the largest offset passes ptrdiff_t (alone, or beside 12 bytes).
+// byte_offset that with the largest offset passes ptrdiff_t (alone, or beside 12 bytes). A planar
+// tensor's strides[0] reaches nothing (it is refused only for the staging the window cannot hold).
 TEST(AbiJobs, ADescriptorReachingPastItsBoundsIsRefused) {
     const Context context;
     ModelConfig model = custom_model();
@@ -1822,6 +1823,35 @@ TEST(AbiJobs, ADescriptorReachingPastItsBoundsIsRefused) {
         anira_handler_submit(handler.get(), &input, 1, &output, 1, nullptr, -1.0, nullptr, &ticket),
         ANIRA_ERROR_INVALID_ARGUMENT);
     EXPECT_EQ(ticket, ANIRA_TICKET_INVALID);
+    // A planar [2, 2] with strides {2^62, 1}: strides[0] is ignored by the reach as well, so
+    // the descriptor passes, and the staging an unbounded window cannot hold refuses it (CONFIG).
+    {
+        const std::array<const void*, 2> planes{data.data(), data.data() + 4};
+        const std::array<int64_t, 2> two_by_two{2, 2};
+        anira_tensor planar{};
+        anira_tensor_init_host_planar(&planar,
+                                      static_cast<const void*>(planes.data()),
+                                      2,
+                                      ANIRA_DTYPE_F32,
+                                      2,
+                                      two_by_two.data());
+        planar.strides[0] = int64_t{1} << 62;
+        planar.strides[1] = 1;
+        anira_tensor packed{};
+        anira_tensor_init_host(&packed, data.data() + 8, ANIRA_DTYPE_F32, 2, two_by_two.data());
+        EXPECT_EQ(anira_handler_submit(handler.get(),
+                                       &planar,
+                                       1,
+                                       &packed,
+                                       1,
+                                       nullptr,
+                                       -1.0,
+                                       nullptr,
+                                       &ticket),
+                  ANIRA_ERROR_CONFIG)
+            << "a planar tensor's strides[0] reaches nothing";
+        EXPECT_EQ(ticket, ANIRA_TICKET_INVALID);
+    }
     // Strides that reach past it with few elements: [2, 2] at a stride of 2^62 on the channel.
     const std::array<int64_t, 2> two{2, 2};
     anira_tensor_init_host(&input, data.data(), ANIRA_DTYPE_F32, 2, two.data());
@@ -1865,8 +1895,7 @@ TEST(AbiJobs, ADescriptorReachingPastItsBoundsIsRefused) {
 // A descriptor whose memory or strides cannot address it is refused at submit, no ticket: packed
 // memory two bytes off its element size (by its byte_offset), a stride of 0 on an axis longer
 // than 1 beside a stride given, and a negative stride, on an axis of one element too (the sign
-// has no extent condition). A stride of 0 on an axis of one element is no refusal: it is never
-// stepped, and the job runs.
+// has no extent condition).
 TEST(AbiJobs, ADescriptorThatCannotAddressItsElementsIsRefused) {
     const Context context;
     const IdentityHandler handler(context, async_contract());
@@ -1894,7 +1923,16 @@ TEST(AbiJobs, ADescriptorThatCannotAddressItsElementsIsRefused) {
               ANIRA_TICKET_INVALID);
     EXPECT_EQ(status, ANIRA_ERROR_INVALID_ARGUMENT)
         << "a negative stride on an axis of one element";
+}
 
+// A stride of 0 on an axis of one element is no refusal (the axis is never stepped): the job runs.
+TEST(AbiJobs, AStrideOfZeroOnAnAxisOfOneElementIsAccepted) {
+    const Context context;
+    const IdentityHandler handler(context, async_contract());
+    ASSERT_EQ(handler.m_status, ANIRA_OK) << handler.m_handler.m_err.message;
+    AlignedFloats data(16);
+    AlignedFloats made(16);
+    anira_status status = ANIRA_OK;
     for (size_t i = 0; i < 16; ++i) { data[i] = static_cast<float>(i) + 1.0F; }
     std::ranges::fill(made.span(), -1.0F);
     anira_tensor zero_unit = row(data.data(), 16);
