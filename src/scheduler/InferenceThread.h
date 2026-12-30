@@ -477,6 +477,10 @@ private:
     /**
      * @brief Picks a chunk (RunList::take) and runs it: whether one was taken
      *
+     * Each unit a pick owes (Taken::m_owed) goes to the route of its list's class (the REALTIME
+     * semaphore; for the NORMAL list the route of NORMAL units read at settlement), and one that
+     * may stand for the other class's work (Taken::m_owed_across) to that class's route as well.
+     *
      * A thread that serves REALTIME work picks from the REALTIME list, its Async jobs within the
      * Hard reserve, and then, while NORMAL work's units come to its semaphore
      * (RunLists::normal_on_realtime), from the NORMAL list within the reserve too; a thread that

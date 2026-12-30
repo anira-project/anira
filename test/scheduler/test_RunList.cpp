@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <memory>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "run_list_support.h"
@@ -499,6 +500,7 @@ TEST(RunList, ALostRaceOwesAUnitUnlessTheChunkTakenRunsOnItsInstance) {
         EXPECT_EQ(taken.m_session, &then.session());
         EXPECT_EQ(taken.m_owed,
                   same_model ? anira::scheduler::Owed::Nothing : anira::scheduler::Owed::Unit);
+        EXPECT_FALSE(taken.m_owed_across) << "a Hard load serves no Async handler";
         give_back(taken);
         EXPECT_EQ(raced_model->free_instances(), 2U);
         list.remove(raced.session());
@@ -716,13 +718,16 @@ void take_at_choice(void* context, RunList::PickSeamPoint point) {
 // the job's pool back and owes a unit (its next scan reads the reserve full); one that claims the
 // place and then loses the model's last instance gives back both, the place too.
 TEST(RunList, APickThatLosesThePlaceOrTheInstanceGivesBackWhatItClaimed) {
-    for (const bool lose_place : {true, false}) {
+    for (const auto& [lose_place, order] : {std::pair{true, RunList::Order::Priority},
+                                            std::pair{false, RunList::Order::Priority},
+                                            std::pair{false, RunList::Order::FairShare}}) {
         SCOPED_TRACE(lose_place ? "the place lost" : "the instance lost");
+        SCOPED_TRACE(order == RunList::Order::FairShare ? "the NORMAL list" : "the REALTIME list");
         auto model = slots_only(1);
         const JobStandIn jobs(50, 2, 4);
         Reserve reserve;
         reserve.add_thread(true);
-        RunList list;
+        RunList list(order);
         const RunList::Reader reader = list.acquire_reader();
         list.add(jobs.session());
         ASSERT_TRUE(jobs.push(0, INT64_MAX, model.get()));
@@ -734,6 +739,9 @@ TEST(RunList, APickThatLosesThePlaceOrTheInstanceGivesBackWhatItClaimed) {
         RunList::set_pick_seam(nullptr, nullptr);
         EXPECT_FALSE(took);
         EXPECT_EQ(taken.m_owed, anira::scheduler::Owed::Unit);
+        // A place given back by a NORMAL pick riding on the REALTIME-serving threads may let a
+        // REALTIME Async job start: owed to that class too. On the REALTIME list it is its own.
+        EXPECT_EQ(taken.m_owed_across, !lose_place && order == RunList::Order::FairShare);
         EXPECT_EQ(jobs.session().free_job_chunks(), 2U) << "the pool's chunk given back";
         EXPECT_EQ(reserve.running(), lose_place ? 1U : 0U) << "the pick's place given back";
         if (lose_place) {
@@ -747,6 +755,63 @@ TEST(RunList, APickThatLosesThePlaceOrTheInstanceGivesBackWhatItClaimed) {
         reserve.release();
         give_back_job(now);
         list.remove(jobs.session());
+    }
+}
+
+namespace {
+
+/// What the pick seam of the test below does once the pick claimed an instance for the raced job:
+/// pops that job, as the winner of the race for it would, and pushes a job of a session of a
+/// higher priority on `m_next_model`, which the pick's next scan takes.
+struct JobRace {
+    const JobStandIn* m_raced = nullptr;
+    const JobStandIn* m_next = nullptr;
+    anira::engine::Loaded* m_next_model = nullptr;
+    bool m_done = false;
+};
+
+void job_race_at_claim(void* context, RunList::PickSeamPoint point) {
+    auto& race = *static_cast<JobRace*>(context);
+    if (point != RunList::PickSeamPoint::Claimed || race.m_done) { return; }
+    race.m_done = true;
+    uint64_t head = 0;
+    ChunkRef ref;
+    ASSERT_TRUE(race.m_raced->session().m_actor.peek(head, ref));
+    ASSERT_TRUE(race.m_raced->session().m_actor.pop(head));
+    ASSERT_TRUE(race.m_next->push(0, INT64_MAX, race.m_next_model));
+}
+
+}  // namespace
+
+// An instance of an Async load given back after a lost race is owed to the other class as well
+// (Async handlers of both classes share a load, D26), also when the pick then takes a chunk and
+// already owes for the pool's chunk it gave back: unless the chunk it takes runs on that instance.
+TEST(RunList, AnAsyncInstanceGivenBackIsOwedAcrossTheClasses) {
+    for (const bool same_model : {false, true}) {
+        SCOPED_TRACE(same_model ? "the next job on the same load" : "the next job on another load");
+        auto raced_model = slots_only(1);
+        auto other_model = slots_only(1);
+        const JobStandIn raced(50, 1, 4);
+        const JobStandIn next(90, 1, 4);
+        RunList list;
+        const RunList::Reader reader = list.acquire_reader();
+        list.add(raced.session());
+        list.add(next.session());
+        ASSERT_TRUE(raced.push(0, INT64_MAX, raced_model.get()));
+        JobRace race{.m_raced = &raced,
+                     .m_next = &next,
+                     .m_next_model = same_model ? raced_model.get() : other_model.get()};
+        RunList::set_pick_seam(&job_race_at_claim, &race);
+        Taken taken;
+        const bool took = list.take(reader, taken);
+        RunList::set_pick_seam(nullptr, nullptr);
+        ASSERT_TRUE(took);
+        EXPECT_EQ(taken.m_session, &next.session());
+        EXPECT_EQ(taken.m_owed, anira::scheduler::Owed::Unit) << "the raced job's pool chunk";
+        EXPECT_EQ(taken.m_owed_across, !same_model);
+        give_back_job(taken);
+        list.remove(raced.session());
+        list.remove(next.session());
     }
 }
 

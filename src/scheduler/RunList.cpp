@@ -310,13 +310,19 @@ bool RunList::take(Reader reader, Taken& out, Reserve* reserve) noexcept {
     // an instance of an Async load, a place of the reserve.
     bool owes_across = false;
     bool released_async = false;
-    const auto owed_for_released =
-        [&released, &released_async, &owes_across](const engine::Loaded* next_model) noexcept {
-            const bool owed = released != nullptr && released != next_model;
-            owes_across = owes_across || (owed && released_async);
-            return owed;
-        };
+    // Whether the instance given back inside this pick is owed for, the chunk the pick takes
+    // next running on `next_model`; an Async load's is owed to the other class too. Evaluated
+    // whatever the pick owes already (charge_released), so that the across mark is never skipped.
+    const auto owed_for_released = [&released](const engine::Loaded* next_model) noexcept {
+        return released != nullptr && released != next_model;
+    };
+    const auto charge_released = [&](const engine::Loaded* next_model) noexcept {
+        if (!owed_for_released(next_model)) { return; }
+        owes = true;
+        owes_across = owes_across || released_async;
+    };
     const auto owed = [&owes]() noexcept { return owes ? Owed::Unit : Owed::Nothing; };
+    const auto owed_across = [&owes, &owes_across]() noexcept { return owes && owes_across; };
     // Every attempt below that does not take a chunk lost a race to another thread: the last
     // free instance of a model the scan read free, the chunk, or the hold of a session whose
     // chunk another holder took; or it dropped a stale offer. The bound only keeps a pick finite
@@ -372,7 +378,7 @@ bool RunList::take(Reader reader, Taken& out, Reserve* reserve) noexcept {
                 owes_across = true;
             }
             out.m_owed = owed();
-            out.m_owed_across = owes && owes_across;
+            out.m_owed_across = owed_across();
             return false;
         }
 #ifdef ANIRA_TEST_SEAMS
@@ -422,18 +428,18 @@ bool RunList::take(Reader reader, Taken& out, Reserve* reserve) noexcept {
             }
             chosen->m_active_inferences->fetch_add(1, std::memory_order::seq_cst);
             static_cast<void>(actor.pop(chosen_head));
-            owes = owes || owed_for_released(nullptr);
+            charge_released(nullptr);
             if (chosen_ref.job()) {
                 out = taken_job(chosen, chosen_ref, job_chunk, nullptr, 0, true, owed());
                 out.m_reserved = reserve != nullptr;
-                out.m_owed_across = owes && owes_across;
+                out.m_owed_across = owed_across();
                 return true;
             }
             out = Taken{.m_session = chosen,
                         .m_entry = chosen_ref.m_entry,
                         .m_held = true,
                         .m_owed = owed(),
-                        .m_owed_across = owes && owes_across};
+                        .m_owed_across = owed_across()};
             return true;
         }
         // A stale offer (its chunk claimed by the driver thread, or its session not running) is
@@ -460,7 +466,9 @@ bool RunList::take(Reader reader, Taken& out, Reserve* reserve) noexcept {
             if (reserved) {
                 reserve->release();
                 reserved = false;
-                owes_across = true;
+                // A place serves the work on the threads that serve REALTIME work: given back by
+                // a NORMAL pick riding there, it may let a REALTIME Async job start.
+                owes_across = owes_across || m_order == Order::FairShare;
             }
             chosen->release_job_chunk(job_chunk);
             owes = true;
@@ -507,7 +515,7 @@ bool RunList::take(Reader reader, Taken& out, Reserve* reserve) noexcept {
             // An instance given back inside this pick: its look is the scan below.
             if (chosen_ref.m_model != nullptr) {
                 chosen_ref.m_model->release(instance);
-                owes = owes || owed_for_released(chosen_ref.m_model);
+                charge_released(chosen_ref.m_model);
                 released = chosen_ref.m_model;
                 released_async = chosen_ref.job();
             }
@@ -526,7 +534,7 @@ bool RunList::take(Reader reader, Taken& out, Reserve* reserve) noexcept {
             (!next.job() || reserve == nullptr || reserve->may_take())) {
             owes = true;
         }
-        owes = owes || owed_for_released(chosen_ref.m_model);
+        charge_released(chosen_ref.m_model);
         if (chosen_ref.job()) {
             out = taken_job(chosen,
                             chosen_ref,
@@ -536,7 +544,7 @@ bool RunList::take(Reader reader, Taken& out, Reserve* reserve) noexcept {
                             false,
                             owed());
             out.m_reserved = reserved;
-            out.m_owed_across = owes && owes_across;
+            out.m_owed_across = owed_across();
             return true;
         }
         out = Taken{.m_session = chosen,
@@ -545,13 +553,15 @@ bool RunList::take(Reader reader, Taken& out, Reserve* reserve) noexcept {
                     .m_model = chosen_ref.m_model,
                     .m_instance = instance,
                     .m_owed = owed(),
-                    .m_owed_across = owes && owes_across};
+                    .m_owed_across = owed_across()};
         return true;
     }
     // Out of attempts with a chunk perhaps startable: the pick owes the unit it came with, so
     // that a chunk whose post it consumed is not left without one (and for what it gave back).
     out.m_owed = Owed::Unit;
-    out.m_owed_across = owes_across || (released != nullptr && released_async);
+    owes = true;
+    owes_across = owes_across || (released != nullptr && released_async);
+    out.m_owed_across = owed_across();
     return false;
 }
 

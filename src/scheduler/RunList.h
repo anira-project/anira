@@ -157,9 +157,10 @@ struct Taken {
     /// What the pick owes the count, whether it took a chunk or not (Owed).
     Owed m_owed = Owed::Nothing;
     /// The unit the pick owes (m_owed) may stand for the other class's work too: the pick gave
-    /// back an instance of an Async load (whose handlers may be of both classes, D26) or a place
-    /// of the Hard reserve (which REALTIME Async jobs wait for). Otherwise it stands for the
-    /// list's own work (the picked session's next chunk, the unit the pick came with).
+    /// back an instance of an Async load (whose handlers may be of both classes, D26), or, on the
+    /// NORMAL list, a place of the Hard reserve (which REALTIME Async jobs wait for). Otherwise it
+    /// stands for the list's own work (the picked session's next chunk, the unit the pick came
+    /// with).
     bool m_owed_across = false;
 };
 

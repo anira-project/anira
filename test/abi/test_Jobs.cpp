@@ -3483,7 +3483,8 @@ void stop_host_thread(anira_inference_thread* thread) {
 
 // The Warning follows the counts wherever they change: a host thread of REALTIME work made gives
 // the realtime threads one more, so the Hard sessions no longer reserve them all; a second Hard
-// session's prepare makes them reserve all again, and that prepare warns again.
+// session's prepare makes them reserve all again, and that prepare warns again; that session
+// released, the host thread's destroy makes the first reserve the one thread again, and warns.
 TEST(AbiAsyncBesideHard, TheReserveWarningFollowsTheThreadsCountedInAndOut) {
     ASSERT_TRUE(anira_test::fresh_core()) << "the groups' shape is the first context's";
     anira_test::RecordCollector collector;
@@ -3541,6 +3542,9 @@ TEST(AbiAsyncBesideHard, AHostThreadThatBringsNormalWorkOntoCoveredThreadsWarns)
     AlignedFloats out(16);
     const anira_ticket ticket = submit_row(normal.get(), row(in.data(), 16), row(out.data(), 16));
     EXPECT_EQ(wait_ended(normal.get(), ticket), ANIRA_TICKET_DONE);
+    anira::scheduler::Reserve* const reserve = anira::Core::hard_reserve();
+    ASSERT_NE(reserve, nullptr);
+    EXPECT_EQ(reserve->high_water(), 1U) << "the NORMAL job held the one place";
     stop_host_thread(both);
 }
 

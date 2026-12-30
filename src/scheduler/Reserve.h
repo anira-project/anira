@@ -21,7 +21,8 @@ namespace anira::scheduler {
  * at most the limit(): those threads minus the parallel inferences of every prepared Hard session
  * on them (its instances under worker execution, the shared slots under hybrid), and one when the
  * Hard sessions reserve them all (the change that makes it so logs a Warning). The normal-only
- * threads carry Async alone and need no reserve.
+ * threads carry Async alone and need no reserve (under a realtime ANIRA_THREADS_SHARED there are
+ * none: every thread serves both classes, and NORMAL work rides within the reserve).
  *
  * The threads and the Hard sessions' inferences share one word (the threads in its low half, the
  * inferences in its high half), so that limit() is one load and each change knows exactly what

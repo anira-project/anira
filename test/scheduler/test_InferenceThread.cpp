@@ -579,6 +579,38 @@ TEST(InferenceThreadLists, AnInstanceGivenBackAfterALostRaceIsOwedToBothClasses)
     lists.m_normal.remove(jobs.session());
 }
 
+// The same for a thread that serves REALTIME work while NORMAL work has a thread of its own: its
+// pick that gives an Async load's instance back owes the REALTIME semaphore and the NORMAL one.
+TEST(InferenceThreadLists, ARealtimeThreadsAcrossUnitReachesTheNormalRoute) {
+    scheduler::RunLists lists;
+    auto model = anira_test::slots_only(1);
+    const anira_test::JobStandIn jobs(50, 1, 4);
+    lists.m_realtime.add(jobs.session());
+    ASSERT_TRUE(jobs.push(0, INT64_MAX, model.get()));
+    {
+        scheduler::InferenceThread normal(lists,
+                                          ANIRA_WAIT_BLOCKING,
+                                          scheduler::ThreadGroup::Normal,
+                                          ANIRA_THREAD_NORMAL);
+        normal.enter_lists();  // NORMAL units go to the NORMAL semaphore from here
+        while (lists.m_normal.try_take_unit()) {}  // the join's own unit
+        scheduler::InferenceThread realtime(lists,
+                                            ANIRA_WAIT_BLOCKING,
+                                            scheduler::ThreadGroup::Realtime,
+                                            ANIRA_THREAD_REALTIME);
+        realtime.enter_lists();
+        while (lists.m_realtime.try_take_unit()) {}
+        lists.m_realtime.post(1);  // the job's unit
+        PopAtClaim at{.m_jobs = &jobs};
+        scheduler::RunList::set_pick_seam(&pop_at_claim, &at);
+        EXPECT_FALSE(realtime.execute()) << "the job went to the other popper";
+        scheduler::RunList::set_pick_seam(nullptr, nullptr);
+        EXPECT_TRUE(lists.m_normal.try_take_unit()) << "the NORMAL side got no unit";
+        EXPECT_TRUE(lists.m_realtime.try_take_unit()) << "the REALTIME side got no unit";
+    }
+    lists.m_realtime.remove(jobs.session());
+}
+
 // A thread object is among the lists' users from its making to its destruction, and counted in
 // their counts (the reserve's threads, the NORMAL takers) only from enter_lists(), once: an object
 // made and never entered moves neither the reserve's limit nor the route of NORMAL units.
