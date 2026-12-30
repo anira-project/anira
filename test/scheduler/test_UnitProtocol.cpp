@@ -23,7 +23,10 @@
 //               look and its unit when the chunk may start, RunLists::post_for_chunk), at most two
 //               pending per session, and either with an idle thread's pick between its push and
 //               its look (the driver's push racing a pick: the pick may take the chunk and the
-//               instance the look reads, #337's follow-up); an idle
+//               instance or the hold the look reads, #337's follow-up); a chunk of H pushed and an
+//               idle thread's pick with that push's look inside it, where its scan chose a session,
+//               took a hold or claimed an instance, and the driver's next push behind the look; an
+//               idle
 //               thread's wake (a unit of its semaphore taken, then its pick); a race: idle threads
 //               woken at once, one or two of them picking inside the first's pick (the pick seam:
 //               where its scan chose a session, took the hold of a one-at-a-time session, found
@@ -161,9 +164,12 @@ struct Event {
         Inside,            ///< m_kind picks; the control step m_inner runs inside it at m_point
         InsideFoundEmpty,  ///< m_kind picks; inside it an m_second thread runs m_session's
                            ///< work (one at a time) at Chosen, then at FoundEmpty work of
-                           ///< m_session is pushed and, with
-                           ///< m_three, an idle m_third thread picks
+                           ///< m_session is pushed and, with m_three, an idle m_third thread
+                           ///< picks
         Picks,             ///< (a step only) an idle m_kind thread takes a unit and picks
+        LateLook,          ///< a chunk of H pushed; m_kind picks; inside it at m_point the
+                           ///< push's look, then with m_three another chunk of H pushed
+        Look,              ///< (a step only) the look of H's last push
         End,               ///< a job or chunk of m_session on an m_kind thread ends
         HardUp,            ///< a Hard place added
         HardDown,          ///< a Hard place taken back
@@ -224,6 +230,12 @@ std::string text_of(const Event& event) {
             if (event.m_three) { text << ", " << name_of(event.m_third) << " picks"; }
             break;
         case Event::Type::Picks: text << name_of(event.m_kind) << " picks"; break;
+        case Event::Type::LateLook:
+            text << "push H, " << name_of(event.m_kind) << " picks; inside it at "
+                 << name_of(event.m_point) << ": its look";
+            if (event.m_three) { text << ", push H"; }
+            break;
+        case Event::Type::Look: text << "H's look"; break;
         case Event::Type::End:
             text << "end " << name_of(event.m_session) << " on " << name_of(event.m_kind);
             break;
@@ -307,6 +319,16 @@ std::vector<Event> every_event() {
         // FoundEmpty's window: the work of R2 or of the stateful H, one at a time, runs on the
         // threads that serve REALTIME work, the picker and the others alike.
         if (kind == Kind::Normal) { continue; }
+        // H's look inside a pick of a thread that may take H's chunk.
+        for (const PickSeamPoint point :
+             {PickSeamPoint::Chosen, PickSeamPoint::Held, PickSeamPoint::Claimed}) {
+            for (const bool next : {false, true}) {
+                events.push_back({.m_type = Event::Type::LateLook,
+                                  .m_kind = kind,
+                                  .m_three = next,
+                                  .m_point = point});
+            }
+        }
         for (const Session held : {Session::R2, Session::H}) {
             for (const Kind second : {Kind::Realtime, Kind::Both}) {
                 events.push_back({.m_type = Event::Type::InsideFoundEmpty,
@@ -365,9 +387,8 @@ struct Inside {
 std::array<uint64_t, 5> g_passed{};
 std::array<uint64_t, 5> g_fired{};
 /// How often a pick that found the held ring of R2 or the stateful H empty let it go with work
-/// pushed on it meanwhile
-/// and no unit left on the REALTIME semaphore, the state in which the let-go's owed unit
-/// (RunList::take: `owes || !actor.empty()`) is the job's one.
+/// pushed on it meanwhile and no unit left on the REALTIME semaphore, the state in which the
+/// let-go's owed unit (RunList::take: `owes || !actor.empty()`) is that work's one.
 uint64_t g_let_go_refilled = 0;
 /// How often a pick took H's chunk between its push and its look, and the look posted nothing:
 /// the race the pick's owed unit is for (Taken::m_push_looks_at_claim).
@@ -475,7 +496,16 @@ public:
                 });
             case Event::Type::HardUp: return m_hard < k_most_hard;
             case Event::Type::HardDown: return m_hard > 0;
-            case Event::Type::Picks: return false;  // a step inside a pick only
+            case Event::Type::LateLook: {
+                const Thread* const picker = find(event.m_kind, /*idle=*/true);
+                const uint32_t pushes = event.m_three ? 2 : 1;
+                return picker != nullptr && units(picker->m_object->sleep_list()) > 0 &&
+                       may_submit(Session::H) &&
+                       pending(Session::H) + pushes <=
+                           k_most_pending.at(static_cast<size_t>(Session::H));
+            }
+            case Event::Type::Picks:
+            case Event::Type::Look: return false;  // a step inside a pick only
         }
         return false;
     }
@@ -592,6 +622,10 @@ public:
             case Event::Type::HardDown: return hard(-1);
             case Event::Type::Wake: return runs_a_job(step.m_kind, picker);
             case Event::Type::Picks: return picks(step.m_kind, picker);
+            case Event::Type::Look: {
+                static_cast<void>(look_after_push(Session::H));
+                return true;
+            }
             default: return false;
         }
     }
@@ -614,11 +648,13 @@ private:
             case Event::Type::Wake: return wake(event.m_kind);
             case Event::Type::Race: return race(event);
             case Event::Type::Inside:
-            case Event::Type::InsideFoundEmpty: return inside(event);
+            case Event::Type::InsideFoundEmpty:
+            case Event::Type::LateLook: return inside(event);
             case Event::Type::End: return end(event.m_kind, event.m_session);
             case Event::Type::HardUp: return hard(1);
             case Event::Type::HardDown: return hard(-1);
-            case Event::Type::Picks: return false;  // a step inside a pick only
+            case Event::Type::Picks:
+            case Event::Type::Look: return false;  // a step inside a pick only
         }
         return false;
     }
@@ -644,6 +680,7 @@ private:
             case Event::Type::Submit: return may_submit(step.m_session);
             case Event::Type::HardUp: return m_hard < k_most_hard;
             case Event::Type::HardDown: return m_hard > 0;
+            case Event::Type::Look: return true;  // behind its push, inside the same event
             case Event::Type::Wake:
             case Event::Type::Picks: {
                 const Thread* const other = find(step.m_kind, /*idle=*/true, picker);
@@ -826,9 +863,20 @@ private:
     }
 
     /// A job submitted, or a chunk of H pushed by its driver: pushed, `between`'s wake and pick
-    /// (if any), then the push's post (a job's) or its look and its unit (a chunk's, woken for
-    /// at once: the driver's wake behind its call).
+    /// (if any), then the push's post or look (look_after_push()).
     bool submit(Session session, Thread* between) {
+        if (!push(session)) { return false; }
+        bool took_it = false;
+        if (between != nullptr && between->m_object->sleep_list().try_take_unit()) {
+            take(*between);
+            took_it = between->m_job.has_value() && session_of(*between->m_job) == session;
+        }
+        if (!look_after_push(session) && took_it) { ++g_push_look_spent; }
+        return true;
+    }
+
+    /// A job's or H's chunk's push onto its ring, without what follows it.
+    bool push(Session session) {
         anira::SessionElement& pushed = element(session);
         const bool chunk = session == Session::H;
         const ChunkRef ref{.m_entry = 0,
@@ -840,18 +888,20 @@ private:
             return false;
         }
         ++pending(session);
-        bool took_it = false;
-        if (between != nullptr && between->m_object->sleep_list().try_take_unit()) {
-            take(*between);
-            took_it = between->m_job.has_value() && session_of(*between->m_job) == session;
-        }
-        if (!chunk) {
+        return true;
+    }
+
+    /// What follows a push: a job's post (always), or the look of H's chunk and its unit when
+    /// the chunk may start (woken for at once: the driver's wake behind its call). Whether it
+    /// posted.
+    bool look_after_push(Session session) {
+        const anira::SessionElement& pushed = element(session);
+        if (session != Session::H) {
             m_lists.post_for_job(pushed);
-        } else if (m_lists.post_for_chunk(pushed.m_actor, model_of(session))) {
-            m_lists.m_realtime.wake(1);
-        } else if (took_it) {
-            ++g_push_look_spent;
+            return true;
         }
+        if (!m_lists.post_for_chunk(pushed.m_actor, model_of(session))) { return false; }
+        m_lists.m_realtime.wake(1);
         return true;
     }
 
@@ -942,6 +992,16 @@ private:
         Inside inside{.m_world = this, .m_armed = true, .m_picker = object};
         if (event.m_type == Event::Type::Inside) {
             inside.m_steps.at(inside.m_num_steps++) = {event.m_point, inner_of(event)};
+        } else if (event.m_type == Event::Type::LateLook) {
+            // The push ahead of the pick (the picker holds its unit already); its look inside.
+            if (!push(Session::H)) { return false; }
+            inside.m_steps.at(inside.m_num_steps++) = {event.m_point,
+                                                       Event{.m_type = Event::Type::Look}};
+            if (event.m_three) {
+                inside.m_steps.at(inside.m_num_steps++) = {
+                    event.m_point,
+                    Event{.m_type = Event::Type::Submit, .m_session = Session::H}};
+            }
         } else {
             inside.m_steps.at(inside.m_num_steps++) = {
                 PickSeamPoint::Chosen,

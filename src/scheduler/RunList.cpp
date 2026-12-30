@@ -51,8 +51,8 @@ bool offer_is_open(const SessionElement& session, const ChunkRef& ref) noexcept 
 }
 
 /// The ring head of `session` that a thread could start now, read into `head` and `ref` (with the
-/// ring's tail at that read, `tail`): none
-/// while a thread holds a session whose chunks run one at a time, none for an empty ring, none
+/// ring's tail at that read, `tail`): none while a thread holds a session whose chunks run one at
+/// a time, none for an empty ring, none
 /// for an Async job while every chunk of its session's pool runs one (the thread that gives one
 /// back looks at the list behind its release), none for an Async job while the Hard reserve
 /// (`reserve`, when the job would run on a thread that serves REALTIME work) leaves no place
@@ -331,10 +331,13 @@ bool RunList::take(Reader reader, Taken& out, Reserve* reserve) noexcept {
     const auto owe_for_push_look = [&owes](size_t startable) noexcept {
         if (startable > 1) { owes = true; }
     };
-    // Whether the chunk at `head` was its ring's last at the read of `tail`: its push's look may
-    // still be ahead of this pick. A driver pushes a chunk, looks, then pushes the next, so a
-    // chunk with another behind it at the read had its look before the read (all sequentially
-    // consistent: the look's loads, the next push's tail, the read, this pick's claim).
+    // Whether the chunk at `head` was its ring's last at the scan's read of `tail`, before this
+    // pick's claim: its push's look may still be ahead of the claim. A driver pushes a chunk,
+    // looks, then pushes the next, so a chunk with another behind it at that read had its look
+    // before the read, and so before the claim (all sequentially consistent: the look's loads,
+    // the next push's tail, the read, the claim). A tail read behind the claim (the hold path's
+    // peek) proves nothing: the look may have read the claim and the next push followed it. A
+    // tail only grows, so the scan's read holds for a later head (a holder ran the scan's).
     const auto last_on_ring = [](uint64_t head, uint64_t tail) noexcept {
         return tail <= head + 1;
     };
@@ -423,7 +426,8 @@ bool RunList::take(Reader reader, Taken& out, Reserve* reserve) noexcept {
 #ifdef ANIRA_TEST_SEAMS
             pick_seam(PickSeamPoint::Held);
 #endif
-            if (!actor.peek(chosen_head, chosen_tail, chosen_ref)) {
+            // The scan's tail stays: this peek comes behind the hold (last_on_ring).
+            if (!actor.peek(chosen_head, chosen_ref)) {
                 // Another holder ran the chunk the scan saw. This let-go owes its look as a
                 // taker's does: a push that found the session held meanwhile posted nothing.
 #ifdef ANIRA_TEST_SEAMS

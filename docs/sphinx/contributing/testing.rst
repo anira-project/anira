@@ -64,10 +64,11 @@ directory decides the binary (``test/CMakeLists.txt``).
   ``test/scheduler/test_HardShares.cpp``, #342) reach every small state of the units' protocol of
   the two run lists (thread objects of each kind made and destroyed, Async jobs of both classes, a
   session whose jobs run one at a time, and in two more worlds a Hard session's chunks beside them,
-  pushed by its driver, on an instance or one at a time; picks, races of two and three picks through the pick seam, and inside a
-  pick at each seam point a thread object made or destroyed, a Hard place, a job submitted or a
-  chunk pushed, or another thread's pick and the end of what it took; a pick between a submit's or
-  a driver's push and its look, ends, the Hard places) and of the Hard places across prepares (two
+  pushed by its driver, on an instance or one at a time; picks, races of two and three picks
+  through the pick seam, and inside a pick at each seam point a thread object made or destroyed, a
+  Hard place, a job submitted or a chunk pushed, a driver's look behind its push, or another
+  thread's pick and the end of what it took; a pick between a submit's or a driver's push and its
+  look, ends, the Hard places) and of the Hard places across prepares (two
   handlers' prepares, builds of each kind, failures, destroys, beside threads and Async places), on
   the production objects without a thread, each state by replaying the events that reached it.
   After every event they assert that a semaphore with an idle thread and work its threads may start

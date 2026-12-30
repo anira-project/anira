@@ -703,6 +703,66 @@ TEST(RunList, APickThatTakesAChunkItsPushsLookReadsOwesWhenAnotherMayStart) {
     }
 }
 
+#if defined(ANIRA_TEST_SEAMS)
+namespace {
+
+/// What the pick seam of the test below does once, at `m_point`: the driver's next push behind the
+/// chunk the pick chose, its look done (it read the pick's claim and posted nothing).
+struct PushBehind {
+    const StandIn* m_session = nullptr;
+    anira::engine::Loaded* m_model = nullptr;
+    RunList::PickSeamPoint m_point = RunList::PickSeamPoint::Held;
+    bool m_done = false;
+};
+
+void push_behind(void* context, RunList::PickSeamPoint point) {
+    auto& at = *static_cast<PushBehind*>(context);
+    if (point != at.m_point || at.m_done) { return; }
+    at.m_done = true;
+    ASSERT_TRUE(at.m_session->push(1, 200, at.m_model));
+}
+
+}  // namespace
+
+// The pick's owe for a push's look reads the tail its scan read, before its claim: a chunk pushed
+// behind the one it takes after the claim (the driver's look read the claim, then it pushed the
+// next) leaves the owe. Both claims: the hold of a session whose chunks run one at a time (the
+// tail read again behind the hold would show the chunk behind and owe nothing) and an instance.
+TEST(RunList, APushBehindTheChunkInsideThePickLeavesItsOwe) {
+    for (const bool held : {true, false}) {
+        SCOPED_TRACE(held ? "a hold" : "an instance");
+        auto model = slots_only(1);
+        anira::engine::Loaded* const claimed = held ? nullptr : model.get();
+        const StandIn hard(90, 2, held);
+        const StandIn other(50, 1);
+        RunList list;
+        const RunList::Reader reader = list.acquire_reader();
+        list.add(hard.session());
+        list.add(other.session());
+        ASSERT_TRUE(hard.push(0, 100, claimed));
+        ASSERT_TRUE(other.push(0, 900));
+        PushBehind at{
+            .m_session = &hard,
+            .m_model = claimed,
+            .m_point = held ? RunList::PickSeamPoint::Held : RunList::PickSeamPoint::Claimed};
+        RunList::set_pick_seam(&push_behind, &at);
+        Taken taken;
+        ASSERT_TRUE(list.take(reader, taken));
+        RunList::set_pick_seam(nullptr, nullptr);
+        EXPECT_TRUE(at.m_done);
+        EXPECT_EQ(taken.m_session, &hard.session());
+        EXPECT_EQ(taken.m_entry, 0U);
+        EXPECT_TRUE(taken.m_push_looks_at_claim);
+        EXPECT_EQ(taken.m_owed, anira::scheduler::Owed::Unit)
+            << "the chunk's look read the claim: the other session's chunk has no unit";
+        give_back(taken);
+        while (list.take(reader, taken)) { give_back(taken); }
+        list.remove(hard.session());
+        list.remove(other.session());
+    }
+}
+#endif
+
 // ---- an Async session's jobs ------------------------------------------------------------------
 
 // A job runs on a chunk of its session's pool: with every chunk running one, the next job waits
