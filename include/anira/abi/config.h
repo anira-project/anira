@@ -2223,9 +2223,33 @@ ANIRA_API anira_status ANIRA_CALL anira_job_options_set_pad(anira_job_options* o
                                                             anira_pad_policy policy) ANIRA_NOEXCEPT;
 
 /**
+ * @brief Whether a job starts its handler's stream or continues it. A NEW job's declared state
+ * starts from zeros (a stateful model's State pairs, its engine's own state, the
+ * processor's reset before its inference); a CONTINUE job runs with the state the
+ * stream's previous job left, the stream being the jobs from the handler's latest NEW
+ * submit on. A stateful model's jobs run one at a time in submit order, so a stream's
+ * state passes from one to the next in that order; submits of one stream from several
+ * threads at once order themselves. A job the host cancelled before it ran leaves the
+ * state as it was. Without declared state (a stateless model) the choice changes
+ * nothing. A prepare starts the stream over. In this pre-release a stream carries the
+ * declared state alone: a job has no Streamed slot, so no window spans two jobs
+ * (anira_ticket_info.sequence and discontinuity stay 0).
+ * @param options The options.
+ * @param stream ANIRA_JOB_STREAM_NEW (default) or ANIRA_JOB_STREAM_CONTINUE.
+ * @return ANIRA_OK, or ANIRA_ERROR_INVALID_ARGUMENT for a NULL options or an unknown value.
+ * @par Thread contract
+ * [main-thread]
+ * @since ABI 0.5
+ */
+ANIRA_API anira_status ANIRA_CALL anira_job_options_set_stream(anira_job_options* options,
+                                                               anira_job_stream stream) ANIRA_NOEXCEPT;
+
+/**
  * @brief Sets a per-job extension (host "job"): borrowed, not copied, because submit is
  * ANIRA_NONBLOCKING and copies what it needs into the job record; the consumed-or-fail
- * check runs at submit and fails the ticket, not the handler.
+ * check runs at submit and fails the job, not the handler: the submit succeeds, and the
+ * job ends FAILED at its start, without an inference, on the thread that ends it
+ * (anira_handler_ticket_error: ANIRA_ERROR_EXTENSION_UNCONSUMED).
  * @param options The options.
  * @param ext The payload; BORROWED until every submit that reads the options has returned.
  * @return ANIRA_OK, or ANIRA_ERROR_INVALID_ARGUMENT for a NULL or short header.

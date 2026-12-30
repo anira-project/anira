@@ -34,6 +34,7 @@
 #include "capi_internal.h"
 #include "entry.h"
 #include "handler.h"
+#include "wait_timeout.h"
 
 using anira::scheduler::JobBinding;
 using anira::scheduler::JobError;
@@ -733,7 +734,11 @@ anira_status ANIRA_CALL anira_handler_submit(anira_handler* handler,
         record.m_plan_slot = plan;
         record.m_model =
             session.inference_threads_run_own_executor() ? nullptr : plan->shared_model();
-        record.m_stream = table.next_stream();
+        // The stream (anira_job_options_set_stream): from zeros, or the handler's stream's state.
+        record.m_stream =
+            table.stream_for(options != nullptr && options->m_stream == ANIRA_JOB_STREAM_CONTINUE);
+        record.m_on_end = options != nullptr ? options->m_on_end : nullptr;
+        record.m_on_end_user_data = options != nullptr ? options->m_on_end_user_data : nullptr;
         record.m_user_data.store(job_user_data, std::memory_order::relaxed);
         record.m_status.store(ANIRA_TICKET_PENDING, std::memory_order::relaxed);
         record.m_plan_index.store(plan_index, std::memory_order::relaxed);
@@ -744,8 +749,14 @@ anira_status ANIRA_CALL anira_handler_submit(anira_handler* handler,
         record.m_start_ms.store(-1.0, std::memory_order::relaxed);
         record.m_end_ms.store(-1.0, std::memory_order::relaxed);
         record.m_deadline_ms.store(deadline, std::memory_order::relaxed);
-        record.m_error_status.store(ANIRA_OK, std::memory_order::relaxed);
-        record.m_error.store(static_cast<uint32_t>(JobError::None), std::memory_order::relaxed);
+        // Consumed-or-fail: nothing consumes a job's extension in this pre-release, and the check
+        // fails the job, never the handler. It ends FAILED at its start (JobTable::run), on the
+        // thread that ends jobs, never inside this call.
+        record.m_error_status.store(unconsumed ? ANIRA_ERROR_EXTENSION_UNCONSUMED : ANIRA_OK,
+                                    std::memory_order::relaxed);
+        record.m_error.store(
+            static_cast<uint32_t>(unconsumed ? JobError::ExtensionUnconsumed : JobError::None),
+            std::memory_order::relaxed);
     });
     if (!leased) {
         // Every reader slot of the plan table is held by a submit at once: call again.
@@ -758,13 +769,6 @@ anira_status ANIRA_CALL anira_handler_submit(anira_handler* handler,
     const uint32_t slot = *claimed;
     const anira_ticket ticket = table.ticket_of_claimed(slot);
     table.publish(slot);
-    if (unconsumed) {
-        // Consumed-or-fail: nothing consumes a job's extension in this pre-release, and the check
-        // fails the ticket, never the handler.
-        table.fail_published(slot, JobError::ExtensionUnconsumed, ANIRA_ERROR_EXTENSION_UNCONSUMED);
-        *out = ticket;
-        return ANIRA_OK;
-    }
     const anira::scheduler::ChunkRef ref{
         .m_entry = slot,
         .m_offer = anira::scheduler::ChunkRef::k_job | JobTable::generation_of(ticket),
@@ -789,6 +793,26 @@ anira_ticket_status ANIRA_CALL anira_handler_ticket_status(const anira_handler* 
     const auto status =
         static_cast<anira_ticket_status>(open.m_record->m_status.load(std::memory_order::relaxed));
     return still(open, ticket) ? status : ANIRA_TICKET_FAILED;
+}
+
+anira_ticket_status ANIRA_CALL anira_handler_ticket_wait(const anira_handler* handler,
+                                                         anira_ticket ticket,
+                                                         double timeout_ms) ANIRA_NOEXCEPT {
+    const JobsOf jobs = jobs_of(handler);
+    if (jobs.m_session == nullptr || !anira::capi::accepted_timeout(timeout_ms)) {
+        return ANIRA_TICKET_FAILED;
+    }
+    JobTable& table = jobs.m_session->jobs();
+    // The job has ended, or its ticket names it no more (closed by another thread): the status
+    // answers either.
+    const auto ended_or_gone = [&table, ticket]() noexcept {
+        const std::optional<uint32_t> word = table.open_word(ticket);
+        return !word.has_value() || ended(*word);
+    };
+    static_cast<void>(
+        table.wait_for_end(ended_or_gone,
+                           anira::capi::wait_deadline(anira::capi::wait_budget(timeout_ms))));
+    return anira_handler_ticket_status(handler, ticket);
 }
 
 anira_status ANIRA_CALL anira_handler_ticket_info(const anira_handler* handler,
@@ -993,6 +1017,40 @@ anira_status ANIRA_CALL anira_handler_ticket_close(anira_handler* handler, anira
     const JobsOf jobs = jobs_of(handler);
     if (jobs.m_session == nullptr) { return jobs.m_status; }
     return jobs.m_session->jobs().close(ticket);
+}
+
+anira_status ANIRA_CALL anira_handler_ended(const anira_handler* handler,
+                                            anira_ticket* out,
+                                            uint32_t* count) ANIRA_NOEXCEPT ANIRA_NONBLOCKING {
+    if (count == nullptr) { return ANIRA_ERROR_INVALID_ARGUMENT; }
+    const JobsOf jobs = jobs_of(handler);
+    if (jobs.m_session == nullptr) { return jobs.m_status; }
+    const JobTable& table = jobs.m_session->jobs();
+    if (out == nullptr) {
+        *count = table.count_ended();
+        return ANIRA_OK;
+    }
+    const JobTable::Ended listed = table.ended(out, *count);
+    if (!listed.m_more) {
+        *count = listed.m_written;
+        return ANIRA_OK;
+    }
+    // More than fit: the count of them, at least one past the capacity (a ticket closed since
+    // the listing may have left the count below it).
+    *count = std::max(table.count_ended(), listed.m_written + 1);
+    return ANIRA_INCOMPLETE;
+}
+
+anira_status ANIRA_CALL anira_handler_wait_ended(const anira_handler* handler,
+                                                 double timeout_ms) ANIRA_NOEXCEPT {
+    if (!anira::capi::accepted_timeout(timeout_ms)) { return ANIRA_ERROR_INVALID_ARGUMENT; }
+    const JobsOf jobs = jobs_of(handler);
+    if (jobs.m_session == nullptr) { return jobs.m_status; }
+    JobTable& table = jobs.m_session->jobs();
+    const bool any =
+        table.wait_for_end([&table]() noexcept { return table.any_ended(); },
+                           anira::capi::wait_deadline(anira::capi::wait_budget(timeout_ms)));
+    return any ? ANIRA_OK : ANIRA_TIMEOUT;
 }
 
 anira_status ANIRA_CALL anira_handler_job_counts(const anira_handler* handler,

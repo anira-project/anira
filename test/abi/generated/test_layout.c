@@ -102,6 +102,8 @@ _Static_assert(sizeof(anira_ticket_status) == 4, "anira_ticket_status is a 32-bi
 _Static_assert(ANIRA_TICKET_STATUS_FORCE32 == 0x7fffffff, "anira_ticket_status terminator");
 _Static_assert(sizeof(anira_pad_policy) == 4, "anira_pad_policy is a 32-bit enum");
 _Static_assert(ANIRA_PAD_POLICY_FORCE32 == 0x7fffffff, "anira_pad_policy terminator");
+_Static_assert(sizeof(anira_job_stream) == 4, "anira_job_stream is a 32-bit enum");
+_Static_assert(ANIRA_JOB_STREAM_FORCE32 == 0x7fffffff, "anira_job_stream terminator");
 _Static_assert(sizeof(anira_engine) == 4, "anira_engine is a 32-bit enum");
 _Static_assert(ANIRA_ENGINE_FORCE32 == 0x7fffffff, "anira_engine terminator");
 _Static_assert(sizeof(anira_provider) == 4, "anira_provider is a 32-bit enum");

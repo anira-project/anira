@@ -124,6 +124,7 @@ export interface AbiModule {
   _anira_job_options_set_head_trim(_0: number, _1: number, _2: number): number
   _anira_job_options_set_tail_flush(_0: number, _1: number): number
   _anira_job_options_set_pad(_0: number, _1: number): number
+  _anira_job_options_set_stream(_0: number, _1: number): number
   _anira_job_options_set_ext(_0: number, _1: number): number
   _anira_job_options_set_ext_json(_0: number, _1: number, _2: number, _3: number): number
   _anira_job_options_destroy(_0: number): void
@@ -275,8 +276,10 @@ export interface AbiModule {
   _anira_handler_process_multi_wait(_0: number, _1: number, _2: number, _3: number, _4: number, _5: number, _6: number): number
   _anira_handler_pop_data_wait(_0: number, _1: number, _2: number, _3: number, _4: number): number
   _anira_handler_pop_data_multi_wait(_0: number, _1: number, _2: number, _3: number, _4: number): number
+  _anira_job_options_set_on_end(_0: number, _1: number, _2: number): number
   _anira_handler_submit(_0: number, _1: number, _2: number, _3: number, _4: number, _5: number, _6: number, _7: number, _8: number): number
   _anira_handler_ticket_status(_0: number, _1: number): number
+  _anira_handler_ticket_wait(_0: number, _1: number, _2: number): number
   _anira_handler_ticket_info(_0: number, _1: number, _2: number): number
   _anira_handler_ticket_error(_0: number, _1: number, _2: number): number
   _anira_handler_ticket_user_data(_0: number, _1: number, _2: number): number
@@ -285,6 +288,8 @@ export interface AbiModule {
   _anira_handler_ticket_output_extent(_0: number, _1: number, _2: number, _3: number): number
   _anira_handler_ticket_cancel(_0: number, _1: number): number
   _anira_handler_ticket_close(_0: number, _1: number): number
+  _anira_handler_ended(_0: number, _1: number, _2: number): number
+  _anira_handler_wait_ended(_0: number, _1: number): number
   _anira_handler_job_counts(_0: number, _1: number): number
   _anira_handler_allocate_input(_0: number, _1: number, _2: number, _3: number, _4: number, _5: number, _6: number): number
   _anira_handler_allocate_output(_0: number, _1: number, _2: number, _3: number, _4: number, _5: number, _6: number): number
@@ -3633,9 +3638,39 @@ export class AniraBindings {
   }
 
   /**
+   * Whether a job starts its handler's stream or continues it. A NEW job's declared state
+   * starts from zeros (a stateful model's State pairs, its engine's own state, the
+   * processor's reset before its inference); a CONTINUE job runs with the state the
+   * stream's previous job left, the stream being the jobs from the handler's latest NEW
+   * submit on. A stateful model's jobs run one at a time in submit order, so a stream's
+   * state passes from one to the next in that order; submits of one stream from several
+   * threads at once order themselves. A job the host cancelled before it ran leaves the
+   * state as it was. Without declared state (a stateless model) the choice changes
+   * nothing. A prepare starts the stream over. In this pre-release a stream carries the
+   * declared state alone: a job has no Streamed slot, so no window spans two jobs
+   * (anira_ticket_info.sequence and discontinuity stay 0).
+   *
+   * @param options The options.
+   * @param stream ANIRA_JOB_STREAM_NEW (default) or ANIRA_JOB_STREAM_CONTINUE.
+   * @returns ANIRA_OK, or ANIRA_ERROR_INVALID_ARGUMENT for a NULL options or an unknown
+   *   value. A failed status throws an AniraError.
+   * Thread: [main-thread]
+   */
+  anira_job_options_set_stream(options: number, stream: number): number {
+    const m = this.module
+    return checkStatus(
+      m,
+      m._anira_job_options_set_stream(options, stream),
+      'anira_job_options_set_stream'
+    )
+  }
+
+  /**
    * Sets a per-job extension (host "job"): borrowed, not copied, because submit is
    * ANIRA_NONBLOCKING and copies what it needs into the job record; the consumed-or-fail
-   * check runs at submit and fails the ticket, not the handler.
+   * check runs at submit and fails the job, not the handler: the submit succeeds, and the
+   * job ends FAILED at its start, without an inference, on the thread that ends it
+   * (anira_handler_ticket_error: ANIRA_ERROR_EXTENSION_UNCONSUMED).
    *
    * @param options The options.
    * @param ext The payload; BORROWED until every submit that reads the options has
@@ -8144,6 +8179,30 @@ export class AniraBindings {
   }
 
   /**
+   * The wake of the end of every job submitted with these options (anira_job_end_fn): the
+   * pair is copied into the job's record at its submit, so the options may change
+   * afterwards. Natively only: on WebAssembly no thread of the page may run it (a parked
+   * Worker's realm is not the host's), and a host there looks with anira_handler_ended or
+   * waits on its own schedule.
+   *
+   * @param options The options.
+   * @param fn The wake, or NULL for none (default).
+   * @param user_data Handed to fn as it is; never read by anira.
+   * @returns ANIRA_OK; ANIRA_ERROR_INVALID_ARGUMENT for a NULL options;
+   *   ANIRA_ERROR_NOT_SUPPORTED on WebAssembly for a non-NULL fn (NULL clears, and
+   *   succeeds). A failed status throws an AniraError.
+   * Thread: [main-thread]
+   */
+  anira_job_options_set_on_end(options: number, fn: number, user_data: number): number {
+    const m = this.module
+    return checkStatus(
+      m,
+      m._anira_job_options_set_on_end(options, fn, user_data),
+      'anira_job_options_set_on_end'
+    )
+  }
+
+  /**
    * Submits a job and hands out its ticket, from any thread, a host's audio thread
    * included: the tensors are checked against their slots (domain, rank, extents, dtype,
    * flags, the window), a free ticket is claimed, the descriptors are copied into the
@@ -8260,6 +8319,34 @@ export class AniraBindings {
   anira_handler_ticket_status(handler: number, ticket: number): number {
     const m = this.module
     return m._anira_handler_ticket_status(handler, ticket) >>> 0
+  }
+
+  /**
+   * Waits for one job to end and answers its status, as anira_handler_ticket_status does.
+   * Natively the wait is the one of ANIRA_WAIT_BLOCKING (a short spin, then a sleep on
+   * the handler's end signal, which every end of its jobs wakes, a slice at a time); on
+   * WebAssembly it polls, as the driver thread's wait does, and a page's main thread must
+   * not wait. Any number of threads may wait at once, for one ticket or for several.
+   * Never from a thread that pumps the inference (anira_inference_thread_execute), which
+   * would wait for itself, nor from a callback of anira (on_end included), nor beside a
+   * prepare or destroy of the handler, which are control entries. It neither closes nor
+   * cancels.
+   *
+   * @param handler A handler prepared under an Async contract.
+   * @param ticket A ticket anira_handler_submit handed out.
+   * @param timeout_ms How long to wait for the job's end, counted from the start of the
+   *   call: 0 or more milliseconds (0 looks once; a value at or above 1e12 is without
+   *   limit), or ANIRA_WAIT_FOREVER, without limit. Any other negative value and NaN answer
+   *   ANIRA_TICKET_FAILED.
+   * @returns The job's final status once it has ended; ANIRA_TICKET_PENDING at the
+   *   timeout; ANIRA_TICKET_FAILED for a NULL or unprepared handler, a Hard handler,
+   *   ANIRA_TICKET_INVALID, a stale ticket (closed, its slot taken by a later job), and a
+   *   timeout the parameter refuses.
+   * Thread: [thread-safe]
+   */
+  anira_handler_ticket_wait(handler: number, ticket: number, timeout_ms: number): number {
+    const m = this.module
+    return m._anira_handler_ticket_wait(handler, ticket, timeout_ms) >>> 0
   }
 
   /**
@@ -8487,6 +8574,69 @@ export class AniraBindings {
       m,
       m._anira_handler_ticket_close(handler, ticket),
       'anira_handler_ticket_close'
+    )
+  }
+
+  /**
+   * The open tickets whose jobs have ended, earliest end first, with the count protocol
+   * of anira_handler_get_latencies. A ticket is listed from its job's end until the host
+   * closes it (anira_handler_ticket_close): there is no flag of having been reported, so
+   * any thread may call this, and two threads calling it at once see the same tickets; a
+   * reap loop progresses by closing what it read. A ticket closed while its job was
+   * pending is not listed (its slot frees at the job's end). The tickets are read one at
+   * a time while jobs end and close: one that ends or is closed during the call may or
+   * may not be listed, and a listed one may be closed by another thread before the caller
+   * reads it (its accessors then answer ANIRA_ERROR_TICKET_STALE). No allocation, no
+   * lock: the call reads every slot of the table once per ticket it lists.
+   *
+   * @param handler A handler prepared under an Async contract.
+   * @param out Receives the tickets, earliest end first; or NULL to ask for the count.
+   * @param count In: the capacity of out; out: the number of open tickets that have
+   *   ended.
+   * @returns ANIRA_OK; ANIRA_INCOMPLETE when out is too short (count holds the number of
+   *   ended open tickets, the earliest capacity ones are written);
+   *   ANIRA_ERROR_INVALID_ARGUMENT for a NULL handler or count; ANIRA_ERROR_NOT_PREPARED;
+   *   ANIRA_ERROR_WRONG_CONTRACT. A failed status throws an AniraError.
+   * Thread: [thread-safe] [callback-safe] ANIRA_NONBLOCKING
+   */
+  anira_handler_ended(handler: number, out: number, count: number): number {
+    const m = this.module
+    return checkStatus(
+      m,
+      m._anira_handler_ended(handler, out, count),
+      'anira_handler_ended'
+    )
+  }
+
+  /**
+   * Waits until an open ticket of the handler has ended: level-triggered, it returns at
+   * once while such a ticket is open (listed by anira_handler_ended), so no end is lost
+   * to a waiter that looked late, and a loop of wait_ended, ended and
+   * anira_handler_ticket_close progresses by closing. Natively the wait is the one of
+   * ANIRA_WAIT_BLOCKING (a short spin, then a sleep on the handler's end signal, a slice
+   * at a time); on WebAssembly it polls, and a page's main thread must not wait. Any
+   * number of threads may wait at once; one end wakes them all, and each that wakes finds
+   * the ticket still open unless another closed it first. Never from a thread that pumps
+   * the inference (anira_inference_thread_execute), from a callback of anira (on_end
+   * included), or beside a prepare or destroy of the handler.
+   *
+   * @param handler A handler prepared under an Async contract.
+   * @param timeout_ms How long to wait for an end, counted from the start of the call: 0
+   *   or more milliseconds (0 looks once; a value at or above 1e12 is without limit), or
+   *   ANIRA_WAIT_FOREVER, without limit. Any other negative value and NaN are
+   *   ANIRA_ERROR_INVALID_ARGUMENT.
+   * @returns ANIRA_OK while an ended ticket is open (at once, or when a job ends within
+   *   the timeout); ANIRA_TIMEOUT at the timeout; ANIRA_ERROR_INVALID_ARGUMENT for a NULL
+   *   handler or a timeout the parameter refuses; ANIRA_ERROR_NOT_PREPARED;
+   *   ANIRA_ERROR_WRONG_CONTRACT. A failed status throws an AniraError.
+   * Thread: [thread-safe]
+   */
+  anira_handler_wait_ended(handler: number, timeout_ms: number): number {
+    const m = this.module
+    return checkStatus(
+      m,
+      m._anira_handler_wait_ended(handler, timeout_ms),
+      'anira_handler_wait_ended'
     )
   }
 

@@ -82,6 +82,8 @@ static_assert(std::is_same_v<std::underlying_type_t<anira_ticket_status>, int32_
               "anira_ticket_status has the underlying type int32_t");
 static_assert(std::is_same_v<std::underlying_type_t<anira_pad_policy>, int32_t>,
               "anira_pad_policy has the underlying type int32_t");
+static_assert(std::is_same_v<std::underlying_type_t<anira_job_stream>, int32_t>,
+              "anira_job_stream has the underlying type int32_t");
 static_assert(std::is_same_v<std::underlying_type_t<anira_engine>, int32_t>,
               "anira_engine has the underlying type int32_t");
 static_assert(std::is_same_v<std::underlying_type_t<anira_provider>, int32_t>,

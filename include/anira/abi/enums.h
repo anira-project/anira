@@ -1317,6 +1317,28 @@ typedef enum anira_pad_policy {
 } anira_pad_policy;
 
 /**
+ * @brief Where an Async job's declared state starts (anira_job_options_set_stream): a stateful
+ * model's State pairs, an engine's own state and the processor's reset.
+ */
+#ifdef __cplusplus
+typedef enum anira_job_stream : int32_t {
+#else
+typedef enum anira_job_stream {
+#endif
+    /**
+     * The job starts a stream (default): the declared state starts from zeros at its inference.
+     */
+    ANIRA_JOB_STREAM_NEW = 0,
+    /**
+     * The job continues the handler's stream: it runs with the declared state the stream's
+     * previous job left, the stream's jobs one at a time in submit order (a stateful model's).
+     * A first job of a prepare continues nothing and starts from zeros.
+     */
+    ANIRA_JOB_STREAM_CONTINUE = 1,
+    ANIRA_JOB_STREAM_FORCE32 = 0x7fffffff
+} anira_job_stream;
+
+/**
  * @brief The ticket value that names no job; every failed submit writes it.
  */
 #define ANIRA_TICKET_INVALID 0u
