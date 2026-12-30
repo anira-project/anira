@@ -378,12 +378,11 @@ public:
     /**
      * @brief Frees the core if nothing uses it
      *
-     * Deletes the core when no session is registered, no pool thread exists, no user-managed
-     * inference thread object exists (make_inference_thread(): from its making to its
-     * destruction, started or not, RunLists::m_objects) and no thread is inside its loop. The
-     * next call
-     * into the core creates a fresh core. Called from the library-unload hook after
-     * shutdown(), so that a plugin's load/unload cycle leaves no memory behind.
+     * Deletes the core when no session, context or handler is registered, no pool thread
+     * exists, no user-managed inference thread object exists (make_inference_thread(): from its
+     * making to its destruction, started or not, RunLists::m_objects) and no thread is inside
+     * its loop. The next call into the core creates a fresh core. Called from the library-unload
+     * hook after shutdown(), so that a plugin's load/unload cycle leaves no memory behind.
      *
      * @warning Only safe when no other thread can call into anira concurrently (which is
      *          the case at library unload). Never blocks: if the lifecycle lock is held by
@@ -1128,12 +1127,13 @@ public:
     static void reset_session(const std::shared_ptr<SessionElement>& session);
 
     /**
-     * @brief Factory for a user-owned InferenceThread bound to the core's run list.
+     * @brief Factory for a user-owned InferenceThread bound to the core's run lists.
      *
      * Returns a new InferenceThread whose lifecycle is fully managed by the caller.
      * The thread is not started automatically — call start() on the returned object
-     * to begin processing. The caller must also call stop() (or simply destroy the
-     * object) before program exit — and, for a plugin, before its library is unloaded:
+     * to begin processing. The caller must also call stop() (or destroy the object through
+     * destroy_inference_thread(), which counts it out of the lists under the lifecycle lock)
+     * before program exit — and, for a plugin, before its library is unloaded:
      * the unload hook joins only the core's own pool (it waits for an inference in flight
      * on such a thread too, and aborts with a message when one is still running).
      *

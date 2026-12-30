@@ -100,6 +100,12 @@ anira_bool ANIRA_CALL anira_inference_thread_is_running(const anira_inference_th
 
 void ANIRA_CALL anira_inference_thread_destroy(anira_inference_thread* thread) ANIRA_NOEXCEPT try {
     if (thread == nullptr) { return; }
+    // An earlier destroy that destroyed the object but failed behind it (the reserve's Warning
+    // could not be built) left the wrapper alone.
+    if (thread->m_thread == nullptr) {
+        delete thread;
+        return;
+    }
 #ifdef __EMSCRIPTEN__
     // The main instance cannot join a Worker: the object goes only once the Worker has
     // left the loop (stop() requested it; has_exited reports it).

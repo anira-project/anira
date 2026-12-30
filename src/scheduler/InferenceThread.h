@@ -71,7 +71,7 @@ const char* thread_name(ThreadGroup group) noexcept;
 class InferenceThread {
 public:
     /**
-     * @brief An inference thread over a run list
+     * @brief An inference thread over the core's run lists
      *
      * The thread is not started automatically and must be explicitly started using the start()
      * method.

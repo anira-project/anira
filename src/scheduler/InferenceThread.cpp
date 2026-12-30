@@ -135,6 +135,22 @@ const char* thread_name(ThreadGroup group) noexcept {
     return group == ThreadGroup::Realtime ? "anira-realtime" : "anira-normal";
 }
 
+namespace {
+
+/// The object's reader slot of the NORMAL list, its second: a throw (no memory for the slot) gives
+/// the first one back before it leaves, since the destructor of an object whose constructor threw
+/// does not run.
+RunList::Reader acquire_second_reader(RunLists& lists, RunList::Reader first) {
+    try {
+        return lists.m_normal.acquire_reader();
+    } catch (...) {
+        lists.m_realtime.release_reader(first);
+        throw;
+    }
+}
+
+}  // namespace
+
 InferenceThread::InferenceThread(RunLists& lists,
                                  anira_wait_strategy wait_strategy,
                                  ThreadGroup group,
@@ -144,7 +160,7 @@ InferenceThread::InferenceThread(RunLists& lists,
     : m_lists(lists)
     , m_object(lists)
     , m_realtime_reader(lists.m_realtime.acquire_reader())
-    , m_normal_reader(lists.m_normal.acquire_reader())
+    , m_normal_reader(acquire_second_reader(lists, m_realtime_reader))
     , m_wait_strategy(wait_strategy)
     , m_group(group)
     , m_policy(policy.value_or(capi::resolved_policy(ANIRA_THREAD_POLICY_INIT, group)))

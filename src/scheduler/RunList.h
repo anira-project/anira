@@ -68,8 +68,10 @@
  *   the reserve and the hold, then looks at both lists; then the instance, and looks again
  *   (InferenceThread::run_job, InferenceThread::look_and_post);
  * - by the control thread, for each place the Hard reserve's limit gains (a Hard session
- *   released, a thread that serves REALTIME work made), and on the new route of NORMAL units for
- *   each thread that may sleep there when a thread object's making or destruction moves it.
+ *   released or re-prepared with a smaller share, a thread that serves REALTIME work counted in),
+ *   and on the new route of NORMAL units for each thread that may sleep there when a thread
+ *   object's count in (a host's at its making, a group's at its start) or out (at its
+ *   destruction) moves it.
  * A look posts one unit even when it finds two chunks (the one its release made startable and
  * the one whose unit its pick consumed): the thread that takes it looks behind its own chunk in
  * turn, so the chain reaches every chunk. A thread inside its loop takes the unit itself at its
