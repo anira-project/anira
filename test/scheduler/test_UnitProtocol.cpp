@@ -23,8 +23,12 @@
 //               counted in or out, which may move the route of NORMAL units, a Hard place added or
 //               taken back, where its scan chose a session or claimed an instance; a job
 //               submitted, or another thread's pick and its job's end, at any of the four
-//               points); a job's end; a Hard session's places added or taken back
-//               (RunLists::add_hard), at most two;
+//               points); FoundEmpty's window (another thread runs R2's job where the pick chose
+//               R2, then where it found R2's held ring empty a job of R2 is submitted and a third
+//               thread may pick: the pick lets R2 go with a job on its ring; a race or a single
+//               step armed at FoundEmpty reaches it only so, and runs behind the pick otherwise); a
+//               job's end; a Hard session's places added or taken back (RunLists::add_hard), at
+//               most two;
 //   after each  the invariant of the units (spurious ones allowed, a missing one never): a
 //               semaphore with an idle thread object asleep on it and a job its threads may start
 //               now holds a unit; and a place of the Hard reserve claimed only within its limit;
@@ -328,23 +332,26 @@ struct Inside {
 };
 
 /// How often a pick of a race or of a step inside one passed each seam point, and how often
-/// something armed there ran, over the search: each point must have had both, or the search did
-/// not reach that leg of RunList::take with something that can break it.
+/// something ran there (a race's other picks, a step that applied), over the search: each point
+/// must have had both, or the search did not reach that leg of RunList::take with something that
+/// can break it.
 std::array<uint64_t, 5> g_passed{};
 std::array<uint64_t, 5> g_fired{};
 /// How often a pick that found R2's held ring empty let it go with a job pushed on it meanwhile
-/// (RunList::take's let-go then owes a unit: `owes || !actor.empty()`).
+/// and no unit left on the REALTIME semaphore, the state in which the let-go's owed unit
+/// (RunList::take: `owes || !actor.empty()`) is the job's one.
 uint64_t g_let_go_refilled = 0;
 
-bool r2_queued(const World& world);
+bool r2_queued_without_unit(World& world);
 
 void run_inside(void* context, PickSeamPoint point) {
     ++g_passed.at(static_cast<size_t>(point));
     auto& inside = *static_cast<Inside*>(context);
     if (!inside.m_armed || point != inside.m_point) { return; }
-    ++g_fired.at(static_cast<size_t>(point));
     inside.run(point);
-    if (point == PickSeamPoint::FoundEmpty && r2_queued(*inside.m_world)) { ++g_let_go_refilled; }
+    if (point == PickSeamPoint::FoundEmpty && r2_queued_without_unit(*inside.m_world)) {
+        ++g_let_go_refilled;
+    }
 }
 
 /// The world a path builds.
@@ -526,8 +533,10 @@ public:
         return key;
     }
 
-    /// Whether R2's ring holds a job.
-    bool r2_queued() const { return !m_r2.session().m_actor.empty(); }
+    /// Whether R2's ring holds a job and the REALTIME semaphore no unit.
+    bool r2_queued_without_unit() {
+        return !m_r2.session().m_actor.empty() && units(m_lists.m_realtime) == 0;
+    }
 
     /// A control step inside a pick (Inside::run): whether it applied.
     bool control(const Event& step, const InferenceThread* picker, bool picker_holds_unit) {
@@ -910,13 +919,17 @@ void Inside::run(std::optional<PickSeamPoint> point) {
         for (size_t i = 0; i < m_count; ++i) {
             m_took.at(i) = m_others.at(i)->pick(m_taken.at(i), /*looping=*/false);
         }
+        if (point.has_value()) { ++g_fired.at(static_cast<size_t>(*point)); }
         return;
     }
     while (m_next_step < m_num_steps &&
            (!point.has_value() || m_steps.at(m_next_step).first == *point)) {
         if (point.has_value() && *point != PickSeamPoint::Claimed) { m_ran_ahead = true; }
-        static_cast<void>(
-            m_world->control(m_steps.at(m_next_step).second, m_picker, point.has_value()));
+        // The picker took its unit before its pick: inside it or behind it alike.
+        const bool applied = m_world->control(m_steps.at(m_next_step).second,
+                                              m_picker,
+                                              /*picker_holds_unit=*/true);
+        if (applied && point.has_value()) { ++g_fired.at(static_cast<size_t>(*point)); }
         ++m_next_step;
     }
     // The next step armed at its point.
@@ -926,8 +939,8 @@ void Inside::run(std::optional<PickSeamPoint> point) {
     }
 }
 
-bool r2_queued(const World& world) {
-    return world.r2_queued();
+bool r2_queued_without_unit(World& world) {
+    return world.r2_queued_without_unit();
 }
 
 /// The world reset and the path replayed on it; false when a step did not apply or the state
@@ -996,10 +1009,15 @@ TEST(UnitProtocol, EverySmallStateKeepsAUnitForWorkAThreadMayStart) {
         EXPECT_GT(g_fired.at(static_cast<size_t>(point)), 0U)
             << "nothing ran inside a pick at " << name_of(point);
     }
-    // The let-go behind FoundEmpty with a job on the ring. Its owed unit is not needed for a job
-    // since a submit posts always (RunLists::post_for_job): it guards a one-at-a-time session's
-    // Hard chunk, whose push posts nothing while the session is held, outside this search.
-    EXPECT_GT(g_let_go_refilled, 0U) << "no pick let R2 go with a job pushed on its ring";
+    // The let-go behind FoundEmpty with a job on the ring and no unit left for it. Its owed unit
+    // is not needed within this search: the search's scans are atomic, and the holder's rescan
+    // behind its let-go takes the job (nothing in the window makes R's higher-ranked job
+    // startable). It covers a rescan that takes a higher-ranked chunk whose unit a pick in the
+    // middle of a scan spent (a scan is no snapshot), and a one-at-a-time session's Hard chunk,
+    // whose push posts nothing while the session is held (RunList.ALetGoInsideAPickOwesAUnitFor-
+    // TheChunkBehindIt); both outside this search.
+    EXPECT_GT(g_let_go_refilled, 0U)
+        << "no pick let R2 go with a job pushed on its ring and no unit for it";
     RecordProperty("states", static_cast<int>(states));
     std::printf(
         "[ UnitProtocol ] %zu states; something ran inside a pick at Chosen %llu, Held %llu, "
