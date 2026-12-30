@@ -384,10 +384,10 @@ TEST(RunList, ASecondUserOfOneSlotReadsNothingAndTheGracePeriodWaitsForTheFirst)
 #if defined(ANIRA_TEST_SEAMS)
 namespace {
 
-/// What the pick seam of the test below does: at the hold, it empties the held session's ring
+/// What the pick seam of the tests below does: at the hold, it empties the held session's ring
 /// as another holder would have; when the pick found it empty, it pushes a chunk on it, as a
-/// driver thread that finds the session held would (its look posts nothing), and one on a session
-/// of a higher priority, which the pick's scan then takes.
+/// driver thread that finds the session held would (its look posts nothing), and, with
+/// `m_higher`, one on a session of a higher priority, which the pick's scan then takes.
 struct AtTheHold {
     const StandIn* m_held = nullptr;
     const StandIn* m_higher = nullptr;
@@ -399,7 +399,8 @@ void at_the_hold(void* context, RunList::PickSeamPoint point) {
     if (point != RunList::PickSeamPoint::Held && point != RunList::PickSeamPoint::FoundEmpty) {
         return;
     }
-    ++at.m_points;
+    // Once each: the rescan behind the let-go passes Held again and takes what it finds.
+    if (++at.m_points > 2) { return; }
     if (point == RunList::PickSeamPoint::Held) {
         uint64_t head = 0;
         ChunkRef ref;
@@ -408,16 +409,16 @@ void at_the_hold(void* context, RunList::PickSeamPoint point) {
         return;
     }
     ASSERT_TRUE(at.m_held->push(1, 200));
-    ASSERT_TRUE(at.m_higher->push(0, 300));
+    if (at.m_higher != nullptr) { ASSERT_TRUE(at.m_higher->push(0, 300)); }
 }
 
 }  // namespace
 
-// A pick that lets a held session go because another holder ran the chunk its scan saw owes a
-// unit when the ring is not empty behind its let-go: a push that found the session held posted
-// nothing, and the pick takes another session's chunk. The owe is the scan's (behind the let-go
-// it counts the held session's chunk beside the one it takes); #337's own owe at the let-go went.
-TEST(RunList, ALetGoInsideAPickOwesAUnitForTheChunkBehindIt) {
+// A pick that lets a held session go because another holder ran the chunk its scan saw, and then
+// takes another session's chunk, owes a unit for the chunk behind its let-go: a push that found
+// the session held posted nothing. The owe is the scan's (behind the let-go it counts the held
+// session's chunk beside the one it takes).
+TEST(RunList, APickThatLetsAHeldSessionGoAndTakesAnotherOwesForTheChunkBehindIt) {
     const StandIn held(80, 2, /*one_at_a_time=*/true);
     const StandIn higher(99, 1);
     RunList list;
@@ -440,6 +441,30 @@ TEST(RunList, ALetGoInsideAPickOwesAUnitForTheChunkBehindIt) {
     give_back(taken);
     list.remove(held.session());
     list.remove(higher.session());
+}
+
+// The complement: the chunk behind the let-go alone may start, and the pick's rescan takes it
+// itself (holding the session again) and owes nothing. #337's own owe at the let-go (a ring not
+// empty behind it) went with the scan's rule: it owed a spurious unit here.
+TEST(RunList, APickThatLetsAHeldSessionGoTakesTheChunkBehindItItself) {
+    const StandIn held(80, 2, /*one_at_a_time=*/true);
+    RunList list;
+    const RunList::Reader reader = list.acquire_reader();
+    list.add(held.session());
+    ASSERT_TRUE(held.push(0, 100));
+    AtTheHold at{.m_held = &held};
+    RunList::set_pick_seam(&at_the_hold, &at);
+    Taken taken;
+    const bool took = list.take(reader, taken);
+    RunList::set_pick_seam(nullptr, nullptr);
+    EXPECT_EQ(at.m_points, 2 + 1) << "the rescan's hold passes Held again";
+    ASSERT_TRUE(took);
+    EXPECT_EQ(taken.m_session, &held.session());
+    EXPECT_EQ(taken.m_entry, 1U);
+    EXPECT_TRUE(taken.m_held);
+    EXPECT_EQ(taken.m_owed, anira::scheduler::Owed::Nothing);
+    give_back(taken);
+    list.remove(held.session());
 }
 
 namespace {
@@ -784,6 +809,8 @@ TEST(RunList, AHardChunkPushedBehindAScansReadIsOwedByThePickThatTookAnother) {
     EXPECT_EQ(at.m_taken.m_owed, anira::scheduler::Owed::Unit)
         << "H2's chunk is left without a unit";
     EXPECT_FALSE(took) << "the first pick read H2 ahead of the push and H1 behind the second pick";
+    EXPECT_EQ(taken.m_owed, anira::scheduler::Owed::Nothing)
+        << "the first pick drops its unit: the second pick's is H2's chunk's only one";
     give_back(at.m_taken);
     while (list.take(first, taken)) { give_back(taken); }
     list.remove(h1.session());
