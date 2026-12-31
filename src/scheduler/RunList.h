@@ -182,7 +182,8 @@ struct Taken {
     uint32_t m_job_generation = 0;
     /// The job's windows the pick claimed (JobTable::claim_windows): one window, the job's
     /// first, for a job of one window; more than one only where the pick cut a cancelled or
-    /// failed job (its windows from the first on end without an inference).
+    /// failed job, or one past its deadline under ANIRA_LATE_DROP (its windows from the first on
+    /// end without an inference).
     WindowClaim m_window_claim{.m_first = 0, .m_count = 1, .m_last = true};
     /// The model whose instance the pick claimed (null: none claimed) and the instance.
     engine::Loaded* m_model = nullptr;

@@ -1280,8 +1280,16 @@ anira_status ANIRA_CALL anira_handler_ticket_error(const anira_handler* handler,
             static_cast<long long>(record.m_error_capacity.load(std::memory_order::relaxed));
         const auto needed =
             static_cast<long long>(record.m_error_needed.load(std::memory_order::relaxed));
+        // Deadline: how far past the deadline the boundary came and the deadline, in whole
+        // microseconds (both are never negative for a drop: a deadline is, and its boundary lies
+        // past it).
         const double boundary_ms = record.m_error_boundary_ms.load(std::memory_order::relaxed);
         const double deadline_ms = record.m_deadline_ms.load(std::memory_order::relaxed);
+        constexpr double k_us_per_ms = 1000.0;
+        const auto late_us = static_cast<long long>(
+            std::llround(std::max(boundary_ms - deadline_ms, 0.0) * k_us_per_ms));
+        const auto deadline_us =
+            static_cast<long long>(std::llround(std::max(deadline_ms, 0.0) * k_us_per_ms));
         const uint32_t windows_done = record.m_windows_done.load(std::memory_order::relaxed);
         const uint32_t windows = record.m_window_count.load(std::memory_order::relaxed);
         // NOLINTBEGIN(cppcoreguidelines-pro-type-vararg) the message is composed on the call
@@ -1297,13 +1305,18 @@ anira_status ANIRA_CALL anira_handler_ticket_error(const anira_handler* handler,
                               "all the job's windows ran");
                 break;
             case JobError::Deadline:
+                // The times in whole microseconds, printed as milliseconds by integer conversions
+                // alone: a floating-point conversion may lock or allocate in some C libraries
+                // (gdtoa's Balloc on Apple platforms and Android), which this entry must not.
                 std::snprintf(message.data(),
                               message.size(),
                               "the job's deadline cannot be met: ANIRA_LATE_DROP cancelled it at a "
-                              "chunk boundary %.3f ms past its deadline (%.3f ms on anira_now_ms), "
-                              "after %u of its %u windows ran",
-                              boundary_ms - deadline_ms,
-                              deadline_ms,
+                              "chunk boundary %lld.%03lld ms past its deadline (%lld.%03lld ms on "
+                              "anira_now_ms), after %u of its %u windows ran",
+                              late_us / 1000,
+                              late_us % 1000,
+                              deadline_us / 1000,
+                              deadline_us % 1000,
                               windows_done,
                               windows);
                 break;
