@@ -4576,7 +4576,10 @@ bool job_form_measured(const anira_handler& handler,
 // Info record, or a Warning where the verdict is marginal or not real-time (the call never fails
 // for slowness); its slot keeps it for admission (SessionElement::PlanSlot::m_figure_ms, which a
 // submit copies into its job). `with_hooks`: whether the session's pass calls the processor's
-// inference hooks (a prepare's does, an add's build does not). `entry` names the call.
+// inference hooks. A prepare's does. An add's build does not: its figure is the engine's
+// pass plus what the hooks took at the prepare (add_hook_estimate, as the Hard add's), the
+// times the playing jobs pay, and a failure names the plan by its index in the handler's
+// table beside the build's. `entry` names the call.
 void warm_up_job_plans(anira_handler& handler,
                        const std::shared_ptr<anira::SessionElement>& shared,
                        std::span<anira::capi::Plan> plans,
@@ -4595,14 +4598,28 @@ void warm_up_job_plans(anira_handler& handler,
     session.jobs().make_warm_up_scratch(alignment);
     const bool own_key_first =
         !with_hooks && fills_inference_hook(handler.m_pipeline.m_processor.get());
+    const HookEstimate hooks = with_hooks ? HookEstimate{} : hook_estimate_of(handler.m_plans);
     for (uint32_t plan = 0; plan < plans.size(); ++plan) {
         const anira::engine::Loaded* const loaded = loaded_of(session, plan);
         if (loaded == nullptr) { continue; }
         const anira::FigureKey key = figure_key(handler, *loaded, plans[plan], with_hooks);
         const std::optional<anira::FigureKey> own_key =
             own_key_first ? std::optional(figure_key(handler, *loaded, plans[plan])) : std::nullopt;
-        PlanMeasurement measurement =
-            measure_job_plan(shared, plan, key, own_key.has_value() ? &*own_key : nullptr);
+        PlanMeasurement measurement;
+        try {
+            measurement =
+                measure_job_plan(shared, plan, key, own_key.has_value() ? &*own_key : nullptr);
+        } catch (const StatusError& failure) {
+            if (with_hooks) { throw; }
+            // The pass names the plan by its index in the build's session; a caller knows it
+            // by its index in the handler's table.
+            throw StatusError(failure.status(),
+                              std::string(entry) + ": the warm-up of the new plan " +
+                                  std::to_string(first + plan) + " (plan " + std::to_string(plan) +
+                                  " of the call's own session): " + failure.what());
+        }
+        // The hooks the playing jobs run and the build's pass did not (none for a prepare's).
+        add_hook_estimate(measurement, hooks);
         measurement.m_figure.m_figure.m_measured_ms =
             anira::scheduler::JobTable::figure_of(measurement.m_figure.m_figure.m_measured_ms);
         anira_plan_info& row = plans[plan].m_info;
@@ -6232,13 +6249,16 @@ size_t add_variant_async(anira_handler& handler, const anira_model_config& added
     // Under a contract deadline the pass (D17): the build's session gets a ticket table of one
     // chunk over the handler's form (the pass runs one inference at a time) and joins the run list
     // of the handler's class at its priority or nice (Core::prepare_session), where the threads of
-    // that class take its inferences as they take the playing session's jobs; it runs no
-    // processor's hook (figure_key without the hooks, the handler's own key asked first). Its
-    // State pairs are the build's own, so nothing of the playing stream moves. A pass that fails
-    // fails the call, and the build goes with its scope (Core::release_session).
+    // that class take its inferences ahead of the playing session's queued jobs (due at once,
+    // and never charged to a fair share), one at a time; it runs no processor's hook
+    // (figure_key without the hooks, the handler's own key asked first, then the hooks' times
+    // at the prepare added: warm_up_job_plans). Its State pairs are the build's own, on the
+    // contract's host domains, so nothing of the playing stream moves. A pass that fails fails
+    // the call, and the build goes with its scope (Core::release_session).
     const anira::capi::AsyncContract& async = *contract.asynchronous();
     const bool measured = async.m_deadline_ms >= 0.0 && job_form_measured(handler, form, k_entry);
     if (measured) {
+        set_state_domains(build.m_ports.m_inputs, host_domains);
         built.m_priority = live.m_priority;
         built.m_nice = live.m_nice;
         built.install_jobs(

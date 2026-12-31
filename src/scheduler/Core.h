@@ -685,23 +685,24 @@ public:
     static WarmupFigure warm_up_plan(const std::shared_ptr<SessionElement>& session, uint32_t plan);
 
     /**
-     * @brief One plan's warm-up pass of an Async session (D17, #355): inferences of the plan on
-     * the thread group that runs the session's class, under UNTIL_STABLE
+     * @brief One plan's warm-up pass of an Async session (D17, #355, #356): inferences of the plan
+     * on the thread group that runs the session's class, under UNTIL_STABLE
      *
      * The session's jobs have one set of extents (scheduler::JobForm::fixed_shape: the caller
      * measures no other). Each inference is one reference of one window naming
      * scheduler::JobTable::k_warm_up_slot, pushed on the session's ring as a submit pushes a job
-     * (push_job: its unit on the run list of the session's class, a thread asleep there woken),
-     * so the run list takes it as a job of one window, and its taker runs it as the table's
-     * warm-up (scheduler::JobTable::run_warm_up): the chunk at the form's one window over zeros,
-     * the inference timed on its thread, no pre_process or post_process. The caller waits for its
-     * end (detail::Backoff: natively it sleeps between two looks, on WebAssembly it spins),
-     * without a time limit (an Async inference may take minutes, and the reference may queue
-     * behind other handlers' jobs: the prepare never fails for slowness). The figure's points
-     * carry the anchor's one window at both ends (none without an anchor).
+     * (push_job, then post_job: its unit on the run list of the session's class, a thread asleep
+     * there woken), so the run list takes it as a job of one window, and its taker runs it as the
+     * table's warm-up (scheduler::JobTable::run_warm_up): the chunk at the form's one window over
+     * zeros, the inference timed on its thread, no pre_process or post_process. The caller waits
+     * for its end (detail::Backoff: natively it sleeps between two looks, on WebAssembly it spins),
+     * without a time limit (an Async inference may take minutes, and the reference may queue behind
+     * other handlers' jobs: the prepare never fails for slowness). The figure's points carry the
+     * anchor's one window at both ends (none without an anchor).
      *
-     * Control thread of the handler's prepare, after prepare_session() and the user code's
-     * prepare, before the handler takes jobs; the table's scratch is made
+     * Control thread of the handler's prepare, after prepare_session() and the user code's prepare,
+     * before the handler takes jobs, or of an add, on its build's own session after
+     * prepare_session() and the engines' prepares, before the commit; the table's scratch is made
      * (scheduler::JobTable::make_warm_up_scratch). What the pass leaves (the declared state, a
      * stateful engine's) is the caller's to clear: a stateful plan's engine resets at the first
      * job's inference, whose stream stamp no warm-up has (scheduler::JobTable::k_warm_up_stream).

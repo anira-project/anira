@@ -683,15 +683,17 @@ public:
      * ticket stays open, ended, until the host closes it, so the job's first cause stands, as its
      * own runs would have ended it: a job the host cancelled ends CANCELLED with the host's
      * ANIRA_OK, one with a failure, its submit's (an extension nothing consumes) or a window's,
-     * FAILED with its own error). A job none of whose windows is in flight (none taken, or every
-     * one taken already ended: a job of several windows between two) ends here, CANCELLED, its
-     * count on its plan slot given back, the end signalled to the waiters, without its on_end: the
-     * control thread runs no function of the host's, and the call that cancels the job is the
-     * host's own. A job with a window in flight ends with the last of them, on its inference
-     * thread, its on_end there. Nothing for a job of another generation, or one whose every window
-     * a pick claimed. Only for a job whose reference the caller took off the ring: a job of one
-     * window claims nothing in its record (its pick pops its reference at once), so it reads as
-     * unclaimed while it runs, and a running one must never come here.
+     * FAILED with its own error, and one whose deadline a window's first look already named
+     * (begin_window under ANIRA_LATE_DROP) CANCELLED with ANIRA_ERROR_DEADLINE). A job none of
+     * whose windows is in flight (none taken, or every one taken already ended: a job of several
+     * windows between two) ends here, CANCELLED, its count on its plan slot given back, the end
+     * signalled to the waiters, without its on_end: the control thread runs no function of the
+     * host's, and the call that cancels the job is the host's own. A job with a window in flight
+     * ends with the last of them, on its inference thread, its on_end there. Nothing for a job of
+     * another generation, or one whose every window a pick claimed. Only for a job whose reference
+     * the caller took off the ring: a job of one window claims nothing in its record (its pick pops
+     * its reference at once), so it reads as unclaimed while it runs, and a running one must never
+     * come here.
      */
     void end_unclaimed(uint32_t slot, uint32_t generation, JobError why) noexcept ANIRA_NONBLOCKING;
 

@@ -2975,7 +2975,8 @@ WarmupFigure Core::warm_up_job_plan(const std::shared_ptr<SessionElement>& sessi
                                       "loop: a context whose thread group that runs the handler's "
                                       "class has no threads of its own needs a host thread that "
                                       "serves ") +
-                              group + " in anira_inference_thread_run_loop before the prepare");
+                              group +
+                              " in anira_inference_thread_run_loop before the prepare or the add");
     }
     // UNTIL_STABLE (D17: the Async contract has no warm-up setting), one window length.
     WarmupEstimator estimator(ANIRA_WARMUP_UNTIL_STABLE, 0, clock_step_ns());
