@@ -2,6 +2,7 @@
 
 #include <anira/abi/enums.h>
 #include <anira/abi/export.h>
+#include <anira/abi/status.h>
 #include <anira/abi/tensor.h>
 
 #include <algorithm>
@@ -25,7 +26,7 @@ JobStream::JobStream(const JobForm& form, uint32_t parallel, uint32_t max_ticket
     , m_jobs(2 * static_cast<size_t>(std::max<uint32_t>(max_tickets, 1)))
     , m_trims(form.m_outputs.size(), 0) {
     if (!streams(form)) { return; }
-    constexpr const char* too_large =
+    constexpr const char* k_too_large =
         "contract: the stream's ring of a Streamed input (2 * parallel + 2 of the anchor's largest "
         "hops) passes the address space: lower window_max or parallel";
     // The anchor's largest legal hop, 2 * parallel + 2 of them: the windows that run, as many
@@ -33,7 +34,7 @@ JobStream::JobStream(const JobForm& form, uint32_t parallel, uint32_t max_ticket
     const int64_t hop = form.m_hops.m_last;
     const std::optional<int64_t> kept =
         capi::checked_product(hop, (2 * static_cast<int64_t>(std::max<uint32_t>(parallel, 1))) + 2);
-    if (!kept.has_value()) { throw StatusError(ANIRA_ERROR_CONFIG, too_large); }
+    if (!kept.has_value()) { throw StatusError(ANIRA_ERROR_CONFIG, k_too_large); }
     m_max_extent = *kept - hop;
     for (size_t i = 0; i < form.m_inputs.size(); ++i) {
         const JobSlot& slot = form.m_inputs[i];
@@ -55,7 +56,7 @@ JobStream::JobStream(const JobForm& form, uint32_t parallel, uint32_t max_ticket
                 ? capi::checked_product(*elements, static_cast<int64_t>(ring.m_element_size))
                 : std::nullopt;
         if (!ring_bytes.has_value() || std::cmp_greater(*ring_bytes, SIZE_MAX)) {
-            throw StatusError(ANIRA_ERROR_CONFIG, too_large);
+            throw StatusError(ANIRA_ERROR_CONFIG, k_too_large);
         }
         const auto bytes = static_cast<size_t>(*ring_bytes);
         // NOLINTNEXTLINE(modernize-avoid-c-arrays) the ring, sized once
@@ -141,7 +142,7 @@ anira_tensor JobStream::frame_run(const Ring& ring,
                                   int64_t frame,
                                   int64_t count) noexcept ANIRA_NONBLOCKING {
     const JobSlot& slot = *ring.m_slot;
-    const size_t time = *slot.m_time_axis;
+    const size_t time = slot.m_time_axis.value_or(0);  // a ring's slot has one (the constructor)
     const auto ndim = static_cast<uint32_t>(slot.m_dims.size());
     std::array<int64_t, ANIRA_MAX_RANK> shape{};
     for (uint32_t axis = 0; axis < ndim; ++axis) {
@@ -167,7 +168,7 @@ void JobStream::write(size_t i,
                       const anira_tensor& tensor,
                       int64_t begin) noexcept ANIRA_NONBLOCKING {
     const Ring& ring = m_rings[i];
-    const size_t time = *ring.m_slot->m_time_axis;
+    const size_t time = ring.m_slot->m_time_axis.value_or(0);
     const int64_t count = tensor.shape[time];
     const int64_t frame = at(ring, begin) % ring.m_frames;
     // The job's elements [from, to) into the ring's frames from `to_frame` on (no wrap).

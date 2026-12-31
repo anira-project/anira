@@ -25,12 +25,14 @@
 #include <cstdint>
 #include <cstring>
 #include <initializer_list>
+#include <memory>
 #include <mutex>
 #include <new>
 #include <optional>
 #include <span>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "handler_support.h"
@@ -2296,7 +2298,7 @@ ContinuedRun run_continued(anira_handler* handler,
                            size_t spare,
                            bool wait_each) {
     const size_t channels = x.size();
-    const size_t longest = *std::max_element(sizes.begin(), sizes.end());
+    const size_t longest = *std::ranges::max_element(sizes);
     Aligned<float> in(channels * longest);
     const Continued first({}, trim);
     const Continued along({}, trim + 17);
@@ -2381,7 +2383,9 @@ TEST(AbiJobStream, ContinuedJobsOfAnySizesMakeWhatOneNewJobMakes) {
         int64_t m_quantum;
         bool m_interleaved;
     };
-    for (const Case& shape : {Case{0, 0, false}, Case{0, 0, true}, Case{64, 4, false}}) {
+    for (const Case& shape : {Case{.m_window_max = 0, .m_quantum = 0, .m_interleaved = false},
+                              Case{.m_window_max = 0, .m_quantum = 0, .m_interleaved = true},
+                              Case{.m_window_max = 64, .m_quantum = 4, .m_interleaved = false}}) {
         for (const int64_t trim : {int64_t{0}, int64_t{6}}) {
             for (const bool wait_each : {true, false}) {
                 SCOPED_TRACE(testing::Message()
@@ -3128,9 +3132,9 @@ TEST(AbiJobStream, AContinuedSubmitRunsInsideANonblockingScope) {
     const Context context;
     const Rig rig(context, filter_model(16, 4, 2, true, 64, 4), async_contract(2), 0);
     ASSERT_EQ(rig.m_status, ANIRA_OK) << rig.m_handler.m_err.message;
-    Aligned<float> in(2 * 70);
-    Aligned<float> out(2 * 140);
-    for (size_t i = 0; i < 2 * 70; ++i) { in[i] = sample(i); }
+    Aligned<float> in(size_t{2} * 70);
+    Aligned<float> out(size_t{2} * 140);
+    for (size_t i = 0; i < size_t{2} * 70; ++i) { in[i] = sample(i); }
     const Continued along;
     const Continued flushed(true, 5);
     const std::array<int64_t, 6> sizes{7, 23, 70, 1, 44, 12};
