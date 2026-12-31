@@ -66,10 +66,10 @@
 #include "../utils/Logger.h"
 #include "../utils/RtLatch.h"
 #include "../utils/ThreadIdentity.h"
+#include "backend_id.h"
 #include "capi_internal.h"
 #include "context.h"
 #include "engine.h"
-#include "entry.h"
 #include "enumerate.h"
 #include "ext_registry.h"
 #include "handler.h"
@@ -1005,8 +1005,11 @@ void check_per_call_lengths(const anira_pipeline& pipeline,
         }
         dropped.append(dropped.empty() ? "" : "; ").append(plan);
     }
-    if (kept.size() == derived.m_plans.size()) { return; }
+    // The kept keys were moved out of the list (a custom provider's name with them): the list is
+    // the kept one whether or not a plan was dropped, as check_providers keeps it.
+    const bool any_dropped = kept.size() != derived.m_plans.size();
     derived.m_plans = std::move(kept);
+    if (!any_dropped) { return; }
     keep_rows_with_plans(derived);
     if (derived.m_plans.empty()) {
         throw StatusError(ANIRA_ERROR_NOT_SUPPORTED,
@@ -1597,7 +1600,12 @@ bool drop_plans_over_edge_cost(anira_handler& handler,
             dropped += ": ";
             dropped += slots;
         }
-        if (dropped.empty()) { continue; }
+        // The kept keys were moved out of the list (a custom provider's name with them): the
+        // list is the kept one whether or not a plan was dropped, as check_providers keeps it.
+        if (dropped.empty()) {
+            plans = std::move(kept);
+            continue;
+        }
         if (kept.empty()) {
             std::string message = "handler: ";
             message += prefix;

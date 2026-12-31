@@ -760,18 +760,18 @@ TEST(AbiCxx, JobOptionsHandleKeepsTheExtensionRecordAlive) {
     const anira_job_options& fields = *options.native();
     ASSERT_EQ(fields.m_borrowed_ext.size(), 1u);
     // The C entry borrows the record; the handle owns it, so it is still readable here.
-    const anira_ext_header* borrowed = fields.m_borrowed_ext[0];
+    const anira_ext_header* borrowed = fields.m_borrowed_ext[0].m_header;
     ASSERT_NE(borrowed, nullptr);
     EXPECT_EQ(std::string_view(borrowed->kind), "entry");
     EXPECT_EQ(borrowed->version, 1u);
     EXPECT_EQ(borrowed->struct_size, sizeof(anira_ext_entry));
     options.ext(anira::ext::Entry{"y"});
     EXPECT_EQ(fields.m_borrowed_ext.size(), 1u) << "a second set of the kind replaces the slot";
-    EXPECT_NE(fields.m_borrowed_ext[0], borrowed) << "with the new record";
+    EXPECT_NE(fields.m_borrowed_ext[0].m_header, borrowed) << "with the new record";
 
     JobOptionsHandle moved(std::move(options));
     EXPECT_EQ(moved.native()->m_borrowed_ext.size(), 1u) << "the kept records move along";
-    EXPECT_EQ(std::string_view(moved.native()->m_borrowed_ext[0]->kind), "entry");
+    EXPECT_EQ(std::string_view(moved.native()->m_borrowed_ext[0].m_header->kind), "entry");
 }
 
 // ---- files -----------------------------------------------------------------------------------
@@ -883,11 +883,12 @@ TEST(AbiCxx, JobOptionsExtensionKeepsTheValueItPointsInto) {
     ASSERT_EQ(fields.m_borrowed_ext.size(), 1u);
     // The borrowed record's name pointer must point into storage the handle owns.
     // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast) the record starts with its header
-    const auto* entry = reinterpret_cast<const anira_ext_entry*>(fields.m_borrowed_ext[0]);
+    const auto* entry = reinterpret_cast<const anira_ext_entry*>(fields.m_borrowed_ext[0].m_header);
     EXPECT_STREQ(entry->name, "decode");
     const JobOptionsHandle moved(std::move(options));
     // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
-    const auto* after = reinterpret_cast<const anira_ext_entry*>(moved.native()->m_borrowed_ext[0]);
+    const auto* after =
+        reinterpret_cast<const anira_ext_entry*>(moved.native()->m_borrowed_ext[0].m_header);
     EXPECT_STREQ(after->name, "decode") << "the kept value moves with the handle";
 }
 
