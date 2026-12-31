@@ -807,7 +807,8 @@ public:
      * of a job of the plans that no pick claimed is cut, a queued job's every window and a
      * partly claimed job's rest (a job of several windows stays at the ring's head until a pick
      * claims its last one, #346): a job with no window in flight ends CANCELLED with
-     * ANIRA_ERROR_NOT_FOUND, its count on its plan slot given back, without its on_end; one with
+     * ANIRA_ERROR_NOT_FOUND, or FAILED where the job's own failure stands (below), its count on its
+     * plan slot given back, without its on_end; one with
      * a window in flight ends behind the last of them, on its inference thread, its on_end there
      * (scheduler::JobTable::end_unclaimed, JobError::Removed). The session goes back with a unit
      * (scheduler::RunLists::withdraw_jobs). A window a thread took before keeps its job's count

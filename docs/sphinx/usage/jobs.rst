@@ -362,8 +362,8 @@ one at which the ring passes the address space.
 
 **Where a stream broke.** ``anira_ticket_info.sequence`` is the index of a continued job's first
 window in its stream, consecutive across its jobs (0 for a job that starts a stream). A continued
-job with windows that ends ``CANCELLED`` (``ticket.cancel()``, ``ANIRA_LATE_DROP``) or ``FAILED``
-loses their output, and the stream goes on: the job's input is in the ring, so the windows behind
+job with windows that ends ``CANCELLED`` (``ticket.cancel()``, ``ANIRA_LATE_DROP``, a removal of its
+variant: :ref:`usage-job-variants`) or ``FAILED`` loses their output, and the stream goes on: the job's input is in the ring, so the windows behind
 it read it as their history, and the stream makes what it makes with the lost windows skipped.
 The declared state carries on as the windows that ran left it. One job reports each loss, with
 ``discontinuity`` 1 on its ticket and the break's bit on its first window's call, at that window:
@@ -371,7 +371,8 @@ the job of the stream behind the lost one, on the run list already (the analyser
 in flight) or submitted later; in a stateful session, whose jobs start one at a time in submit
 order, the stream's next job with windows. In a stateless session, whose windows run in parallel,
 a later job may report it. Losses close together are reported once, by a job behind the last (two
-lost jobs in a row, say). Its ``sequence`` counts the lost windows, so the gap says how many are
+lost jobs in a row, say, or a job ahead of the reporter that ends behind its report: its loss is
+part of the break reported). Its ``sequence`` counts the lost windows, so the gap says how many are
 missing. A job that completes no window loses nothing (its input is the next window's). A loss
 whose stream ended before a job behind it is not reported: the lost job flushed its tail, or a
 ``NEW`` job came between it and the next continued job (a job that flushes behind a loss reports
@@ -524,7 +525,10 @@ keeps running the selected plan.
   stands: one the host had cancelled keeps its ``ANIRA_OK`` "cancelled", and one with a failure of
   its own (an extension nothing consumes, a continued job's short destination, a window that
   failed) ends ``ANIRA_TICKET_FAILED`` with
-  its own error.
+  its own error. A continued job's input is in the stream's ring already: the stream goes on, and
+  the removed job's windows are a loss that the stream's next continued job, on another variant,
+  reports (``discontinuity``, :ref:`usage-async-continued`). Submitting the removed job's input
+  again would feed it to the stream twice.
 - A job with **no window in flight** (queued, or a Streamed job between two windows) ends at once,
   **without a wake**: ``on_end`` runs on an inference thread, and such a job ends on the thread
   that removes, inside the host's own call, as at a prepare or a destroy. A job with **a window in
