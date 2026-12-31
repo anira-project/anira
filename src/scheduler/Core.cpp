@@ -817,6 +817,16 @@ uint32_t Core::num_realtime_sleepers() {
 #endif
 }
 
+uint32_t Core::num_realtime_units() {
+#ifdef __EMSCRIPTEN__
+    return 0;
+#else
+    const void* existing = s_state.load(std::memory_order_acquire);
+    return existing != nullptr ? static_cast<const State*>(existing)->m_lists.m_realtime.units()
+                               : 0;
+#endif
+}
+
 uint32_t Core::num_realtime_wake_calls() {
 #ifdef __EMSCRIPTEN__
     return 0;

@@ -427,6 +427,17 @@ public:
     static uint32_t num_realtime_wake_calls();
 
     /**
+     * @brief How many units the realtime run list's semaphore counts now: posted, not taken yet
+     *
+     * A thread a post woke stays registered among the sleepers (num_realtime_sleepers) until it
+     * runs and takes its unit: a test that waits for its threads to be idle waits for this to be
+     * 0 too. 0 without a core and on WebAssembly. Diagnostic; used by the tests.
+     *
+     * @return The units, a snapshot
+     */
+    static uint32_t num_realtime_units();
+
+    /**
      * @brief The core's Hard reserve (scheduler::Reserve: its limit, its Async chunks running and
      * their high-water mark); nullptr without a core. Diagnostic; used by the tests.
      */
