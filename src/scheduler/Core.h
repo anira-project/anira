@@ -797,11 +797,10 @@ public:
      * given back, without its on_end (scheduler::JobTable::end_unstarted, JobError::Removed),
      * and the session goes back with a unit (scheduler::RunLists::withdraw_jobs). A job a thread
      * took before keeps its count until its run ends: the caller waits for it
-     * (wait_until_unused), one inference. A job the host cancelled while it was queued ends with
-     * the host's own reason, and one its submit found failed FAILED with its own, as each would
-     * have ended at its start (scheduler::JobTable::end_unstarted). Control thread of the
-     * session's handler; blocks for one pick at most and for a submit between its claim of a
-     * ring position and its publication (a few stores). No allocation.
+     * (wait_until_unused), one inference. Every queued job of the plans ends so, one the host
+     * cancelled or one its submit found failed included (scheduler::JobTable::end_unstarted).
+     * Control thread of the session's handler; blocks for one pick at most and for a submit between
+     * its claim of a ring position and its publication (a few stores). No allocation.
      */
     static uint32_t withdraw_jobs(
         SessionElement& session,

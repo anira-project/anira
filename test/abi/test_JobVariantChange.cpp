@@ -318,6 +318,63 @@ TEST(AbiJobVariantChange, ARemovalWithABacklogOfFiftyReturnsAfterOneInference) {
     EXPECT_EQ(anira_handler_ticket_close(rig.h(), plain.m_ticket), ANIRA_OK);
 }
 
+// The other variant's jobs run while the removal waits (parallel 2): two jobs of the variant held
+// in the engine, its backlog and five jobs of the other variant queued behind them. The backlog
+// ends at once; one held job is let through, and the other variant's jobs run to their end on its
+// chunk while the removal still waits for the second; it returns once that one ends.
+TEST(AbiJobVariantChange, OtherVariantsJobsRunWhileTheRemovalWaits) {
+    constexpr int k_backlog = 20;
+    constexpr int k_others = 5;
+    Rig rig(/*parallel=*/2, /*max_tickets=*/64);
+    ASSERT_EQ(rig.m_status, ANIRA_OK) << rig.m_message;
+    const Options removed_variant(1U);
+    const Options selected;
+    rig.m_engine.m_gate_open.store(false);
+    rig.m_engine.m_gated_factor.store(k_removed_factor);
+    std::array<Job, 2> held{};
+    for (Job& job : held) { ASSERT_EQ(submit(rig.h(), job, removed_variant), ANIRA_OK); }
+    ASSERT_TRUE(eventually([&] { return rig.m_engine.m_at_gate.load() == 2; }));
+    std::vector<std::unique_ptr<Job>> backlog;
+    for (int i = 0; i < k_backlog; ++i) {
+        backlog.push_back(std::make_unique<Job>());
+        ASSERT_EQ(submit(rig.h(), *backlog.back(), removed_variant), ANIRA_OK);
+    }
+    std::vector<std::unique_ptr<Job>> others;
+    for (int i = 0; i < k_others; ++i) {
+        others.push_back(std::make_unique<Job>());
+        ASSERT_EQ(submit(rig.h(), *others.back(), selected), ANIRA_OK);
+    }
+
+    std::atomic<bool> returned{false};
+    anira_status removal = ANIRA_ERROR_INTERNAL;
+    std::thread remover([&] {
+        removal = anira_handler_remove_variant(rig.h(), 1, nullptr);
+        returned.store(true);
+    });
+    EXPECT_TRUE(eventually([&] {
+        return std::ranges::all_of(backlog, [&](const std::unique_ptr<Job>& job) {
+            return anira_handler_ticket_status(rig.h(), job->m_ticket) == ANIRA_TICKET_CANCELLED;
+        });
+    })) << "the removal did not end the backlog";
+    // One held job through: its chunk runs the other variant's jobs.
+    rig.m_engine.m_gate_passes.store(1);
+    EXPECT_TRUE(eventually([&] {
+        return std::ranges::all_of(others, [&](const std::unique_ptr<Job>& job) {
+            return anira_handler_ticket_status(rig.h(), job->m_ticket) == ANIRA_TICKET_DONE;
+        });
+    })) << "the other variant's jobs did not run while the removal waited";
+    EXPECT_FALSE(returned.load()) << "the removal returned before the second held job ended";
+    for (const std::unique_ptr<Job>& job : others) { EXPECT_EQ(job->factor(), 2.0F); }
+    rig.m_engine.m_gate_open.store(true);
+    remover.join();
+    EXPECT_EQ(removal, ANIRA_OK);
+    for (const Job& job : held) {
+        EXPECT_EQ(wait_ended(rig.h(), job.m_ticket), ANIRA_TICKET_DONE);
+        EXPECT_EQ(job.factor(), static_cast<float>(k_removed_factor));
+    }
+    EXPECT_EQ(rig.m_engine.calls_of(k_removed_factor), 2) << "the two held inferences alone";
+}
+
 // A removal refuses the selected plan's variant on an Async handler as on a Hard one, and its own
 // last variant; a removal with no job of the variant in flight leaves the other jobs as they were.
 TEST(AbiJobVariantChange, ARemovalRefusesTheSelectedVariantAndTheLastOne) {

@@ -49,7 +49,8 @@ inline constexpr int64_t k_window_max = 4096;
 /// number the entry's path spells ("2" is 2) times k_npu_factor on the provider k_npu, so every
 /// plan of the table writes a factor of its own. Per-call lengths (a Buffer job's extent). A call
 /// of the gated factor counts itself at the gate and waits while the gate is closed (a test that
-/// closes it knows when a job of that factor's plans is running); every call counts its factor.
+/// closes it knows when a job of that factor's plans is running), or until it takes one of the
+/// passes a test hands out (one call through per pass); every call counts its factor.
 struct FactorEngine {
     struct Loaded {
         float m_factor = 1.0F;
@@ -58,6 +59,7 @@ struct FactorEngine {
     /// The factor whose calls wait at the gate; 0 for none.
     std::atomic<int> m_gated_factor{0};
     std::atomic<bool> m_gate_open{true};
+    std::atomic<int> m_gate_passes{0};
     std::atomic<int> m_at_gate{0};
     /// The calls per factor, for the factors below the array's size.
     std::array<std::atomic<int>, 128> m_calls_of{};
@@ -101,6 +103,10 @@ inline anira_status ANIRA_CALL factor_process(const anira_engine_ctx* ctx,
     if (factor != 0 && factor == engine.m_gated_factor.load()) {
         engine.m_at_gate.fetch_add(1);
         while (!engine.m_gate_open.load()) {
+            int passes = engine.m_gate_passes.load();
+            if (passes > 0 && engine.m_gate_passes.compare_exchange_strong(passes, passes - 1)) {
+                break;
+            }
             std::this_thread::sleep_for(std::chrono::microseconds(100));
         }
     }

@@ -267,10 +267,9 @@ keeps running the selected plan.
 
 - Every **queued** job of the variant ends ``ANIRA_TICKET_CANCELLED`` with
   ``ANIRA_ERROR_NOT_FOUND`` (``ticket.error()``: the variant was removed) and leaves the run list
-  at once, **without a wake**. A job the host cancelled keeps its ``ANIRA_OK`` "cancelled", and
-  one whose extension nothing consumes ends ``ANIRA_TICKET_FAILED``, as each would at its start.
-  No wake: ``on_end`` runs on an inference thread, and these jobs end on the
-  thread that removes, inside the host's own call, as at a prepare or a destroy. Their tickets stay
+  at once, **without a wake**: ``on_end`` runs on an inference thread, and these jobs end on the
+  thread that removes, inside the host's own call, as at a prepare or a destroy. A job the host
+  cancelled, or whose extension nothing consumes, ends so too: it never starts. Their tickets stay
   open, listed by ``handler.ended()`` in submit order, until the host closes them: a host that
   waits for a wake per job reaps the variant's jobs behind the removal's return.
 - A **running** job of the variant runs to its end (its wake runs as usual): the call waits for

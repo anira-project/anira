@@ -1623,31 +1623,30 @@ ANIRA_API anira_status ANIRA_CALL anira_handler_add_variant(anira_handler* handl
  * still stamp a job with one of the plans (each holds its lease for its checks against
  * the plan, its publication and its push, and waits for nothing), then ends every queued
  * job of the variant ANIRA_TICKET_CANCELLED with ANIRA_ERROR_NOT_FOUND
- * (anira_handler_ticket_error: the variant was removed; a job the host cancelled keeps
- * ANIRA_OK, "cancelled", and one with an extension nothing consumes ends
- * ANIRA_TICKET_FAILED, as each would at its start) and takes it off the run list, its
- * counts with it (anira_job_counts), and waits for the variant's running jobs alone, one
- * inference each, never for the queued ones: a backlog of the variant ends at once. A
- * job it ends gets no on_end (the calling thread runs no function of the host's, as at a
- * prepare or a destroy): its ticket stays open, ended, listed by anira_handler_ended in
- * submit order, until the host closes it. The other variants' jobs stay queued in their
- * order and run as before, also while the call waits; a job of the variant a later
- * submit chooses (anira_ext_job_variant, anira_ext_job_backend) is refused at submit
- * with ANIRA_ERROR_NOT_FOUND. Then, on the calling thread, the engines' prepared handles
- * are given back (a registered engine's unprepare) and the loaded models are released: a
- * model that no other plan of any handler runs is unloaded (the engine's unload), one
- * that another handler, or another variant of this one, still runs stays loaded. The
- * call returns when the memory is released. The variant's index is not given out again:
- * anira_handler_add_variant continues behind the highest index the stage has had, and a
- * later anira_handler_prepare keeps the indices of the variants that remain and numbers
- * the plans anew, without the removed rows. The selection (unless it raced), the entry
- * count and the processor's prepared pointer do not change, and neither does the
- * latency: the handler keeps reporting what its last prepare computed, also when the
- * removed variant had the largest internal latency, until a prepare computes it again.
- * The callbacks of the call (an engine's unprepare and unload) run on the calling thread
- * beside the playing stream: from inside one, every control entry of the handler is
- * refused with ANIRA_ERROR_INVALID_STATE; the getters answer and the two Static entries
- * work.
+ * (anira_handler_ticket_error: the variant was removed; so does a job the host cancelled
+ * while it was queued, and one with an extension nothing consumes, which never start)
+ * and takes it off the run list, its counts with it (anira_job_counts), and waits for
+ * the variant's running jobs alone, one inference each, never for the queued ones: a
+ * backlog of the variant ends at once. A job it ends gets no on_end (the calling thread
+ * runs no function of the host's, as at a prepare or a destroy): its ticket stays open,
+ * ended, listed by anira_handler_ended in submit order, until the host closes it. The
+ * other variants' jobs stay queued in their order and run as before, also while the call
+ * waits; a job of the variant a later submit chooses (anira_ext_job_variant,
+ * anira_ext_job_backend) is refused at submit with ANIRA_ERROR_NOT_FOUND. Then, on the
+ * calling thread, the engines' prepared handles are given back (a registered engine's
+ * unprepare) and the loaded models are released: a model that no other plan of any
+ * handler runs is unloaded (the engine's unload), one that another handler, or another
+ * variant of this one, still runs stays loaded. The call returns when the memory is
+ * released. The variant's index is not given out again: anira_handler_add_variant
+ * continues behind the highest index the stage has had, and a later
+ * anira_handler_prepare keeps the indices of the variants that remain and numbers the
+ * plans anew, without the removed rows. The selection (unless it raced), the entry count
+ * and the processor's prepared pointer do not change, and neither does the latency: the
+ * handler keeps reporting what its last prepare computed, also when the removed variant
+ * had the largest internal latency, until a prepare computes it again. The callbacks of
+ * the call (an engine's unprepare and unload) run on the calling thread beside the
+ * playing stream: from inside one, every control entry of the handler is refused with
+ * ANIRA_ERROR_INVALID_STATE; the getters answer and the two Static entries work.
  * @param handler The handler; prepared or not.
  * @param variant The variant to remove: its index in the inference stage
  *        (anira_plan_info.variant).

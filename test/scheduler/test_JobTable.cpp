@@ -538,11 +538,11 @@ TEST(JobTable, AControlThreadEndsAQueuedJobWithItsCause) {
     table.end(slot_of(running), ANIRA_TICKET_DONE);
 }
 
-// A removal's end keeps the reason a job would have ended with at its start, its ticket being
-// open for the host to read: a job the host cancelled while it was queued ends CANCELLED with the
-// host's ANIRA_OK, and one its submit found failed (an extension nothing consumes) FAILED with its
-// own error. A quiesce's ticket goes stale, so it gives every job its own reason (#359).
-TEST(JobTable, ARemovalKeepsTheReasonAJobWouldHaveEndedWith) {
+// A removal's end is the same for every queued job of the variant (D13, #359): a job the host
+// cancelled while it was queued and one its submit found failed (an extension nothing consumes)
+// end CANCELLED with ANIRA_ERROR_NOT_FOUND as every other, since none of them starts; a quiesce's
+// alike with its own reason.
+TEST(JobTable, ARemovalEndsEveryQueuedJobOfItsVariantAlike) {
     using anira::scheduler::JobError;
     JobTable table = table_of(4);
     const anira_ticket cancelled = submit(table);
@@ -562,20 +562,19 @@ TEST(JobTable, ARemovalKeepsTheReasonAJobWouldHaveEndedWith) {
     table.end_unstarted(JobTable::slot_of(quiesced),
                         JobTable::generation_of(quiesced),
                         JobError::Quiesced);
-    const auto& cancelled_record = table.record(JobTable::slot_of(cancelled));
-    EXPECT_EQ(cancelled_record.m_status.load(), ANIRA_TICKET_CANCELLED);
-    EXPECT_EQ(static_cast<JobError>(cancelled_record.m_error.load()), JobError::Cancelled);
-    EXPECT_EQ(cancelled_record.m_error_status.load(), ANIRA_OK);
-    const auto& failed_record = table.record(JobTable::slot_of(failed));
-    EXPECT_EQ(failed_record.m_status.load(), ANIRA_TICKET_FAILED);
-    EXPECT_EQ(static_cast<JobError>(failed_record.m_error.load()), JobError::ExtensionUnconsumed);
-    EXPECT_EQ(failed_record.m_error_status.load(), ANIRA_ERROR_EXTENSION_UNCONSUMED);
+    for (const anira_ticket ticket : {cancelled, failed}) {
+        const anira::scheduler::JobRecord& record = table.record(JobTable::slot_of(ticket));
+        EXPECT_EQ(record.m_status.load(), ANIRA_TICKET_CANCELLED);
+        EXPECT_EQ(static_cast<JobError>(record.m_error.load()), JobError::Removed);
+        EXPECT_EQ(record.m_error_status.load(), ANIRA_ERROR_NOT_FOUND);
+    }
     const auto& quiesced_record = table.record(JobTable::slot_of(quiesced));
     EXPECT_EQ(quiesced_record.m_status.load(), ANIRA_TICKET_CANCELLED);
     EXPECT_EQ(static_cast<JobError>(quiesced_record.m_error.load()), JobError::Quiesced);
+    EXPECT_EQ(quiesced_record.m_error_status.load(), ANIRA_ERROR_INVALID_STATE);
     const JobTable::Counts counts = table.counts();
-    EXPECT_EQ(counts.m_cancelled, 2U);
-    EXPECT_EQ(counts.m_failed, 1U);
+    EXPECT_EQ(counts.m_cancelled, 3U);
+    EXPECT_EQ(counts.m_failed, 0U);
     EXPECT_EQ(counts.m_pending, 0U);
 }
 
