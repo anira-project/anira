@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cassert>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -138,7 +139,8 @@ JobStream::JobStream(const JobForm& form, uint32_t parallel, uint32_t max_ticket
 
 bool JobStream::streams(const JobForm& form) noexcept {
     return form.m_streamed && form.m_anchor_is_input && !form.m_hops.unbounded() &&
-           form.m_hops.m_last > 0 && form.m_edge_cost != ANIRA_EDGE_ZERO_COPY;
+           form.m_hops.m_first > 0 && form.m_hops.m_last > 0 &&
+           form.m_edge_cost != ANIRA_EDGE_ZERO_COPY;
 }
 
 JobStream::Fit JobStream::plan(int64_t extent,
@@ -209,7 +211,19 @@ bool JobStream::covers(uint64_t word,
     return word != 0 && epoch_of(word) == epoch && window_of(word) - end < m_report_horizon;
 }
 
+void JobStream::drop_stale_report() noexcept ANIRA_NONBLOCKING {
+    const uint64_t word = m_loss.load(std::memory_order::relaxed);
+    if ((word & k_reported) == 0U || !m_open || epoch_of(word) != m_epoch ||
+        m_windows_planned - window_of(word) < m_report_horizon) {
+        return;
+    }
+    // That exact marker alone: a word a note or a take wrote meanwhile stays.
+    uint64_t expected = word;
+    static_cast<void>(m_loss.compare_exchange_strong(expected, 0, std::memory_order::relaxed));
+}
+
 void JobStream::note_loss(uint32_t epoch, uint32_t end) noexcept ANIRA_NONBLOCKING {
+    assert(epoch != 0 && epoch <= k_last_epoch && "a stream's epoch");
     const uint64_t loss = loss_word(epoch, end, false);
     uint64_t waiting = m_loss.load(std::memory_order::relaxed);
     for (;;) {
@@ -222,6 +236,7 @@ void JobStream::note_loss(uint32_t epoch, uint32_t end) noexcept ANIRA_NONBLOCKI
 }
 
 bool JobStream::take_loss(uint32_t epoch, uint32_t sequence) noexcept ANIRA_NONBLOCKING {
+    assert(epoch != 0 && epoch <= k_last_epoch && "a stream's epoch");
     // Relaxed throughout: the word publishes itself alone. A stateful session's job reads it
     // behind the lost job's end: the run list's hold orders the two, whether the job ended behind
     // a window of its own (that window's let-go of the hold) or at a removal with no window in

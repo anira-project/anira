@@ -116,3 +116,31 @@ TEST(JobStream, AReportHidesNoLossPastItsHorizon) {
     stream.note_loss(1, far - 7U);
     EXPECT_FALSE(stream.take_loss(1, far + 1U)) << "7 windows ahead of the report: covered";
 }
+
+// The open stream's report marker goes once the stream planned the horizon's windows past it (no
+// job ahead of the reporter can end then), at the claimed submit's look (release()): a loss the
+// windows' indices put within the horizon of the old report once they wrapped is a new break.
+TEST(JobStream, TheOpenStreamsReportGoesPastItsHorizon) {
+    const JobForm form;
+    JobStream stream(form, 1, 4);
+    const auto ended = [](uint32_t /*slot*/, uint32_t /*generation*/) noexcept { return true; };
+    JobStream::Plan first;
+    first.m_first_job = true;
+    first.m_epoch = 1;
+    first.m_windows = 9;
+    stream.commit(first, 0, 1);
+    stream.note_loss(1, 9);
+    ASSERT_TRUE(stream.take_loss(1, 9));
+    stream.release(ended);
+    stream.note_loss(1, 4);
+    EXPECT_FALSE(stream.take_loss(1, 10)) << "within the horizon the report stays";
+    // The stream plans 2^32 - 1 windows more: its next window's index is 8, one ahead of the
+    // report's modulo 2^32. The next submit's look drops the report.
+    JobStream::Plan along;
+    along.m_epoch = 1;
+    along.m_windows = UINT32_MAX;
+    stream.commit(along, 1, 1);
+    stream.release(ended);
+    stream.note_loss(1, 6);
+    EXPECT_TRUE(stream.take_loss(1, 7)) << "no stale report covers a new loss";
+}

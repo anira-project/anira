@@ -19,6 +19,7 @@
 #include <memory>
 #include <optional>
 #include <set>
+#include <string>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -900,9 +901,16 @@ TEST(JobTable, TheDonePrefixAndAQuiesce) {
 // A running job of one window is never on its session's ring (its pick pops its reference before
 // it runs), and it claims nothing in its record, so end_unclaimed would read it as unclaimed and
 // end it twice: told the reference is of one window, it refuses a running job (an assertion in a
-// debug build), and the job runs on.
+// debug build, which a death test checks where googletest has them: not on iOS, whose simulator
+// legs build this binary too), and the job runs on.
+#ifdef GTEST_HAS_DEATH_TEST
 TEST(JobTableDeathTest, EndUnclaimedRefusesARunningJobOfOneWindow) {
     using anira::scheduler::JobError;
+    // The threadsafe style off Windows alone, as test/abi/test_Handles.cpp's death test sets it.
+#ifndef _WIN32
+    const std::string style = GTEST_FLAG_GET(death_test_style);
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+#endif
     JobTable table = table_of(2);
     const anira_ticket running = submit_windows(table, 1);
     ASSERT_EQ(table.start(JobTable::slot_of(running), JobTable::generation_of(running)),
@@ -915,7 +923,11 @@ TEST(JobTableDeathTest, EndUnclaimedRefusesARunningJobOfOneWindow) {
     EXPECT_EQ(state_of(table, running), static_cast<uint32_t>(JobState::Running));
     EXPECT_EQ(table.counts().m_pending, 1U) << "nothing ended";
     table.end(JobTable::slot_of(running), ANIRA_TICKET_DONE);
+#ifndef _WIN32
+    GTEST_FLAG_SET(death_test_style, style);
+#endif
 }
+#endif
 
 // A removal of a job of several windows that a pick partly claimed (#346 beside #359): the windows
 // no pick claimed are cut at once, the gap at the first of them, and the job, with a window in

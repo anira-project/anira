@@ -148,6 +148,7 @@ public:
             if (!ended(entry.m_slot, entry.m_generation)) { break; }
             ++m_head;
         }
+        drop_stale_report();
     }
 
     /// The longest continued job, in the anchor's elements: (2 * parallel + 1) of its largest
@@ -253,6 +254,11 @@ private:
     /// Whether the word `word` covers a loss of stream `epoch` whose windows end at `end`: the
     /// same stream's, at or past `end` within the report horizon (note_loss).
     bool covers(uint64_t word, uint32_t epoch, uint32_t end) const noexcept ANIRA_NONBLOCKING;
+    /// The claimed submit's (release()): the open stream's report marker goes once the stream
+    /// planned the horizon's windows past it, when no job ahead of the reporter can end any more
+    /// (the ring bounds how far the stream runs ahead of a job still reading it), so no marker
+    /// lives until the windows' indices wrap around it.
+    void drop_stale_report() noexcept ANIRA_NONBLOCKING;
 
     /// The loss no job reported yet, or the last report (note_loss, take_loss): bit 63 set for a
     /// report, the stream's epoch in bits 32 to 62, a stream window in the low 32 (behind the lost
@@ -260,8 +266,8 @@ private:
     std::atomic<uint64_t> m_loss{0};
     /// The most windows a job that still reads the ring can lie ahead of a later job's first: the
     /// windows the ring holds (its hops, the host's block maximum, the anchor's overlap). A loss
-    /// lies at most this far behind a word it is covered by; past it the word is a stale one, so a
-    /// report never hides a loss once the windows' indices wrap around it. Capped at 2^30.
+    /// lies at most this far behind a word it is covered by, and the open stream's marker goes
+    /// once the stream planned this many windows past it (drop_stale_report()). Capped at 2^30.
     uint32_t m_report_horizon = 0;
     /// The open stream's epoch and the windows it planned (the next job's sequence). The claimed
     /// submit's.
