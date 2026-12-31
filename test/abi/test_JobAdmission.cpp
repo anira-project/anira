@@ -1014,6 +1014,10 @@ TEST(AbiJobAdmission, ATakenWarmUpInferenceRunsToItsEndWhenTheRouteMoves) {
         FAIL() << err.message;
     }
     std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    // The premise: the host thread's object routes NORMAL units to the NORMAL semaphore, where no
+    // thread that takes NORMAL work alone is in a loop yet, while the taken inference is held.
+    EXPECT_EQ(anira::scheduler::InferenceThread::get_num_normal_only_loops(), 0U);
+    EXPECT_EQ(engine.m_in_process.load(), 1);
     std::thread loop([host] { anira_inference_thread_run_loop(host); });
     while (anira::scheduler::InferenceThread::get_num_normal_only_loops() == 0 &&
            std::chrono::steady_clock::now() < until) {
