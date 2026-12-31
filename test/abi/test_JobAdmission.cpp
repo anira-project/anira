@@ -33,6 +33,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
+#include <future>
 #include <memory>
 #include <new>
 #include <optional>
@@ -445,6 +447,24 @@ double number_after(const std::string& message, const std::string& label) {
     return std::stod(message.substr(at + label.size()));
 }
 
+/// The result of a prepare run on a thread of its own, failing the test and aborting the binary
+/// when it has not returned within 30 s: the pass waits without a time limit, so a regression of
+/// its thread check would hang the test (and with it a single-process run of every test).
+anira_status result_or_abort(std::future<anira_status>& preparing) {
+    if (preparing.wait_for(std::chrono::seconds(30)) != std::future_status::ready) {
+        ADD_FAILURE() << "the prepare did not return within 30 s";
+        std::abort();
+    }
+    return preparing.get();
+}
+
+/// `handler.prepare(contract)` under result_or_abort()'s guard.
+anira_status prepare_or_abort(Handler& handler, const ContractHandle& contract) {
+    std::future<anira_status> preparing =
+        std::async(std::launch::async, [&handler, &contract] { return handler.prepare(contract); });
+    return result_or_abort(preparing);
+}
+
 /// The classes a deadline judges a job in, one thread each.
 constexpr std::array<anira_scheduling, 2> k_classes{ANIRA_SCHEDULING_REALTIME,
                                                     ANIRA_SCHEDULING_NORMAL};
@@ -502,16 +522,31 @@ TEST(AbiJobAdmission, AFeasibleContractDeadlineIsComfortable) {
     }
 }
 
-// The pass runs on the thread group that runs the handler's class: a context whose realtime
-// group has no threads warms a NORMAL handler up on its normal threads.
+// The pass runs on the threads that take the handler's class of work: a NORMAL handler's on the
+// normal threads of a context whose realtime group has none; under a SHARED normal group on the
+// realtime threads, which take NORMAL work then. The pass is no job of the NORMAL session's fair
+// share: its virtual time stays at 0.
 TEST(AbiJobAdmission, TheWarmUpRunsOnTheThreadsOfTheHandlersClass) {
-    const Context context(Context::Groups{.m_realtime = 0, .m_normal = 1});
-    const Rig rig(context,
-                  stream_model(),
-                  contract_of(ANIRA_LATE_DROP, std::chrono::seconds(60), ANIRA_SCHEDULING_NORMAL));
-    ASSERT_EQ(rig.m_status, ANIRA_OK) << rig.m_handler.m_err.message;
-    EXPECT_GE(rig.m_warm_up_calls, 1);
-    EXPECT_NE(rig.row().rt_verdict, static_cast<uint32_t>(ANIRA_RT_UNMEASURED));
+    for (const Context::Groups groups :
+         {Context::Groups{.m_realtime = 0, .m_normal = 1},
+          Context::Groups{.m_realtime = 1, .m_normal = ANIRA_THREADS_SHARED}}) {
+        SCOPED_TRACE(groups.m_normal);
+        // The core's thread groups are its first context's, and its fair share's floor its own.
+        ASSERT_TRUE(anira_test::fresh_core());
+        const Context context(groups);
+        CostEngine engine(std::chrono::milliseconds(2));
+        Handler handler(context, stream_model(), custom_candidates(), {}, engine.engine());
+        ASSERT_EQ(
+            prepare_or_abort(
+                handler,
+                contract_of(ANIRA_LATE_DROP, std::chrono::seconds(60), ANIRA_SCHEDULING_NORMAL)),
+            ANIRA_OK)
+            << handler.m_err.message;
+        EXPECT_GE(engine.m_calls.load(), 1);
+        EXPECT_NE(row_of(handler.m_handler).rt_verdict, static_cast<uint32_t>(ANIRA_RT_UNMEASURED));
+        EXPECT_EQ(handler.m_handler->m_jobs->session().m_actor.vtime(), 0U)
+            << "the pass is no job of the NORMAL session's fair share";
+    }
 }
 
 // Without a contract deadline there is no pass and no figure: the row stays unmeasured.
@@ -595,28 +630,29 @@ TEST(AbiJobAdmission, TheFirstJobBehindThePassResetsAStatefulEngine) {
 // Admission
 // ============================================================================================
 
-// A job of 5 windows whose plan's figure is 1000 ms (stood in for the measured one), parallel 1,
-// due 3 s after its submit: 5 rounds of 1000 ms end 2 s past the deadline at the earliest, so a
-// thread about to start its first window cancels it: CANCELLED, ANIRA_ERROR_DEADLINE with the
-// numbers (the windows, parallel, the rounds, the figure, how far past the deadline the estimate
-// ends, the deadline), no window run, the engine not called past the warm-up, counted cancelled.
-// Both classes.
+// A job of 5 windows whose plan's figure is 10 s (stood in for the measured one), parallel 1,
+// due 30 s after its submit: its projected end, 5 rounds of 10 s, lies 20 s past the deadline at
+// the earliest, so a thread about to start its first window cancels it (a start that late would
+// be a boundary drop instead): CANCELLED, ANIRA_ERROR_DEADLINE with the numbers (the windows,
+// parallel, the rounds, the figure, how far past the deadline the projected end lies, the
+// deadline), no window run, the engine not called past the warm-up, counted cancelled. Both
+// classes.
 TEST(AbiJobAdmission, AnAdmissionCancelCarriesTheNumbers) {
     for (const anira_scheduling policy : k_classes) {
         SCOPED_TRACE(policy);
-        const FigureSeam seam(1000.0);
+        const FigureSeam seam(10000.0);
         const Context context(k_one_each);
         const Rig rig(context,
                       stream_model(),
                       contract_of(ANIRA_LATE_DROP, std::chrono::seconds(60), policy));
         ASSERT_EQ(rig.m_status, ANIRA_OK) << rig.m_handler.m_err.message;
-        EXPECT_DOUBLE_EQ(rig.row().measured_ms, 1000.0);
+        EXPECT_DOUBLE_EQ(rig.row().measured_ms, 10000.0);
         constexpr size_t k_windows = 5;
         AlignedFloats in(k_windows * k_hop);
         fill_input(in);
         AlignedFloats out(k_windows * k_hop, -1.0F);
         const Options options(/*streamed=*/true);
-        const double deadline = anira_now_ms() + 3000.0;
+        const double deadline = anira_now_ms() + 30000.0;
         const anira_ticket ticket = submit(rig.get(), in.row(), out.row(), deadline, options.get());
         ASSERT_EQ(wait_ended(rig.get(), ticket), ANIRA_TICKET_CANCELLED);
         const anira_ticket_info info = info_of(rig.get(), ticket);
@@ -631,14 +667,14 @@ TEST(AbiJobAdmission, AnAdmissionCancelCarriesTheNumbers) {
         EXPECT_NE(message.find("cancelled it at admission, no window run"), std::string::npos)
             << message;
         EXPECT_NE(message.find("its 5 windows, 1 at a time (parallel), 5 rounds of the plan's "
-                               "figure 1000.000 ms"),
+                               "figure 10000.000 ms"),
                   std::string::npos)
             << message;
         EXPECT_NE(message.find("(" + ms_text(deadline) + " ms on anira_now_ms)"), std::string::npos)
             << message;
-        // now + 5000 - (submit + 3000): at least 2000 ms past, the job's start lies after its
+        // now + 50000 - (submit + 30000): at least 20000 ms past, the job's start lies after its
         // submit.
-        EXPECT_GE(number_after(message, "would end "), 2000.0) << message;
+        EXPECT_GE(number_after(message, "would end "), 20000.0) << message;
         const anira_job_counts counts = counts_of(rig.get());
         EXPECT_EQ(counts.cancelled, 1U);
         EXPECT_EQ(counts.done, 0U);
@@ -646,11 +682,11 @@ TEST(AbiJobAdmission, AnAdmissionCancelCarriesTheNumbers) {
     }
 }
 
-// The estimate counts the windows that run at once: 5 windows at parallel 2 are ceil(5 / 2) = 3
-// rounds of the figure. Due 2.5 s after its submit, the job is cancelled (3 s); due 4 s after, it
-// is admitted and runs (at parallel 1 its 5 s would have been refused).
+// The projected end counts the windows that run at once: 5 windows at parallel 2 are ceil(5 / 2)
+// = 3 rounds of the figure. Due 25 s after its submit, the job is cancelled (30 s); due 40 s
+// after, it is admitted and runs (at parallel 1 its 50 s would have been refused).
 TEST(AbiJobAdmission, AdmissionCountsTheWindowsThatRunAtOnce) {
-    const FigureSeam seam(1000.0);
+    const FigureSeam seam(10000.0);
     const Context context(Context::Groups{.m_realtime = 2, .m_normal = 1});
     const Rig rig(context,
                   stream_model(/*instances=*/2),
@@ -667,7 +703,7 @@ TEST(AbiJobAdmission, AdmissionCountsTheWindowsThatRunAtOnce) {
 
     AlignedFloats refused_out(k_windows * k_hop, -1.0F);
     const anira_ticket refused =
-        submit(rig.get(), in.row(), refused_out.row(), anira_now_ms() + 2500.0, options.get());
+        submit(rig.get(), in.row(), refused_out.row(), anira_now_ms() + 25000.0, options.get());
     ASSERT_EQ(wait_ended(rig.get(), refused), ANIRA_TICKET_CANCELLED);
     const anira_error error = error_of(rig.get(), refused);
     EXPECT_EQ(error.status, ANIRA_ERROR_DEADLINE);
@@ -679,7 +715,7 @@ TEST(AbiJobAdmission, AdmissionCountsTheWindowsThatRunAtOnce) {
 
     AlignedFloats admitted_out(k_windows * k_hop, -1.0F);
     const anira_ticket admitted =
-        submit(rig.get(), in.row(), admitted_out.row(), anira_now_ms() + 4000.0, options.get());
+        submit(rig.get(), in.row(), admitted_out.row(), anira_now_ms() + 40000.0, options.get());
     ASSERT_EQ(wait_ended(rig.get(), admitted), ANIRA_TICKET_DONE);
     for (size_t n = 0; n < admitted_out.size(); ++n) {
         ASSERT_EQ(admitted_out[n], in[n]) << "sample " << n;
@@ -688,11 +724,11 @@ TEST(AbiJobAdmission, AdmissionCountsTheWindowsThatRunAtOnce) {
     anira_handler_ticket_close(rig.get(), admitted);
 }
 
-// A job of one window is admitted at its start (the run's first look): one round of a 1000 ms
-// figure past a deadline 500 ms ahead is cancelled, no inference; one within a deadline 3 s ahead
-// runs. A job without a deadline is never estimated.
+// A job of one window is admitted at its start (the run's first look): one round of a 10 s figure
+// past a deadline 5 s ahead is cancelled, no inference; one within a deadline 30 s ahead runs. A
+// plan without a figure (no contract deadline) admits every job.
 TEST(AbiJobAdmission, AJobOfOneWindowIsAdmittedAtItsStart) {
-    const FigureSeam seam(1000.0);
+    const FigureSeam seam(10000.0);
     const Context context(k_one_each);
     const Rig rig(context, fixed_buffer_model(), contract_of(ANIRA_LATE_DROP, std::nullopt));
     ASSERT_EQ(rig.m_status, ANIRA_OK) << rig.m_handler.m_err.message;
@@ -702,7 +738,7 @@ TEST(AbiJobAdmission, AJobOfOneWindowIsAdmittedAtItsStart) {
     fill_input(in);
     AlignedFloats out(k_hop, -1.0F);
     const anira_ticket unseen =
-        submit(rig.get(), in.row(), out.row(), anira_now_ms() + 500.0, nullptr);
+        submit(rig.get(), in.row(), out.row(), anira_now_ms() + 5000.0, nullptr);
     ASSERT_EQ(wait_ended(rig.get(), unseen), ANIRA_TICKET_DONE);
     anira_handler_ticket_close(rig.get(), unseen);
 
@@ -711,18 +747,18 @@ TEST(AbiJobAdmission, AJobOfOneWindowIsAdmittedAtItsStart) {
                        contract_of(ANIRA_LATE_DROP, std::chrono::seconds(60)));
     ASSERT_EQ(measured.m_status, ANIRA_OK) << measured.m_handler.m_err.message;
     const anira_ticket refused =
-        submit(measured.get(), in.row(), out.row(), anira_now_ms() + 500.0, nullptr);
+        submit(measured.get(), in.row(), out.row(), anira_now_ms() + 5000.0, nullptr);
     ASSERT_EQ(wait_ended(measured.get(), refused), ANIRA_TICKET_CANCELLED);
     const anira_error error = error_of(measured.get(), refused);
     EXPECT_EQ(error.status, ANIRA_ERROR_DEADLINE);
     EXPECT_NE(std::string(error.message)
                   .find("its 1 windows, 1 at a time (parallel), 1 rounds of the plan's figure "
-                        "1000.000 ms"),
+                        "10000.000 ms"),
               std::string::npos)
         << error.message;
     EXPECT_EQ(measured.m_engine.m_calls.load(), measured.m_warm_up_calls) << "no inference";
     const anira_ticket admitted =
-        submit(measured.get(), in.row(), out.row(), anira_now_ms() + 3000.0, nullptr);
+        submit(measured.get(), in.row(), out.row(), anira_now_ms() + 30000.0, nullptr);
     ASSERT_EQ(wait_ended(measured.get(), admitted), ANIRA_TICKET_DONE);
     anira_handler_ticket_close(measured.get(), refused);
     anira_handler_ticket_close(measured.get(), admitted);
@@ -749,11 +785,11 @@ TEST(AbiJobAdmission, UnderFinishNoJobIsCancelledAtAdmission) {
 }
 
 // A dynamic plan (its jobs set their Time extent, within [1, 4096]) gets no figure under a
-// contract deadline: no warm-up, its row unmeasured, and a job whose estimate by any figure would
-// end past its deadline (the 1000 ms figure stood in for a measured one would cancel a fixed-shape
-// plan's) is never cancelled at admission: due 500 ms ahead, it runs and ends DONE.
+// contract deadline: no warm-up, its row unmeasured, and a job whose projected end by any figure
+// would lie past its deadline (the 10 s figure stood in for a measured one would cancel a
+// fixed-shape plan's) is never cancelled at admission: due 5 s ahead, it runs and ends DONE.
 TEST(AbiJobAdmission, ADynamicPlanIsNeverCancelledAtAdmission) {
-    const FigureSeam seam(1000.0);
+    const FigureSeam seam(10000.0);
     const Context context(k_one_each);
     const Rig rig(context,
                   dynamic_buffer_model(),
@@ -767,7 +803,7 @@ TEST(AbiJobAdmission, ADynamicPlanIsNeverCancelledAtAdmission) {
     fill_input(in);
     AlignedFloats out(37, -1.0F);
     const anira_ticket ticket =
-        submit(rig.get(), in.row(), out.row(), anira_now_ms() + 500.0, nullptr);
+        submit(rig.get(), in.row(), out.row(), anira_now_ms() + 5000.0, nullptr);
     ASSERT_EQ(wait_ended(rig.get(), ticket), ANIRA_TICKET_DONE);
     for (size_t n = 0; n < out.size(); ++n) { ASSERT_EQ(out[n], in[n]) << "sample " << n; }
     anira_handler_ticket_close(rig.get(), ticket);
@@ -884,37 +920,61 @@ TEST(AbiJobAdmission, WithoutAThreadOfTheHandlersClassThePrepareFailsAtOnce) {
         Context::Groups m_groups;
         anira_scheduling m_policy;
         anira_scheduling m_other;
+        bool m_idle_normal_host;  ///< a host thread of ANIRA_THREAD_NORMAL that runs no loop
         const char* m_work;
     };
-    for (const Case& the_case : {Case{.m_groups = {.m_realtime = 1, .m_normal = 0},
-                                      .m_policy = ANIRA_SCHEDULING_NORMAL,
-                                      .m_other = ANIRA_SCHEDULING_REALTIME,
-                                      .m_work = "NORMAL work"},
-                                 Case{.m_groups = {.m_realtime = 0, .m_normal = 1},
-                                      .m_policy = ANIRA_SCHEDULING_REALTIME,
-                                      .m_other = ANIRA_SCHEDULING_NORMAL,
-                                      .m_work = "REALTIME work"}}) {
-        SCOPED_TRACE(the_case.m_work);
+    for (const Case& the_case :
+         {Case{.m_groups = {.m_realtime = 1, .m_normal = 0},
+               .m_policy = ANIRA_SCHEDULING_NORMAL,
+               .m_other = ANIRA_SCHEDULING_REALTIME,
+               .m_idle_normal_host = false,
+               .m_work = "NORMAL work"},
+          Case{.m_groups = {.m_realtime = 0, .m_normal = 1},
+               .m_policy = ANIRA_SCHEDULING_REALTIME,
+               .m_other = ANIRA_SCHEDULING_NORMAL,
+               .m_idle_normal_host = false,
+               .m_work = "REALTIME work"},
+          // The realtime threads take NORMAL work beside REALTIME work (the normal group SHARED),
+          // but a host's normal-only thread routes NORMAL units to the NORMAL semaphore, and it
+          // runs no loop: nobody would take the pass's inference.
+          Case{.m_groups = {.m_realtime = 1, .m_normal = ANIRA_THREADS_SHARED},
+               .m_policy = ANIRA_SCHEDULING_NORMAL,
+               .m_other = ANIRA_SCHEDULING_REALTIME,
+               .m_idle_normal_host = true,
+               .m_work = "NORMAL work"}}) {
+        SCOPED_TRACE(testing::Message()
+                     << the_case.m_work
+                     << (the_case.m_idle_normal_host ? ", an idle normal host" : ""));
         // The core's thread groups are its first context's: none left from an earlier test.
         ASSERT_TRUE(anira_test::fresh_core());
         const Context context(the_case.m_groups);
-        // A handler of the other class (no deadline, no pass) starts the other group's threads,
-        // which take none of this class's work.
+        // A handler of the other class (no deadline, no pass) starts the other group's threads.
         const Rig other(context,
                         stream_model(),
                         contract_of(ANIRA_LATE_DROP, std::nullopt, the_case.m_other));
         ASSERT_EQ(other.m_status, ANIRA_OK) << other.m_handler.m_err.message;
         ASSERT_GT(anira::scheduler::InferenceThread::get_num_loops(), 0U);
+        anira_inference_thread* host = nullptr;
+        if (the_case.m_idle_normal_host) {
+            anira_error err = ANIRA_ERROR_INIT;
+            ASSERT_EQ(
+                anira_inference_thread_create(context.m_context, ANIRA_THREAD_NORMAL, &host, &err),
+                ANIRA_OK)
+                << err.message;
+        }
+        CostEngine engine;
+        Handler handler(context, stream_model(), custom_candidates(), {}, engine.engine());
         const auto started = std::chrono::steady_clock::now();
-        const Rig rig(context,
-                      stream_model(),
-                      contract_of(ANIRA_LATE_DROP, std::chrono::seconds(60), the_case.m_policy));
-        EXPECT_EQ(rig.m_status, ANIRA_ERROR_INVALID_STATE);
-        EXPECT_NE(std::string(rig.m_handler.m_err.message).find(the_case.m_work), std::string::npos)
-            << rig.m_handler.m_err.message;
+        EXPECT_EQ(prepare_or_abort(
+                      handler,
+                      contract_of(ANIRA_LATE_DROP, std::chrono::seconds(60), the_case.m_policy)),
+                  ANIRA_ERROR_INVALID_STATE);
+        EXPECT_NE(std::string(handler.m_err.message).find(the_case.m_work), std::string::npos)
+            << handler.m_err.message;
         EXPECT_LT(std::chrono::steady_clock::now() - started, std::chrono::seconds(5))
             << "at once, not after a wait";
-        EXPECT_EQ(rig.m_warm_up_calls, 0);
+        EXPECT_EQ(engine.m_calls.load(), 0);
+        if (host != nullptr) { anira_inference_thread_destroy(host); }
     }
 }
 
@@ -953,9 +1013,9 @@ TEST(AbiJobAdmission, APassWhoseThreadsLeaveFailsThePrepare) {
     // The prepare under a contract deadline: its first warm-up reference queues behind the job.
     CostEngine engine;
     Handler measured(context, stream_model(), custom_candidates(), {}, engine.engine());
-    anira_status status = ANIRA_OK;
-    std::thread preparing(
-        [&] { status = measured.prepare(contract_of(ANIRA_LATE_DROP, std::chrono::seconds(60))); });
+    std::future<anira_status> preparing = std::async(std::launch::async, [&] {
+        return measured.prepare(contract_of(ANIRA_LATE_DROP, std::chrono::seconds(60)));
+    });
     const auto queued = [] {
         for (const std::shared_ptr<anira::SessionElement>& session : anira::Core::get_sessions()) {
             if (session->has_jobs() && !session->m_actor.empty()) { return true; }
@@ -970,7 +1030,7 @@ TEST(AbiJobAdmission, APassWhoseThreadsLeaveFailsThePrepare) {
     // runs one warm-up inference first; the next one finds no thread).
     anira_inference_thread_stop(host);
     blocker.m_engine.m_open.store(true);
-    preparing.join();
+    const anira_status status = result_or_abort(preparing);
     loop.join();
     EXPECT_EQ(status, ANIRA_ERROR_INVALID_STATE);
     EXPECT_NE(std::string(measured.m_err.message).find("lost its inference threads"),
@@ -1050,7 +1110,7 @@ TEST(AbiJobAdmission, ADataDependentOutputMakesThePlanDynamic) {
                                    &output,
                                    1,
                                    nullptr,
-                                   anira_now_ms() + 500.0,
+                                   -1.0,
                                    nullptr,
                                    &ticket),
               ANIRA_OK);
