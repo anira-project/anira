@@ -2188,8 +2188,10 @@ ANIRA_API anira_status ANIRA_CALL anira_job_options_create(anira_job_options** o
  * of another role changes nothing. Without a tail flush
  * (anira_job_options_set_tail_flush) the destination's tail past what the job's windows
  * wrote is zeros, and anira_handler_submit refuses a trim past the job's stream
- * (ANIRA_ERROR_CONFIG: it would drop every element the job makes). Default: no trim, the
- * raw stream (the model's own latency as leading elements).
+ * (ANIRA_ERROR_CONFIG: it would drop every element the job makes). A continued stream
+ * (ANIRA_JOB_STREAM_CONTINUE) takes the trims of its first job alone; its later jobs'
+ * trims change nothing. Default: no trim, the raw stream (the model's own latency as
+ * leading elements).
  * @param options The options.
  * @param count Number of trims: 0 for none, else one per output of the handler's model
  *        (anira_handler_submit refuses another count for a job with a Streamed tensor).
@@ -2213,9 +2215,12 @@ ANIRA_API anira_status ANIRA_CALL anira_job_options_set_head_trim(anira_job_opti
  * every trimmed destination is complete: with a trim of -1 the output input-aligned, the
  * model's latency flushed out. Off, the stream runs the job's own extent, and a trimmed
  * destination's tail past it is zeros. A trim of 0 (the default) flushes nothing either
- * way.
+ * way. Unset (the options' default), a NEW job flushes and a CONTINUE job does not: a
+ * continued stream's last job asks for the flush, which runs the stream's rest and the
+ * flush to their end, as a NEW job's windows run its stretch, and ends the stream
+ * (anira_handler_submit).
  * @param options The options.
- * @param tail_flush Default true.
+ * @param tail_flush Unset by default: a NEW job flushes, a CONTINUE job does not.
  * @return ANIRA_OK.
  * @par Thread contract
  * [main-thread]
@@ -2261,9 +2266,12 @@ ANIRA_API anira_status ANIRA_CALL anira_job_options_set_pad(anira_job_options* o
  * declared state (a stateless model) the choice changes nothing. A prepare starts the
  * stream over. A CONTINUE job whose plan differs from its stream's previous job's (a
  * selection changed between their submits) carries the declared state; the new plan's
- * engine starts its own state over. In this pre-release a stream carries the declared
- * state alone: a job's windows span its own stretch, with zero history before it, so no
- * window spans two jobs (anira_ticket_info.sequence and discontinuity stay 0).
+ * engine starts its own state over. A CONTINUE job of a model whose Streamed anchor is
+ * an input carries the Streamed history as well, its windows spanning jobs
+ * (anira_handler_submit: continued jobs); a NEW job, and a continued one that flushes
+ * its tail, ends that history, so the next continued job's windows start with zeros
+ * while its declared state carries on. In this pre-release anira_ticket_info.sequence
+ * and discontinuity stay 0.
  * @param options The options.
  * @param stream ANIRA_JOB_STREAM_NEW (default) or ANIRA_JOB_STREAM_CONTINUE.
  * @return ANIRA_OK, or ANIRA_ERROR_INVALID_ARGUMENT for a NULL options or an unknown value.

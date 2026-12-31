@@ -1337,7 +1337,9 @@ typedef enum anira_job_stream {
     /**
      * The job continues the handler's stream: it runs with the declared state the stream's
      * previous job left, a stateful model's jobs starting one at a time in submit order. The
-     * first job of a prepare continues nothing and starts from zeros.
+     * first job of a prepare continues nothing and starts from zeros. A job of a model whose
+     * Streamed anchor is an input carries the Streamed history too: its Streamed inputs go into
+     * the stream's ring at submit and its windows span jobs (anira_handler_submit).
      */
     ANIRA_JOB_STREAM_CONTINUE = 1,
     ANIRA_JOB_STREAM_FORCE32 = 0x7fffffff

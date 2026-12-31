@@ -862,8 +862,9 @@ A stateful model's jobs run one at a time in submit order, and the job option
 previous job left, the stream being the jobs from the latest ``NEW`` one on, in the order they
 start. The choice is taken when a job starts, so a job cancelled before it ran, or one that failed
 before its inference, leaves the stream as it was; the first job of a prepare continues nothing.
-Without declared state the option changes nothing. In this pre-release a stream carries the
-declared state alone: a job's windows span its own stretch, so no window spans two jobs.
+Without declared state the option changes nothing. A ``CONTINUE`` job of a model whose Streamed
+anchor is an input carries the Streamed history too, so its windows span jobs
+(:ref:`usage-async-continued`).
 
 .. _usage-async-windows:
 
@@ -889,8 +890,9 @@ output taken from the last. anira cuts the stretch into windows:
   flush's zeros never make a job of a legal extent illegal.
 - **Head trim** (``anira_job_options_set_head_trim``): a Streamed output's destination holds its
   stream from the trim on; -1 drops the output's own latency (its spec's), so the output is aligned
-  with the input. **Tail flush** (``anira_job_options_set_tail_flush``, on by default) runs the
-  stream past the job's end until every trimmed destination is complete; without it a trimmed
+  with the input. **Tail flush** (``anira_job_options_set_tail_flush``, on by default for a
+  ``NEW`` job) runs the stream past the job's end until every trimmed destination is complete;
+  without it a trimmed
   destination's tail is zeros, and a trim past the job's stream is refused. No trim and no flush
   give the raw stream, which a Hard handler of the same model delivers after its buffering latency.
 - The windows of a job run in order: up to ``parallel`` at once for a stateless model, one at a time
@@ -965,3 +967,46 @@ Hard handle throws ``ANIRA_ERROR_WRONG_CONTRACT``, as the Async getters answer o
 On the web ``ContractHandle.async(anira, {deadlineMs, onLate, parallel, maxTickets, windowMax,
 edgeCost})`` builds one (``asyncWindowMax`` patches the limit, ``undefined`` restoring none) and
 ``contract.async()`` reads it back into those options.
+
+.. _usage-async-continued:
+
+Continued streams
+~~~~~~~~~~~~~~~~~
+
+A ``CONTINUE`` job of a model whose Streamed anchor is an input continues the handler's stream
+instead of being a stretch of its own: the stream's Streamed history (the overlap, and the elements
+no window has used yet) carries across the boundary, so windows span jobs. An analyser on a host's
+audio thread submits each callback's block so, and reads its results as the windows complete.
+
+- **The copy at submit.** Each Streamed input slot has a ring, allocated at prepare from the
+  effective maximum window, the overlap and ``parallel`` (``2 * parallel + 2`` of the anchor's
+  largest hops). A continued job's Streamed inputs are copied into it at ``submit``, nonblocking
+  and real-time safe: the host may reuse its buffer when ``submit`` returns
+  (``anira_handler_ticket_input_released`` answers at once). A job's other inputs are borrowed as
+  a ``NEW`` job's are, and a ``NEW`` job never touches the ring: it binds in place.
+- **The windows.** The stream accumulates until the anchor's smallest legal hop, then runs windows
+  of the largest legal hop while it holds one and one of the largest legal hop the rest holds,
+  retaining the overlap; the rest is carried to the next job. A job may complete no window: it
+  ends ``ANIRA_TICKET_DONE`` with no chunk (``anira_ticket_info.chunks`` 0) and an output extent
+  of 0.
+- **The ends.** The head trim applies at the stream's first job alone. A continued job flushes
+  the tail only where its options ask (``anira_job_options_set_tail_flush``; unset, it does not):
+  the stream's last job, possibly an empty one (its Streamed inputs empty), runs the rest and the
+  flush as a ``NEW`` job runs its stretch, and ends the stream. A ``NEW`` job ends it too (it ran
+  its stretch to its end): the next continued job starts a stream with zero history, while its
+  declared state carries on from the job before it. Continued jobs of any sizes, the last
+  flushing, make exactly what one ``NEW`` job over their concatenation makes.
+- **The outputs.** A continued job's Streamed destination is a capacity: the outputs of the
+  windows it completes go to its front, ``anira_handler_ticket_output_extent`` reads how many
+  (at most the job's extent plus a hop, and the flush). A job whose windows would write more than
+  a destination holds ends ``ANIRA_TICKET_FAILED`` with ``ANIRA_ERROR_CAPACITY`` (the needed
+  extent in its error), nothing written; the stream goes on behind it.
+- **Refused at submit,** no ticket: ``ANIRA_ERROR_CAPACITY`` while the ring holds what the jobs
+  ahead still read (back-pressure: submit again once a job ended); ``ANIRA_ERROR_CONFIG`` under an
+  unbounded effective window (there is no ring), under the edge cost ``ANIRA_EDGE_ZERO_COPY``, for
+  a job longer than ``2 * parallel + 1`` of the anchor's largest hops, and for an extent off a
+  Streamed input's time ratio; ``ANIRA_ERROR_CONCURRENT_CALL`` for a continued submit while
+  another of the handler's runs (a stream is fed from one thread at a time).
+
+In this pre-release ``anira_ticket_info.sequence`` and ``discontinuity`` stay 0, and a cancelled
+or failed continued job leaves the stream as it is: its elements stay its successors' history.

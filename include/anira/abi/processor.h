@@ -565,19 +565,21 @@ ANIRA_API anira_status ANIRA_CALL anira_processor_output_tensor(const anira_proc
  * stream (its overlap ahead of its hop) clipped to the job: a window that starts ahead
  * of the job's first element (the zero history of a job's first window) has a view
  * shorter than its model end, at offset above 0, and a window past the job's end (a tail
- * flush) a view of a Time extent 0. A Buffer input's view, in a model without a Streamed
- * tensor (one inference per job), is the job's whole tensor at offset 0 (shorter than
- * its model end where ANIRA_PAD_ZEROS padded the job). The model end
- * (anira_processor_input_tensor) is zeros outside the part the view fills when
- * pre_process starts; the processor writes that part, in the spec's dtype, converting
- * from the view's (anira_handler_submit takes a tensor of another dtype than the spec's
- * for a slot with a view when the processor fills pre_process; anira never converts),
- * and anira_processor_default_pre_process copies a view of the spec's dtype. A filled
- * pre_process owns every slot with a view: none is bound in place, every one staged
- * (anira_ticket_info.input_copies). A Static input, a State input and a Buffer input
- * beside a Streamed tensor have no view: anira materialises them into every window ahead
- * of pre_process. The descriptor is built by this call over the job's memory and is the
- * processor's to read until the callback returns, never to write.
+ * flush) a view of a Time extent 0; a continued job's (ANIRA_JOB_STREAM_CONTINUE) is the
+ * window's span of its stream's ring (anira's memory, time-major), clipped to the stream
+ * likewise. A Buffer input's view, in a model without a Streamed tensor (one inference
+ * per job), is the job's whole tensor at offset 0 (shorter than its model end where
+ * ANIRA_PAD_ZEROS padded the job). The model end (anira_processor_input_tensor) is zeros
+ * outside the part the view fills when pre_process starts; the processor writes that
+ * part, in the spec's dtype, converting from the view's (anira_handler_submit takes a
+ * tensor of another dtype than the spec's for a slot with a view when the processor
+ * fills pre_process; anira never converts), and anira_processor_default_pre_process
+ * copies a view of the spec's dtype. A filled pre_process owns every slot with a view:
+ * none is bound in place, every one staged (anira_ticket_info.input_copies). A Static
+ * input, a State input and a Buffer input beside a Streamed tensor have no view: anira
+ * materialises them into every window ahead of pre_process. The descriptor is built by
+ * this call over the job's memory and is the processor's to read until the callback
+ * returns, never to write.
  * @param ctx The context the phase callback received.
  * @param slot The tensor's position in the model config's input list, below num_inputs.
  * @param out The caller's record, filled with a borrowed descriptor of the job's memory
