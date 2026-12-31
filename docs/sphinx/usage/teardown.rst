@@ -6,7 +6,9 @@ Teardown and unloading
 Destroy in reverse order: the handlers, then the contexts (and every inference thread you created,
 ``anira_inference_thread_destroy``). Destroying the last handler of this copy of anira drains its
 in-flight inferences and joins the inference threads before it returns, so a host may unload a
-plugin that embeds anira as soon as the plugin's last handler and context are gone.
+plugin that embeds anira as soon as the plugin's last handler and context are gone. A handler
+prepared under an Async contract ends its jobs at its destroy: a queued one is cancelled without a
+wake, a running one is waited for, and every ticket is stale behind it (:ref:`usage-jobs`).
 
 .. code-block:: cpp
 
