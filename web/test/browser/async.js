@@ -22,10 +22,13 @@
 //   Atomics.waitAsync is woken by the Worker's end ("ok"), no timer is set;
 // - a normal group of its own (normalThreads 2, on a module of its own): its Workers start with
 //   the context and ready() resolves only once they are in their loops, before any prepare; a
-//   NORMAL handler's job runs to its end;
+//   NORMAL handler's job runs to its end, and one under a contract deadline measures its plan on
+//   the normal Workers at its prepare;
 // - the loop counts, on a module of its own (realtimeThreads 0, normalThreads 1): ready() waits
 //   for a thread of the page's of ANIRA_THREAD_REALTIME and for the normal Worker, and the three
 //   counts (the groups' threads, every thread, those that take REALTIME work) read 1, 2 and 1;
+// - stop() of a thread held inside its loop (last, on a module of its own): the Worker gets 5 s,
+//   then is terminated, its loop counts dropped once and its exit marked; its destroy goes through;
 // - NORMAL beside Hard, on another module whose context has one Worker: an Async handler's
 //   NORMAL jobs and a Hard stream rendered offline through an audio node share it. The context
 //   runs no normal thread (the web's default shares the realtime Workers), so the one Worker runs
@@ -47,6 +50,7 @@ import {
   Tensor,
   anira_engine,
   ext,
+  anira_rt_verdict,
   anira_scheduling,
   anira_status,
   anira_ticket_status,
@@ -542,6 +546,28 @@ const run = async () => {
     const status = await handler.submit([input], [output]).done
     const worst = worstError(output.data(), scaled(samples, 2))
     const scheduling = handler.getScheduling()
+    // A NORMAL handler under a contract deadline measures its fixed-shape plan at the prepare, on
+    // the normal Workers (#355's pass): they are in their loops once ready() resolved.
+    const frameConfig = await normal.model(frame, 3)
+    let measured = null
+    let passError = null
+    try {
+      const timed = normal.asyncHandler(frameConfig, {
+        deadlineMs: 1000,
+        scheduling: { policy: anira_scheduling.ANIRA_SCHEDULING_NORMAL, value: 0 },
+      })
+      measured = timed.planReport().plans()[0].rtVerdict
+      timed.destroy()
+    } catch (error) {
+      passError = error
+    }
+    frameConfig.destroy()
+    check(
+      passError === null && measured !== anira_rt_verdict.ANIRA_RT_UNMEASURED,
+      `a NORMAL handler under a contract deadline on the normal group of its own prepares, its ` +
+        `plan measured on the normal Workers (verdict ${measured}` +
+        `${passError === null ? '' : `; ${passError}`})`
+    )
     check(
       readyError === null &&
         atCreate === NORMAL_THREADS &&
@@ -719,6 +745,60 @@ const run = async () => {
     streamConfig.destroy()
     shared.release()
     sharedContext.destroy()
+  }
+
+  // stop() of a thread held inside its loop (#355): a thread of the page's runs a job whose
+  // inference waits at a shut gate (up to 30 s); anira_inference_thread_stop gives the Worker 5 s
+  // to leave its loop, then terminates it, drops its loop counts once and marks it exited, and its
+  // destroy goes through. Last on the page: the job died with its Worker and never ends, so the
+  // handler (whose destroy would wait for it) and this module are left as they are.
+  {
+    const stopAnira = await Anira.create()
+    const stopContext = Context.create(stopAnira, {
+      realtimeThreads: 0,
+      workerModule: WORKER_MODULE,
+    })
+    const { abi } = stopAnira
+    const thread = abi.anira_inference_thread_create(
+      stopContext.native(),
+      ANIRA_THREAD_REALTIME
+    )
+    abi.anira_inference_thread_start(thread)
+    await stopContext.ready(10000)
+    const held = helpersFor(stopAnira, stopContext)
+    const gate = held.block(false)
+    const config = await held.model(streamed, 2, { block: gate })
+    const handler = held.asyncHandler(config)
+    handler.submit([held.input(signal(QUANTUM, 12))], [held.destination(QUANTUM)])
+    await until(() => gate.read(BLOCK.AT_GATE) === 1, 'the job inside the engine')
+    const counts = () => [
+      abi.anira_em_inference_threads_in_loop(),
+      abi.anira_em_realtime_work_threads_in_loop(),
+    ]
+    const before = counts()
+    const stopFrom = performance.now()
+    abi.anira_inference_thread_stop(thread)
+    const stoppedAfter = performance.now() - stopFrom
+    const after = counts()
+    const exited = abi.anira_inference_thread_has_exited(thread)
+    let destroyError = null
+    try {
+      abi.anira_inference_thread_destroy(thread)
+    } catch (error) {
+      destroyError = error
+    }
+    check(
+      before.join() === '1,1' &&
+        after.join() === '0,0' &&
+        exited &&
+        destroyError === null &&
+        stoppedAfter >= 5000 &&
+        stoppedAfter < 20000,
+      `stop() of a thread held inside its loop: returned after ${stoppedAfter.toFixed(0)} ms ` +
+        `(5 s to leave, then terminated), the loop counts (every thread, REALTIME work) ` +
+        `${before.join(', ')} before and ${after.join(', ')} after, exited ${exited}, its ` +
+        `destroy ${destroyError === null ? 'went through' : `threw ${destroyError}`}`
+    )
   }
 
   helpers.release()
