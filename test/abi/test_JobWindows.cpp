@@ -2824,6 +2824,80 @@ TEST(AbiJobStream, SubmitRefusesATrimOrAFlushPastWhatAStreamHolds) {
     for (size_t t = 0; t < 24; ++t) { ASSERT_EQ(out[t], want[t]) << "frame " << t; }
 }
 
+// A generator's continued job (its Streamed output the anchor) carries the declared state alone,
+// a stretch of its own, and its tail flush follows its stream as every job's does: unset, a
+// CONTINUE job does not flush, so a trimmed destination's tail past its stream is zeros; asked
+// for, it flushes as a NEW job does by default.
+TEST(AbiJobStream, AContinuedGeneratorFlushesWhereItAsks) {
+    const Context context;
+    Generator engine;
+    ModelConfig model = custom_model(1);
+    model.input(anira_test::static_tensor("value", {1}));
+    model.output(stream("out", 1, 32, 32, 0));
+    const std::vector<anira_backend_id> candidates = custom_candidates();
+    Handler handler(context, model, candidates, {}, engine.engine());
+    ASSERT_EQ(handler.prepare(async_contract()), ANIRA_OK) << handler.m_err.message;
+    Aligned<float> value(1);
+    value[0] = 0.25F;
+    Aligned<float> out(100);
+    const auto run = [&](std::optional<bool> flush) {
+        const Continued options(flush, 10);
+        std::fill_n(out.data(), 100, -1.0F);
+        const anira_tensor in = host(value.data(), {1});
+        const anira_tensor sink = host(out.data(), {1, 100});
+        anira_ticket ticket = ANIRA_TICKET_INVALID;
+        EXPECT_EQ(anira_handler_submit(handler.m_handler,
+                                       &in,
+                                       1,
+                                       &sink,
+                                       1,
+                                       options.m_options,
+                                       -1.0,
+                                       nullptr,
+                                       &ticket),
+                  ANIRA_OK);
+        EXPECT_EQ(wait_ended(handler.m_handler, ticket), ANIRA_TICKET_DONE);
+        anira_handler_ticket_close(handler.m_handler, ticket);
+    };
+    run({});
+    for (size_t n = 0; n < 100; ++n) {
+        ASSERT_EQ(out[n], n < 90 ? 0.25F : 0.0F) << "unset: no flush, sample " << n;
+    }
+    run(true);
+    for (size_t n = 0; n < 100; ++n) { ASSERT_EQ(out[n], 0.25F) << "flushed, sample " << n; }
+}
+
+// A model whose Streamed anchor is an output, with a Streamed input beside it: a continued job is
+// ANIRA_ERROR_NOT_SUPPORTED, no ticket (no stream carries the input's history yet); a NEW job runs.
+TEST(AbiJobStream, AContinuedJobOfAnOutputAnchorWithAStreamedInputIsNotSupported) {
+    const Context context;
+    ModelConfig model = custom_model(1);
+    TensorSpec in = stream("in", 1, 16, 16, 0);
+    in.time_ratio(1, 1);
+    model.input(in);
+    model.output(stream("out", 1, 16, 16, 0));
+    model.anchor("out");
+    const Rig rig(context, model, async_contract());
+    ASSERT_EQ(rig.m_status, ANIRA_OK) << rig.m_handler.m_err.message;
+    Aligned<float> input(32);
+    Aligned<float> output(32);
+    for (size_t i = 0; i < 32; ++i) { input[i] = sample(i); }
+    const Continued along;
+    anira_status status = ANIRA_OK;
+    EXPECT_EQ(submit(rig.get(),
+                     host(input.data(), {1, 32}),
+                     host(output.data(), {1, 32}),
+                     along.m_options,
+                     &status),
+              ANIRA_TICKET_INVALID);
+    EXPECT_EQ(status, ANIRA_ERROR_NOT_SUPPORTED);
+    const anira_ticket ticket =
+        submit(rig.get(), host(input.data(), {1, 32}), host(output.data(), {1, 32}));
+    ASSERT_EQ(wait_ended(rig.get(), ticket), ANIRA_TICKET_DONE);
+    for (size_t i = 0; i < 32; ++i) { ASSERT_EQ(output[i], input[i]) << "sample " << i; }
+    anira_handler_ticket_close(rig.get(), ticket);
+}
+
 // Continued submits from two threads at once: one feeds the stream at a time, the other is
 // refused ANIRA_ERROR_CONCURRENT_CALL (or, the ring full, ANIRA_ERROR_CAPACITY), no ticket;
 // every accepted job ends DONE.

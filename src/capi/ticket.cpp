@@ -465,7 +465,10 @@ anira_status window_plan(const JobForm& form,
         }
         trimmed = std::max(trimmed, needed);
     }
-    const int64_t flush = options == nullptr || options->m_tail_flush.value_or(true) ? trimmed : 0;
+    // Unset, the job's stream decides: a NEW job flushes, a CONTINUE job does not.
+    const bool flushes = options == nullptr || options->m_tail_flush.value_or(
+                                                   options->m_stream != ANIRA_JOB_STREAM_CONTINUE);
+    const int64_t flush = flushes ? trimmed : 0;
     if (extent > INT64_MAX - flush) {
         why = "the job's stream with its tail flush passes int64";
         return ANIRA_ERROR_CONFIG;
@@ -1269,8 +1272,21 @@ anira_status ANIRA_CALL anira_handler_submit(anira_handler* handler,
     // A continued job of a Streamed input anchor feeds the handler's stream (JobStream, D5, D30);
     // a generator's continued job, and every NEW one, is a stretch of its own.
     JobStream* const stream = table.stream();
-    const bool continued = form.m_streamed && form.m_anchor_is_input && options != nullptr &&
-                           options->m_stream == ANIRA_JOB_STREAM_CONTINUE;
+    const bool continues = options != nullptr && options->m_stream == ANIRA_JOB_STREAM_CONTINUE;
+    const bool continued = form.m_streamed && form.m_anchor_is_input && continues;
+    if (form.m_streamed && !form.m_anchor_is_input && continues) {
+        // A generator's continued job carries the declared state alone (its Streamed output is
+        // its stretch); Streamed inputs beside it have no stream that carries them yet.
+        for (uint32_t i = 0; i < form.m_inputs.size(); ++i) {
+            if (!form.m_inputs[i].streamed()) { continue; }
+            return refuse(*handler,
+                          ANIRA_ERROR_NOT_SUPPORTED,
+                          true,
+                          i,
+                          "a continued job of a model whose Streamed anchor is an output carries "
+                          "no Streamed input's history in this pre-release (submit it NEW)");
+        }
+    }
     if (form.m_streamed) {
         const auto anchor_slot = static_cast<uint32_t>(form.m_anchor.value_or(0));
         const anira_tensor& stretch = (form.m_anchor_is_input ? inputs : outputs)[anchor_slot];
