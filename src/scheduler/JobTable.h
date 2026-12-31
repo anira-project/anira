@@ -279,6 +279,10 @@ struct JobForm {
     /// The contract's edge cost (anira_contract_set_edge_cost): ANIRA_EDGE_ZERO_COPY refuses a
     /// tensor that would be staged.
     anira_edge_class m_edge_cost = ANIRA_EDGE_UNKNOWN;
+    /// The contract's host block maximum (anira_contract_async_set_host_block_max), in anchor
+    /// elements: the longest continued job, which the stream's rings hold beside the windows in
+    /// flight (JobStream); 0 for none.
+    int64_t m_host_block_max = 0;
     /// The contract's relative deadline in milliseconds; negative for none.
     double m_deadline_ms = -1.0;
     /// Whether a job's deadline orders it on the run list (D15): under REALTIME, earliest first

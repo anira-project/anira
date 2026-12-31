@@ -67,6 +67,7 @@ export interface AbiModule {
   _anira_contract_async_set_deadline(_0: number, _1: number): number
   _anira_contract_async_set_policy(_0: number, _1: number, _2: number, _3: number): number
   _anira_contract_async_set_window_max(_0: number, _1: bigint): number
+  _anira_contract_async_set_host_block_max(_0: number, _1: bigint): number
   _anira_contract_set_edge_cost(_0: number, _1: number): number
   _anira_contract_set_scheduling(_0: number, _1: number, _2: number): number
   _anira_contract_set_host_domain(_0: number, _1: number, _2: number): number
@@ -174,6 +175,7 @@ export interface AbiModule {
   _anira_contract_async_deadline(_0: number, _1: number): number
   _anira_contract_async_policy(_0: number, _1: number, _2: number, _3: number): number
   _anira_contract_async_window_max(_0: number, _1: number): number
+  _anira_contract_async_host_block_max(_0: number, _1: number): number
   _anira_contract_edge_cost(_0: number): number
   _anira_contract_scheduling(_0: number, _1: number, _2: number): number
   _anira_context_config_realtime_threads(_0: number): number
@@ -1427,8 +1429,8 @@ export class AniraBindings {
 
   /**
    * Creates an Async contract: no deadline (the offline posture), FINISH on late,
-   * parallel and max_tickets auto (0), no window_max (ANIRA_UNBOUNDED), no edge-cost
-   * limit (ANIRA_EDGE_UNKNOWN).
+   * parallel and max_tickets auto (0), no window_max (ANIRA_UNBOUNDED), no host_block_max
+   * (0), no edge-cost limit (ANIRA_EDGE_UNKNOWN).
    *
    * @returns What the entry writes to out. A failed status throws an AniraError with the
    *   entry's message.
@@ -2011,6 +2013,45 @@ export class AniraBindings {
       m,
       m._anira_contract_async_set_window_max(contract, window_max),
       'anira_contract_async_set_window_max'
+    )
+  }
+
+  /**
+   * The host's block maximum under an Async contract (the contract file's
+   * "host_block_max" of the async object): the longest continued job
+   * (ANIRA_JOB_STREAM_CONTINUE) the host feeds its stream with, which the stream's ring
+   * holds beside what the windows in flight read. A handler whose model has a Streamed
+   * input anchor and a bounded effective window allocates the ring at prepare: 2 *
+   * parallel + 2 of the anchor's largest legal hops plus this maximum, the overlap, and
+   * one window more behind them (a mirror), by each Streamed input's time ratio, times
+   * its frame (the slot's other extents) and its element size. A continued job holds up
+   * to 2 * parallel + 1 of those hops plus this maximum; a longer one is refused at
+   * submit (ANIRA_ERROR_CONFIG). Without one (0) the ring holds the 2 * parallel + 2 hops
+   * alone, so a stateful model (parallel 1) takes continued jobs of up to 3 hops: declare
+   * the host's block when it is longer, an analyser fed audio callbacks of 1024 frames at
+   * a hop of 256 for one. Read at anira_handler_prepare, which refuses a block maximum
+   * where the handler has no ring to size (a model without a Streamed input anchor, an
+   * unbounded effective window) and one at which the ring would not fit the address space
+   * (ANIRA_ERROR_CONFIG, naming host_block_max). A refusal leaves the maximum as it was.
+   *
+   * @param contract An Async contract.
+   * @param host_block_max The longest continued job the host submits, in Time-axis
+   *   elements of the model's anchor tensor, from 1 to 9007199254740991 (2^53 - 1); 0 (the
+   *   default) declares none.
+   * @returns ANIRA_OK; ANIRA_ERROR_WRONG_CONTRACT on a Hard contract;
+   *   ANIRA_ERROR_INVALID_ARGUMENT for a NULL contract, or a host_block_max that is
+   *   negative or above 9007199254740991. A failed status throws an AniraError.
+   * Thread: [main-thread]
+   */
+  anira_contract_async_set_host_block_max(
+    contract: number,
+    host_block_max: bigint
+  ): number {
+    const m = this.module
+    return checkStatus(
+      m,
+      m._anira_contract_async_set_host_block_max(contract, host_block_max),
+      'anira_contract_async_set_host_block_max'
     )
   }
 
@@ -4920,6 +4961,31 @@ export class AniraBindings {
   }
 
   /**
+   * The host's block maximum as anira_contract_async_set_host_block_max or the contract
+   * file's "host_block_max" stored it: 0 (none) when never set.
+   *
+   * @param contract An Async contract.
+   * @returns What the entry writes to host_block_max. A failed status throws an
+   *   AniraError.
+   * Thread: [main-thread]
+   */
+  anira_contract_async_host_block_max(contract: number): bigint {
+    const m = this.module
+    const sp = m.stackSave()
+    try {
+      const host_block_max_ = stackSlot(m)
+      checkStatus(
+        m,
+        m._anira_contract_async_host_block_max(contract, host_block_max_),
+        'anira_contract_async_host_block_max'
+      )
+      return heap(m).HEAP64[host_block_max_ >>> 3]
+    } finally {
+      m.stackRestore(sp)
+    }
+  }
+
+  /**
    * The edge cost anira_contract_set_edge_cost stored: the worst edge class a plan may
    * take, ANIRA_EDGE_UNKNOWN for no limit (even unknown edges allowed).
    *
@@ -6941,9 +7007,11 @@ export class AniraBindings {
    * thread (ANIRA_ERROR_CONFIG naming the phase and realtime_phases). Under an Async
    * contract with a Streamed input anchor and a bounded effective window, prepare
    * allocates the stream's ring of each Streamed input, which continued jobs feed
-   * (anira_handler_submit): 2 * parallel + 3 of the anchor's largest hops and two
-   * overlaps, by the slot's ratio, times its frame; a ring past the address space is
-   * ANIRA_ERROR_CONFIG naming window_max and parallel.
+   * (anira_handler_submit): 2 * parallel + 3 of the anchor's largest hops, the host's
+   * block maximum (anira_contract_async_set_host_block_max) and two overlaps, by the
+   * slot's ratio, times its frame; a ring past the address space is ANIRA_ERROR_CONFIG
+   * naming window_max, parallel and host_block_max, and so is a block maximum where the
+   * handler has no ring.
    *
    * @param handler The handler.
    * @param contract A Hard contract, copied; the handle may be destroyed when the call
@@ -8402,29 +8470,30 @@ export class AniraBindings {
    * inputs are copied into the stream's ring here, nonblocking, and anira reads them no
    * more (the host may reuse the buffers when submit returns; the job's other inputs are
    * borrowed as a NEW job's), possibly empty together (a job that adds nothing, a flush);
-   * its extent is any up to 2 * parallel + 1 of the anchor's largest legal hops, on every
-   * Streamed input's time ratio grid, and needs no legal window or pad; its windows are
-   * those its stream completes, possibly none (the job then ends DONE without an
-   * inference); its Streamed destinations are capacities: a job whose windows write more
-   * than one holds is no refusal, it ends ANIRA_TICKET_FAILED (ANIRA_ERROR_CAPACITY, the
-   * needed extent in anira_handler_ticket_error) at its start, without an inference,
-   * nothing written, its stream going on behind it. One continued submit of a handler
-   * runs at a time, and a stream has one order: its continued jobs, and the NEW jobs that
-   * end it, come from one thread or from threads the host orders (a NEW job submitted at
-   * the same time as a continued one may end the stream before it or behind it). A
-   * generator's continued job (a Streamed output anchor) is a stretch of its own that
-   * carries the declared state; one of a model with a Streamed output anchor and a
-   * Streamed input is refused. A tensor that conforms binds in place where the plan binds
-   * the slot in place, every other one is staged (see the header); under an unbounded
-   * effective maximum anira stages nothing of the job's size, and a tensor that would be
-   * staged, or a job off the grid, is refused. A job whose options carry an extension
-   * nothing consumes is no refusal: the submit hands out its ticket, and the job ends
-   * ANIRA_TICKET_FAILED at its start, without an inference, on the inference thread that
-   * would have run it (ANIRA_ERROR_EXTENSION_UNCONSUMED, anira_handler_ticket_error), its
-   * wake there too. A refusal returns at once and leaves no ticket; every one but
-   * ANIRA_ERROR_CAPACITY is recorded in anira_handler_rt_error and logged once through
-   * the real-time queue, naming the slot, while ANIRA_ERROR_CAPACITY is back-pressure,
-   * counted as refused (anira_handler_job_counts) and not recorded.
+   * its extent is any up to 2 * parallel + 1 of the anchor's largest legal hops plus the
+   * host's block maximum (anira_contract_async_set_host_block_max), on every Streamed
+   * input's time ratio grid, and needs no legal window or pad; its windows are those its
+   * stream completes, possibly none (the job then ends DONE without an inference); its
+   * Streamed destinations are capacities: a job whose windows write more than one holds
+   * is no refusal, it ends ANIRA_TICKET_FAILED (ANIRA_ERROR_CAPACITY, the needed extent
+   * in anira_handler_ticket_error) at its start, without an inference, nothing written,
+   * its stream going on behind it. One continued submit of a handler runs at a time, and
+   * a stream has one order: its continued jobs, and the NEW jobs that end it, come from
+   * one thread or from threads the host orders (a NEW job submitted at the same time as a
+   * continued one may end the stream before it or behind it). A generator's continued job
+   * (a Streamed output anchor) is a stretch of its own that carries the declared state;
+   * one of a model with a Streamed output anchor and a Streamed input is refused. A
+   * tensor that conforms binds in place where the plan binds the slot in place, every
+   * other one is staged (see the header); under an unbounded effective maximum anira
+   * stages nothing of the job's size, and a tensor that would be staged, or a job off the
+   * grid, is refused. A job whose options carry an extension nothing consumes is no
+   * refusal: the submit hands out its ticket, and the job ends ANIRA_TICKET_FAILED at its
+   * start, without an inference, on the inference thread that would have run it
+   * (ANIRA_ERROR_EXTENSION_UNCONSUMED, anira_handler_ticket_error), its wake there too. A
+   * refusal returns at once and leaves no ticket; every one but ANIRA_ERROR_CAPACITY is
+   * recorded in anira_handler_rt_error and logged once through the real-time queue,
+   * naming the slot, while ANIRA_ERROR_CAPACITY is back-pressure, counted as refused
+   * (anira_handler_job_counts) and not recorded.
    *
    * @param handler A handler prepared under an Async contract.
    * @param inputs One tensor per slot of the model config's input list (see the header):

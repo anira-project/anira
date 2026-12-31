@@ -3129,6 +3129,70 @@ TEST(AbiJobStream, AContinuedJobOfAnOutputAnchorWithAStreamedInputIsNotSupported
     anira_handler_ticket_close(rig.get(), ticket);
 }
 
+/// An Async contract of parallel 1, with the host's block maximum where one is given.
+ContractHandle block_contract(std::optional<int64_t> host_block_max) {
+    anira::Async async;
+    async.parallel = 1;
+    async.host_block_max = host_block_max;
+    async.scheduling = anira::Scheduling{.policy = ANIRA_SCHEDULING_REALTIME, .value = 50};
+    return ContractHandle(async);
+}
+
+// The analyser case (#349): a hop of 256 at parallel 1 takes continued jobs of up to 3 hops (768
+// elements), so a host's 1024-element block is refused at submit, ANIRA_ERROR_CONFIG; with the
+// host's block maximum of 1024 declared the stream's ring holds it, and blocks of 1024 make what
+// one NEW job over their concatenation makes.
+TEST(AbiJobStream, AHostBlockMaximumLetsLongerBlocksFeedTheStream) {
+    const Context context;
+    const Channels x = signal_of(1, size_t{1024} * 6);
+    Aligned<float> in(1024);
+    Aligned<float> out(1024 + 256);
+    pack(x, 0, 1024, false, in.data());
+    {
+        const Rig rig(context, filter_model(260, 4), block_contract(std::nullopt));
+        ASSERT_EQ(rig.m_status, ANIRA_OK) << rig.m_handler.m_err.message;
+        const Continued along;
+        anira_status status = ANIRA_OK;
+        EXPECT_EQ(submit(rig.get(),
+                         host(in.data(), {1, 1024}),
+                         host(out.data(), {1, 1280}),
+                         along.m_options,
+                         &status),
+                  ANIRA_TICKET_INVALID);
+        EXPECT_EQ(status, ANIRA_ERROR_CONFIG) << "longer than 3 hops, none declared";
+    }
+    const Rig rig(context, filter_model(260, 4), block_contract(1024));
+    ASSERT_EQ(rig.m_status, ANIRA_OK) << rig.m_handler.m_err.message;
+    const Channels oracle = run_new(rig.get(), x, false, 0);
+    const ContinuedRun run =
+        run_continued(rig.get(), x, false, std::vector<size_t>(6, 1024), 0, 256, false);
+    ASSERT_EQ(run.m_output.front().size(), x.front().size());
+    for (size_t t = 0; t < x.front().size(); ++t) {
+        ASSERT_EQ(run.m_output.front()[t], oracle.front()[t]) << "frame " << t;
+    }
+}
+
+// The host's block maximum sizes the stream's ring: prepare refuses one where the handler has
+// none (an unbounded effective window, a generator's output anchor) and one at which the ring
+// passes the address space, ANIRA_ERROR_CONFIG naming host_block_max.
+TEST(AbiJobStream, PrepareRefusesAHostBlockMaximumWithoutARingToSize) {
+    const Context context;
+    const auto refused = [&](const ModelConfig& model, int64_t host_block_max, const char* what) {
+        const Rig rig(context, model, block_contract(host_block_max));
+        EXPECT_EQ(rig.m_status, ANIRA_ERROR_CONFIG) << what;
+        EXPECT_NE(std::string(rig.m_handler.m_err.message).find("host_block_max"),
+                  std::string::npos)
+            << what << ": " << rig.m_handler.m_err.message;
+    };
+    refused(unbounded_model(0, 0), 1024, "an unbounded effective window");
+    ModelConfig generator = custom_model(1);
+    generator.input(anira_test::static_tensor("value", {1}));
+    generator.output(stream("out", 1, 32, 32, 0));
+    refused(generator, 1024, "a generator's output anchor");
+    // 8192 channels and a block of 2^53 - 1 elements: the ring's bytes pass int64.
+    refused(filter_model(16, 4, 8192), (int64_t{1} << 53) - 1, "a ring past the address space");
+}
+
 // The list of the jobs that may read a ring holds 2 * max_tickets of them, and a job with windows
 // joins it: with its head held and the jobs behind it ended (failed at their start, a destination
 // past its capacity) yet not let go, a continued job with windows is ANIRA_ERROR_CAPACITY, while

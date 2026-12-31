@@ -1015,7 +1015,8 @@ anira_status continued_status(const JobForm& form,
     if (extent > stream->max_extent()) {
         why =
             "a continued job is longer than the stream's ring takes ((2 * parallel + 1) of the "
-            "anchor's largest hops, the effective window less its overlap): it would never fit";
+            "anchor's largest hops, the effective window less its overlap, and the contract's "
+            "host_block_max): it would never fit";
         return ANIRA_ERROR_CONFIG;
     }
     for (size_t i = 0; i < form.m_inputs.size(); ++i) {
