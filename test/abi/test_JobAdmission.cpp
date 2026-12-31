@@ -19,6 +19,7 @@
 #include <anira/abi/export.h>
 #include <anira/abi/handler.h>
 #include <anira/abi/log.h>
+#include <anira/abi/processor.h>
 #include <anira/abi/status.h>
 #include <anira/abi/tensor.h>
 #include <anira/abi/thread.h>
@@ -1189,7 +1190,10 @@ using anira_test::job_factors::FactorEngine;
 /// prepared under `contract`. add() adds a variant of another gain beside it.
 class AddRig {
 public:
-    AddRig(const Context& context, const ContractHandle& contract, bool streamed = true)
+    AddRig(const Context& context,
+           const ContractHandle& contract,
+           bool streamed = true,
+           const anira_processor_desc* processor = nullptr)
         : m_streamed(streamed) {
         anira_error err = ANIRA_ERROR_INIT;
         EXPECT_EQ(anira_pipeline_create(&m_pipeline, &err), ANIRA_OK) << err.message;
@@ -1210,12 +1214,17 @@ public:
                                                &err),
                   ANIRA_OK)
             << err.message;
+        if (processor != nullptr) {
+            EXPECT_EQ(anira_pipeline_add_processor(m_pipeline, processor, &err), ANIRA_OK)
+                << err.message;
+        }
         EXPECT_EQ(anira_handler_create(context.m_context, m_pipeline, &m_handler, &err), ANIRA_OK)
             << err.message;
         m_status = anira_handler_prepare(m_handler, contract.native(), &err);
         m_message = err.message;
     }
     ~AddRig() {
+        m_engine.m_gate_open.store(true);  // a failed test leaves a call at the gate
         anira_handler_destroy(m_handler);
         anira_pipeline_destroy(m_pipeline);
     }
@@ -1411,4 +1420,91 @@ TEST(AbiJobAdmission, AnAddReusesTheFigureAPrepareMeasured) {
     const anira_plan_info added = rig.row(1);
     EXPECT_EQ(added.warmup_outcome, static_cast<uint32_t>(ANIRA_WARMUP_OUTCOME_REUSED));
     EXPECT_NE(added.rt_verdict, static_cast<uint32_t>(ANIRA_RT_UNMEASURED));
+}
+
+// The add's pass calls no processor, so an added plan's figure is its engine's pass plus what the
+// processor's two inference hooks took at the prepare, as the Hard add's: its row marks the hook
+// times an estimate, the prepared row's own, and its figure holds them (a lower bound: the
+// hooks spin for a known time).
+TEST(AbiJobAdmission, AnAddedPlansFigureCountsTheProcessorsHooks) {
+    ASSERT_TRUE(anira_test::fresh_core());
+    const anira_processor_desc processor =
+        anira_test::spinning_processor("org.example.job_admission_spinning_hooks");
+    const Context context(k_one_each);
+    AddRig rig(context,
+               contract_of(ANIRA_LATE_DROP, std::chrono::seconds(60)),
+               /*streamed=*/true,
+               &processor);
+    ASSERT_EQ(rig.m_status, ANIRA_OK) << rig.m_message;
+    const anira_plan_info prepared = rig.row(0);
+    ASSERT_EQ(prepared.hook_source, static_cast<uint32_t>(ANIRA_HOOK_SOURCE_MEASURED));
+    ASSERT_GE(prepared.before_inference_ms, static_cast<double>(anira_test::k_spin_before_ms));
+    ASSERT_GE(prepared.after_inference_ms, static_cast<double>(anira_test::k_spin_after_ms));
+    uint32_t variant = 0;
+    ASSERT_EQ(rig.add("5", variant), ANIRA_OK) << rig.m_message;
+    EXPECT_GE(rig.m_engine.calls_of(5), 1) << "the add's own pass";
+    const anira_plan_info added = rig.row(1);
+    EXPECT_EQ(added.hook_source, static_cast<uint32_t>(ANIRA_HOOK_SOURCE_ESTIMATED));
+    EXPECT_DOUBLE_EQ(added.before_inference_ms, prepared.before_inference_ms);
+    EXPECT_DOUBLE_EQ(added.after_inference_ms, prepared.after_inference_ms);
+    EXPECT_GE(added.measured_ms, added.before_inference_ms + added.after_inference_ms)
+        << "the figure holds the hooks' times";
+    EXPECT_DOUBLE_EQ(added.rt_factor, added.measured_ms / 60000.0);
+}
+
+namespace {
+
+/// Waits until `counter` reaches `count` (10 s at most); whether it did.
+bool reaches(const std::atomic<int>& counter, int count) {
+    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (counter.load() < count) {
+        if (std::chrono::steady_clock::now() >= until) { return false; }
+        std::this_thread::sleep_for(std::chrono::microseconds(100));
+    }
+    return true;
+}
+
+}  // namespace
+
+// The add's pass beside a playing job, both classes: the one thread of the handler's class runs a
+// job of the playing variant, held at the gate, and another queues behind it; the add waits for
+// that thread (the pass's inference queues as a job's would), returns once the held inference let
+// it go, and the playing jobs end DONE. Its build session leaves the core with the call.
+TEST(AbiJobAdmission, AnAddsPassRunsBesideThePlayingJobs) {
+    for (const anira_scheduling policy : k_classes) {
+        SCOPED_TRACE(policy);
+        ASSERT_TRUE(anira_test::fresh_core());
+        const Context context(k_one_each);
+        AddRig rig(context, contract_of(ANIRA_LATE_FINISH, std::chrono::seconds(60), policy));
+        ASSERT_EQ(rig.m_status, ANIRA_OK) << rig.m_message;
+        const int sessions = anira::Core::get_num_sessions();
+        const Options streamed(/*streamed=*/true);
+        AlignedFloats in(k_hop);
+        fill_input(in);
+        AlignedFloats held_out(k_hop, -1.0F);
+        AlignedFloats queued_out(k_hop, -1.0F);
+        rig.m_engine.m_gated_factor.store(2);
+        rig.m_engine.m_gate_open.store(false);
+        const anira_ticket held = submit(rig.get(), in.row(), held_out.row(), -1.0, streamed.get());
+        ASSERT_TRUE(reaches(rig.m_engine.m_at_gate, 1)) << "the class's one thread is busy";
+        const anira_ticket queued =
+            submit(rig.get(), in.row(), queued_out.row(), -1.0, streamed.get());
+
+        std::future<anira_status> adding = std::async(std::launch::async, [&rig] {
+            uint32_t variant = 0;
+            return rig.add("5", variant);
+        });
+        EXPECT_EQ(adding.wait_for(std::chrono::milliseconds(200)), std::future_status::timeout)
+            << "the pass waits for the class's thread";
+        rig.m_engine.m_gate_open.store(true);
+        ASSERT_EQ(result_or_abort(adding), ANIRA_OK) << rig.m_message;
+        EXPECT_GE(rig.m_engine.calls_of(5), 1) << "the pass ran";
+        ASSERT_EQ(wait_ended(rig.get(), held), ANIRA_TICKET_DONE);
+        ASSERT_EQ(wait_ended(rig.get(), queued), ANIRA_TICKET_DONE);
+        EXPECT_EQ(held_out[0], in[0] * 2.0F);
+        EXPECT_EQ(queued_out[0], in[0] * 2.0F);
+        EXPECT_EQ(anira::Core::get_num_sessions(), sessions) << "the build's session went";
+        anira_handler_ticket_close(rig.get(), held);
+        anira_handler_ticket_close(rig.get(), queued);
+    }
 }
