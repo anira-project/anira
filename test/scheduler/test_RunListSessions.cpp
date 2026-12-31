@@ -619,6 +619,23 @@ TEST(RunListSessions, AnOverloadedSetOfEqualSessionsKeepsSomeOnTime) {
 // chunks wakes one of the three threads asleep, which runs them in turn on the units its let-gos
 // add; the other two sleep on, so the call costs one new wait (the woken thread's, after its last
 // chunk). A unit per chunk would wake all three, two of them to find the session held.
+//
+// The call starts from idle threads with no unit posted. The prepare posts one when the group's
+// threads join the lists (the place the Hard reserve gains, spurious here) and wakes a sleeper,
+// which stays registered among the sleepers until it runs: under load that took milliseconds, and
+// the thread then took its unit beside the call's own, an empty pick and a wait of its own, or a
+// second thread that took the holder's units in turn, a counted wait each. So the test waits for
+// no unit posted as well, and for the threads to stay so a few milliseconds (a thread between its
+// take of such a unit and its leaving the waiters counts as a sleeper too).
+//
+// A sleeper also wakes on its own, at the end of its exit-check slice (5 ms, to see a stop), and a
+// unit posted then is its to take: the holder's own-look unit between two chunks (a second thread
+// that takes them in turn, as above), or the head's before the call's wake, which then drains the
+// ring between the driver's pushes (each push then posts for a head that may start, and the thread
+// waits between them). Both are the protocol's: a thread holding a unit picks, and a push posts for
+// a head that may start. They are rare: a call takes microseconds against a 5 ms slice, more under
+// load, where a call stretches. A unit per chunk costs every call its extra waits, so the test
+// measures up to three calls and counts the best.
 TEST(RunListSessions, AOneAtATimeSessionWakesOneThreadForACallOfSeveralChunks) {
     if (!fresh_core()) { GTEST_SKIP() << "the core is held by another test's objects"; }
     anira_test::GateEngine engine;
@@ -642,14 +659,25 @@ TEST(RunListSessions, AOneAtATimeSessionWakesOneThreadForACallOfSeveralChunks) {
         }
         return true;
     };
-    ASSERT_TRUE(until([] { return Core::num_realtime_sleepers() == 3; }));
-    const int calls = engine.m_calls.load();
-    const uint64_t waits = scheduler::InferenceThread::num_blocking_waits();
-    static_cast<void>(process_block(handler.m_handler, 256));
-    ASSERT_TRUE(until([&engine, calls] { return engine.m_calls.load() == calls + 4; }));
-    ASSERT_TRUE(until([] { return Core::num_realtime_sleepers() == 3; }));
-    EXPECT_LE(scheduler::InferenceThread::num_blocking_waits() - waits, 1U)
-        << "more than the one thread woke for the session's head";
+    const auto idle = [] {
+        return Core::num_realtime_units() == 0 && Core::num_realtime_sleepers() == 3;
+    };
+    uint64_t best = UINT64_MAX;
+    for (int attempt = 0; attempt < 3 && best > 1; ++attempt) {
+        uint64_t waits = 0;
+        ASSERT_TRUE(until([&idle, &waits] {
+            if (!idle()) { return false; }
+            waits = scheduler::InferenceThread::num_blocking_waits();
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            return idle() && scheduler::InferenceThread::num_blocking_waits() == waits;
+        }));
+        const int calls = engine.m_calls.load();
+        static_cast<void>(process_block(handler.m_handler, 256));
+        ASSERT_TRUE(until([&engine, calls] { return engine.m_calls.load() == calls + 4; }));
+        ASSERT_TRUE(until([] { return Core::num_realtime_sleepers() == 3; }));
+        best = std::min(best, scheduler::InferenceThread::num_blocking_waits() - waits);
+    }
+    EXPECT_LE(best, 1U) << "more than the one thread woke for the session's head, on every call";
 }
 #endif
 

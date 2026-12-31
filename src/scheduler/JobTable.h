@@ -14,7 +14,8 @@
  *
  *   FREE --submit claims (free stack pop)--> CLAIMED --submit publishes--> QUEUED
  *   QUEUED --an inference thread starts it--> RUNNING --it ends--> ENDED
- *   QUEUED --an inference thread finds it cancelled--> ENDED (CANCELLED, no inference)
+ *   QUEUED --an inference thread finds it cancelled, or past its deadline under DROP--> ENDED
+ *     (CANCELLED, no inference)
  *   ENDED --close--> FREE, generation + 1 (pushed on the free stack)
  *   RUNNING --it ends, the host closed it while pending--> FREE, generation + 1
  *   QUEUED / RUNNING --close of a job that borrows nothing--> the same state, CLOSED set; its end
@@ -77,12 +78,26 @@
  * job ended, the slot reused) claims nothing: open_windows stores the new generation ahead of the
  * new count (release), which the claim reads (acquire). Each window ends (ran, failed or skipped)
  * into the job's count of ended windows (acquire-release); the window that ends the last one ends
- * the job: DONE, FAILED (the first failure's error) or CANCELLED (a window skipped for a cancel or
- * a quiesce, cut()). A pick that finds the job cancelled or failed claims every window left at
+ * the job: DONE (LATE past its deadline), FAILED (the first failure's error) or CANCELLED (a window
+ * skipped for a cancel, a quiesce or a boundary past the deadline). A pick that finds the job
+ * cancelled, failed or, under ANIRA_LATE_DROP, past its deadline claims every window left at
  * once, each skipped. A quiesce (prepare, destroy) claims every window left of a job and skips
  * them: a job with a window in flight ends with that window's run, on its inference thread, its
  * on_end there; any other (queued, or started with no window in flight) ends at the quiesce,
  * without one (end_unclaimed).
+ *
+ * Deadlines (D17, #354). A job's deadline (JobRecord::m_deadline_ms, negative for none) is the
+ * submit's, else the submit time plus the contract's relative one; under REALTIME it orders the job
+ * on the run list (JobForm::m_deadline_orders, the reference's ChunkRef::m_deadline_ns), in both
+ * classes it judges the job. Its chunk boundaries are the starts of its windows: under
+ * ANIRA_LATE_DROP a boundary past the deadline stops the job as a cancel does, read by the window's
+ * claim (claim_windows: every window left at once) and by its run's first look (begin_window,
+ * which names the error ANIRA_ERROR_DEADLINE with the boundary's time, first error first); the
+ * windows before it are written, the running ones finish, and the job ends CANCELLED on the
+ * inference thread that ends its last window, its on_end there. A job that completes, under
+ * either policy, is judged by its end: past the deadline LATE, else DONE (end_job, the end's time
+ * read once for the judgement and the stamp). The clock is read at a boundary only under
+ * ANIRA_LATE_DROP with a deadline, and once at every end.
  */
 #include <anira/abi/enums.h>
 #include <anira/abi/export.h>
@@ -282,8 +297,13 @@ struct JobForm {
     double m_deadline_ms = -1.0;
     /// Whether a job's deadline orders it on the run list (D15): under REALTIME, earliest first
     /// within the handler's priority; under NORMAL the deadline orders nothing (the jobs run in
-    /// submit order), and is kept for the ticket's info.
+    /// submit order). What the deadline does to the job in both classes is m_on_late's.
     bool m_deadline_orders = false;
+    /// What a job past its deadline does (the contract's on_late, D17): ANIRA_LATE_FINISH runs
+    /// every window, and the job's end judges it DONE or LATE; ANIRA_LATE_DROP cancels it at its
+    /// first chunk boundary past the deadline (a window's start: JobTable::boundary_past_deadline),
+    /// CANCELLED with ANIRA_ERROR_DEADLINE, and a job whose last window ends past it is LATE.
+    anira_late_policy m_on_late = ANIRA_LATE_FINISH;
     /// The processor fills before_inference, which sees the model inputs and may write them: no
     /// input of a job is bound in place (the host's memory is never handed to it), every one is
     /// staged.
@@ -326,6 +346,9 @@ enum class JobError : uint32_t {
     None = 0,
     Cancelled,            ///< the host's cancel (ANIRA_OK, "cancelled")
     Quiesced,             ///< a prepare or a destroy of the handler (ANIRA_ERROR_INVALID_STATE)
+    Deadline,             ///< ANIRA_LATE_DROP at a chunk boundary past the job's deadline
+                          ///< (ANIRA_ERROR_DEADLINE: the deadline, the boundary's time, the
+                          ///< windows that ran)
     Phase,                ///< a processor hook or the engine failed: the phase and its status
     Capacity,             ///< a data-dependent output past its destination's capacity
     ExtensionUnconsumed,  ///< an extension of the job's options that nothing consumes
@@ -421,6 +444,8 @@ struct JobRecord {
     std::atomic<uint32_t> m_error_axis{0};     ///< Capacity: its data-dependent axis
     std::atomic<int64_t> m_error_capacity{0};  ///< Capacity: the destination's extent there
     std::atomic<int64_t> m_error_needed{0};    ///< Capacity: the extent the model made
+    /// Deadline: the time of the chunk boundary that dropped the job (anira_now_ms).
+    std::atomic<double> m_error_boundary_ms{-1.0};
     /// Per input slot: anira reads the input no more (1).
     std::unique_ptr<std::atomic<uint8_t>[]> m_input_released;  // NOLINT(modernize-avoid-c-arrays)
     /// Per output slot: the extent written (-1 while not written).
@@ -539,11 +564,12 @@ public:
      * @brief The pick's claim of the next window of the job of `slot` and `generation`, which it
      * runs on `chunk` (a chunk of the session's pool it claimed)
      *
-     * One window, the next one in order; every window left where the job is cancelled or failed
-     * (each skipped by its run). Nothing when no window is left or the slot holds another job (a
-     * stale reference). Ahead of its compare-and-swap the claim marks `chunk` with the ticket and
-     * the window (ThreadSafeStruct::m_job_window), so that a reader of the done prefix that sees
-     * the claim sees the mark. Lock-free, no allocation.
+     * One window, the next one in order; every window left where the job is cancelled, failed or,
+     * under ANIRA_LATE_DROP, past its deadline (boundary_past_deadline(): each skipped by its run,
+     * whose first look finds the same). Nothing when no window is left or the slot holds another
+     * job (a stale reference). Ahead of its compare-and-swap the claim marks `chunk` with the
+     * ticket and the window (ThreadSafeStruct::m_job_window), so that a reader of the done prefix
+     * that sees the claim sees the mark. Lock-free, no allocation.
      */
     WindowClaim claim_windows(uint32_t slot,
                               uint32_t generation,
@@ -554,8 +580,10 @@ public:
      * the inference thread's part of a job (every window of a job of one)
      *
      * The first window of the job to run moves it QUEUED to RUNNING (a job the host cancelled
-     * before, or one whose submit found it failed, is skipped). The window `window` runs, or, for
-     * more than one claimed (`windows`: the pick cut a cancelled or failed job), every one of them
+     * before, one whose submit found it failed, and, under ANIRA_LATE_DROP, one past its deadline
+     * at this boundary are skipped). The window `window` runs, or, for
+     * more than one claimed (`windows`: the pick cut a cancelled or failed job, or one past its
+     * deadline under ANIRA_LATE_DROP), every one of them
      * is skipped. A run takes its own count on the job's plan slot (retain_chunk; the job's own
      * count, its submit's, keeps the slot until the job ends), the chunk takes the job's plan,
      * its ticket and its stream stamp (stream_for(), taken by the job's first window: a NEW job's
@@ -569,8 +597,9 @@ public:
      * captures its Static outputs (and a Buffer output beside a Streamed anchor). The window that
      * ends the job's last one ends it: inputs released, every output's extent recorded, a
      * destination's tail that no window wrote zeroed, the job's count on its plan slot given back,
-     * then DONE, FAILED with the first failure, or CANCELLED. No allocation, no lock (the store of
-     * a Static input excepted: StoreClaim).
+     * then DONE (LATE where the end comes past the job's deadline), FAILED with the first failure,
+     * or CANCELLED (ANIRA_ERROR_DEADLINE where a boundary past the deadline dropped it). No
+     * allocation, no lock (the store of a Static input excepted: StoreClaim).
      *
      * @return The plan slot of the run's own count, null for none (a stale reference): the
      * caller gives the count back (release_chunk) once it gave the model's instance back, as a
@@ -781,12 +810,18 @@ private:
         void* m_user_data = nullptr;
         anira_ticket m_ticket = ANIRA_TICKET_INVALID;
     };
-    /// The end of a job but its wake: end_ms, the status, the counts and the end order, then
-    /// ENDED (counted ended and open), or FREE for a ticket the host closed while it was pending
-    /// (the slot goes back on the free stack); then the end's signal (signal_end()). The wake
-    /// pair is read before the transition, behind which a close and a new submit may reuse the
-    /// record.
-    EndWake end_record(uint32_t slot, anira_ticket_status status) noexcept ANIRA_NONBLOCKING;
+    /// end() at `end_ms` (anira_now_ms), the time the caller judged the job's status by.
+    void end_at(uint32_t slot,
+                anira_ticket_status status,
+                double end_ms) noexcept ANIRA_NONBLOCKING;
+    /// The end of a job but its wake: `end_ms` (anira_now_ms, the time its status was judged by),
+    /// the status, the counts and the end order, then ENDED (counted ended and open), or FREE for
+    /// a ticket the host closed while it was pending (the slot goes back on the free stack); then
+    /// the end's signal (signal_end()). The wake pair is read before the transition, behind which
+    /// a close and a new submit may reuse the record.
+    EndWake end_record(uint32_t slot,
+                       anira_ticket_status status,
+                       double end_ms) noexcept ANIRA_NONBLOCKING;
     /// Bumps the count of ends and posts the semaphore of every waiter's place marked asleep,
     /// outside RealtimeSanitizer's scope for those posts (a system call per waiter asleep).
     void signal_end() noexcept ANIRA_NONBLOCKING;
@@ -794,10 +829,29 @@ private:
     /// What the first look of a window's run finds (run()).
     enum class Begin : uint8_t {
         Run,   ///< the job runs (QUEUED moved to RUNNING by the job's first window to run)
-        Skip,  ///< the job was cancelled or failed: the window ends without an inference
+        Skip,  ///< the job was cancelled, failed or dropped at its deadline: the window ends
+               ///< without an inference
         Gone,  ///< no pending job of that generation (anira's own bug)
     };
+    /// The window's chunk boundary: a cancel, another window's failure, or (under ANIRA_LATE_DROP)
+    /// the job's deadline passed stops the job here; the first window to run moves it to RUNNING.
+    /// A deadline passed names the job's error (name_deadline_error()) and skips the window.
     Begin begin_window(uint32_t slot, uint32_t generation) noexcept ANIRA_NONBLOCKING;
+    /// Whether the job of `record` has a deadline and `time_ms` (anira_now_ms) lies past it: the
+    /// one comparison of a chunk boundary (boundary_past_deadline()) and of a completed job's end
+    /// (end_job(): ANIRA_TICKET_LATE).
+    static bool past_deadline(const JobRecord& record, double time_ms) noexcept ANIRA_NONBLOCKING;
+    /// The time of a chunk boundary of the job of `record` that drops it (anira_now_ms, read
+    /// here): the form says ANIRA_LATE_DROP and the time lies past the job's deadline
+    /// (past_deadline()). Nothing otherwise, and no clock read under ANIRA_LATE_FINISH or for a
+    /// job without a deadline.
+    std::optional<double> boundary_past_deadline(const JobRecord& record) const noexcept
+        ANIRA_NONBLOCKING;
+    /// Names the job's error ANIRA_ERROR_DEADLINE with the boundary's time `boundary_ms`, unless
+    /// an error (a window's failure, a quiesce) came first; the caller skips its window. The
+    /// caller holds a window of the job claimed and not ended, so the record is the job's.
+    static void name_deadline_error(JobRecord& record,
+                                    double boundary_ms) noexcept ANIRA_NONBLOCKING;
     /// Counts `count` windows of `slot`'s job ended (acquire-release: every window's writes
     /// happen before the end); whether this call ended the job's last one.
     bool windows_ended(uint32_t slot, uint32_t count) noexcept ANIRA_NONBLOCKING;
@@ -807,8 +861,8 @@ private:
     /// The end of a job whose last window ended: every input released, every output's extent
     /// recorded, a Streamed destination's tail past what the windows wrote zeroed, the job's
     /// count on its plan slot given back, then the end with its status (FAILED for a failure,
-    /// CANCELLED for a skipped window, else DONE); its on_end runs where `wake` (an inference
-    /// thread), not for a quiesce.
+    /// CANCELLED for a skipped window, else DONE, or LATE where it ends past its deadline); its
+    /// on_end runs where `wake` (an inference thread), not for a quiesce.
     void end_job(uint32_t slot, bool wake) noexcept;
     /// One window of a job that began runs on `chunk` (run()): whether it completed.
     bool run_window(SessionElement& session,

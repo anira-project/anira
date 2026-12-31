@@ -2570,8 +2570,11 @@ TEST(VariantSet, VariantsAddedSelectedAndRemovedBesideAFreeRunningStream) {
         ASSERT_EQ(variant, round + 1);
         ASSERT_EQ(anira_handler_set_variant(rig.h(), variant), ANIRA_OK) << "round " << round;
         ASSERT_EQ(rig.remove(round), ANIRA_OK) << "round " << round << ": " << rig.m_message;
-        const size_t done = driver.done();
-        ASSERT_TRUE(wait_for([&] { return driver.done() >= done + 2; })) << "round " << round;
+        // The block running now may have formed its chunk before the switch (the removal waits
+        // for that chunk's inference, not for the driver to collect it): the next block's chunk
+        // is the first of the new variant, and its output comes the latency later.
+        const size_t until = driver.done() + 2 + driver.latency_blocks();
+        ASSERT_TRUE(wait_for([&] { return driver.done() >= until; })) << "round " << round;
     }
     driver.stop();
     ASSERT_TRUE(driver.wait());

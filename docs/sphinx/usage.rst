@@ -57,6 +57,7 @@ Each is the C++ face of a C handle of ``anira/abi/`` (:doc:`usage/c_api`). The w
 
    usage/models
    usage/contracts
+   usage/jobs
    usage/files
    usage/context
    usage/handler
@@ -87,9 +88,9 @@ What this pre-release does not run yet
      - ``ANIRA_ERROR_NOT_SUPPORTED`` at prepare, naming the tensor
    * - a variant added to or removed from a prepared Async handler
      - ``ANIRA_ERROR_NOT_SUPPORTED``
-   * - an Async job's deadline judged (``LATE``, ``ANIRA_LATE_DROP``); ``NORMAL`` Async work on the
-       normal threads
-     - a job past its deadline ends ``DONE``; ``NORMAL`` jobs run on the realtime threads
+   * - an Async job cancelled at admission under ``ANIRA_LATE_DROP`` (before its first window, by
+       the plan's measured time)
+     - a job is cancelled at a chunk boundary past its deadline only (:ref:`usage-job-deadlines`)
    * - a Buffer spec under a Hard contract
      - ``ANIRA_ERROR_NOT_SUPPORTED`` at prepare, naming the tensor
    * - a host domain other than ``ANIRA_DOMAIN_HOST``

@@ -998,12 +998,16 @@ ANIRA_API anira_status ANIRA_CALL anira_contract_async_set_deadline(anira_contra
  * contract file's "on_late", "parallel" and "max_tickets" of the async object). Read at
  * anira_handler_prepare, which resolves the two autos and refuses a parallel above 1 for
  * a stateful model (ANIRA_ERROR_NOT_SUPPORTED) and a max_tickets above 65536, the slots
- * a ticket's 16 bits number (ANIRA_ERROR_CONFIG). In this pre-release a job past its
- * deadline ends ANIRA_TICKET_DONE whatever on_late says. A refusal leaves the policy as
- * it was.
+ * a ticket's 16 bits number (ANIRA_ERROR_CONFIG). A job's deadline is its submit's
+ * (anira_handler_submit's deadline_ms), else the submit time plus the contract's
+ * relative one (anira_contract_async_set_deadline); a job without one is never late. In
+ * this pre-release on_late acts at chunk boundaries alone: no job is cancelled at
+ * admission. A refusal leaves the policy as it was.
  * @param contract An Async contract.
- * @param on_late FINISH (default) or DROP (cancels at chunk boundaries, enables admission
- *        control).
+ * @param on_late FINISH (default: every window runs, a job ends DONE or LATE by its end) or
+ *        DROP (cancels a job at its first chunk boundary past its deadline,
+ *        ANIRA_ERROR_DEADLINE; admission control is not in this pre-release). Under
+ *        either class, REALTIME or NORMAL.
  * @param parallel The most inferences of the handler that run at once, the plan row's
  *        rt_parallel; 0 (the default) = auto, the resolved instance count of the load
  *        the handler runs on (max_instances), so a stateless job's chunks fill every

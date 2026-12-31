@@ -180,9 +180,11 @@ export type AsyncContractOptions = {
    */
   deadlineMs?: number
   /**
-   * What a job past its deadline does (`anira::Async::on_late`; an `anira_late_policy` value):
-   * `ANIRA_LATE_FINISH` (the default, also when left out) runs it to its end, `ANIRA_LATE_DROP`
-   * cancels it at a chunk boundary or at admission.
+   * What a job past its deadline does (`anira::Async::on_late`; an `anira_late_policy` value),
+   * under either scheduling class: `ANIRA_LATE_FINISH` (the default, also when left out) runs it
+   * to its end, which judges it DONE or LATE; `ANIRA_LATE_DROP` cancels it at its first chunk
+   * boundary past the deadline (CANCELLED with `ANIRA_ERROR_DEADLINE`; a job whose last window
+   * ends past it is LATE). Admission comes later in this pre-release.
    */
   onLate?: number
   /**

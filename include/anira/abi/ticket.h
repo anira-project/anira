@@ -74,33 +74,37 @@
  * threads that serve REALTIME work, by its priority, then by their deadlines (earliest first, a
  * job without one last); a NORMAL one's on the normal threads, in a weighted fair share among
  * the NORMAL handlers by their nice values (nice 0 against nice 5 about three to one of the
- * threads' time; a deadline orders nothing). A handler's own jobs start in submit order; at
- * most parallel of them run at once (anira_contract_async_set_policy), each on a chunk of the
- * handler's pool of parallel chunks (anira_handler_num_entries) and an instance of the plan's
- * model; and on the threads that serve REALTIME work the Async jobs of every handler run at
- * most those threads minus the parallel inferences of the prepared Hard handlers that use them
- * (the Hard reserve), at least one. A tensor of a job is bound in place, the chunk's descriptor
- * pointing at the host's memory, where the plan binds the slot in place (its slot row
- * ANIRA_EDGE_ZERO_COPY, moved by nobody) and the tensor conforms: host memory, packed (all-zero
- * strides, or the packed strides), its data on the plan's buffer alignment (64 bytes for every
- * built-in engine), not ANIRA_TENSOR_PLANAR; a window of a Streamed tensor is bound in place
- * where it lies inside the job (an output's hop inside the destination, past the head trim,
- * without an output overlap), starts on that boundary, and is one run of the packed memory
- * (every axis ahead of the Time axis of one element: [1, T], an interleaved [T, C]). Every
- * other tensor, and window, is staged, copied into the chunk's own storage (an input ahead of
- * the inference, an output back behind it, by pre_process and post_process: the processor's, or
- * the default bodies) and counted per window and slot (anira_ticket_info.input_copies,
- * output_copies); under the contract's edge cost ANIRA_EDGE_ZERO_COPY a tensor that would be
- * staged, in any window, is refused at submit. When the pipeline's processor fills
- * before_inference, which sees the model inputs and may write them, every input of a job is
- * staged: the host's memory is never handed to it. When it fills pre_process (post_process), it
- * moves every input (output) with a view itself (anira_processor_input_view, _output_view): a
- * Streamed slot, and a Buffer slot of a model without a Streamed tensor; none of them is bound
- * in place, and such a tensor may carry another dtype than its spec's, which the processor
- * converts (anira never converts). A tensor of a job is borrowed: the host keeps its memory
- * valid, and an input unchanged, until the job has ended, and calls its release itself
- * (anira_tensor_release_proc), never anira. The tensors of one job do not overlap (an output
- * over an input reads or writes what the other holds, in no order anira states).
+ * threads' time; a deadline orders nothing). In both classes a job's deadline judges it: a job
+ * that completes past it ends ANIRA_TICKET_LATE, and under the contract's ANIRA_LATE_DROP the
+ * job's first chunk boundary past it (the start of one of its windows) cancels it,
+ * ANIRA_TICKET_CANCELLED with ANIRA_ERROR_DEADLINE, the windows before it written and a running
+ * one finished. A handler's own jobs start in submit order; at most parallel of them run at
+ * once (anira_contract_async_set_policy), each on a chunk of the handler's pool of parallel
+ * chunks (anira_handler_num_entries) and an instance of the plan's model; and on the threads
+ * that serve REALTIME work the Async jobs of every handler run at most those threads minus the
+ * parallel inferences of the prepared Hard handlers that use them (the Hard reserve), at least
+ * one. A tensor of a job is bound in place, the chunk's descriptor pointing at the host's
+ * memory, where the plan binds the slot in place (its slot row ANIRA_EDGE_ZERO_COPY, moved by
+ * nobody) and the tensor conforms: host memory, packed (all-zero strides, or the packed
+ * strides), its data on the plan's buffer alignment (64 bytes for every built-in engine), not
+ * ANIRA_TENSOR_PLANAR; a window of a Streamed tensor is bound in place where it lies inside the
+ * job (an output's hop inside the destination, past the head trim, without an output overlap),
+ * starts on that boundary, and is one run of the packed memory (every axis ahead of the Time
+ * axis of one element: [1, T], an interleaved [T, C]). Every other tensor, and window, is
+ * staged, copied into the chunk's own storage (an input ahead of the inference, an output back
+ * behind it, by pre_process and post_process: the processor's, or the default bodies) and
+ * counted per window and slot (anira_ticket_info.input_copies, output_copies); under the
+ * contract's edge cost ANIRA_EDGE_ZERO_COPY a tensor that would be staged, in any window, is
+ * refused at submit. When the pipeline's processor fills before_inference, which sees the model
+ * inputs and may write them, every input of a job is staged: the host's memory is never handed
+ * to it. When it fills pre_process (post_process), it moves every input (output) with a view
+ * itself (anira_processor_input_view, _output_view): a Streamed slot, and a Buffer slot of a
+ * model without a Streamed tensor; none of them is bound in place, and such a tensor may carry
+ * another dtype than its spec's, which the processor converts (anira never converts). A tensor
+ * of a job is borrowed: the host keeps its memory valid, and an input unchanged, until the job
+ * has ended, and calls its release itself (anira_tensor_release_proc), never anira. The tensors
+ * of one job do not overlap (an output over an input reads or writes what the other holds, in
+ * no order anira states).
  */
 
 #include <stddef.h>
@@ -349,8 +353,11 @@ ANIRA_API anira_status ANIRA_CALL anira_job_options_set_on_end(anira_job_options
  *        without one. It orders the job among its handler's priority's jobs
  *        (earliest first) under REALTIME, and nothing under NORMAL (a handler's
  *        jobs start in submit order, the handlers by their fair share); one past
- *        the clock's range (about 292 years) is none; not finite is refused. In
- *        this pre-release a job past it still ends ANIRA_TICKET_DONE.
+ *        the clock's range (about 292 years) is none; not finite is refused. Under
+ *        both classes it judges the job: a job that completes past it ends
+ *        ANIRA_TICKET_LATE, and under the contract's ANIRA_LATE_DROP the job's
+ *        first chunk boundary past it cancels the job (ANIRA_TICKET_CANCELLED,
+ *        ANIRA_ERROR_DEADLINE; anira_contract_async_set_policy).
  * @param job_user_data The host's pointer for the job, read back by
  *        anira_handler_ticket_user_data; never dereferenced.
  * @param out Receives the ticket; ANIRA_TICKET_INVALID on every failure.
@@ -468,8 +475,11 @@ ANIRA_API anira_status ANIRA_CALL anira_handler_ticket_info(const anira_handler*
 
 /**
  * @brief Why a ticket's job ended CANCELLED or FAILED. CANCELLED: ANIRA_OK with "cancelled" for
- * the host's anira_handler_ticket_cancel (a job a prepare or a destroy of the handler
- * cancelled goes with the handler's ticket table in this pre-release: its ticket answers
+ * the host's anira_handler_ticket_cancel; ANIRA_ERROR_DEADLINE for a job ANIRA_LATE_DROP
+ * cancelled at a chunk boundary past its deadline, the message naming how far past the
+ * deadline the boundary came, the deadline (anira_now_ms) and the windows that ran of
+ * the job's (a job a prepare or a destroy of the handler cancelled goes with the
+ * handler's ticket table in this pre-release: its ticket answers
  * ANIRA_ERROR_TICKET_STALE). FAILED: the status of what failed with a message naming it:
  * an engine's status (ANIRA_ERROR_ENGINE and the like, naming the plan), a processor's
  * inference hook's, ANIRA_ERROR_CAPACITY for a data-dependent output the model made past
@@ -589,9 +599,9 @@ ANIRA_API anira_status ANIRA_CALL anira_handler_ticket_output_extent(const anira
  * @brief Stops a job at its next chunk boundary: a job that has not started ends
  * ANIRA_TICKET_CANCELLED (its error ANIRA_OK, "cancelled") when an inference thread
  * reaches it, without an inference; a running inference finishes, and a job whose every
- * inference completed ends ANIRA_TICKET_DONE all the same, its outputs written; an ended
- * ticket is untouched. Never waits, and never closes the ticket: the host closes it once
- * it has ended.
+ * inference completed ends ANIRA_TICKET_DONE all the same (ANIRA_TICKET_LATE past its
+ * deadline), its outputs written; an ended ticket is untouched. Never waits, and never
+ * closes the ticket: the host closes it once it has ended.
  * @param handler A handler prepared under an Async contract.
  * @param ticket A ticket anira_handler_submit handed out.
  * @return ANIRA_OK (also for an ended ticket); ANIRA_ERROR_INVALID_ARGUMENT for a NULL handler;

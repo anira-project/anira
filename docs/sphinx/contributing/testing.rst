@@ -64,7 +64,9 @@ directory decides the binary (``test/CMakeLists.txt``).
   ``test/scheduler/test_HardShares.cpp``, #342) reach every small state of the units' protocol of
   the two run lists (thread objects of each kind made and destroyed, Async jobs of both classes, a
   session whose jobs run one at a time, jobs of two windows that stay at their ring's head between
-  their picks (#346, in the Async world), and in two more worlds a Hard session's chunks beside them,
+  their picks (#346, in the Async world) and whose deadline may pass under ``ANIRA_LATE_DROP``, so
+  that a pick claims every window left at once (#354), and in two more worlds a Hard session's
+  chunks beside them,
   pushed by its driver, on an instance or one at a time; picks, races of two and three picks
   through the pick seam, and inside a pick at each seam point a thread object made or destroyed, a
   Hard place, a job submitted or a chunk pushed, or another thread's pick and the end of what it

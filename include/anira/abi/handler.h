@@ -85,17 +85,18 @@
  * plans are one per variant, model entry of that variant and candidate naming that entry's
  * engine and a provider it accepts (anira_pipeline_add_inference: the variants of an inference
  * stage are models of one form, which one stream runs and anira_handler_set_plan switches
- * between), an Async contract's jobs are one inference over Buffer, Static and State tensors
- * (anira/abi/ticket.h), and a ring dtype that differs from its spec's dtype is refused at
- * prepare unless the pipeline's processor fills the phase that moves that ring (pre_process for
- * an input, post_process for an output), since nothing in anira converts. Every tensor of
- * either side has one declared host-end domain (anira_contract_set_host_domain, default
- * ANIRA_DOMAIN_HOST): the domain anira allocates the ring, the model tensor, the Static store
- * and, overriding the backend's domain of the plans that run the pair (host memory for every
- * backend of this pre-release), the state buffers of the slot in, and the domain all four
- * processor phases work in; the plan report's slot rows carry it as from_domain of an input and
- * to_domain of an output, against the backend's domain on the other side. Anything but
- * ANIRA_DOMAIN_HOST is ANIRA_ERROR_NOT_SUPPORTED at prepare in this pre-release.
+ * between), an Async contract's jobs are one inference over Buffer, Static and State tensors,
+ * or a stretch of a Streamed tensor's stream cut into windows (anira/abi/ticket.h), and a ring
+ * dtype that differs from its spec's dtype is refused at prepare unless the pipeline's
+ * processor fills the phase that moves that ring (pre_process for an input, post_process for an
+ * output), since nothing in anira converts. Every tensor of either side has one declared
+ * host-end domain (anira_contract_set_host_domain, default ANIRA_DOMAIN_HOST): the domain anira
+ * allocates the ring, the model tensor, the Static store and, overriding the backend's domain
+ * of the plans that run the pair (host memory for every backend of this pre-release), the state
+ * buffers of the slot in, and the domain all four processor phases work in; the plan report's
+ * slot rows carry it as from_domain of an input and to_domain of an output, against the
+ * backend's domain on the other side. Anything but ANIRA_DOMAIN_HOST is
+ * ANIRA_ERROR_NOT_SUPPORTED at prepare in this pre-release.
  */
 
 #include <stddef.h>

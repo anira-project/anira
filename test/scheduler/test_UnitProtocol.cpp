@@ -23,7 +23,9 @@
 //               look and its unit when the chunk may start, RunLists::post_for_chunk), at most two
 //               pending per session (in the Async world also a job of two windows of R, R2 or N,
 //               #346: one reference that stays at its ring's head until a pick claims its last
-//               window, its windows counted pending and the key telling it from two jobs), and
+//               window, its windows counted pending and the key telling it from two jobs; R's and
+//               R2's may pass its deadline, and their handlers drop late jobs, ANIRA_LATE_DROP, so
+//               the next pick claims every window left at once and pops it, #354), and
 //               either with an idle thread's pick between its push and
 //               its look (the driver's push racing a pick: the pick may take the chunk and the
 //               instance or the hold the look reads, #337's follow-up); a chunk of H pushed and an
@@ -67,6 +69,7 @@
 
 #if !defined(__EMSCRIPTEN__)
 
+#include <anira/abi/core.h>
 #include <anira/abi/enums.h>
 #include <anira/abi/thread.h>
 #include <gtest/gtest.h>
@@ -186,6 +189,9 @@ struct Event {
                            ///< of m_session is pushed (and posted or looked at) and an idle
                            ///< m_second thread picks
         End,               ///< a job or chunk of m_session on an m_kind thread ends
+        Late,              ///< the deadline of m_session's job of several windows at its ring's
+                           ///< head passes (ANIRA_LATE_DROP: the next claim takes every window
+                           ///< left, #354)
         HardUp,            ///< a Hard place added
         HardDown,          ///< a Hard place taken back
     };
@@ -261,6 +267,10 @@ std::string text_of(const Event& event) {
             break;
         case Event::Type::End:
             text << "end " << name_of(event.m_session) << " on " << name_of(event.m_kind);
+            break;
+        case Event::Type::Late:
+            text << "the deadline of " << name_of(event.m_session)
+                 << "'s job of two windows passes";
             break;
         case Event::Type::HardUp: text << "hard +1"; break;
         case Event::Type::HardDown: text << "hard -1"; break;
@@ -385,6 +395,13 @@ std::vector<Event> every_event() {
         if (session != Session::H) {
             events.push_back({.m_type = Event::Type::SubmitWindows, .m_session = session});
         }
+        // A deadline passes for the REALTIME list's jobs: R's (claimed behind an instance) and R2's
+        // (claimed behind its hold), the two legs of RunList::take; N's list runs R's leg. Only a
+        // claim reads it (a scan reads no deadline), so a deadline that passes inside a pick,
+        // ahead of its claim, is this event ahead of that pick.
+        if (session == Session::R || session == Session::R2) {
+            events.push_back({.m_type = Event::Type::Late, .m_session = session});
+        }
     }
     events.push_back({.m_type = Event::Type::HardUp});
     events.push_back({.m_type = Event::Type::HardDown});
@@ -438,6 +455,9 @@ uint64_t g_late_look_spent = 0;
 /// How often a pick took a window of a job of several windows (#346) that stayed at its ring's
 /// head: the pick that owes the next window's unit where it may start (RunList::take).
 uint64_t g_window_stayed = 0;
+/// How often a pick claimed every window left of a job at once, its deadline passed (#354): the
+/// pick that pops a job at an earlier window's claim and owes no next window's unit.
+uint64_t g_window_cut = 0;
 
 bool held_queued_without_unit(World& world);
 
@@ -556,6 +576,7 @@ public:
                     return thread.m_kind == event.m_kind && thread.m_job.has_value() &&
                            session_of(*thread.m_job) == event.m_session;
                 });
+            case Event::Type::Late: return may_pass_deadline(event.m_session);
             case Event::Type::HardUp: return m_hard < k_most_hard;
             case Event::Type::HardDown: return m_hard > 0;
             case Event::Type::LateLook: {
@@ -662,10 +683,13 @@ public:
         }
         for (const Session session : k_sessions) {
             put(pending(session), 2);
-            // Whether the pending work is a job of several windows: one reference, not two.
+            // Whether the pending work is a job of several windows: one reference, not two; and
+            // whether that job's deadline passed (its next claim takes every window left).
             uint64_t head = 0;
             ChunkRef ref;
-            put(element(session).m_actor.peek(head, ref) && ref.several_windows() ? 1U : 0U, 1);
+            const bool several = element(session).m_actor.peek(head, ref) && ref.several_windows();
+            put(several ? 1U : 0U, 1);
+            put(several && past_deadline(session, ref) ? 1U : 0U, 1);
         }
         put(units(m_lists.m_realtime), 2);
         put(units(m_lists.m_normal), 2);
@@ -727,6 +751,7 @@ private:
             case Event::Type::LateLook:
             case Event::Type::InsideScan: return inside(event);
             case Event::Type::End: return end(event.m_kind, event.m_session);
+            case Event::Type::Late: return pass_deadline(event.m_session);
             case Event::Type::HardUp: return hard(1);
             case Event::Type::HardDown: return hard(-1);
             case Event::Type::Picks:
@@ -964,6 +989,7 @@ private:
         if (windows > 1) {
             slot = m_next_slot++ % k_window_slots;
             pushed.jobs().open_windows(slot, windows);
+            pushed.jobs().record(slot).m_deadline_ms.store(-1.0);  // none, until a Late event
         }
         const ChunkRef ref{.m_entry = slot,
                            .m_offer = chunk ? 0U
@@ -977,6 +1003,39 @@ private:
             return false;
         }
         pending(session) += windows;
+        return true;
+    }
+
+    /// Whether the job of several windows `ref` names (at `session`'s ring's head) has a deadline
+    /// that passed (the search's jobs have none until a Late event stores one long passed).
+    bool past_deadline(Session session, const ChunkRef& ref) {
+        const double deadline = element(session).jobs().record(ref.m_entry).m_deadline_ms.load();
+        return deadline >= 0.0 && deadline < anira_now_ms();
+    }
+
+    /// Whether the deadline of `session`'s job may pass: the Async world's, a job of several
+    /// windows at its ring's head none of whose windows a pick claimed yet, its deadline not
+    /// passed. Behind its first window's claim the job's next claim takes its last window either
+    /// way, so a deadline passed there is a state the search has (no new path, only more states).
+    bool may_pass_deadline(Session session) {
+        if (m_shape != Shape::Async || session == Session::H) { return false; }
+        anira::SessionElement& jobs = element(session);
+        uint64_t head = 0;
+        ChunkRef ref;
+        return jobs.m_actor.peek(head, ref) && ref.several_windows() &&
+               static_cast<uint32_t>(jobs.jobs().record(ref.m_entry).m_window_claims.load()) == 0 &&
+               !past_deadline(session, ref);
+    }
+
+    /// The deadline of `session`'s job at its ring's head passes: one long passed is stored, which
+    /// its handler (ANIRA_LATE_DROP) reads at the job's next claim.
+    bool pass_deadline(Session session) {
+        if (!may_pass_deadline(session)) { return false; }
+        uint64_t head = 0;
+        ChunkRef ref;
+        anira::SessionElement& jobs = element(session);
+        static_cast<void>(jobs.m_actor.peek(head, ref));
+        jobs.jobs().record(ref.m_entry).m_deadline_ms.store(0.0);
         return true;
     }
 
@@ -1017,6 +1076,8 @@ private:
             ref.m_entry == taken.m_ticket_slot) {
             ++g_window_stayed;
         }
+        // Every window left of a job claimed at once: its deadline passed.
+        if (taken.m_job && taken.m_window_claim.m_count > 1) { ++g_window_cut; }
     }
 
     /// A wake: the thread holds a unit, then picks.
@@ -1162,8 +1223,11 @@ private:
     std::unique_ptr<anira_test::SlotsOnly> m_m2 = anira_test::slots_only(1);
     std::unique_ptr<anira_test::SlotsOnly> m_m3 = anira_test::slots_only(1);
     anira_test::StandIn m_h{80, 2, /*one_at_a_time=*/m_shape == Shape::StatefulHard};
-    anira_test::JobStandIn m_r{60, 2, 8};
-    anira_test::JobStandIn m_r2{50, 1, 8, /*one_at_a_time=*/true};
+    // R's and R2's handlers drop late jobs (ANIRA_LATE_DROP): a job whose deadline passed (a Late
+    // event) has every window left claimed at once. N's list runs R's leg of the pick, so N gets
+    // no Late event, and finishes late jobs.
+    anira_test::JobStandIn m_r{60, 2, 8, /*one_at_a_time=*/false, ANIRA_LATE_DROP};
+    anira_test::JobStandIn m_r2{50, 1, 8, /*one_at_a_time=*/true, ANIRA_LATE_DROP};
     anira_test::JobStandIn m_n{0, 2, 8};
     RunLists m_lists;
     std::vector<Thread> m_threads;
@@ -1238,6 +1302,7 @@ void search(World& world, size_t& states) {
     g_push_look_spent = 0;
     g_late_look_spent = 0;
     g_window_stayed = 0;
+    g_window_cut = 0;
     const std::vector<Event> events = every_event();
     world.reset();
     std::unordered_map<uint64_t, size_t> seen{{world.key(), 0}};
@@ -1301,18 +1366,23 @@ TEST(UnitProtocol, EverySmallStateKeepsAUnitForWorkAThreadMayStart) {
     // A pick that took a window of a job of several, which stayed at its ring's head (#346): it
     // owes the next window's unit where that window may start (RunList::take).
     EXPECT_GT(g_window_stayed, 0U) << "no pick took a window of a job that stayed at the head";
+    // A pick that claimed every window left of a job past its deadline at once (#354): it pops the
+    // job at what would have been an earlier window's claim, and owes no next window's unit.
+    EXPECT_GT(g_window_cut, 0U) << "no pick claimed the windows left of a job past its deadline";
     RecordProperty("states", static_cast<int>(states));
     std::printf(
         "[ UnitProtocol ] %zu states; something ran inside a pick at Chosen %llu, Held %llu, "
         "FoundEmpty %llu (a job pushed meanwhile %llu), Claimed %llu times; a window of a job "
-        "that stayed at the head taken %llu times\n",
+        "that stayed at the head taken %llu times, every window left of a job past its deadline "
+        "%llu times\n",
         states,
         static_cast<unsigned long long>(g_fired.at(0)),
         static_cast<unsigned long long>(g_fired.at(1)),
         static_cast<unsigned long long>(g_fired.at(2)),
         static_cast<unsigned long long>(g_let_go_refilled),
         static_cast<unsigned long long>(g_fired.at(3)),
-        static_cast<unsigned long long>(g_window_stayed));
+        static_cast<unsigned long long>(g_window_stayed),
+        static_cast<unsigned long long>(g_window_cut));
 }
 
 // The Hard world's search (#337's follow-up): a Hard session's chunks, pushed by its driver and

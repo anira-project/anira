@@ -639,8 +639,8 @@ headers:
         terminator: ANIRA_LATE_POLICY_FORCE32
         doc: "What an Async contract does with a job past its deadline."
         values:
-          - {name: ANIRA_LATE_FINISH, value: 0, doc: "Finish it anyway (default)."}
-          - {name: ANIRA_LATE_DROP, value: 1, doc: "Cancel at chunk boundaries; enables admission control at dispatch."}
+          - {name: ANIRA_LATE_FINISH, value: 0, doc: "Run every window of the job to its end (default): a job that ends past its deadline ends ANIRA_TICKET_LATE, one that ends within it ANIRA_TICKET_DONE."}
+          - {name: ANIRA_LATE_DROP, value: 1, doc: "Cancel the job at its first chunk boundary past its deadline (the start of one of its windows, its first included): ANIRA_TICKET_CANCELLED with ANIRA_ERROR_DEADLINE, the windows before the boundary written and a running one finished; a job whose last window ends past the deadline has no boundary left and ends ANIRA_TICKET_LATE. Admission control at dispatch (a job cancelled before its first window when the plan's measured time says it cannot end in time) is not in this pre-release."}
           - {name: ANIRA_LATE_POLICY_FORCE32, value: "0x7fffffff"}
       - kind: enum
         name: anira_scheduling
@@ -812,7 +812,7 @@ headers:
         values:
           - {name: ANIRA_TICKET_PENDING, value: 0, doc: "Submitted, not ended."}
           - {name: ANIRA_TICKET_DONE, value: 1, doc: "Completed, within its deadline or without one."}
-          - {name: ANIRA_TICKET_LATE, value: 2, doc: "Completed past its deadline, under ANIRA_LATE_FINISH."}
+          - {name: ANIRA_TICKET_LATE, value: 2, doc: "Completed past its deadline, its outputs written: judged by its end (anira_ticket_info.end_ms past deadline_ms), under ANIRA_LATE_FINISH, and under ANIRA_LATE_DROP for a job whose last window ended past it (no chunk boundary was left to cancel it at)."}
           - {name: ANIRA_TICKET_CANCELLED, value: 3, doc: "Cancelled before it completed: by ANIRA_LATE_DROP at a chunk boundary or at admission (ANIRA_ERROR_DEADLINE), by the host's anira_handler_ticket_cancel, by the removal of its variant (ANIRA_ERROR_NOT_FOUND), or by a prepare or destroy of the handler with the job outstanding (ANIRA_ERROR_INVALID_STATE); anira_handler_ticket_error has the reason."}
           - {name: ANIRA_TICKET_FAILED, value: 4, doc: "Failed: a processor phase, the engine or a refusal at run time; anira_handler_ticket_error has the reason."}
           - {name: ANIRA_TICKET_STATUS_FORCE32, value: "0x7fffffff"}
@@ -1907,13 +1907,13 @@ headers:
         returns: anira_status
         params:
           - {type: anira_contract*, name: contract, doc: "An Async contract."}
-          - {type: anira_late_policy, name: on_late, doc: "FINISH (default) or DROP (cancels at chunk boundaries, enables admission control)."}
+          - {type: anira_late_policy, name: on_late, doc: "FINISH (default: every window runs, a job ends DONE or LATE by its end) or DROP (cancels a job at its first chunk boundary past its deadline, ANIRA_ERROR_DEADLINE; admission control is not in this pre-release). Under either class, REALTIME or NORMAL."}
           - {type: uint32_t, name: parallel, doc: "The most inferences of the handler that run at once, the plan row's rt_parallel; 0 (the default) = auto, the resolved instance count of the load the handler runs on (max_instances), so a stateless job's chunks fill every instance. A stateful handler runs one at a time on its own executor, and above 1 it is ANIRA_ERROR_NOT_SUPPORTED at prepare. A value below auto leaves threads to everything else (an offline render beside a stream). On the threads that serve REALTIME work the Hard reserve bounds every Async handler's jobs together as well: at most those threads minus the parallel inferences of the prepared Hard handlers that use them (worker: their instances; hybrid: their shared slots), and one when that leaves none, which the change that makes it so (a prepare, a group's start, a host thread made or destroyed) logs as a Warning naming the handlers. The reserve holds back the jobs that would start; one already running when the limit falls (a Hard prepare that adds places: a handler's first, a re-prepare to more parallel inferences, anira_handler_add_variant's warm-up pass while it runs; a thread that serves REALTIME work destroyed) runs to its end (no job is interrupted). A re-prepare keeps its previous session's places counted until the new session takes them over, or, for an inline or an Async session, gives them back by its end."}
           - {type: uint32_t, name: max_tickets, doc: "The most tickets the handler holds open: a ticket is open from its submit to its close (anira_handler_ticket_close), and one closed while its job is pending counts until the job ends; a submit with none free is ANIRA_ERROR_CAPACITY. 0 (the default) = auto: parallel + 1 under a contract deadline (one job per parallel inference and the next one), 64 without."}
         thread: main-thread
         status: promised
         since: "0.5"
-        doc: "The scheduling policy of an Async contract: what a job past its deadline does, how many of the handler's inferences run at once, and how many tickets it holds open (the contract file's \"on_late\", \"parallel\" and \"max_tickets\" of the async object). Read at anira_handler_prepare, which resolves the two autos and refuses a parallel above 1 for a stateful model (ANIRA_ERROR_NOT_SUPPORTED) and a max_tickets above 65536, the slots a ticket's 16 bits number (ANIRA_ERROR_CONFIG). In this pre-release a job past its deadline ends ANIRA_TICKET_DONE whatever on_late says. A refusal leaves the policy as it was."
+        doc: "The scheduling policy of an Async contract: what a job past its deadline does, how many of the handler's inferences run at once, and how many tickets it holds open (the contract file's \"on_late\", \"parallel\" and \"max_tickets\" of the async object). Read at anira_handler_prepare, which resolves the two autos and refuses a parallel above 1 for a stateful model (ANIRA_ERROR_NOT_SUPPORTED) and a max_tickets above 65536, the slots a ticket's 16 bits number (ANIRA_ERROR_CONFIG). A job's deadline is its submit's (anira_handler_submit's deadline_ms), else the submit time plus the contract's relative one (anira_contract_async_set_deadline); a job without one is never late. In this pre-release on_late acts at chunk boundaries alone: no job is cancelled at admission. A refusal leaves the policy as it was."
         return_doc: "ANIRA_OK; ANIRA_ERROR_WRONG_CONTRACT on a Hard contract; ANIRA_ERROR_INVALID_ARGUMENT for a NULL contract or an on_late that anira_late_policy does not name."
       - kind: function
         name: anira_contract_async_set_window_max
@@ -4705,7 +4705,8 @@ headers:
       one per variant, model entry of that variant and candidate naming that entry's engine and a
       provider it accepts (anira_pipeline_add_inference: the variants of an inference stage are
       models of one form, which one stream runs and anira_handler_set_plan switches between), an
-      Async contract's jobs are one inference over Buffer, Static and State tensors (anira/abi/ticket.h),
+      Async contract's jobs are one inference over Buffer, Static and State tensors, or a
+      stretch of a Streamed tensor's stream cut into windows (anira/abi/ticket.h),
       and a ring dtype that differs from its spec's dtype
       is refused at prepare unless the pipeline's processor fills the phase that moves that ring
       (pre_process for an input, post_process for an output), since nothing in anira converts. Every tensor of either side has one
@@ -5537,7 +5538,11 @@ headers:
       handler's jobs on the threads that serve REALTIME work, by its priority, then by their
       deadlines (earliest first, a job without one last); a NORMAL one's on the normal threads, in
       a weighted fair share among the NORMAL handlers by their nice values (nice 0 against nice 5
-      about three to one of the threads' time; a deadline orders nothing). A handler's own jobs
+      about three to one of the threads' time; a deadline orders nothing). In both classes a
+      job's deadline judges it: a job that completes past it ends ANIRA_TICKET_LATE, and under
+      the contract's ANIRA_LATE_DROP the job's first chunk boundary past it (the start of one of
+      its windows) cancels it, ANIRA_TICKET_CANCELLED with ANIRA_ERROR_DEADLINE, the windows
+      before it written and a running one finished. A handler's own jobs
       start in submit order; at most parallel of them run at once
       (anira_contract_async_set_policy), each on a chunk of the handler's pool of parallel chunks
       (anira_handler_num_entries) and an instance of the plan's model; and on the threads that
@@ -5650,7 +5655,7 @@ headers:
           - {type: const anira_tensor*, name: outputs, doc: "One tensor per slot of the output list: a Buffer output's destination, its Time extent the job's anchor extent by the output's time ratio (1:1 without one), a data-dependent axis (ANIRA_DATA_DEPENDENT) at the capacity the host gives it; a Static output's destination; or the empty tensor, which discards the output (not for a data-dependent output, whose destination is its capacity). Never ANIRA_TENSOR_READ_ONLY. The descriptors are copied; the memory is borrowed and written until the job has ended."}
           - {type: uint32_t, name: num_outputs, doc: "The length of outputs: the number of tensors of the model config's output list, State tensors included."}
           - {type: const anira_job_options*, name: options, doc: "The job's options, or NULL for the defaults (ANIRA_PAD_REJECT); read during the call. An extension on them that nothing consumes fails the job, never the submit: the ticket is handed out, and the job ends ANIRA_TICKET_FAILED at its start (anira_job_options_set_ext)."}
-          - {type: double, name: deadline_ms, doc: "The job's absolute deadline in anira_now_ms; negative for the contract's relative deadline from now (anira_contract_async_set_deadline), or none without one. It orders the job among its handler's priority's jobs (earliest first) under REALTIME, and nothing under NORMAL (a handler's jobs start in submit order, the handlers by their fair share); one past the clock's range (about 292 years) is none; not finite is refused. In this pre-release a job past it still ends ANIRA_TICKET_DONE."}
+          - {type: double, name: deadline_ms, doc: "The job's absolute deadline in anira_now_ms; negative for the contract's relative deadline from now (anira_contract_async_set_deadline), or none without one. It orders the job among its handler's priority's jobs (earliest first) under REALTIME, and nothing under NORMAL (a handler's jobs start in submit order, the handlers by their fair share); one past the clock's range (about 292 years) is none; not finite is refused. Under both classes it judges the job: a job that completes past it ends ANIRA_TICKET_LATE, and under the contract's ANIRA_LATE_DROP the job's first chunk boundary past it cancels the job (ANIRA_TICKET_CANCELLED, ANIRA_ERROR_DEADLINE; anira_contract_async_set_policy)."}
           - {type: void*, name: job_user_data, doc: "The host's pointer for the job, read back by anira_handler_ticket_user_data; never dereferenced."}
           - {type: anira_ticket*, name: out, doc: "Receives the ticket; ANIRA_TICKET_INVALID on every failure."}
         thread: thread-safe
@@ -5714,7 +5719,7 @@ headers:
         nonblocking: true
         status: promised
         since: "0.5"
-        doc: "Why a ticket's job ended CANCELLED or FAILED. CANCELLED: ANIRA_OK with \"cancelled\" for the host's anira_handler_ticket_cancel (a job a prepare or a destroy of the handler cancelled goes with the handler's ticket table in this pre-release: its ticket answers ANIRA_ERROR_TICKET_STALE). FAILED: the status of what failed with a message naming it: an engine's status (ANIRA_ERROR_ENGINE and the like, naming the plan), a processor's inference hook's, ANIRA_ERROR_CAPACITY for a data-dependent output the model made past its destination's capacity (the message names the slot, the axis, the capacity and the extent it needs), ANIRA_ERROR_EXTENSION_UNCONSUMED for an extension of the job's options that nothing consumes. The message is composed on the call, into the caller's record: no allocation, no lock."
+        doc: "Why a ticket's job ended CANCELLED or FAILED. CANCELLED: ANIRA_OK with \"cancelled\" for the host's anira_handler_ticket_cancel; ANIRA_ERROR_DEADLINE for a job ANIRA_LATE_DROP cancelled at a chunk boundary past its deadline, the message naming how far past the deadline the boundary came, the deadline (anira_now_ms) and the windows that ran of the job's (a job a prepare or a destroy of the handler cancelled goes with the handler's ticket table in this pre-release: its ticket answers ANIRA_ERROR_TICKET_STALE). FAILED: the status of what failed with a message naming it: an engine's status (ANIRA_ERROR_ENGINE and the like, naming the plan), a processor's inference hook's, ANIRA_ERROR_CAPACITY for a data-dependent output the model made past its destination's capacity (the message names the slot, the axis, the capacity and the extent it needs), ANIRA_ERROR_EXTENSION_UNCONSUMED for an extension of the job's options that nothing consumes. The message is composed on the call, into the caller's record: no allocation, no lock."
         return_doc: "ANIRA_OK; ANIRA_ERROR_INVALID_ARGUMENT for a NULL handler or out; ANIRA_ERROR_NOT_PREPARED; ANIRA_ERROR_WRONG_CONTRACT; ANIRA_ERROR_TICKET_STALE for ANIRA_TICKET_INVALID and a stale ticket (out untouched)."
 
       - kind: function
@@ -5791,7 +5796,7 @@ headers:
         nonblocking: true
         status: promised
         since: "0.5"
-        doc: "Stops a job at its next chunk boundary: a job that has not started ends ANIRA_TICKET_CANCELLED (its error ANIRA_OK, \"cancelled\") when an inference thread reaches it, without an inference; a running inference finishes, and a job whose every inference completed ends ANIRA_TICKET_DONE all the same, its outputs written; an ended ticket is untouched. Never waits, and never closes the ticket: the host closes it once it has ended."
+        doc: "Stops a job at its next chunk boundary: a job that has not started ends ANIRA_TICKET_CANCELLED (its error ANIRA_OK, \"cancelled\") when an inference thread reaches it, without an inference; a running inference finishes, and a job whose every inference completed ends ANIRA_TICKET_DONE all the same (ANIRA_TICKET_LATE past its deadline), its outputs written; an ended ticket is untouched. Never waits, and never closes the ticket: the host closes it once it has ended."
         return_doc: "ANIRA_OK (also for an ended ticket); ANIRA_ERROR_INVALID_ARGUMENT for a NULL handler; ANIRA_ERROR_NOT_PREPARED; ANIRA_ERROR_WRONG_CONTRACT; ANIRA_ERROR_TICKET_STALE for ANIRA_TICKET_INVALID and a stale ticket."
 
       - kind: function
