@@ -118,6 +118,16 @@ ContractHandle contract_of(anira_late_policy on_late,
 
 // ---- the engine ------------------------------------------------------------------------------
 
+/// Waits until `counter` reaches `count` (10 s at most); whether it did.
+bool wait_until(const std::atomic<int>& counter, int count) {
+    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (counter.load() < count) {
+        if (std::chrono::steady_clock::now() >= until) { return false; }
+        std::this_thread::sleep_for(std::chrono::microseconds(100));
+    }
+    return true;
+}
+
 /// The pass-through that holds some of its calls: the call of index m_hold (counted from 0 over
 /// every call of the engine; -1 holds none), or with m_hold_later every call from it on, waits
 /// inside the engine until m_release, or until release_one() let it go (the held calls in the
@@ -178,17 +188,6 @@ public:
     std::atomic<int> m_entered{0};
     std::array<std::atomic<uint32_t>, 16> m_stamps{};
     inline static std::atomic<uint32_t> s_clock{1};
-
-private:
-    /// Waits until `counter` reaches `count` (10 s at most); whether it did.
-    static bool wait_until(const std::atomic<int>& counter, int count) {
-        const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(10);
-        while (counter.load() < count) {
-            if (std::chrono::steady_clock::now() >= until) { return false; }
-            std::this_thread::sleep_for(std::chrono::microseconds(100));
-        }
-        return true;
-    }
 };
 
 /// HoldingGate over stateful_model(): element j of output 0 is input 0's plus the state, which
@@ -370,12 +369,7 @@ void sleep_past(double deadline_ms) {
 
 /// Waits until a wake ran (10 s at most).
 bool wait_woken(const EndWake& wake) {
-    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(10);
-    while (wake.m_calls.load() == 0) {
-        if (std::chrono::steady_clock::now() >= until) { return false; }
-        std::this_thread::sleep_for(std::chrono::microseconds(100));
-    }
-    return true;
+    return wait_until(wake.m_calls, 1);
 }
 
 /// The classes a deadline judges a job in: REALTIME (the realtime threads) and NORMAL (the normal
@@ -912,7 +906,9 @@ TEST(AbiJobDeadlines, UnderDropAStatefulJobIsCancelledAfterKOfNWindows) {
 // ends DONE, and reading its error converts no time out of range: anira_handler_ticket_error, a
 // callback-safe entry a real-time thread may call, raises no floating-point exception (a host that
 // traps them would get a signal inside it). The drop message's times are converted in its own
-// case, clamped ahead of the scaling.
+// case, clamped ahead of the scaling. Where the C library names no such flag (FE_INVALID and
+// FE_OVERFLOW are optional: Emscripten's musl defines neither) there is nothing to test.
+#if defined(FE_INVALID) && defined(FE_OVERFLOW)
 TEST(AbiJobDeadlines, TheErrorOfAJobWithAFarDeadlineRaisesNoFloatingPointException) {
     const Context context(1);
     const Rig rig(context, buffer_model(), contract_of(ANIRA_LATE_DROP));
@@ -929,3 +925,4 @@ TEST(AbiJobDeadlines, TheErrorOfAJobWithAFarDeadlineRaisesNoFloatingPointExcepti
     EXPECT_EQ(error.status, ANIRA_OK);
     anira_handler_ticket_close(rig.get(), ticket);
 }
+#endif
