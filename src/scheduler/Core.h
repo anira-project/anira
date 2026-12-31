@@ -439,6 +439,16 @@ public:
     static uint32_t num_realtime_units();
 
     /**
+     * @brief Waits until every pick of both run lists that began before the call has ended (their
+     * grace period, scheduler::RunList::synchronize); nothing without a core
+     *
+     * A test seam's removal while threads pick (scheduler::RunList::set_pick_seam,
+     * set_scan_seam): behind it no pick runs the removed seam any more, so what its context
+     * names may die. Control thread, never inside a pick. Diagnostic; used by the tests.
+     */
+    static void synchronize_run_lists();
+
+    /**
      * @brief The core's Hard reserve (scheduler::Reserve: its limit, its Async chunks running and
      * their high-water mark); nullptr without a core. Diagnostic; used by the tests.
      */

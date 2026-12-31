@@ -451,7 +451,10 @@ public:
      * OfferPopped the driver thread claims the offer's chunk, or forms another in its struct. The
      * seam runs inside the pick's read section: it must not wait for the run list's grace period
      * (a release, a prepare, a removal). Only a build with tests (ANIRA_TEST_SEAMS) calls it; any
-     * other build stores nothing. Set and removed while no thread picks.
+     * other build stores nothing. Set while no thread picks. Removed while no thread picks, or
+     * while threads pick followed by a grace period (Core::synchronize_run_lists) before what
+     * the context names dies: a removal clears the seam and keeps the context, which a pick that
+     * loaded the seam ahead of the removal still reads.
      */
     static void set_pick_seam(void (*seam)(void* context, PickSeamPoint point),
                               void* context) noexcept;
@@ -463,8 +466,8 @@ public:
      *
      * A scan is no snapshot: the white-box tests act there as a driver that pushes onto a ring
      * the scan has read and as the threads that pick meanwhile. As set_pick_seam(): inside the
-     * pick's read section, only in a build with tests (ANIRA_TEST_SEAMS), set and removed while
-     * no thread picks.
+     * pick's read section, only in a build with tests (ANIRA_TEST_SEAMS), set while no thread
+     * picks, removed while none does or followed by a grace period.
      */
     static void set_scan_seam(void (*seam)(void* context, const SessionElement& session),
                               void* context) noexcept;
