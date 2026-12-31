@@ -7,21 +7,24 @@
 // the second checked against the first for a stale output. The bundled models run on every
 // built-in engine of the build (none: the custom-row cases alone run); test_Compat.cpp holds the
 // same against the 2.x shim's non-real-time mode.
+#include <anira/abi/context.h>
 #include <anira/abi/engine.h>
 #include <anira/abi/enums.h>
-#include <anira/abi/handler.h>
 #include <anira/abi/status.h>
 #include <anira/abi/tensor.h>
 #include <gtest/gtest.h>
 
 #include <anira/anira.hpp>
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <ratio>
 #include <string>
 #include <utility>
 #include <vector>
 
+#include "../../extras/models/model_files.h"
 #include "handler_support.h"
 #include "offline_oracle.h"
 

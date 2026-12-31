@@ -8,6 +8,7 @@
 // anira::Pipeline, the shim's handler on every plan against the closed form of its streams
 // (anira_test::DelayLine), and the extras' 2.x processors, a 2.x user's program, against
 // their 3.x equivalents on C handlers.
+#include <anira/abi/context.h>
 #include <anira/abi/engine.h>
 #include <anira/abi/enums.h>
 #include <anira/abi/export.h>
@@ -43,6 +44,7 @@
 #include <vector>
 
 #include "../../extras/models/hybrid-nn/HybridNNProcessor.h"
+#include "../../extras/models/model_files.h"
 #include "../support/engine_oracle.h"
 #include "../support/log_record_collector.h"
 #include "../support/rtsan_disabled.h"
@@ -2056,11 +2058,12 @@ TEST(AbiCompat, TheNonRealtimeOutputEqualsTheAsyncRender) {
                 const auto blocks = static_cast<int64_t>(
                     (static_cast<size_t>(length) + latency + anira_test::k_block - 1) /
                     anira_test::k_block);
-                offline::Stream shim_out(ANIRA_DTYPE_F32, 1, blocks * anira_test::k_block);
+                const auto hop = static_cast<int64_t>(anira_test::k_block);
+                offline::Stream shim_out(ANIRA_DTYPE_F32, 1, blocks * hop);
                 std::vector<float> block(anira_test::k_block);
                 for (int64_t k = 0; k < blocks; ++k) {
                     for (size_t n = 0; n < anira_test::k_block; ++n) {
-                        const int64_t at = (k * anira_test::k_block) + static_cast<int64_t>(n);
+                        const int64_t at = (k * hop) + static_cast<int64_t>(n);
                         block[n] = 0.F;
                         if (at < length) { std::memcpy(&block[n], input.at(0, at), sizeof(float)); }
                     }
@@ -2068,7 +2071,7 @@ TEST(AbiCompat, TheNonRealtimeOutputEqualsTheAsyncRender) {
                     ASSERT_EQ(shim.m_handler.process(io.data(), anira_test::k_block),
                               anira_test::k_block)
                         << what << ", block " << k;
-                    std::memcpy(shim_out.at(0, k * anira_test::k_block),
+                    std::memcpy(shim_out.at(0, k * hop),
                                 block.data(),
                                 anira_test::k_block * sizeof(float));
                 }
