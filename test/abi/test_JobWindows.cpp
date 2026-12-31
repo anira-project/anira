@@ -1223,8 +1223,32 @@ TEST(AbiJobWindows, AStatefulModelsWindowsCarryTheStateInOrder) {
     EXPECT_EQ(g_resets.load(), 2) << "the processor's reset once per NEW job";
 }
 
+/// What a job's on_end saw: its calls and its status.
+struct Ended {
+    std::atomic<int> m_calls{0};
+    std::atomic<int> m_status{-1};
+};
+
+void ANIRA_CALL record_end(anira_handler* /*handler*/,
+                           anira_ticket /*ticket*/,
+                           anira_ticket_status status,
+                           void* user_data) ANIRA_NONBLOCKING {
+    auto& ended = *static_cast<Ended*>(user_data);
+    ended.m_status.store(status);
+    ended.m_calls.fetch_add(1);
+}
+
+/// Waits until `count` calls are inside `engine`'s process (10 s at most).
+void wait_inside(const GateEngine& engine, int count) {
+    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (engine.m_in_process.load() < count && std::chrono::steady_clock::now() < until) {
+        std::this_thread::sleep_for(std::chrono::microseconds(100));
+    }
+}
+
 // A prepare while a window of a job runs: the windows no pick claimed end skipped, the running one
-// is waited for and ends the job, and the handler prepares and runs a job again.
+// is waited for and ends the job (CANCELLED, its on_end on the inference thread), and the handler
+// prepares and runs a job again.
 TEST(AbiJobWindows, APrepareBesideARunningWindowEndsTheJob) {
     const Context context;
     Rig rig(context, filter_model(64, 0), async_contract(1));
@@ -1232,22 +1256,24 @@ TEST(AbiJobWindows, APrepareBesideARunningWindowEndsTheJob) {
     rig.m_engine.m_open.store(false);
     Aligned<float> in(size_t{64} * 8);
     Aligned<float> out(size_t{64} * 8);
+    Ended ended;
     const Options raw(0, false);
+    ASSERT_EQ(anira_job_options_set_on_end(raw.m_options, &record_end, &ended), ANIRA_OK);
     const anira_ticket ticket = submit(rig.get(),
                                        host(in.data(), {1, int64_t{64} * 8}),
                                        host(out.data(), {1, int64_t{64} * 8}),
                                        raw.m_options);
     ASSERT_NE(ticket, ANIRA_TICKET_INVALID);
-    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(10);
-    while (rig.m_engine.m_in_process.load() < 1 && std::chrono::steady_clock::now() < until) {
-        std::this_thread::sleep_for(std::chrono::microseconds(100));
-    }
+    wait_inside(rig.m_engine, 1);
+    // The window stays inside the engine well past the quiesce's claim of the windows left.
     std::thread opener([&rig] {
-        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
         rig.m_engine.m_open.store(true);
     });
     EXPECT_EQ(rig.m_handler.prepare(async_contract(1)), ANIRA_OK) << rig.m_handler.m_err.message;
     opener.join();
+    EXPECT_EQ(ended.m_calls.load(), 1);
+    EXPECT_EQ(ended.m_status.load(), ANIRA_TICKET_CANCELLED);
     EXPECT_EQ(anira_handler_ticket_status(rig.get(), ticket), ANIRA_TICKET_FAILED)
         << "the ticket of the dropped table is stale";
     const anira_ticket again = submit(rig.get(),
@@ -1256,6 +1282,101 @@ TEST(AbiJobWindows, APrepareBesideARunningWindowEndsTheJob) {
                                       raw.m_options);
     ASSERT_EQ(wait_ended(rig.get(), again), ANIRA_TICKET_DONE);
     anira_handler_ticket_close(rig.get(), again);
+}
+
+// A prepare that finds a job between two of its windows (window 0 ran, no window in flight) ends
+// it there, without its on_end, as a queued one. One inference thread: window 0 runs, a second
+// handler's job with an earlier deadline takes the thread, and the first handler prepares again
+// while its job waits for window 1.
+TEST(AbiJobWindows, APrepareBetweenTwoWindowsEndsTheJobWithoutItsOnEnd) {
+    const Context context(1);
+    Rig first(context, filter_model(64, 0), async_contract(1));
+    Rig second(context, filter_model(64, 0), async_contract(1));
+    ASSERT_EQ(first.m_status, ANIRA_OK) << first.m_handler.m_err.message;
+    ASSERT_EQ(second.m_status, ANIRA_OK) << second.m_handler.m_err.message;
+    first.m_engine.m_open.store(false);
+    second.m_engine.m_open.store(false);
+    Aligned<float> in(192);
+    Aligned<float> out(192);
+    Ended ended;
+    const Options raw(0, false);
+    ASSERT_EQ(anira_job_options_set_on_end(raw.m_options, &record_end, &ended), ANIRA_OK);
+    const anira_ticket job =
+        submit(first.get(), host(in.data(), {1, 192}), host(out.data(), {1, 192}), raw.m_options);
+    ASSERT_NE(job, ANIRA_TICKET_INVALID);
+    wait_inside(first.m_engine, 1);
+    // The second handler's job, with a deadline: ahead of the first job's window 1 (none).
+    Aligned<float> other_in(64);
+    Aligned<float> other_out(64);
+    const anira_tensor source = host(other_in.data(), {1, 64});
+    const anira_tensor sink = host(other_out.data(), {1, 64});
+    anira_ticket other = ANIRA_TICKET_INVALID;
+    ASSERT_EQ(
+        anira_handler_submit(second.get(), &source, 1, &sink, 1, nullptr, 10000.0, nullptr, &other),
+        ANIRA_OK);
+    first.m_engine.m_open.store(true);
+    wait_inside(second.m_engine, 1);
+    ASSERT_EQ(info_of(first.get(), job).chunks_done, 1U) << "window 0 ran, window 1 waits";
+
+    ASSERT_EQ(first.m_handler.prepare(async_contract(1)), ANIRA_OK)
+        << first.m_handler.m_err.message;
+    EXPECT_EQ(ended.m_calls.load(), 0) << "no window in flight: no on_end";
+    EXPECT_EQ(anira_handler_ticket_status(first.get(), job), ANIRA_TICKET_FAILED)
+        << "the ticket of the dropped table is stale";
+    second.m_engine.m_open.store(true);
+    ASSERT_EQ(wait_ended(second.get(), other), ANIRA_TICKET_DONE);
+    anira_handler_ticket_close(second.get(), other);
+}
+
+/// The stream plus one: element j of output 0 is element overlap + j of input 0, plus 1 (a model
+/// whose output over the stream's zeros is not zeros).
+class PlusOne : public GateEngine {
+public:
+    anira_status run(const anira_engine_ctx& ctx) noexcept override {
+        const float* x = anira_tensor_data_f32(&ctx.inputs[0]);
+        float* y = anira_tensor_data_f32(&ctx.outputs[0]);
+        if (x == nullptr || y == nullptr) { return ANIRA_ERROR_INVALID_ARGUMENT; }
+        const int64_t hop = ctx.outputs[0].shape[1];
+        const int64_t overlap = ctx.inputs[0].shape[1] - hop;
+        for (int64_t j = 0; j < hop; ++j) { y[j] = x[overlap + j] + 1.0F; }
+        return ANIRA_OK;
+    }
+};
+
+// With the tail flush off a trimmed destination's tail past the job's stream is zeros, whatever
+// the windows' grid: the windows run past the job's end on zeros (a model that maps zeros to
+// ones here), and none of that reaches the destination.
+TEST(AbiJobWindows, WithoutAFlushTheTailPastTheStreamIsZeros) {
+    const Context context;
+    PlusOne engine;
+    ModelConfig model = custom_model(2);
+    model.input(stream("in", 1, 64, 64, 0));
+    TensorSpec out = stream("out", 1, 64, 64, 0);
+    out.time_ratio(1, 1);
+    model.output(out);
+    const std::vector<anira_backend_id> candidates = custom_candidates();
+    Handler handler(context, model, candidates, {}, engine.engine());
+    ASSERT_EQ(handler.prepare(async_contract()), ANIRA_OK) << handler.m_err.message;
+    constexpr size_t k_length = 100;
+    constexpr size_t k_trim = 10;
+    Aligned<float> in(k_length);
+    Aligned<float> dest(k_length);
+    for (size_t i = 0; i < k_length; ++i) { in[i] = sample(i); }
+    std::fill_n(dest.data(), k_length, -1.0F);
+    const Options trimmed(k_trim, false);
+    const anira_ticket ticket = submit(handler.m_handler,
+                                       host(in.data(), {1, k_length}),
+                                       host(dest.data(), {1, k_length}),
+                                       trimmed.m_options);
+    ASSERT_NE(ticket, ANIRA_TICKET_INVALID);
+    ASSERT_EQ(wait_ended(handler.m_handler, ticket), ANIRA_TICKET_DONE);
+    for (size_t n = 0; n + k_trim < k_length; ++n) {
+        ASSERT_EQ(dest[n], in[n + k_trim] + 1.0F) << "sample " << n;
+    }
+    for (size_t n = k_length - k_trim; n < k_length; ++n) {
+        ASSERT_EQ(dest[n], 0.0F) << "sample " << n << " lies past the job's stream";
+    }
+    anira_handler_ticket_close(handler.m_handler, ticket);
 }
 
 /// What the view accessors answered in a phase (the last call's statuses), through the C++
@@ -1448,6 +1569,24 @@ TEST(AbiJobWindows, SubmitRefusesAHeadTrimPastTheStream) {
                      host(in.data(), {1, 256}),
                      host(out.data(), {1, 256}),
                      huge.m_options,
+                     &status),
+              ANIRA_TICKET_INVALID);
+    EXPECT_EQ(status, ANIRA_ERROR_CONFIG);
+    // With the flush on, a trim whose flush passes int64 beside the job, or whose stream comes
+    // within a window of int64, is refused before any window is formed.
+    const Options overflowing(INT64_MAX, true);
+    EXPECT_EQ(submit(rig.get(),
+                     host(in.data(), {1, 256}),
+                     host(out.data(), {1, 256}),
+                     overflowing.m_options,
+                     &status),
+              ANIRA_TICKET_INVALID);
+    EXPECT_EQ(status, ANIRA_ERROR_CONFIG);
+    const Options near(INT64_MAX - 300, true);
+    EXPECT_EQ(submit(rig.get(),
+                     host(in.data(), {1, 256}),
+                     host(out.data(), {1, 256}),
+                     near.m_options,
                      &status),
               ANIRA_TICKET_INVALID);
     EXPECT_EQ(status, ANIRA_ERROR_CONFIG);
@@ -1742,6 +1881,11 @@ TEST(AbiJobWindows, AnUnboundedWindowIsAPassThrough) {
                 host(out.data(), {1, 208}),
                 trimmed.m_options,
                 "a head trim");
+        const Options flushed(8, true);
+        refused(host(in.data(), {1, 208}),
+                host(out.data(), {1, 208}),
+                flushed.m_options,
+                "a flush that puts the stream off the grid");
         const Options trimmed_whole(208, false);
         refused(host(in.data(), {1, 208}),
                 host(out.data(), {1, 208}),

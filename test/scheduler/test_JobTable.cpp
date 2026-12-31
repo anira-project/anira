@@ -24,6 +24,7 @@
 #include <vector>
 
 #include "capi/validate.h"
+#include "scheduler/Actor.h"
 #include "scheduler/ChunkStorage.h"
 #include "scheduler/JobTable.h"
 #include "scheduler/SessionElement.h"
@@ -708,7 +709,7 @@ TEST(JobTable, TheWindowsOfAJobAreClaimedInOrder) {
     const uint32_t slot = JobTable::slot_of(ticket);
     const uint32_t generation = JobTable::generation_of(ticket);
     for (uint32_t window = 0; window < 3; ++window) {
-        const JobTable::WindowClaim claim = table.claim_windows(slot, generation, *chunk);
+        const anira::scheduler::WindowClaim claim = table.claim_windows(slot, generation, *chunk);
         EXPECT_EQ(claim.m_first, window);
         EXPECT_EQ(claim.m_count, 1U);
         EXPECT_EQ(claim.m_last, window == 2);
@@ -744,7 +745,7 @@ TEST(JobTable, ACancelledJobsWindowsLeftAreClaimedAtOnce) {
     const uint32_t generation = JobTable::generation_of(ticket);
     EXPECT_EQ(table.claim_windows(slot, generation, *chunk).m_count, 1U);
     ASSERT_EQ(table.cancel(ticket), ANIRA_OK);
-    const JobTable::WindowClaim cut = table.claim_windows(slot, generation, *chunk);
+    const anira::scheduler::WindowClaim cut = table.claim_windows(slot, generation, *chunk);
     EXPECT_EQ(cut.m_first, 1U);
     EXPECT_EQ(cut.m_count, 4U);
     EXPECT_TRUE(cut.m_last);
@@ -762,18 +763,18 @@ TEST(JobTable, TheDonePrefixAndAQuiesce) {
     const anira_ticket ticket = submit_windows(table, 4);
     const uint32_t slot = JobTable::slot_of(ticket);
     const uint32_t generation = JobTable::generation_of(ticket);
-    EXPECT_EQ(table.chunks_in_order(slot, pool), 0U);
+    EXPECT_EQ(table.windows_in_order(slot, pool), 0U);
     ASSERT_EQ(table.claim_windows(slot, generation, *pool.front()).m_count, 1U);
     ASSERT_EQ(table.claim_windows(slot, generation, *first).m_count, 1U);
-    EXPECT_EQ(table.chunks_in_order(slot, pool), 0U) << "window 0 still runs in the pool";
+    EXPECT_EQ(table.windows_in_order(slot, pool), 0U) << "window 0 still runs in the pool";
     pool.front()->m_job_window.store(anira::SessionElement::ThreadSafeStruct::k_no_job_window);
-    EXPECT_EQ(table.chunks_in_order(slot, pool), 2U) << "both claimed windows ended";
+    EXPECT_EQ(table.windows_in_order(slot, pool), 2U) << "both claimed windows ended";
 
     // A quiesce: the windows left (2 and 3) end skipped; window 1 is not ended, so the job is
     // left to it.
     table.end_unclaimed(slot, generation);
     EXPECT_EQ(state_of(table, ticket), static_cast<uint32_t>(JobState::Queued));
-    EXPECT_EQ(table.chunks_in_order(slot, pool), 2U) << "the skipped windows end the prefix";
+    EXPECT_EQ(table.windows_in_order(slot, pool), 2U) << "the skipped windows end the prefix";
 
     // A job none of whose windows a pick claimed ends at the quiesce.
     const anira_ticket untouched = submit_windows(table, 3);
