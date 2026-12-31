@@ -53,8 +53,12 @@ A handler's contract carries a scheduling class and a value (``contract.scheduli
 An Async handler's jobs join the run list of their class. A ``REALTIME`` one joins the Hard
 handlers' list by its priority, its jobs by their deadlines within it (a job without one last),
 within the Hard reserve (:ref:`scheduling-reserve`). A ``NORMAL`` one joins the ``NORMAL`` list,
-whose fair share weighs it by its nice value (:ref:`scheduling-fair-share`). A handler's own jobs
-start in submit order. ``AUTO``, the default, resolves once, at prepare, from the contract alone.
+whose fair share weighs it by its nice value (:ref:`scheduling-fair-share`), and a deadline
+orders nothing there. A handler's own jobs start in submit order. Under both classes a job's
+deadline judges it: ``LATE`` when it ends past it, and, under the contract's ``ANIRA_LATE_DROP``,
+cancelled at its first chunk boundary past it, or at admission where its plan has a figure
+(:ref:`usage-job-deadlines`). ``AUTO``, the default, resolves once, at prepare, from the contract
+alone.
 The prepare's Info record names the pair (``scheduling realtime, priority 80 (auto resolves the
 contract to it)``), and ``get_scheduling()`` (``anira_handler_get_scheduling``) answers it once the
 handler is prepared.

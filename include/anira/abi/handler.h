@@ -85,17 +85,18 @@
  * plans are one per variant, model entry of that variant and candidate naming that entry's
  * engine and a provider it accepts (anira_pipeline_add_inference: the variants of an inference
  * stage are models of one form, which one stream runs and anira_handler_set_plan switches
- * between), an Async contract's jobs are one inference over Buffer, Static and State tensors
- * (anira/abi/ticket.h), and a ring dtype that differs from its spec's dtype is refused at
- * prepare unless the pipeline's processor fills the phase that moves that ring (pre_process for
- * an input, post_process for an output), since nothing in anira converts. Every tensor of
- * either side has one declared host-end domain (anira_contract_set_host_domain, default
- * ANIRA_DOMAIN_HOST): the domain anira allocates the ring, the model tensor, the Static store
- * and, overriding the backend's domain of the plans that run the pair (host memory for every
- * backend of this pre-release), the state buffers of the slot in, and the domain all four
- * processor phases work in; the plan report's slot rows carry it as from_domain of an input and
- * to_domain of an output, against the backend's domain on the other side. Anything but
- * ANIRA_DOMAIN_HOST is ANIRA_ERROR_NOT_SUPPORTED at prepare in this pre-release.
+ * between), an Async contract's jobs are one inference over Buffer, Static and State tensors,
+ * or a stretch of a Streamed tensor's stream cut into windows (anira/abi/ticket.h), and a ring
+ * dtype that differs from its spec's dtype is refused at prepare unless the pipeline's
+ * processor fills the phase that moves that ring (pre_process for an input, post_process for an
+ * output), since nothing in anira converts. Every tensor of either side has one declared
+ * host-end domain (anira_contract_set_host_domain, default ANIRA_DOMAIN_HOST): the domain anira
+ * allocates the ring, the model tensor, the Static store and, overriding the backend's domain
+ * of the plans that run the pair (host memory for every backend of this pre-release), the state
+ * buffers of the slot in, and the domain all four processor phases work in; the plan report's
+ * slot rows carry it as from_domain of an input and to_domain of an output, against the
+ * backend's domain on the other side. Anything but ANIRA_DOMAIN_HOST is
+ * ANIRA_ERROR_NOT_SUPPORTED at prepare in this pre-release.
  */
 
 #include <stddef.h>
@@ -337,7 +338,8 @@ typedef struct anira_plan_info {
      * line's value there); the session is sized at each window for an estimate at or above
      * every plan's there (the line through the larger figure at each end, with the larger bow),
      * and each band of the contract's blocks for the largest that estimate gives a window its
-     * calls can hold.
+     * calls can hold. For an Async plan its figure under a contract deadline (measured_ms),
+     * else 0.
      */
     double budget_ms;
     /**
@@ -419,7 +421,10 @@ typedef struct anira_plan_info {
      * through the measured points (budget_ms for every window without a measurement), usually
      * at the smallest window, where an inference's overhead weighs most. 1.0 is an inference as
      * long as the audio it produces; the plan keeps up while rt_factor / rt_parallel stays
-     * below 1. A tail field: a caller whose header ends before it gets its rows without it.
+     * below 1. For an Async plan under a contract deadline: one window's figure (measured_ms)
+     * over the contract's relative deadline (a deadline of 0 counts as a nanosecond), 1.0 a
+     * window as long as the deadline; 0 without a figure. A tail field: a caller whose header
+     * ends before it gets its rows without it.
      */
     double rt_factor;
     /**
@@ -428,9 +433,12 @@ typedef struct anira_plan_info {
      * parallel inferences, unless the driver thread's share against the resolved driver_ratio
      * is worse: the worse of the two), under inline execution to the inline load (below the
      * resolved driver_ratio comfortable, below 1 marginal, else not real-time:
-     * anira_rt_verdict), or ANIRA_RT_UNMEASURED without a measurement. A host that plays live
-     * holds a NOT_REALTIME plan until its user agrees, and never gates an offline render. A
-     * tail field: a caller whose header ends before it gets its rows without it.
+     * anira_rt_verdict), or ANIRA_RT_UNMEASURED without a measurement. For an Async plan the
+     * thresholds applied to rt_factor itself (a job runs one window at least, whatever
+     * parallel; a job of n windows takes about ceil(n / rt_parallel) of them), and
+     * ANIRA_RT_UNMEASURED without a figure. A host that plays live holds a NOT_REALTIME plan
+     * until its user agrees, and never gates an offline render. A tail field: a caller whose
+     * header ends before it gets its rows without it.
      */
     uint32_t rt_verdict;
     uint32_t reserved2;  /**< 0. */
@@ -499,10 +507,11 @@ typedef struct anira_plan_info {
     /**
      * The smallest window the warm-up measured, the anchor's window in anchor elements: for a
      * flexible window, whose calls vary in length, the smallest legal window; for a fixed
-     * window its one window, which measured_high_window repeats; 0 without a measurement (no
-     * pass and no stored figure: ANIRA_RT_UNMEASURED). A reused figure
-     * (ANIRA_WARMUP_OUTCOME_REUSED) brings the points it was measured with. A tail field: a
-     * caller whose header ends before it gets its rows without it.
+     * window its one window, which measured_high_window repeats (an Async plan's: the anchor's
+     * one window, 0 for a model without an anchor); 0 without a measurement (no pass and no
+     * stored figure: ANIRA_RT_UNMEASURED). A reused figure (ANIRA_WARMUP_OUTCOME_REUSED) brings
+     * the points it was measured with. A tail field: a caller whose header ends before it gets
+     * its rows without it.
      */
     int64_t measured_low_window;
     /**
@@ -1064,7 +1073,12 @@ ANIRA_API void ANIRA_CALL anira_handler_destroy(anira_handler* handler) ANIRA_NO
  * unbounded, for a data-dependent output, for a State slot, and for a Buffer input under
  * the edge cost ANIRA_EDGE_ZERO_COPY, which no job can stage), prepares the registered
  * engines and the processor, and puts the handler's session on the run list by its
- * scheduling class; it runs no warm-up pass in this pre-release. It refuses there:
+ * scheduling class. Under a contract deadline it then warms each fixed-shape plan up on
+ * the thread group that runs the handler's class (anira_contract_async_set_deadline: the
+ * row's figure and its verdict; never a refusal for slowness, and no time limit on an
+ * inference), and fails with ANIRA_ERROR_INVALID_STATE when no thread that takes the
+ * handler's class of work is inside its loop (or every one left it while the pass
+ * waits), and with ANIRA_ERROR_ENGINE when a warm-up inference fails. It refuses there:
  * beside a Streamed anchor a Buffer tensor with a Time axis the job sets and a
  * data-dependent output (ANIRA_ERROR_NOT_SUPPORTED in this pre-release, naming the
  * tensor: a job of several windows feeds a Buffer input whole to every window and takes
@@ -1098,7 +1112,14 @@ ANIRA_API void ANIRA_CALL anira_handler_destroy(anira_handler* handler) ANIRA_NO
  * processor does not fill the phase that moves that ring (ANIRA_ERROR_CONFIG naming the
  * field), and a processor with a filled pre_process, post_process or reset whose bit is
  * missing from its realtime_phases, since under a Hard contract those three phases run
- * on the driver thread (ANIRA_ERROR_CONFIG naming the phase and realtime_phases).
+ * on the driver thread (ANIRA_ERROR_CONFIG naming the phase and realtime_phases). Under
+ * an Async contract with a Streamed input anchor and a bounded effective window, prepare
+ * allocates the stream's ring of each Streamed input, which continued jobs feed
+ * (anira_handler_submit): 2 * parallel + 3 of the anchor's largest hops, the host's
+ * block maximum (anira_contract_async_set_host_block_max) and two overlaps, by the
+ * slot's ratio, times its frame; a ring past the address space is ANIRA_ERROR_CONFIG
+ * naming window_max, parallel and host_block_max, and so is a block maximum where the
+ * handler has no ring.
  * @param handler The handler.
  * @param contract A Hard contract, copied; the handle may be destroyed when the call returns.
  * @param err Nullable.
@@ -1120,11 +1141,12 @@ ANIRA_API void ANIRA_CALL anira_handler_destroy(anira_handler* handler) ANIRA_NO
  *         the contract, the model or a spec that this build does not know or nothing consumes;
  *         ANIRA_ERROR_NO_SUCH_FILE, ANIRA_ERROR_MODEL_LOAD or ANIRA_ERROR_ENGINE when a model
  *         does not load; ANIRA_ERROR_ENGINE when an inference of the warm-up pass fails,
- *         ANIRA_ERROR_INVALID_STATE when a warm-up finds no inference thread inside its loop or
- *         an inference of it does not complete within 10 s; ANIRA_ERROR_EDGE_UNREACHABLE when
- *         no plan is within the contract's edge cost, every dropped plan's slots named in the
- *         message; the status a processor's prepare function returned;
- *         ANIRA_ERROR_INVALID_STATE while an audio node streams through the handler
+ *         ANIRA_ERROR_INVALID_STATE when a warm-up finds no inference thread inside its loop
+ *         that takes the handler's class of work, or (a Hard handler's) an inference of it does
+ *         not complete within 10 s (an Async handler's pass has no time limit);
+ *         ANIRA_ERROR_EDGE_UNREACHABLE when no plan is within the contract's edge cost, every
+ *         dropped plan's slots named in the message; the status a processor's prepare function
+ *         returned; ANIRA_ERROR_INVALID_STATE while an audio node streams through the handler
  *         (WebAssembly: its render callback may be inside a process call; re-prepare through
  *         anira_em_audio_node_prepare), and when called from inside a callback of a control
  *         entry of the same handler, or from inside a driver-thread entry of it (a processor's
@@ -1543,22 +1565,39 @@ ANIRA_API anira_status ANIRA_CALL anira_handler_set_backend(anira_handler* handl
  * window a slot the plan would stage, ANIRA_ERROR_CONFIG; a flexible Buffer window on an
  * engine without per-call lengths, ANIRA_ERROR_NOT_SUPPORTED), a plan whose engine binds
  * on a coarser boundary than the handler's chunks is refused as above, and the
- * registered engines' prepares receive ANIRA_PREPARE_LIVE. No warm-up pass runs in this
- * pre-release, as at an Async prepare: each new row says ANIRA_RT_UNMEASURED, with the
- * handler's parallel (rt_parallel) on ANIRA_EXECUTION_WORKER. A job whose options choose
- * the new variant (anira_ext_job_variant, anira_ext_job_backend) may be submitted from
- * the call's return; a job without a choice keeps running the selected plan. On a
- * failure nothing is published and everything the call built is released: the report,
- * the plan count, the latency, the entry count and anira_handler_rt_error are as before
- * the call. So it is when the call runs out of memory (ANIRA_ERROR_OUT_OF_MEMORY):
- * everything it allocates, the tables it publishes included, exists before the first new
- * plan is visible, and nothing behind that can fail. The callbacks of the call (an
- * engine's init, load, prepare, unprepare and unload) run on the calling thread beside
- * the playing stream: from inside one, every control entry of the handler is refused
- * with ANIRA_ERROR_INVALID_STATE; the getters answer and the two Static entries work.
- * Beside a worker stream the load and the warm-up share the inference threads and the
- * core with the playing stream, so misses during the call are possible. A model of
- * another form is another handler.
+ * registered engines' prepares receive ANIRA_PREPARE_LIVE. Under a contract deadline
+ * (anira_contract_async_set_deadline) the new plans of a fixed-shape form are warmed up
+ * as the Async prepare warms the handler's up: ordinary inferences over zeros on the
+ * thread group that runs the handler's class, under ANIRA_WARMUP_UNTIL_STABLE, through a
+ * session of the call's own (its State pairs its own, so the playing stream's declared
+ * state does not move) without the processor's inference hooks, whose times at the
+ * prepare the figure takes on (the row's hook times ANIRA_HOOK_SOURCE_ESTIMATED, as a
+ * Hard add's; a figure a prepare measured with the same processor's hooks is taken
+ * first, ANIRA_HOOK_SOURCE_REUSED), or the model's figure the core already has
+ * (ANIRA_WARMUP_OUTCOME_REUSED); each new row reports the figure, rt_factor and
+ * rt_verdict as a prepared row does, and admission reads the figure for the jobs that
+ * choose the variant. The pass's inferences, one at a time, go ahead of the playing jobs
+ * queued for the class's threads (under REALTIME of those not due yet, each inference
+ * due at once; under NORMAL of the handler's, the fair share never charging the pass)
+ * and behind the inferences those threads run, with no time limit; it fails the call,
+ * the handler as it was, with ANIRA_ERROR_INVALID_STATE when no thread that takes the
+ * handler's class of work is inside its loop and with ANIRA_ERROR_ENGINE when a warm-up
+ * inference fails. Without a contract deadline, and for a dynamic form, each new row
+ * says ANIRA_RT_UNMEASURED, with the handler's parallel (rt_parallel) on
+ * ANIRA_EXECUTION_WORKER. A job whose options choose the new variant
+ * (anira_ext_job_variant, anira_ext_job_backend) may be submitted from the call's
+ * return; a job without a choice keeps running the selected plan. On a failure nothing
+ * is published and everything the call built is released: the report, the plan count,
+ * the latency, the entry count and anira_handler_rt_error are as before the call. So it
+ * is when the call runs out of memory (ANIRA_ERROR_OUT_OF_MEMORY): everything it
+ * allocates, the tables it publishes included, exists before the first new plan is
+ * visible, and nothing behind that can fail. The callbacks of the call (an engine's
+ * init, load, prepare, unprepare and unload) run on the calling thread beside the
+ * playing stream: from inside one, every control entry of the handler is refused with
+ * ANIRA_ERROR_INVALID_STATE; the getters answer and the two Static entries work. Beside
+ * a worker stream the load and the warm-up share the inference threads and the core with
+ * the playing stream, so misses during the call are possible. A model of another form is
+ * another handler.
  * @param handler The handler; prepared or not.
  * @param model The variant: a model of the form the handler's variants have
  *        (anira_pipeline_add_inference). Copied; the handle may be destroyed when the
@@ -1591,8 +1630,10 @@ ANIRA_API anira_status ANIRA_CALL anira_handler_set_backend(anira_handler* handl
  *         registered engine's prepare returned, ANIRA_ERROR_EDGE_UNREACHABLE when no plan of
  *         the variant is within the contract's edge cost, ANIRA_ERROR_ENGINE when an inference
  *         of the warm-up fails, and ANIRA_ERROR_INVALID_STATE when the warm-up finds no
- *         inference thread inside its loop (beside a worker stream) or an inference of it does
- *         not complete within 10 s.
+ *         inference thread inside its loop (beside a worker stream, or under an Async contract
+ *         with a deadline no thread that takes the handler's class of work, the error naming
+ *         the new plan by its index and by the call's own session's) or an inference of it does
+ *         not complete within 10 s (an Async handler's pass has no time limit).
  * @par Thread contract
  * [main-thread]
  * @since ABI 0.4
@@ -1640,29 +1681,34 @@ ANIRA_API anira_status ANIRA_CALL anira_handler_add_variant(anira_handler* handl
  * backlog of the variant ends at once. A job whose end an earlier cause decided keeps
  * that cause, as a job's first cause stands everywhere: one the host cancelled before
  * ends ANIRA_TICKET_CANCELLED with ANIRA_OK ("cancelled"), one with a failure of its
- * own, an extension nothing consumes (ANIRA_ERROR_EXTENSION_UNCONSUMED) or a window's,
- * ANIRA_TICKET_FAILED with its own error, as its own windows would have ended it. A job
- * it ends with no window in flight gets no on_end (the calling thread runs no function
- * of the host's, as at a prepare or a destroy); one with a window in flight gets it
- * behind the last of them, on its inference thread, before the call returns. Its ticket
- * stays open, ended, listed by anira_handler_ended, until the host closes it. The other
- * variants' jobs stay queued in their order and run as before, also while the call
- * waits; a job of the variant a later submit chooses (anira_ext_job_variant,
- * anira_ext_job_backend) is refused at submit with ANIRA_ERROR_NOT_FOUND. Then, on the
- * calling thread, the engines' prepared handles are given back (a registered engine's
- * unprepare) and the loaded models are released: a model that no other plan of any
- * handler runs is unloaded (the engine's unload), one that another handler, or another
- * variant of this one, still runs stays loaded. The call returns when the memory is
- * released. The variant's index is not given out again: anira_handler_add_variant
- * continues behind the highest index the stage has had, and a later
- * anira_handler_prepare keeps the indices of the variants that remain and numbers the
- * plans anew, without the removed rows. The selection (unless it raced), the entry count
- * and the processor's prepared pointer do not change, and neither does the latency: the
- * handler keeps reporting what its last prepare computed, also when the removed variant
- * had the largest internal latency, until a prepare computes it again. The callbacks of
- * the call (an engine's unprepare and unload) run on the calling thread beside the
- * playing stream: from inside one, every control entry of the handler is refused with
- * ANIRA_ERROR_INVALID_STATE; the getters answer and the two Static entries work.
+ * own, an extension nothing consumes (ANIRA_ERROR_EXTENSION_UNCONSUMED), a continued
+ * job's destination short of its windows (ANIRA_ERROR_CAPACITY) or a window's,
+ * ANIRA_TICKET_FAILED with its own error, as its own windows would have ended it. A
+ * continued job's input is in its stream's ring already (anira_job_options_set_stream):
+ * the stream goes on, and the job's windows are a loss that the stream's next continued
+ * job reports (anira_ticket_info.discontinuity); submitting the input again would feed
+ * it to the stream twice. A job it ends with no window in flight gets no on_end (the
+ * calling thread runs no function of the host's, as at a prepare or a destroy); one with
+ * a window in flight gets it behind the last of them, on its inference thread, before
+ * the call returns. Its ticket stays open, ended, listed by anira_handler_ended, until
+ * the host closes it. The other variants' jobs stay queued in their order and run as
+ * before, also while the call waits; a job of the variant a later submit chooses
+ * (anira_ext_job_variant, anira_ext_job_backend) is refused at submit with
+ * ANIRA_ERROR_NOT_FOUND. Then, on the calling thread, the engines' prepared handles are
+ * given back (a registered engine's unprepare) and the loaded models are released: a
+ * model that no other plan of any handler runs is unloaded (the engine's unload), one
+ * that another handler, or another variant of this one, still runs stays loaded. The
+ * call returns when the memory is released. The variant's index is not given out again:
+ * anira_handler_add_variant continues behind the highest index the stage has had, and a
+ * later anira_handler_prepare keeps the indices of the variants that remain and numbers
+ * the plans anew, without the removed rows. The selection (unless it raced), the entry
+ * count and the processor's prepared pointer do not change, and neither does the
+ * latency: the handler keeps reporting what its last prepare computed, also when the
+ * removed variant had the largest internal latency, until a prepare computes it again.
+ * The callbacks of the call (an engine's unprepare and unload) run on the calling thread
+ * beside the playing stream: from inside one, every control entry of the handler is
+ * refused with ANIRA_ERROR_INVALID_STATE; the getters answer and the two Static entries
+ * work.
  * @param handler The handler; prepared or not.
  * @param variant The variant to remove: its index in the inference stage
  *        (anira_plan_info.variant).

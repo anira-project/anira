@@ -1102,11 +1102,17 @@ struct Async {
     /// The per-job deadline, the clock starting at submit (anira_contract_async_set_deadline,
     /// the contract file's "deadline_ms"); std::nullopt, the default, is none. At most
     /// 9223372036854 ms (about 292 years), a little below std::chrono::nanoseconds::max(): a
-    /// longer one makes the ContractHandle throw Error{ANIRA_ERROR_INVALID_ARGUMENT}.
+    /// longer one makes the ContractHandle throw Error{ANIRA_ERROR_INVALID_ARGUMENT}. A deadline
+    /// also warms the handler's fixed-shape plans up at prepare (each plan row then reports one
+    /// window's figure and its verdict against this deadline; the prepare never fails for
+    /// slowness).
     std::optional<std::chrono::nanoseconds> deadline;
-    /// What a job past its deadline does (the contract file's "on_late"): ANIRA_LATE_FINISH, the
-    /// default, runs it to its end; ANIRA_LATE_DROP cancels it at a chunk boundary or at
-    /// admission.
+    /// What a job past its deadline does (the contract file's "on_late"), under either scheduling
+    /// class: ANIRA_LATE_FINISH, the default, runs it to its end, which judges it DONE or LATE;
+    /// ANIRA_LATE_DROP cancels it at its first chunk boundary past the deadline (CANCELLED with
+    /// ANIRA_ERROR_DEADLINE; a job whose last window ends past it is LATE), and at admission: a
+    /// job whose plan has a figure (the warm-up's under a contract deadline) is cancelled before
+    /// its first window when now + figure * ceil(windows / parallel) lies past its deadline.
     anira_late_policy on_late = ANIRA_LATE_FINISH;
     /// The most inferences of the handler that run at once (anira_contract_async_set_policy, the
     /// contract file's "parallel"): 0, the default, is auto, the instance count of the load the
@@ -1127,6 +1133,16 @@ struct Async {
     /// value is refused like 0 and like a value past the bound:
     /// Error{ANIRA_ERROR_INVALID_ARGUMENT}).
     std::optional<int64_t> window_max{};
+    /// The host's block maximum (anira_contract_async_set_host_block_max, the contract file's
+    /// "host_block_max"): the longest continued job (ANIRA_JOB_STREAM_CONTINUE) the host feeds
+    /// its stream with, in Time-axis elements of the model's anchor tensor, from 1 to 2^53 - 1.
+    /// The stream's ring holds it beside 2 * parallel + 2 of the anchor's largest hops; a
+    /// continued job holds up to 2 * parallel + 1 hops and this. std::nullopt, the default,
+    /// declares none (the C value 0; a value not above 0 is refused:
+    /// Error{ANIRA_ERROR_INVALID_ARGUMENT}). Prepare refuses one where the handler has no ring
+    /// (no Streamed input anchor, an unbounded effective window, the edge cost
+    /// ANIRA_EDGE_ZERO_COPY).
+    std::optional<int64_t> host_block_max{};
     /// The worst edge class a plan may take for any slot, as Hard::edge_cost (std::nullopt: no
     /// limit).
     std::optional<anira_edge_class> edge_cost{};
@@ -1142,14 +1158,18 @@ using Contract = std::variant<Hard, Async>;
 /// anira_job_options by JobOptionsHandle.
 struct JobOptions {
     std::vector<int64_t> head_trim;
-    bool tail_flush = true;
+    /// anira_job_options_set_tail_flush; std::nullopt (the default) leaves it to the job's
+    /// stream: a NEW job flushes, a CONTINUE job does not (the stream's last asks for it).
+    std::optional<bool> tail_flush{};
     /// What a job whose extent is no legal window does (anira_job_options_set_pad):
     /// ANIRA_PAD_REJECT, the default, refuses it at submit; ANIRA_PAD_ZEROS pads it with zeros.
     anira_pad_policy pad = ANIRA_PAD_REJECT;
     /// Where the job's declared state starts (anira_job_options_set_stream): ANIRA_JOB_STREAM_NEW,
     /// the default, from zeros (a stateful model's State pairs, its engine's own state, the
     /// processor's reset); ANIRA_JOB_STREAM_CONTINUE with the state the handler's stream's
-    /// previous job left, a stateful model's jobs starting one at a time in submit order.
+    /// previous job left, a stateful model's jobs starting one at a time in submit order. A
+    /// CONTINUE job of a model whose Streamed anchor is an input carries the Streamed history too:
+    /// its Streamed inputs are copied into the stream's ring at submit, its windows span jobs.
     anira_job_stream stream = ANIRA_JOB_STREAM_NEW;
     /// The wake of every job's end (anira_job_options_set_on_end): called once per job, behind
     /// its end, on the inference thread that ended it, with the handler, the ticket, the status
@@ -1196,6 +1216,14 @@ inline std::optional<anira_edge_class> edge_cost_of(const anira_contract* contra
 inline int64_t window_max_of(std::optional<int64_t> window_max) noexcept {
     if (!window_max.has_value()) { return ANIRA_UNBOUNDED; }
     return *window_max > 0 ? *window_max : 0;
+}
+
+/// An Async host_block_max as anira_contract_async_set_host_block_max takes it: 0 for
+/// std::nullopt, the maximum otherwise, and -1, which the setter refuses, for one not above 0: no
+/// maximum has one spelling, std::nullopt.
+inline int64_t host_block_max_of(std::optional<int64_t> host_block_max) noexcept {
+    if (!host_block_max.has_value()) { return 0; }
+    return *host_block_max > 0 ? *host_block_max : -1;
 }
 
 /// A Hard aggregate as a handle; the handle is destroyed before a throw.
@@ -1269,6 +1297,9 @@ inline anira_contract* mint(const Async& async) {
               "anira_contract_async_set_policy");
         check(anira_contract_async_set_window_max(contract, window_max_of(async.window_max)),
               "anira_contract_async_set_window_max");
+        check(anira_contract_async_set_host_block_max(contract,
+                                                      host_block_max_of(async.host_block_max)),
+              "anira_contract_async_set_host_block_max");
         check(anira_contract_set_edge_cost(contract, async.edge_cost.value_or(ANIRA_EDGE_UNKNOWN)),
               "anira_contract_set_edge_cost");
         check(anira_contract_set_scheduling(contract,
@@ -1509,6 +1540,17 @@ public:
             "anira_contract_async_set_window_max");
         return *this;
     }
+    /// The host's block maximum, the longest continued job, in anchor elements
+    /// (anira_contract_async_set_host_block_max; see Async::host_block_max); std::nullopt = none.
+    /// @throws Error{ANIRA_ERROR_INVALID_ARGUMENT} for a maximum not above 0 or above 2^53 - 1,
+    /// Error{ANIRA_ERROR_WRONG_CONTRACT} on a Hard handle.
+    ContractHandle& async_host_block_max(std::optional<int64_t> host_block_max) {
+        detail::check(
+            anira_contract_async_set_host_block_max(m_contract,
+                                                    detail::host_block_max_of(host_block_max)),
+            "anira_contract_async_set_host_block_max");
+        return *this;
+    }
     /// The worst edge class a plan may take for any slot, on either contract kind
     /// (anira_contract_set_edge_cost, Hard::edge_cost): prepare drops a plan above it, and any
     /// limit drops a plan with an ANIRA_EDGE_UNKNOWN edge; std::nullopt restores no limit.
@@ -1650,6 +1692,10 @@ public:
         detail::check(anira_contract_async_window_max(m_contract, &window_max),
                       "anira_contract_async_window_max");
         if (window_max != ANIRA_UNBOUNDED) { out.window_max = window_max; }
+        int64_t host_block_max = 0;
+        detail::check(anira_contract_async_host_block_max(m_contract, &host_block_max),
+                      "anira_contract_async_host_block_max");
+        if (host_block_max > 0) { out.host_block_max = host_block_max; }
         out.edge_cost = detail::edge_cost_of(m_contract);
         detail::check(
             anira_contract_scheduling(m_contract, &out.scheduling.policy, &out.scheduling.value),
@@ -2942,6 +2988,21 @@ private:
 };
 
 /**
+ * @brief A chunk's continuity (D32), what an engine call and a processor's phases see of it:
+ * its index in its stream, modulo 2^32 (a Hard session's chunks since its prepare or reset, an
+ * Async job's window in its stream), and whether a break comes ahead of it (hops a Hard session
+ * dropped under overload, a chunk it completed as zeros at its formation; the first window of a
+ * continued job that reports a loss of its stream), at which a model that keeps state may start
+ * it over.
+ */
+// NOLINTBEGIN(readability-identifier-naming) the aggregate's fields are its API
+struct Continuity {
+    uint32_t sequence = 0;
+    bool discontinuity = false;
+};
+// NOLINTEND(readability-identifier-naming)
+
+/**
  * @brief What a phase callback of a Processor sees: a view of the anira_processor_ctx anira fills
  * on its own stack for the call, with the six context accessors of anira/abi/processor.h on it, one
  * C call per method. The tensors and the rings are not in the record: a processor asks per slot,
@@ -2991,6 +3052,14 @@ public:
     /// The ticket of the submitting job under an Async contract; ANIRA_TICKET_INVALID under a
     /// Hard one.
     anira_ticket ticket() const noexcept { return m_ctx->ticket; }
+    /// The chunk's continuity (anira_processor_continuity, D32; see Continuity): 0 and false in
+    /// a reset, which runs on no chunk.
+    Continuity continuity() const noexcept {
+        uint32_t sequence = 0;
+        anira_bool discontinuity = 0;
+        static_cast<void>(anira_processor_continuity(m_ctx, &sequence, &discontinuity));
+        return Continuity{.sequence = sequence, .discontinuity = discontinuity != 0U};
+    }
     /// The entry this chunk occupies, 0 .. anira_handler_num_entries() - 1: the same value in
     /// all four phases of the chunk, reused by a later chunk once this one has completed. The
     /// index of a per-chunk scratch a processor sized in its prepare (one slot per entry), so that
@@ -3672,8 +3741,15 @@ public:
     uint32_t entry() const noexcept { return m_ctx->entry; }
     /// ANIRA_TICKET_INVALID under a Hard contract; the job's ticket under an Async one.
     anira_ticket ticket() const noexcept { return m_ctx->ticket; }
-    /// Per-call flags: ANIRA_ENGINE_CALL_OWN_EXECUTOR for a call on the Prepared's own executor.
+    /// Per-call flags: ANIRA_ENGINE_CALL_OWN_EXECUTOR for a call on the Prepared's own executor,
+    /// ANIRA_ENGINE_CALL_DISCONTINUITY where a break comes ahead of the chunk.
     uint32_t flags() const noexcept { return m_ctx->flags; }
+    /// The chunk's continuity (D32): anira_engine_ctx::sequence and the
+    /// ANIRA_ENGINE_CALL_DISCONTINUITY bit of flags (see Continuity).
+    Continuity continuity() const noexcept {
+        return Continuity{.sequence = m_ctx->sequence,
+                          .discontinuity = (m_ctx->flags & ANIRA_ENGINE_CALL_DISCONTINUITY) != 0U};
+    }
     /// Whether ANIRA_ENGINE_CALL_OWN_EXECUTOR is set: the call runs on the executor the Prepared
     /// built as its own (PrepareInfo::own_executor at its prepare) and claimed no shared slot.
     /// (exclusive() in 3.0.0-alpha.3.)
@@ -4545,8 +4621,11 @@ public:
                                                     options.head_trim.data()),
                     "anira_job_options_set_head_trim");
             }
-            detail::check(anira_job_options_set_tail_flush(m_options, options.tail_flush ? 1u : 0u),
-                          "anira_job_options_set_tail_flush");
+            if (options.tail_flush.has_value()) {
+                detail::check(
+                    anira_job_options_set_tail_flush(m_options, *options.tail_flush ? 1u : 0u),
+                    "anira_job_options_set_tail_flush");
+            }
             detail::check(anira_job_options_set_pad(m_options, options.pad),
                           "anira_job_options_set_pad");
             detail::check(anira_job_options_set_stream(m_options, options.stream),
@@ -5377,10 +5456,14 @@ public:
      * Beside an Async handler's jobs (prepared under an Async contract) the call builds the new
      * plans as that prepare builds the handler's: the models load as the handler's own loads,
      * each plan's binding of the jobs' slots is decided and checked, the engines' prepares see
-     * ANIRA_PREPARE_LIVE, and the jobs in flight run on, none waited for. No warm-up pass runs in
-     * this pre-release, as at an Async prepare: the new rows say ANIRA_RT_UNMEASURED. A job whose
-     * options choose the new variant (ext::JobVariant, ext::JobBackend) may be submitted from the
-     * call's return.
+     * ANIRA_PREPARE_LIVE, and the jobs in flight run on, none waited for. Under a contract
+     * deadline a fixed-shape form's new plans are warmed up as that prepare warms the handler's
+     * up, by a pass on a session of the call's own (its inferences ahead of the playing jobs
+     * queued, under REALTIME of those not due yet, one at a time, no processor's inference
+     * hook: the figure takes on the hooks' times at the prepare unless a prepare measured the
+     * model with the same processor's hooks), and admission reads their figure; without one, or
+     * for a dynamic form, the new rows say ANIRA_RT_UNMEASURED. A job whose options choose the
+     * new variant (ext::JobVariant, ext::JobBackend) may be submitted from the call's return.
      * @throws Error with the status and the reason, and the handler as it was (nothing is
      * published, everything the call built is released): ANIRA_ERROR_CONFIG for a rule the
      * model breaks, a form other than the handler's (the message names the variant, the slot
@@ -5392,8 +5475,10 @@ public:
      * the block), what a load or an engine's prepare failed with
      * (ANIRA_ERROR_NO_SUCH_FILE, ANIRA_ERROR_MODEL_LOAD, ANIRA_ERROR_ENGINE),
      * ANIRA_ERROR_EDGE_UNREACHABLE when no plan of the variant is within the contract's edge
-     * cost, and ANIRA_ERROR_INVALID_STATE when the warm-up finds no inference thread inside its
-     * loop (beside a worker stream). ANIRA_ERROR_INVALID_STATE too when called from inside a
+     * cost, ANIRA_ERROR_ENGINE when an inference of the warm-up fails, and
+     * ANIRA_ERROR_INVALID_STATE when the warm-up finds no inference thread inside its loop
+     * (beside a worker stream, or under an Async contract with a deadline no thread that takes
+     * the handler's class of work). ANIRA_ERROR_INVALID_STATE too when called from inside a
      * callback of a control entry of this handler, from inside one of its driver-thread
      * entries (a processor's phase or hook, the miss callback), or on an inference thread inside
      * a chunk of its session (a processor's inference hook, an engine's process).
@@ -5459,7 +5544,9 @@ public:
      *
      * One tensor per slot of each of the model config's lists, as the C entry takes them (see
      * anira/abi/ticket.h); options are a JobOptionsHandle's, or nullptr for the defaults;
-     * deadline_ms is absolute in anira_now_ms, negative for the contract's; job_user_data is read
+     * deadline_ms is absolute in anira_now_ms, negative for the contract's (it orders the job
+     * within a REALTIME priority and judges it under both classes: LATE past it, cancelled at a
+     * chunk boundary past it under ANIRA_LATE_DROP); job_user_data is read
      * back by Ticket::user_data. The submit takes over the release of every tensor that carries
      * one: the handler calls it once, behind the job's end and the close of its ticket, so such
      * a tensor goes into one submit and the caller calls its release on none of them; a borrowed
@@ -5545,8 +5632,9 @@ public:
         return visited;
     }
 
-    /// anira_handler_job_counts: the handler's jobs, submitted, refused, open, pending, done,
-    /// late, cancelled and failed; all 0 before an Async prepare.
+    /// anira_handler_job_counts: the handler's jobs since its prepare, submitted, refused,
+    /// open, pending, done, late, cancelled and failed (while no job is ending, submitted is
+    /// pending plus the four ends); all 0 before an Async prepare.
     anira_job_counts job_counts() const noexcept ANIRA_NONBLOCKING {
         anira_job_counts out{};
         out.struct_size = sizeof(anira_job_counts);
@@ -5655,7 +5743,8 @@ public:
         detail::check(anira_inference_thread_start(m_thread, &err), err);
     }
     /// anira_inference_thread_stop: asks the loop to return and joins the thread start() started
-    /// (WebAssembly: waits for its Worker to leave the loop); a run_loop() on a thread of the
+    /// (WebAssembly: waits up to 5 s for its Worker to leave the loop, then terminates it, inside
+    /// the loop if it has not left; has_exited() is true then); a run_loop() on a thread of the
     /// host's is asked to return only (poll has_exited()).
     void stop() noexcept { anira_inference_thread_stop(m_thread); }
     /// anira_inference_thread_execute: one pick from the run list on the caller's thread; whether

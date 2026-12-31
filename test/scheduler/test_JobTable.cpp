@@ -6,6 +6,7 @@
 // list of ended tickets, the end signal of the waits, and the job stream's stamps.
 // The C entries over it: test/abi/test_Jobs.cpp.
 
+#include <anira/abi/core.h>
 #include <anira/abi/enums.h>
 #include <anira/abi/status.h>
 #include <anira/abi/tensor.h>
@@ -19,6 +20,7 @@
 #include <memory>
 #include <optional>
 #include <set>
+#include <string>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -539,8 +541,8 @@ TEST(JobTable, AControlThreadEndsAQueuedJobWithItsCause) {
     ASSERT_TRUE(table.claim_windows(slot_of(running), generation_of(running), *chunk).m_last);
     ASSERT_EQ(table.start(slot_of(running), generation_of(running)), JobTable::Start::Run);
 
-    table.end_unclaimed(slot_of(quiesced), generation_of(quiesced), JobError::Quiesced);
-    table.end_unclaimed(slot_of(removed), generation_of(removed), JobError::Removed);
+    table.end_unclaimed(slot_of(quiesced), generation_of(quiesced), JobError::Quiesced, false);
+    table.end_unclaimed(slot_of(removed), generation_of(removed), JobError::Removed, false);
     const auto error_of = [&table](anira_ticket ticket) {
         return static_cast<JobError>(table.record(JobTable::slot_of(ticket)).m_error.load());
     };
@@ -562,14 +564,14 @@ TEST(JobTable, AControlThreadEndsAQueuedJobWithItsCause) {
     EXPECT_EQ(listed[1], removed);
 
     ASSERT_EQ(table.close(detached), ANIRA_OK);
-    table.end_unclaimed(slot_of(detached), generation_of(detached), JobError::Removed);
+    table.end_unclaimed(slot_of(detached), generation_of(detached), JobError::Removed, false);
     EXPECT_EQ(state_of(table, detached), static_cast<uint32_t>(JobState::Free))
         << "a ticket closed while pending frees at its end";
 
-    table.end_unclaimed(slot_of(running), generation_of(running), JobError::Removed);
+    table.end_unclaimed(slot_of(running), generation_of(running), JobError::Removed, true);
     EXPECT_EQ(state_of(table, running), static_cast<uint32_t>(JobState::Running))
         << "a job whose every window a pick claimed is its threads'";
-    table.end_unclaimed(slot_of(removed), generation_of(removed), JobError::Quiesced);
+    table.end_unclaimed(slot_of(removed), generation_of(removed), JobError::Quiesced, false);
     EXPECT_EQ(error_of(removed), JobError::Removed) << "an ended job is not ended twice";
     const JobTable::Counts counts = table.counts();
     EXPECT_EQ(counts.m_cancelled, 3U);
@@ -597,11 +599,13 @@ TEST(JobTable, ARemovalKeepsAJobsFirstCause) {
     for (const anira_ticket ticket : {cancelled, failed}) {
         table.end_unclaimed(JobTable::slot_of(ticket),
                             JobTable::generation_of(ticket),
-                            JobError::Removed);
+                            JobError::Removed,
+                            false);
     }
     table.end_unclaimed(JobTable::slot_of(quiesced),
                         JobTable::generation_of(quiesced),
-                        JobError::Quiesced);
+                        JobError::Quiesced,
+                        false);
     const auto& cancelled_record = table.record(JobTable::slot_of(cancelled));
     EXPECT_EQ(cancelled_record.m_status.load(), ANIRA_TICKET_CANCELLED);
     EXPECT_EQ(static_cast<JobError>(cancelled_record.m_error.load()), JobError::Cancelled);
@@ -859,6 +863,89 @@ TEST(JobTable, ACancelledJobsWindowsLeftAreClaimedAtOnce) {
     EXPECT_TRUE(cut.m_last);
 }
 
+// Under ANIRA_LATE_DROP a claim that finds the job past its deadline claims every window left at
+// once (each skipped by its run, #354); a job within its deadline, one without one, and every job
+// under ANIRA_LATE_FINISH have their windows claimed one at a time.
+TEST(JobTable, ADroppedJobsWindowsLeftAreClaimedAtOnce) {
+    for (const anira_late_policy on_late : {ANIRA_LATE_DROP, ANIRA_LATE_FINISH}) {
+        SCOPED_TRACE(on_late);
+        JobTable table(JobForm{.m_on_late = on_late}, 1, 4, 1);
+        const auto chunk = chunk_of_nothing();
+        for (const double deadline : {-1.0, anira_now_ms() + 60000.0, 0.0}) {
+            SCOPED_TRACE(deadline);
+            const anira_ticket ticket = submit_windows(table, 4);
+            const uint32_t slot = JobTable::slot_of(ticket);
+            const uint32_t generation = JobTable::generation_of(ticket);
+            // The first window claimed within the job's time; then its deadline is `deadline`.
+            table.record(slot).m_deadline_ms.store(-1.0);
+            EXPECT_EQ(table.claim_windows(slot, generation, *chunk).m_count, 1U);
+            table.record(slot).m_deadline_ms.store(deadline);
+            const anira::scheduler::WindowClaim next =
+                table.claim_windows(slot, generation, *chunk);
+            const bool dropped = on_late == ANIRA_LATE_DROP && deadline == 0.0;
+            EXPECT_EQ(next.m_first, 1U);
+            EXPECT_EQ(next.m_count, dropped ? 3U : 1U);
+            EXPECT_EQ(next.m_last, dropped);
+        }
+    }
+}
+
+// Under ANIRA_LATE_DROP the claim of a job's window 0 is its admission (#355): a job whose plan's
+// figure says it would end past its deadline (now + figure * ceil(windows / parallel)) has every
+// window claimed at once, each skipped by its run; one that would end within it, one without a
+// figure, and every job under ANIRA_LATE_FINISH claim one window, and the claim of a later window
+// never estimates again.
+TEST(JobTable, AJobAdmissionRefusesAtWindow0IsClaimedWhole) {
+    for (const anira_late_policy on_late : {ANIRA_LATE_DROP, ANIRA_LATE_FINISH}) {
+        for (const uint32_t parallel : {1U, 2U}) {
+            SCOPED_TRACE(testing::Message() << on_late << " parallel " << parallel);
+            JobTable table(JobForm{.m_on_late = on_late}, parallel, 8, 1);
+            const auto chunk = chunk_of_nothing();
+            // 4 windows of a 1000 ms figure: 4 s at parallel 1, 2 s at parallel 2.
+            struct Case {
+                double m_figure_ms;
+                double m_ahead_ms;  ///< the deadline, from now
+                bool m_refused_alone;
+                bool m_refused_two;
+            };
+            for (const Case job : {Case{.m_figure_ms = -1.0,
+                                        .m_ahead_ms = 1000.0,
+                                        .m_refused_alone = false,
+                                        .m_refused_two = false},
+                                   Case{.m_figure_ms = 1000.0,
+                                        .m_ahead_ms = 3000.0,
+                                        .m_refused_alone = true,
+                                        .m_refused_two = false},
+                                   Case{.m_figure_ms = 1000.0,
+                                        .m_ahead_ms = 1000.0,
+                                        .m_refused_alone = true,
+                                        .m_refused_two = true},
+                                   Case{.m_figure_ms = 1000.0,
+                                        .m_ahead_ms = 60000.0,
+                                        .m_refused_alone = false,
+                                        .m_refused_two = false}}) {
+                SCOPED_TRACE(testing::Message() << job.m_figure_ms << " ms, " << job.m_ahead_ms);
+                const anira_ticket ticket = submit_windows(table, 4);
+                const uint32_t slot = JobTable::slot_of(ticket);
+                const uint32_t generation = JobTable::generation_of(ticket);
+                table.record(slot).m_figure_ms.store(job.m_figure_ms);
+                table.record(slot).m_deadline_ms.store(anira_now_ms() + job.m_ahead_ms);
+                const bool refused = on_late == ANIRA_LATE_DROP &&
+                                     (parallel == 1 ? job.m_refused_alone : job.m_refused_two);
+                const anira::scheduler::WindowClaim first =
+                    table.claim_windows(slot, generation, *chunk);
+                EXPECT_EQ(first.m_first, 0U);
+                EXPECT_EQ(first.m_count, refused ? 4U : 1U);
+                EXPECT_EQ(first.m_last, refused);
+                if (refused) { continue; }
+                // Admitted: a later claim does not estimate again, whatever the figure says now.
+                table.record(slot).m_figure_ms.store(1.0e9);
+                EXPECT_EQ(table.claim_windows(slot, generation, *chunk).m_count, 1U);
+            }
+        }
+    }
+}
+
 // The done prefix of a running job: the windows claimed, at most the smallest window a chunk
 // still runs, at most the smallest that did not complete; a job none of whose windows a pick
 // claimed has none, and a quiesce that finds none claimed ends it CANCELLED at once, without a
@@ -880,7 +967,7 @@ TEST(JobTable, TheDonePrefixAndAQuiesce) {
 
     // A quiesce: the windows left (2 and 3) end skipped; window 1 is not ended, so the job is
     // left to it.
-    table.end_unclaimed(slot, generation, anira::scheduler::JobError::Quiesced);
+    table.end_unclaimed(slot, generation, anira::scheduler::JobError::Quiesced, true);
     EXPECT_EQ(state_of(table, ticket), static_cast<uint32_t>(JobState::Queued));
     EXPECT_EQ(table.windows_in_order(slot, pool), 2U) << "the skipped windows end the prefix";
 
@@ -888,11 +975,56 @@ TEST(JobTable, TheDonePrefixAndAQuiesce) {
     const anira_ticket untouched = submit_windows(table, 3);
     table.end_unclaimed(JobTable::slot_of(untouched),
                         JobTable::generation_of(untouched),
-                        anira::scheduler::JobError::Quiesced);
+                        anira::scheduler::JobError::Quiesced,
+                        true);
     EXPECT_EQ(state_of(table, untouched), static_cast<uint32_t>(JobState::Ended));
     EXPECT_EQ(table.record(JobTable::slot_of(untouched)).m_status.load(),
               static_cast<uint32_t>(ANIRA_TICKET_CANCELLED));
 }
+
+// A running job of one window is never on its session's ring (its pick pops its reference before
+// it runs), and it claims nothing in its record, so end_unclaimed would read it as unclaimed and
+// end it twice: told the reference is of one window, it refuses a running job (an assertion in a
+// debug build, which a death test checks where googletest has them: not on iOS, whose simulator
+// legs build this binary too), and the job runs on.
+#ifdef GTEST_HAS_DEATH_TEST
+/// The death-test style for one scope, the one before restored at its end (a failed ASSERT
+/// returns early, too): a later death test of the binary runs in the style it was given.
+class DeathTestStyle {
+public:
+    explicit DeathTestStyle(const char* style) : m_before(GTEST_FLAG_GET(death_test_style)) {
+        GTEST_FLAG_SET(death_test_style, style);
+    }
+    ~DeathTestStyle() { GTEST_FLAG_SET(death_test_style, m_before); }
+    DeathTestStyle(const DeathTestStyle&) = delete;
+    DeathTestStyle& operator=(const DeathTestStyle&) = delete;
+    DeathTestStyle(DeathTestStyle&&) = delete;
+    DeathTestStyle& operator=(DeathTestStyle&&) = delete;
+
+private:
+    std::string m_before;
+};
+
+TEST(JobTableDeathTest, EndUnclaimedRefusesARunningJobOfOneWindow) {
+    using anira::scheduler::JobError;
+    // The threadsafe style off Windows alone, as test/abi/test_Handles.cpp's death test sets it.
+#ifndef _WIN32
+    const DeathTestStyle threadsafe("threadsafe");
+#endif
+    JobTable table = table_of(2);
+    const anira_ticket running = submit_windows(table, 1);
+    ASSERT_EQ(table.start(JobTable::slot_of(running), JobTable::generation_of(running)),
+              JobTable::Start::Run);
+    EXPECT_DEBUG_DEATH(table.end_unclaimed(JobTable::slot_of(running),
+                                           JobTable::generation_of(running),
+                                           JobError::Removed,
+                                           false),
+                       "a running job of one window");
+    EXPECT_EQ(state_of(table, running), static_cast<uint32_t>(JobState::Running));
+    EXPECT_EQ(table.counts().m_pending, 1U) << "nothing ended";
+    table.end(JobTable::slot_of(running), ANIRA_TICKET_DONE);
+}
+#endif
 
 // A removal of a job of several windows that a pick partly claimed (#346 beside #359): the windows
 // no pick claimed are cut at once, the gap at the first of them, and the job, with a window in
@@ -919,7 +1051,7 @@ TEST(JobTable, ARemovalCutsTheWindowsOfAPartlyClaimedJob) {
     failure.m_error.store(static_cast<uint32_t>(JobError::Phase));
 
     for (const anira_ticket ticket : {removed, cancelled, failed}) {
-        table.end_unclaimed(slot_of(ticket), generation_of(ticket), JobError::Removed);
+        table.end_unclaimed(slot_of(ticket), generation_of(ticket), JobError::Removed, true);
         const anira::scheduler::JobRecord& record = table.record(slot_of(ticket));
         EXPECT_FALSE(table.windows_left(slot_of(ticket), generation_of(ticket)))
             << "the windows left are claimed: no pick takes one";
@@ -940,7 +1072,7 @@ TEST(JobTable, ARemovalCutsTheWindowsOfAPartlyClaimedJob) {
     EXPECT_EQ(table.counts().m_pending, 3U);
 
     // A second removal (or a quiesce) finds every window claimed: nothing changes.
-    table.end_unclaimed(slot_of(removed), generation_of(removed), JobError::Quiesced);
+    table.end_unclaimed(slot_of(removed), generation_of(removed), JobError::Quiesced, true);
     EXPECT_EQ(error_of(removed), JobError::Removed);
     for (const anira_ticket ticket : {removed, cancelled, failed}) {
         table.end(slot_of(ticket), ANIRA_TICKET_CANCELLED);
@@ -960,7 +1092,8 @@ struct WithdrawSlot {
         if (ref.m_entry != self.m_slot) { return false; }
         self.m_table->end_unclaimed(ref.m_entry,
                                     ref.generation(),
-                                    anira::scheduler::JobError::Removed);
+                                    anira::scheduler::JobError::Removed,
+                                    ref.several_windows());
         return true;
     }
 };

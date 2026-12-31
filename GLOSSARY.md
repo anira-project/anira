@@ -121,6 +121,13 @@ reads of an input, what it writes of an output's destination. The engine binds i
 conforms; a processor reads it in `pre_process` and `post_process` (`anira_processor_input_view`).
 _Avoid_: slice, region
 
+**Continued stream**:
+The handler's stream that its continued jobs (`ANIRA_JOB_STREAM_CONTINUE`) of a Streamed input anchor
+feed: their Streamed inputs are copied at submit into the stream's ring (one per Streamed input
+slot, `JobStream`), so the history carries across the boundary and windows span jobs. It starts at
+its first continued job and ends at a tail flush or a NEW job.
+_Avoid_: push stream, session stream
+
 **Chunk**:
 The work of one inference, the unit an inference thread takes off the run list and runs: a Hard
 stream's window of samples, or a job's window (a job without a Streamed tensor has one), on one of
@@ -169,8 +176,24 @@ When a Hard chunk is due: the start of the first call that pops one of its sampl
 wait share under its driver ratio, for the earliest any host of its contract's grid of blocks may
 need it. A job's deadline is the submit's, or the contract's counted from the submit. Within one
 priority the run list takes the chunk or the job due first (a NORMAL handler's jobs in submit
-order, the handlers by their fair share).
+order, the handlers by their fair share). In both classes it judges a job: LATE when the job ends
+past it, and under `ANIRA_LATE_DROP` cancelled at its first chunk boundary past it (the start of
+one of its windows) or at admission.
 _Avoid_: due time, expiry
+
+**Admission**:
+Under `ANIRA_LATE_DROP`, the look when a thread is about to start a job's first window: a job whose
+plan has a figure is cancelled there when its **projected end**, now + figure × ⌈windows /
+parallel⌉, lies past its deadline, no window run. A plan without a figure (a dynamic one, or a
+contract without a deadline) is cancelled at chunk boundaries only.
+_Avoid_: admission control at dispatch, pre-emptive drop
+
+**Figure**:
+What a plan's warm-up measured for one inference (one window of an Async job): the maximum of the
+last four times, reported as the plan row's `measured_ms`. An Async contract with a deadline
+measures every fixed-shape plan (its jobs run their windows at one set of extents); a dynamic plan
+(its jobs set their extents, or an output is data-dependent) has none.
+_Avoid_: estimate (D34's line or curve through the figures), cost
 
 **Pickup margin**:
 The time a handler's latency allows, once per call, from handing an inference to an idle inference

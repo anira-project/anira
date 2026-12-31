@@ -67,6 +67,7 @@ const fakes = () => {
     parallel: 0,
     maxTickets: 0,
     windowMax: -1n,
+    hostBlockMax: 0n,
   }
   const edgeCosts = new Map<number, number>()
   // The scheduling pair per handle, with the library's rule: AUTO takes 0, REALTIME a priority from
@@ -139,6 +140,7 @@ const fakes = () => {
         parallel: 0,
         maxTickets: 0,
         windowMax: -1n,
+        hostBlockMax: 0n,
       })
       edgeCosts.delete(ASYNC)
       schedulings.delete(ASYNC)
@@ -179,6 +181,20 @@ const fakes = () => {
     _anira_contract_async_window_max: (contract: number, windowMax: number) => {
       if (contract !== ASYNC) return anira_status.ANIRA_ERROR_WRONG_CONTRACT
       module.HEAP64[windowMax >>> 3] = asyncFields.windowMax
+      return anira_status.ANIRA_OK
+    },
+    // The library's rule: a count up to 2^53 - 1, 0 for none.
+    _anira_contract_async_set_host_block_max: (contract: number, hostBlockMax: bigint) => {
+      calls.push(`host_block_max ${contract} ${hostBlockMax}`)
+      if (contract !== ASYNC) return anira_status.ANIRA_ERROR_WRONG_CONTRACT
+      if (hostBlockMax < 0n || hostBlockMax > 9007199254740991n)
+        return anira_status.ANIRA_ERROR_INVALID_ARGUMENT
+      asyncFields.hostBlockMax = hostBlockMax
+      return anira_status.ANIRA_OK
+    },
+    _anira_contract_async_host_block_max: (contract: number, hostBlockMax: number) => {
+      if (contract !== ASYNC) return anira_status.ANIRA_ERROR_WRONG_CONTRACT
+      module.HEAP64[hostBlockMax >>> 3] = asyncFields.hostBlockMax
       return anira_status.ANIRA_OK
     },
     _anira_contract_async_deadline: (contract: number, deadlineMs: number) => {
@@ -426,6 +442,7 @@ test("an Async contract's fields reach the setters; left out, the library's defa
       parallel: 2,
       maxTickets: 3,
       windowMax: 48000,
+      hostBlockMax: 1024,
       edgeCost: anira_edge_class.ANIRA_EDGE_COPY,
     }
   )
@@ -433,14 +450,30 @@ test("an Async contract's fields reach the setters; left out, the library's defa
     `deadline ${ASYNC} 16.6`,
     `policy ${ASYNC} ${anira_late_policy.ANIRA_LATE_DROP} 2 3`,
     `window_max ${ASYNC} 48000`,
+    `host_block_max ${ASYNC} 1024`,
   ])
   assert.deepEqual(costs, [[ASYNC, anira_edge_class.ANIRA_EDGE_COPY]])
   assert.equal(contract.asyncDeadline(undefined), contract)
-  assert.equal(calls[4], `deadline ${ASYNC} -1`, 'undefined: none')
+  assert.equal(calls[5], `deadline ${ASYNC} -1`, 'undefined: none')
   assert.equal(contract.asyncPolicy(anira_late_policy.ANIRA_LATE_FINISH, 1, 4), contract)
-  assert.equal(calls[5], `policy ${ASYNC} ${anira_late_policy.ANIRA_LATE_FINISH} 1 4`)
+  assert.equal(calls[6], `policy ${ASYNC} ${anira_late_policy.ANIRA_LATE_FINISH} 1 4`)
   assert.equal(contract.asyncWindowMax(undefined), contract)
-  assert.equal(calls[6], `window_max ${ASYNC} -1`, 'undefined: no limit, ANIRA_UNBOUNDED')
+  assert.equal(calls[7], `window_max ${ASYNC} -1`, 'undefined: no limit, ANIRA_UNBOUNDED')
+  assert.equal(contract.asyncHostBlockMax(undefined), contract)
+  assert.equal(calls[8], `host_block_max ${ASYNC} 0`, 'undefined: none, 0')
+  for (const refused of [0, -1, 1.5, Number.MAX_SAFE_INTEGER + 2]) {
+    assert.throws(
+      () => contract.asyncHostBlockMax(refused),
+      (error: unknown) =>
+        error instanceof AniraError && error.status === anira_status.ANIRA_ERROR_INVALID_ARGUMENT,
+      `host_block_max ${refused}`
+    )
+  }
+  assert.deepEqual(
+    calls.slice(9),
+    [`host_block_max ${ASYNC} -1`, `host_block_max ${ASYNC} -1`],
+    'a maximum not above 0 reaches the C entry as -1, which refuses it; no BigInt holds the rest'
+  )
   contract.destroy()
 })
 
@@ -452,6 +485,7 @@ test('an Async contract reads back into its options, and minting them gives an e
     parallel: 2,
     maxTickets: 3,
     windowMax: 4096,
+    hostBlockMax: 1024,
     edgeCost: anira_edge_class.ANIRA_EDGE_ZERO_COPY,
     scheduling: { policy: anira_scheduling.ANIRA_SCHEDULING_NORMAL, value: -5 },
   }
@@ -471,6 +505,7 @@ test('an Async contract reads back into its options, and minting them gives an e
     parallel: 0,
     maxTickets: 0,
     windowMax: undefined,
+    hostBlockMax: undefined,
     edgeCost: undefined,
     scheduling: { policy: anira_scheduling.ANIRA_SCHEDULING_AUTO, value: 0 },
   })

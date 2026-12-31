@@ -121,11 +121,17 @@ its loop. Natively that is a context of ``realtime_threads(0)`` with no thread s
 ``anira_inference_thread_start`` returns once it is in its loop) or run ``run_loop`` on a thread of
 your own before the prepare. A thread of ``ANIRA_THREAD_NORMAL`` alone does not count: it takes no
 Hard handler's work unless the realtime threads are ``ANIRA_THREADS_SHARED``. On the web it is a
-prepare before ``await context.ready()``. The same status names a pass inference that did not
-complete within 10 s. On the web it also refuses a prepare after an inference Worker failed its
-boot: the message names the worker module, the JavaScript engine whose ``init`` failed and the
-error, and :js:meth:`Context.ready` rejected with it already. Fix the cause (often a model download
-the engine's ``init`` makes), destroy the context and create a new one. An explicit budget with
+prepare before ``await context.ready()``. For a Hard handler the same status names a pass
+inference that did not complete within 10 s. An Async contract with a deadline warms up on the
+threads that take its class of work (:ref:`usage-job-warm-up`): a NORMAL handler's on a thread
+of ``ANIRA_THREAD_NORMAL`` in its loop (or, where none serves NORMAL work alone, on the realtime
+threads); its pass has no time limit and fails only when no thread in its loop would take its
+next inference by the semaphore rule (the threads left their loops, or a thread of
+``ANIRA_THREAD_NORMAL`` alone was made or destroyed meanwhile). On the
+web it also refuses a prepare after an inference Worker failed its boot: the message names the
+worker module, the JavaScript engine whose ``init`` failed and the error, and
+:js:meth:`Context.ready` rejected with it already. Fix the cause (often a model download the
+engine's ``init`` makes), destroy the context and create a new one. An explicit budget with
 ``ANIRA_WARMUP_NONE`` needs no thread (:ref:`usage-budget-warmup`).
 
 Missed blocks right after a JUCE standalone starts

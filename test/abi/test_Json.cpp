@@ -835,6 +835,14 @@ TEST(AbiJsonContract, HardAndAsyncFiles) {
     EXPECT_EQ(async_contract->asynchronous()->m_window_max, (int64_t{1} << 53) - 1);
     anira_contract_destroy(async_contract);
 
+    // The host's block maximum: a positive count; absent, none.
+    const char* block_text = R"({"async": {"host_block_max": 1024}})";
+    ASSERT_EQ(anira_contract_from_json(block_text, std::strlen(block_text), &async_contract, &err),
+              ANIRA_OK)
+        << err.message;
+    EXPECT_EQ(async_contract->asynchronous()->m_host_block_max, 1024);
+    anira_contract_destroy(async_contract);
+
     // The host's limit spells no limit as a spec window's maximum does; absent, none.
     for (const char* text : {R"({"async": {"window_max": "unbounded"}})", R"({"async": {}})"}) {
         ASSERT_EQ(anira_contract_from_json(text, std::strlen(text), &async_contract, &err),
@@ -1213,6 +1221,12 @@ TEST(AbiJsonContract, Rejections) {
          "a window_max is a positive integer of at most 9007199254740991 (2^53 - 1)"},
         {R"({"async": {"window_max": "none"}})", "a window_max is a positive integer of at most"},
         {R"({"async": {"window_max": 1.5}})", "async.window_max"},
+        // Leaving the key out is the one spelling of no block maximum.
+        {R"({"async": {"host_block_max": 0}})", "a host_block_max is a positive integer"},
+        {R"({"async": {"host_block_max": -4}})", "a host_block_max is a positive integer"},
+        {R"({"async": {"host_block_max": 9007199254740992}})",
+         "a host_block_max is a positive integer of at most 9007199254740991"},
+        {R"({"async": {"host_block_max": "1024"}})", "async.host_block_max"},
         // The names before the decided ones are unknown keys.
         {R"({"async": {"lanes": 2}})", "async.lanes"},
         {R"({"async": {"max_in_flight": 2}})", "async.max_in_flight"},

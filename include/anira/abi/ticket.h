@@ -44,9 +44,21 @@
  * one; a cancel stops a job at its next window, the windows before it written
  * (anira_ticket_info: chunks, chunks_done, chunks_in_order). Under an unbounded effective
  * window every job is one window bound in place (no overlap, no latency, no flush, no padding).
- * Every job carries its outputs: there is no output anira allocates and hands back. submit
- * returns a ticket, a value (anira_ticket: the slot in the low 16 bits, the generation in the
- * high 16) that names the job until the host closes it (anira_handler_ticket_close). The
+ * A continued job (ANIRA_JOB_STREAM_CONTINUE) of a model whose Streamed anchor is an input is
+ * no stretch of its own: it continues the handler's stream, whose Streamed history (the
+ * overlap, the elements no window has used yet) carries across the boundary, so windows span
+ * jobs. Its Streamed inputs are copied at submit into the stream's ring (one per Streamed input
+ * slot, allocated at prepare: 2 * parallel + 2 of the anchor's largest hops, the host's block
+ * maximum (anira_contract_async_set_host_block_max) and the overlap, and a mirror of one window
+ * behind them), so the host may reuse their buffers when submit returns; its windows are those
+ * the stream completes (the largest legal hop while the stream holds one, then the largest
+ * legal hop the rest holds, the rest carried to the next job; possibly none); its Streamed
+ * destinations are capacities, the outputs of its windows at their front
+ * (anira_handler_ticket_output_extent). The head trim is the stream's first job's; a tail
+ * flush, which a continued job asks for, runs the stream to its end and ends it, as a NEW job
+ * does. Every job carries its outputs: there is no output anira allocates and hands back.
+ * submit returns a ticket, a value (anira_ticket: the slot in the low 16 bits, the generation
+ * in the high 16) that names the job until the host closes it (anira_handler_ticket_close). The
  * handler holds at most max_tickets open tickets (anira_contract_async_set_policy), from the
  * submit to the close, and one closed while its job is pending counts until the job ends: a
  * submit with none free is ANIRA_ERROR_CAPACITY, back-pressure, counted as refused and not
@@ -81,8 +93,12 @@
  * class: a REALTIME Async handler's jobs on the threads that serve REALTIME work, by its
  * priority, then by their deadlines (earliest first, a job without one last); a NORMAL one's on
  * the normal threads, in a weighted fair share among the NORMAL handlers by their nice values
- * (nice 0 against nice 5 about three to one of the threads' time; a deadline orders nothing). A
- * handler's own jobs start in submit order; at most parallel of them run at once
+ * (nice 0 against nice 5 about three to one of the threads' time; a deadline orders nothing).
+ * In both classes a job's deadline judges it: a job that completes past it ends
+ * ANIRA_TICKET_LATE, and under the contract's ANIRA_LATE_DROP the job's first chunk boundary
+ * past it (the start of one of its windows) cancels it, ANIRA_TICKET_CANCELLED with
+ * ANIRA_ERROR_DEADLINE, the windows before it written and a running one finished. A handler's
+ * own jobs start in submit order; at most parallel of them run at once
  * (anira_contract_async_set_policy), each on a chunk of the handler's pool of parallel chunks
  * (anira_handler_num_entries) and an instance of the plan's model; and on the threads that
  * serve REALTIME work the Async jobs of every handler run at most those threads minus the
@@ -142,7 +158,8 @@ typedef struct anira_ticket_info {
      */
     uint32_t plan;
     /**
-     * The inferences the job makes, its windows: 1 for a job without a Streamed slot.
+     * The inferences the job makes, its windows: 1 for a job without a Streamed slot, 0 for a
+     * continued job that completes no window of its stream.
      */
     uint32_t chunks;
     /**
@@ -158,7 +175,8 @@ typedef struct anira_ticket_info {
     uint32_t chunks_in_order;
     /**
      * The input tensors anira staged for the job's inferences, counted per inference and slot
-     * (0 for a job whose every input, in every window, was bound in place or empty).
+     * (0 for a job whose every input, in every window, was bound in place or empty), and a
+     * continued job's Streamed inputs copied into its stream's ring at submit, one per slot.
      */
     uint32_t input_copies;
     /**
@@ -179,14 +197,35 @@ typedef struct anira_ticket_info {
      */
     double deadline_ms;
     /**
-     * The index of the job's first window in its stream; 0 in this pre-release, where a job's
-     * windows span its own stretch and a stream (anira_job_options_set_stream) carries the
-     * declared state alone.
+     * The index of the job's first window in its stream (D9), modulo 2^32: the windows the
+     * stream's continued jobs before it planned, since the stream began
+     * (anira_job_options_set_stream), consecutive across them; 0 for a job that starts a stream
+     * or is a stretch of its own (a NEW job, a job without a Streamed input anchor). The
+     * window's chunk carries the index plus the window's (anira_engine_ctx.sequence).
      */
     uint32_t sequence;
     /**
-     * 1 where the stream's windows broke before this job; 0 in this pre-release (no window
-     * spans two jobs).
+     * 1 where the job reports a break of its stream (D9): a continued job of the stream with
+     * windows ended ANIRA_TICKET_CANCELLED (anira_handler_ticket_cancel, ANIRA_LATE_DROP,
+     * anira_handler_remove_variant of its variant) or ANIRA_TICKET_FAILED, so the output of its
+     * windows is missing. The stream goes on: the lost job's input is in the stream's ring, so
+     * the windows behind it read it as their history (the stream makes what it makes with the
+     * lost windows skipped), and the declared state carries on as the windows that ran left it.
+     * One job reports each loss, at its first window's run: the first job of the stream behind
+     * the lost one whose first window runs after the loss, a job already on the run list or one
+     * submitted later; in a stateful session, whose jobs start one at a time in submit order,
+     * the stream's next job with windows. Its first window carries
+     * ANIRA_ENGINE_CALL_DISCONTINUITY, and its sequence counts the lost windows. In a stateless
+     * session, whose windows run in parallel, a later job may report it. Losses close together
+     * are reported once, by a job behind the last: two lost jobs of a stream with none reported
+     * between (in a row, or two a removal of a variant ended with a job of another variant
+     * between, which then reports nothing), a job ahead of the reporter that ends behind its
+     * report (its loss is part of the break reported), and of two streams' losses the last one
+     * noted alone. A continued job that completes no window loses nothing (its input is the
+     * next window's). A loss whose stream ended before a job behind it is not reported: the
+     * lost job flushed its tail, or a NEW job came between it and the next continued job (a job
+     * that flushes the stream behind a loss is behind it, and reports it). Read while the job
+     * is pending, it may still turn 1 at its first window; 0 otherwise.
      */
     uint32_t discontinuity;
 } anira_ticket_info;
@@ -198,15 +237,21 @@ typedef struct anira_ticket_info {
 /**
  * @brief What anira_handler_job_counts reports of a handler's jobs since its prepare: every
  * submit that took a job, every one refused, the tickets open now and the jobs pending
- * now, and the ended jobs by status. Tier 2, struct_size first, filled within the
- * caller's struct_size.
+ * now, and the ended jobs by status. Every job ends once, by one status, the one its
+ * ticket reports (and its wake, where it has one: a job a removal, a prepare or a
+ * destroy ends with no window in flight has none): while no job is ending, submitted is
+ * pending plus done, late, cancelled and failed. A prepare starts every count over (the
+ * jobs it ends go with the ticket table it drops). Tier 2, struct_size first, filled
+ * within the caller's struct_size.
  */
 typedef struct anira_job_counts {
     uint32_t struct_size;  /**< sizeof(anira_job_counts) of the caller's header. */
     uint32_t submitted;  /**< The submits that returned a ticket. */
     /**
      * The submits refused with ANIRA_ERROR_CAPACITY: no free ticket (back-pressure), or,
-     * rarely, no free reader slot of the plan table or ring position (anira_handler_submit).
+     * rarely, no free reader slot of the plan table or ring position (anira_handler_submit). A
+     * submit refused for anything else counts nowhere (its status is the error,
+     * anira_handler_rt_error records it).
      */
     uint32_t refused;
     /**
@@ -379,13 +424,32 @@ typedef struct anira_ext_job_backend {
  * stretch (see the header): the anchor's (a Streamed input, or a generator's Streamed
  * output) sets the job's extent, every other Streamed tensor runs that extent by its
  * time ratio, rounded up (one element of an analyser's output per hop the job starts), a
- * Streamed input is never empty, and the job is cut into windows
- * (anira_ticket_info.chunks); its pad option decides a job whose extent fits the largest
- * legal anchor hop and is no legal hop (refused, or padded), and a job whose stream (its
- * extent and its tail flush) fits one window runs in one shot at the next legal hop at
- * or above it. Without a tail flush a head trim may not pass the job's stream, and a
- * destination's elements past the stream are zeros. A tensor that conforms binds in
- * place where the plan binds the slot in place, every other one is staged (see the
+ * Streamed input is never empty (a continued job's aside), and the job is cut into
+ * windows (anira_ticket_info.chunks); its pad option decides a job whose extent fits the
+ * largest legal anchor hop and is no legal hop (refused, or padded), and a job whose
+ * stream (its extent and its tail flush) fits one window runs in one shot at the next
+ * legal hop at or above it. Without a tail flush a head trim may not pass the job's
+ * stream, and a destination's elements past the stream are zeros. A continued job
+ * (ANIRA_JOB_STREAM_CONTINUE) of a model whose Streamed anchor is an input continues the
+ * handler's stream instead (see the header): its Streamed inputs are copied into the
+ * stream's ring here, nonblocking, and anira reads them no more (the host may reuse the
+ * buffers when submit returns; the job's other inputs are borrowed as a NEW job's),
+ * possibly empty together (a job that adds nothing, a flush); its extent is any up to 2
+ * * parallel + 1 of the anchor's largest legal hops plus the host's block maximum
+ * (anira_contract_async_set_host_block_max), on every Streamed input's time ratio grid,
+ * and needs no legal window or pad; its windows are those its stream completes, possibly
+ * none (the job then ends DONE without an inference); its Streamed destinations are
+ * capacities: a job whose windows write more than one holds is no refusal, it ends
+ * ANIRA_TICKET_FAILED (ANIRA_ERROR_CAPACITY, the needed extent in
+ * anira_handler_ticket_error) at its start, without an inference, nothing written, its
+ * loss reported by the next job of its stream (anira_ticket_info.discontinuity). One
+ * continued submit of a handler runs at a time, and a stream has one order: its
+ * continued jobs, and the NEW jobs that end it, come from one thread or from threads the
+ * host orders (a NEW job submitted at the same time as a continued one may end the
+ * stream before it or behind it). A generator's continued job (a Streamed output anchor)
+ * is a stretch of its own that carries the declared state; one of a model with a
+ * Streamed output anchor and a Streamed input is refused. A tensor that conforms binds
+ * in place where the plan binds the slot in place, every other one is staged (see the
  * header); under an unbounded effective maximum anira stages nothing of the job's size,
  * and a tensor that would be staged, or a job off the grid, is refused. A job's plan is
  * the one selected now (anira_handler_set_plan, _set_variant, _set_backend), or the one
@@ -439,48 +503,63 @@ typedef struct anira_ext_job_backend {
  *        without one. It orders the job among its handler's priority's jobs
  *        (earliest first) under REALTIME, and nothing under NORMAL (a handler's
  *        jobs start in submit order, the handlers by their fair share); one past
- *        the clock's range (about 292 years) is none; not finite is refused. In
- *        this pre-release a job past it still ends ANIRA_TICKET_DONE.
+ *        the clock's range (about 292 years) is none; not finite is refused. Under
+ *        both classes it judges the job: a job that completes past it ends
+ *        ANIRA_TICKET_LATE, and under the contract's ANIRA_LATE_DROP the job's
+ *        first chunk boundary past it cancels the job (ANIRA_TICKET_CANCELLED,
+ *        ANIRA_ERROR_DEADLINE; anira_contract_async_set_policy), as does admission
+ *        where the job's plan has a figure and the job's projected end lies past
+ *        it.
  * @param job_user_data The host's pointer for the job, read back by
  *        anira_handler_ticket_user_data; never dereferenced.
  * @param out Receives the ticket; ANIRA_TICKET_INVALID on every failure.
  * @return ANIRA_OK and the ticket; ANIRA_ERROR_INVALID_ARGUMENT for a NULL handler, NULL out, a
  *         NULL array with a length above 0, a length other than the list's, a deadline_ms that
- *         is not finite, a non-empty tensor of a State slot, an empty Buffer or Streamed input,
- *         an empty destination of a generator's anchor, head trims
- *         (anira_job_options_set_head_trim) not one per output on a job with a Streamed tensor,
- *         NULL memory, a negative extent, a planar tensor whose plane count is not its
- *         shape[0], a negative stride, or a stride of 0 on an axis longer than 1 unless every
- *         stride is 0 (in both, a planar tensor's strides[0] is ignored), extents or strides
- *         that address past int64 or whose largest offset in bytes passes the platform's
- *         pointer-difference range (ptrdiff_t: 2 GiB on 32-bit targets), a byte_offset that,
- *         added to the largest offset in bytes, passes that range, memory or a plane that does
- *         not start on a multiple of the element size, or ANIRA_TENSOR_READ_ONLY on an output,
- *         or a job_variant record that ends before its variant, a job_backend record that ends
- *         before the backend's engine and provider or a backend against the pair rule;
- *         ANIRA_ERROR_NOT_PREPARED before a successful prepare; ANIRA_ERROR_WRONG_CONTRACT on a
- *         handler prepared under a Hard contract; ANIRA_ERROR_NOT_SUPPORTED for a domain other
- *         than host memory, an acquire token of any kind but ANIRA_SYNC_NONE, or a flag bit
- *         this library does not know; ANIRA_ERROR_CONFIG for a dtype or a rank other than the
- *         spec's (a slot whose view the processor moves may carry any dtype this library
- *         knows), an extent other than the spec's or its window's (the message names the slot,
- *         the extent and the window), a follower whose run extent is no legal window of its
- *         own, a Streamed tensor whose Time extent is not the anchor's by its time ratio, a
- *         planar Streamed tensor whose planes are its Time axis, a job whose extent fits the
- *         largest legal anchor hop and is no legal hop under ANIRA_PAD_REJECT, a stream with
- *         its tail flush that is no legal hop under an unbounded effective window, a head trim
- *         past the job's stream (the tail flush off), a stream within a window of int64, a job
- *         of more windows than 2^32 - 1, a tensor that would be staged, in any window, under
- *         the edge cost ANIRA_EDGE_ZERO_COPY or under an unbounded effective window (the
- *         message names window_max), an empty or a strided destination of a data-dependent
- *         output, ANIRA_PAD_ZEROS padding a job over a data-dependent output with a Time axis
- *         the job sets; ANIRA_ERROR_NOT_FOUND when the variant or the backend the options
- *         choose has no plan with the other axis (a removed variant, ANIRA_VARIANT_ANY and an
- *         index past the list included); ANIRA_ERROR_CAPACITY when every ticket is open
- *         (back-pressure, counted as refused), when the reader slots of the plan table are all
- *         held by other submits at once, or when the session's ring has no free position
- *         because an inference thread was preempted between the two steps of a pop (rare; each
- *         counted as refused: submit again).
+ *         is not finite, a non-empty tensor of a State slot, an empty Buffer or Streamed input
+ *         (a continued job's Streamed inputs may be empty together, never one alone), an empty
+ *         destination of a generator's anchor, head trims (anira_job_options_set_head_trim) not
+ *         one per output on a job with a Streamed tensor, NULL memory, a negative extent, a
+ *         planar tensor whose plane count is not its shape[0], a negative stride, or a stride
+ *         of 0 on an axis longer than 1 unless every stride is 0 (in both, a planar tensor's
+ *         strides[0] is ignored), extents or strides that address past int64 or whose largest
+ *         offset in bytes passes the platform's pointer-difference range (ptrdiff_t: 2 GiB on
+ *         32-bit targets), a byte_offset that, added to the largest offset in bytes, passes
+ *         that range, memory or a plane that does not start on a multiple of the element size,
+ *         or ANIRA_TENSOR_READ_ONLY on an output, or a job_variant record that ends before its
+ *         variant, a job_backend record that ends before the backend's engine and provider or a
+ *         backend against the pair rule; ANIRA_ERROR_NOT_PREPARED before a successful prepare;
+ *         ANIRA_ERROR_WRONG_CONTRACT on a handler prepared under a Hard contract;
+ *         ANIRA_ERROR_NOT_SUPPORTED for a domain other than host memory, an acquire token of
+ *         any kind but ANIRA_SYNC_NONE, a flag bit this library does not know, or a continued
+ *         job of a model whose Streamed anchor is an output and which has a Streamed input;
+ *         ANIRA_ERROR_CONFIG for a dtype or a rank other than the spec's (a slot whose view the
+ *         processor moves may carry any dtype this library knows), an extent other than the
+ *         spec's or its window's (the message names the slot, the extent and the window), a
+ *         follower whose run extent is no legal window of its own, a Streamed tensor whose Time
+ *         extent is not the anchor's by its time ratio, a planar Streamed tensor whose planes
+ *         are its Time axis, a job whose extent fits the largest legal anchor hop and is no
+ *         legal hop under ANIRA_PAD_REJECT, a stream with its tail flush that is no legal hop
+ *         under an unbounded effective window, a head trim past the job's stream (the tail
+ *         flush off), a stream within a window of int64, a job of more windows than 2^32 - 1, a
+ *         tensor that would be staged, in any window, under the edge cost ANIRA_EDGE_ZERO_COPY
+ *         or under an unbounded effective window (the message names window_max), an empty or a
+ *         strided destination of a data-dependent output, ANIRA_PAD_ZEROS padding a job over a
+ *         data-dependent output with a Time axis the job sets, a continued job under an
+ *         unbounded effective window (no ring), under the edge cost ANIRA_EDGE_ZERO_COPY (its
+ *         inputs are copied), longer than 2 * parallel + 1 of the anchor's largest hops plus
+ *         the host's block maximum, off a Streamed input's time ratio grid, with a Streamed
+ *         input of another dtype than its spec's, or with a head trim or a tail flush that runs
+ *         its stream past int64 (or past 2^32 - 1 windows); ANIRA_ERROR_CONCURRENT_CALL for a
+ *         continued job while another continued submit of the handler runs;
+ *         ANIRA_ERROR_NOT_FOUND when the variant or the backend the options choose has no plan
+ *         with the other axis (a removed variant, ANIRA_VARIANT_ANY and an index past the list
+ *         included); ANIRA_ERROR_CAPACITY when every ticket is open (back-pressure, counted as
+ *         refused), when a continued job's Streamed inputs do not fit its stream's ring behind
+ *         what the jobs ahead still read (back-pressure, counted as refused: submit again once
+ *         one ended), when the reader slots of the plan table are all held by other submits at
+ *         once, or when the session's ring has no free position because an inference thread was
+ *         preempted between the two steps of a pop (rare; each counted as refused: submit
+ *         again).
  * @par Thread contract
  * [thread-safe] ANIRA_NONBLOCKING
  * @since ABI 0.5
@@ -562,12 +641,18 @@ ANIRA_API anira_status ANIRA_CALL anira_handler_ticket_info(const anira_handler*
 
 /**
  * @brief Why a ticket's job ended CANCELLED or FAILED. CANCELLED: ANIRA_OK with "cancelled" for
- * the host's anira_handler_ticket_cancel; ANIRA_ERROR_NOT_FOUND for a job whose variant
+ * the host's anira_handler_ticket_cancel; ANIRA_ERROR_DEADLINE for a job ANIRA_LATE_DROP
+ * cancelled at a chunk boundary past its deadline, the message naming how far past the
+ * deadline the boundary came, the deadline (anira_now_ms) and the windows that ran of
+ * the job's, or at admission, the message naming its windows, parallel, the rounds of
+ * the plan's figure they take, the figure, how far past the deadline its projected end
+ * lies and the deadline; ANIRA_ERROR_NOT_FOUND for a job whose variant
  * anira_handler_remove_variant removed before all its windows ran (the message names the
  * job's plan; only its done prefix, anira_ticket_info.chunks_in_order, is final: a
  * window taken but not begun at the cut is skipped too; a job the host cancelled before
- * keeps ANIRA_OK, "cancelled"); a job a prepare or a destroy of the handler cancelled
- * goes with the handler's ticket table in this pre-release: its ticket answers
+ * keeps ANIRA_OK, "cancelled", and a job past its deadline that a boundary had cut keeps
+ * ANIRA_ERROR_DEADLINE); a job a prepare or a destroy of the handler cancelled goes with
+ * the handler's ticket table in this pre-release: its ticket answers
  * ANIRA_ERROR_TICKET_STALE. FAILED: the status of what failed with a message naming it:
  * an engine's status (ANIRA_ERROR_ENGINE and the like, naming the plan), a processor's
  * inference hook's, ANIRA_ERROR_CAPACITY for a data-dependent output the model made past
@@ -610,7 +695,8 @@ ANIRA_API anira_status ANIRA_CALL anira_handler_ticket_user_data(const anira_han
 /**
  * @brief Whether anira reads a job's input no more, before the job ends: a staged input once
  * anira copied it into the chunk's storage, one bound in place once the job's inference
- * returned, an empty one at once, every input of an ended job. A host that reuses an
+ * returned, an empty one at once, a continued job's Streamed input at once (copied into
+ * its stream's ring at submit), every input of an ended job. A host that reuses an
  * input's buffer early asks here.
  * @param handler A handler prepared under an Async contract.
  * @param ticket A ticket anira_handler_submit handed out.
@@ -658,8 +744,9 @@ ANIRA_API anira_status ANIRA_CALL anira_handler_ticket_output_ready(const anira_
 /**
  * @brief How much a job's output holds, once it is written: what a data-dependent output's
  * destination got (the capacity is the destination's extent on that axis; a model that
- * makes more fails the job with ANIRA_ERROR_CAPACITY, nothing truncated), the Time
- * extent of every other output.
+ * makes more fails the job with ANIRA_ERROR_CAPACITY, nothing truncated), what the
+ * windows of a continued job wrote of a Streamed destination (its capacity likewise,
+ * from its front; possibly 0), the Time extent of every other output.
  * @param handler A handler prepared under an Async contract.
  * @param ticket A ticket anira_handler_submit handed out.
  * @param slot The output slot: the tensor's position in the model config's output list.
@@ -687,9 +774,9 @@ ANIRA_API anira_status ANIRA_CALL anira_handler_ticket_output_extent(const anira
  * @brief Stops a job at its next chunk boundary: a job that has not started ends
  * ANIRA_TICKET_CANCELLED (its error ANIRA_OK, "cancelled") when an inference thread
  * reaches it, without an inference; a running inference finishes, and a job whose every
- * inference completed ends ANIRA_TICKET_DONE all the same, its outputs written; an ended
- * ticket is untouched. Never waits, and never closes the ticket: the host closes it once
- * it has ended.
+ * inference completed ends ANIRA_TICKET_DONE all the same (ANIRA_TICKET_LATE past its
+ * deadline), its outputs written; an ended ticket is untouched. Never waits, and never
+ * closes the ticket: the host closes it once it has ended.
  * @param handler A handler prepared under an Async contract.
  * @param ticket A ticket anira_handler_submit handed out.
  * @return ANIRA_OK (also for an ended ticket); ANIRA_ERROR_INVALID_ARGUMENT for a NULL handler;

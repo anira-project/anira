@@ -64,7 +64,11 @@
  *   (ChunkRef::k_several_windows, #346) is one reference that stays at its ring's head until
  *   the pick of its last window pops it: the pick that takes an earlier window owes the next
  *   window's unit where that window may start now (take()), and a next window that may not start
- *   yet gets its unit from the look of whoever gives back what it waits for (below);
+ *   yet gets its unit from the look of whoever gives back what it waits for (below). A pick that
+ *   finds the job cancelled, failed or past its deadline under ANIRA_LATE_DROP (#354) claims every
+ *   window left at once (JobTable::claim_windows) and pops it as a last window's pick does: no
+ *   next window is left to owe for, and the windows end skipped behind the pick, which gives back
+ *   and looks as behind any job;
  * - by a thread behind every chunk it took, once it gave back what the pick took (the instance,
  *   the hold), when a chunk may start now that it finds anywhere on the list (any_startable(),
  *   release-then-look): the chunk its release or let-go made startable, and one whose unit its
@@ -186,7 +190,8 @@ struct Taken {
     uint32_t m_job_generation = 0;
     /// The job's windows the pick claimed (JobTable::claim_windows): one window, the job's
     /// first, for a job of one window; more than one only where the pick cut a cancelled or
-    /// failed job (its windows from the first on end without an inference).
+    /// failed job, or one past its deadline under ANIRA_LATE_DROP (its windows from the first on
+    /// end without an inference).
     WindowClaim m_window_claim{.m_first = 0, .m_count = 1, .m_last = true};
     /// The model whose instance the pick claimed (null: none claimed) and the instance.
     engine::Loaded* m_model = nullptr;

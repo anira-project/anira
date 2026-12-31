@@ -40,13 +40,13 @@ contract's only: a Hard contract throws ``ANIRA_ERROR_CONFIG``), or ``ANIRA_SCHE
 :js:meth:`InferenceHandler.getScheduling`, :ref:`usage-contract-options`).
 
 ``ContractHandle.async(anira, options)`` builds an Async contract from an ``AsyncContractOptions``
-(``deadlineMs``, ``onLate``, ``parallel``, ``maxTickets``, ``windowMax``, ``edgeCost``,
-``scheduling``; the twin of
-``anira::Async``, :ref:`usage-async`), ``asyncDeadline``, ``asyncPolicy`` and ``asyncWindowMax`` set
-it on a handle (``windowMax``, the host's limit on one inference of a job in anchor elements, is a
-number where the C entry takes a 64-bit integer, bounded by ``Number.MAX_SAFE_INTEGER`` there too;
-``undefined`` is no limit, and a value that is no positive safe integer throws
-``ANIRA_ERROR_INVALID_ARGUMENT``), and
+(``deadlineMs``, ``onLate``, ``parallel``, ``maxTickets``, ``windowMax``, ``hostBlockMax``,
+``edgeCost``, ``scheduling``; the twin of ``anira::Async``, :ref:`usage-async`),
+``asyncDeadline``, ``asyncPolicy``, ``asyncWindowMax`` and ``asyncHostBlockMax`` set it on a handle
+(``windowMax``, the host's limit on one inference of a job, and ``hostBlockMax``, the longest
+continued job, both in anchor elements, are numbers where the C entries take 64-bit integers,
+bounded by ``Number.MAX_SAFE_INTEGER`` there too; ``undefined`` is no limit or none, and a value
+that is no positive safe integer throws ``ANIRA_ERROR_INVALID_ARGUMENT``), and
 a handle's ``async()`` reads an Async contract back into those options, a loaded file's alike:
 ``ContractHandle.async(anira, contract.async())`` gives an equal contract. A handler prepared under
 an Async contract takes jobs (:js:meth:`InferenceHandler.submit`, which hands out a
@@ -55,4 +55,4 @@ throw ``ANIRA_ERROR_WRONG_CONTRACT``.
 
 .. js:autoclass:: ContractHandle.ContractHandle
    :short-name:
-   :members: fromUrl, fromJson, hard, async, hardHostBlocks, hardHostBlockQuantum, hardBudget, hardWarmup, hardExecution, hardDriverRatio, hardDriverWait, hardRingDtype, hardVariantState, asyncDeadline, asyncPolicy, asyncWindowMax, edgeCost, scheduling, native, destroy
+   :members: fromUrl, fromJson, hard, async, hardHostBlocks, hardHostBlockQuantum, hardBudget, hardWarmup, hardExecution, hardDriverRatio, hardDriverWait, hardRingDtype, hardVariantState, asyncDeadline, asyncPolicy, asyncWindowMax, asyncHostBlockMax, edgeCost, scheduling, native, destroy

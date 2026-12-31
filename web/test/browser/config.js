@@ -135,6 +135,18 @@ const run = async () => {
   const limited = bounded.async().windowMax
   bounded.asyncWindowMax(undefined)
   const unlimited = bounded.async().windowMax
+  // The module's host_block_max rule: a positive count of anchor elements; 0 is refused, and
+  // undefined restores none.
+  let zeroBlock = anira_status.ANIRA_OK
+  try {
+    bounded.asyncHostBlockMax(0)
+  } catch (error) {
+    zeroBlock = error instanceof AniraError ? error.status : `${error}`
+  }
+  bounded.asyncHostBlockMax(1024)
+  const blocked = bounded.async().hostBlockMax
+  bounded.asyncHostBlockMax(undefined)
+  const unblocked = bounded.async().hostBlockMax
   bounded.destroy()
   check(
     past === anira_status.ANIRA_ERROR_INVALID_ARGUMENT &&
@@ -147,6 +159,12 @@ const run = async () => {
       limited === 4096 &&
       unlimited === undefined,
     `the module refuses a window_max of 0, keeps 4096 and restores no limit (${zeroLimit}, ${limited}, ${unlimited})`
+  )
+  check(
+    zeroBlock === anira_status.ANIRA_ERROR_INVALID_ARGUMENT &&
+      blocked === 1024 &&
+      unblocked === undefined,
+    `the module refuses a host_block_max of 0, keeps 1024 and restores none (${zeroBlock}, ${blocked}, ${unblocked})`
   )
 
   // The file's warm-up runs at prepare on the pool's Workers, which start with the context:

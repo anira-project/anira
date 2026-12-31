@@ -176,13 +176,18 @@ export type AsyncContractOptions = {
    * (`anira::Async::deadline`, `anira_contract_async_set_deadline`, the contract file's
    * `"deadline_ms"`), at most 9223372036854 (about 292 years); a larger one, a NaN or an infinite
    * one throws an `AniraError` with `ANIRA_ERROR_INVALID_ARGUMENT`. Left out (the default): none,
-   * the offline posture.
+   * the offline posture. A deadline also warms the handler's fixed-shape plans up at prepare (each
+   * plan row then reports one window's figure and its verdict against this deadline).
    */
   deadlineMs?: number
   /**
-   * What a job past its deadline does (`anira::Async::on_late`; an `anira_late_policy` value):
-   * `ANIRA_LATE_FINISH` (the default, also when left out) runs it to its end, `ANIRA_LATE_DROP`
-   * cancels it at a chunk boundary or at admission.
+   * What a job past its deadline does (`anira::Async::on_late`; an `anira_late_policy` value),
+   * under either scheduling class: `ANIRA_LATE_FINISH` (the default, also when left out) runs it
+   * to its end, which judges it DONE or LATE; `ANIRA_LATE_DROP` cancels it at its first chunk
+   * boundary past the deadline (CANCELLED with `ANIRA_ERROR_DEADLINE`; a job whose last window
+   * ends past it is LATE), and at admission: a job whose plan has a figure (the warm-up's under a
+   * contract deadline) is cancelled before its first window when now + figure * ceil(windows /
+   * parallel) lies past its deadline.
    */
   onLate?: number
   /**
@@ -211,6 +216,16 @@ export type AsyncContractOptions = {
    * with `ANIRA_ERROR_INVALID_ARGUMENT`. A number, where the C entry takes a 64-bit integer.
    */
   windowMax?: number
+  /**
+   * The host's block maximum (`anira::Async::host_block_max`,
+   * `anira_contract_async_set_host_block_max`, the contract file's `"host_block_max"`): the
+   * longest continued job (`ANIRA_JOB_STREAM_CONTINUE`) the host feeds its stream with, in
+   * Time-axis elements of the model's anchor tensor, an integer from 1 to
+   * `Number.MAX_SAFE_INTEGER`. The stream's ring holds it beside 2 * parallel + 2 of the anchor's
+   * largest hops. Left out (the default): none (0 to the C entry); 0, a negative, a fractional
+   * value and one above the bound throw an `AniraError` with `ANIRA_ERROR_INVALID_ARGUMENT`.
+   */
+  hostBlockMax?: number
   /**
    * The worst edge class a plan may take for any slot, as `HardContractOptions.edgeCost`
    * (`anira::Async::edge_cost`). Left out (the default): no limit.
@@ -329,6 +344,7 @@ export class ContractHandle {
         options.maxTickets ?? 0
       )
       if (options.windowMax !== undefined) contract.asyncWindowMax(options.windowMax)
+      if (options.hostBlockMax !== undefined) contract.asyncHostBlockMax(options.hostBlockMax)
       if (options.edgeCost !== undefined) contract.edgeCost(options.edgeCost)
       if (options.scheduling !== undefined) contract.scheduling(options.scheduling)
     } catch (error) {
@@ -509,12 +525,38 @@ export class ContractHandle {
   }
 
   /**
+   * The host's block maximum under this Async contract, the longest continued job, in anchor
+   * elements (`anira_contract_async_set_host_block_max`,
+   * `anira::ContractHandle::async_host_block_max`); `undefined` restores none (0 to the C entry),
+   * which no number spells: 0 is refused. See `AsyncContractOptions.hostBlockMax`.
+   */
+  asyncHostBlockMax(hostBlockMax: number | undefined): this {
+    // A fractional or non-finite value, and one past Number.MAX_SAFE_INTEGER, is refused as the
+    // C entry refuses a negative one: INVALID_ARGUMENT.
+    if (hostBlockMax !== undefined && !Number.isSafeInteger(hostBlockMax)) {
+      throw new AniraError(
+        anira_status.ANIRA_ERROR_INVALID_ARGUMENT,
+        `anira_contract_async_set_host_block_max: a host_block_max is a positive integer of at most ${Number.MAX_SAFE_INTEGER}, got ${hostBlockMax}`
+      )
+    }
+    // A maximum not above 0 reaches the C entry as -1, which it refuses: none (the C entry's 0) is
+    // spelled undefined here, as std::nullopt in anira::Async.
+    this.abi.anira_contract_async_set_host_block_max(
+      this.contract,
+      hostBlockMax === undefined ? 0n : BigInt(hostBlockMax > 0 ? hostBlockMax : -1)
+    )
+    return this
+  }
+
+  /**
    * The Async contract this handle holds, read back into its options
    * (`anira_contract_async_deadline`, `anira_contract_async_policy`,
-   * `anira_contract_async_window_max`, `anira_contract_edge_cost`, `anira_contract_scheduling`;
+   * `anira_contract_async_window_max`, `anira_contract_async_host_block_max`,
+   * `anira_contract_edge_cost`, `anira_contract_scheduling`;
    * `anira::ContractHandle::async()`), a loaded one alike: every field present, an auto
    * `parallel` or `maxTickets` as 0, an auto `scheduling` as `AUTO` and 0, and `deadlineMs`,
-   * `windowMax` and `edgeCost` `undefined` for none, no limit (`ANIRA_UNBOUNDED`) and no limit.
+   * `windowMax`, `hostBlockMax` and `edgeCost` `undefined` for none, no limit (`ANIRA_UNBOUNDED`),
+   * none (0) and no limit.
    * Passing it to `ContractHandle.async` gives an equal contract. Throws an `AniraError` with
    * `ANIRA_ERROR_WRONG_CONTRACT` on a Hard contract.
    */
@@ -522,6 +564,7 @@ export class ContractHandle {
     const deadlineMs = this.abi.anira_contract_async_deadline(this.contract)
     const policy = this.abi.anira_contract_async_policy(this.contract)
     const windowMax = this.abi.anira_contract_async_window_max(this.contract)
+    const hostBlockMax = this.abi.anira_contract_async_host_block_max(this.contract)
     const edgeCost = this.abi.anira_contract_edge_cost(this.contract)
     return {
       deadlineMs: deadlineMs < 0 ? undefined : deadlineMs,
@@ -529,6 +572,7 @@ export class ContractHandle {
       parallel: policy.parallel,
       maxTickets: policy.max_tickets,
       windowMax: windowMax === ANIRA_UNBOUNDED ? undefined : Number(windowMax),
+      hostBlockMax: hostBlockMax === 0n ? undefined : Number(hostBlockMax),
       edgeCost: edgeCost === anira_edge_class.ANIRA_EDGE_UNKNOWN ? undefined : edgeCost,
       scheduling: this.abi.anira_contract_scheduling(this.contract),
     }

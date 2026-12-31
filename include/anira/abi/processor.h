@@ -565,9 +565,12 @@ ANIRA_API anira_status ANIRA_CALL anira_processor_output_tensor(const anira_proc
  * stream (its overlap ahead of its hop) clipped to the job: a window that starts ahead
  * of the job's first element (the zero history of a job's first window) has a view
  * shorter than its model end, at offset above 0, and a window past the job's end (a tail
- * flush) a view of a Time extent 0. A Buffer input's view, in a model without a Streamed
- * tensor (one inference per job), is the job's whole tensor at offset 0 (shorter than
- * its model end where ANIRA_PAD_ZEROS padded the job). The model end
+ * flush) a view of a Time extent 0; a continued job's (ANIRA_JOB_STREAM_CONTINUE) is the
+ * window's span of its stream's ring (anira's memory, time-major), clipped to the stream
+ * likewise, which the windows of other jobs read too: the processor reads an input's
+ * view and never writes it. A Buffer input's view, in a model without a Streamed tensor
+ * (one inference per job), is the job's whole tensor at offset 0 (shorter than its model
+ * end where ANIRA_PAD_ZEROS padded the job). The model end
  * (anira_processor_input_tensor) is zeros outside the part the view fills when
  * pre_process starts; the processor writes that part, in the spec's dtype, converting
  * from the view's (anira_handler_submit takes a tensor of another dtype than the spec's
@@ -641,6 +644,37 @@ ANIRA_API anira_status ANIRA_CALL anira_processor_output_view(const anira_proces
                                                               uint32_t slot,
                                                               anira_tensor* out,
                                                               int64_t* offset) ANIRA_NOEXCEPT ANIRA_NONBLOCKING;
+
+/**
+ * @brief Fills the chunk's continuity (D32), what its engine call carries too: its index in its
+ * stream (a Hard session's chunks since its prepare or its last reset; an Async job's
+ * window in its stream) and whether a break comes ahead of it (hops a Hard session
+ * dropped under overload (no free chunk), or a chunk of it that found no room on the run
+ * list, failed its pre_process or found no room in its call's batch (those complete as
+ * zeros); a chunk that skips its inference after it was formed (a failed
+ * before_inference, a stop) is no break the next chunk carries, and one that carried the
+ * bit takes it along: no engine call sees that break, only this chunk's phases that ran;
+ * the first window of the continued job that reports a loss of its stream
+ * (anira_ticket_info.discontinuity: the first window behind a continued job of the
+ * stream that ended cancelled or failed, the stream going on)). A processor that keeps
+ * state of its own across chunks starts it over at a break, if it wants to; the declared
+ * state carries on as the windows that ran left it. In every phase of a chunk; a reset
+ * call, which runs on no chunk, answers 0 and 0.
+ * @param ctx The context the phase callback received.
+ * @param sequence Receives the chunk's index in its stream, as anira_engine_ctx.sequence
+ *        carries it; 0 whenever the status is not ANIRA_OK.
+ * @param discontinuity Receives 1 where a break comes ahead of the chunk
+ *        (ANIRA_ENGINE_CALL_DISCONTINUITY in its engine call's flags), else 0; 0
+ *        whenever the status is not ANIRA_OK.
+ * @return ANIRA_OK; ANIRA_ERROR_INVALID_ARGUMENT for a NULL ctx, a ctx without a frame, or a
+ *         NULL sequence or discontinuity (recorded).
+ * @par Thread contract
+ * [driver-thread | inference-thread] [callback-safe] ANIRA_NONBLOCKING
+ * @since ABI 0.5
+ */
+ANIRA_API anira_status ANIRA_CALL anira_processor_continuity(const anira_processor_ctx* ctx,
+                                                             uint32_t* sequence,
+                                                             anira_bool* discontinuity) ANIRA_NOEXCEPT ANIRA_NONBLOCKING;
 
 /**
  * @brief Fills the pair of the engine of the plan the chunk was submitted under (anira_engine's

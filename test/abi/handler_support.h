@@ -45,6 +45,7 @@
 
 #include "../../extras/models/model_files.h"
 #include "../support/file_contracts.h"
+#include "../support/guarded_host.h"
 #include "../support/log_record_collector.h"
 #include "capi/handler.h"
 #include "capi/handles.h"
@@ -1037,11 +1038,7 @@ inline void wait_for_available(anira_handler* handler, size_t expected, uint32_t
     }
 }
 
-/// After a process form: the call popped one block and its inference pushes one hop back,
-/// so "available returns to prev" means the block's inference completed and was collected.
-inline void wait_for_block(anira_handler* handler, size_t prev, uint32_t slot = 0) {
-    wait_for_available(handler, prev, slot);
-}
+// After a process form: wait_for_block, below session_of, whose lookup its timeout report reads.
 
 /// After a push: the inference of the pushed block adds one hop to the ring.
 inline void wait_for_push(anira_handler* handler, size_t prev, size_t block) {
@@ -1101,10 +1098,12 @@ inline void expect_all(std::span<const float> block, float value, const char* wh
     }
 }
 
-/// White-box: the session the handler's manager holds, found through the core's list.
-inline std::shared_ptr<anira::SessionElement> session_of(const anira_handler* handler) {
+/// White-box: the session the handler's manager holds, found through the core's list, and how
+/// many registered sessions carry its id (matches). Records nothing: session_of checks matches.
+inline std::shared_ptr<anira::SessionElement> find_session(const anira_handler* handler,
+                                                           size_t& matches) {
     std::shared_ptr<anira::SessionElement> found;
-    size_t matches = 0;
+    matches = 0;
     if (handler != nullptr && handler->m_manager != nullptr) {
         const int session_id = handler->m_manager->get_session_id();
         for (const auto& session : anira::Core::get_sessions()) {
@@ -1114,8 +1113,96 @@ inline std::shared_ptr<anira::SessionElement> session_of(const anira_handler* ha
             }
         }
     }
+    return found;
+}
+
+/// White-box: the session the handler's manager holds, found through the core's list.
+inline std::shared_ptr<anira::SessionElement> session_of(const anira_handler* handler) {
+    size_t matches = 0;
+    std::shared_ptr<anira::SessionElement> found = find_session(handler, matches);
     EXPECT_EQ(matches, 1U) << "the handler's session is not registered exactly once";
     return found;
+}
+
+/// After a process form: the call popped one block and its inference pushes one hop back, so
+/// "available returns to prev" means the block's inference completed and was collected. It waits
+/// until the ring holds prev samples or more: a block whose inference came back late (after the
+/// wait for it timed out) is collected beside the next block's, and fails the test once, at its
+/// own timeout, not again here. More than prev without such an earlier failure is one.
+///
+/// A timeout says what the scheduler showed meanwhile, so that a recurrence names its mechanism
+/// (lane S's macOS-universal-static leg stalled one CNN block past k_wait_s once, in the x86_64
+/// slice's single-process pass, #349): the realtime run list's units posted, threads asleep and
+/// kernel wakes; the session's chunks on its ring (no thread took them) and in flight (a thread
+/// took them: inside the engine, for a session without a processor), and its chunks done but not
+/// collected; and when, into the wait, a chunk was last seen to go in flight. A chunk on the ring
+/// while a thread sleeps and no unit is posted is a lost wakeup; one in flight since early in the
+/// wait is a slow inference. anira counts no engine calls of a built-in engine: the chunks in
+/// flight stand for the call in progress.
+inline void wait_for_block(anira_handler* handler, size_t prev, uint32_t slot = 0) {
+    using Clock = std::chrono::steady_clock;
+    const auto start = Clock::now();
+    size_t matches = 0;
+    const std::shared_ptr<anira::SessionElement> session = find_session(handler, matches);
+    int in_flight = 0;
+    size_t on_ring = 0;
+    std::optional<Clock::duration> went_in_flight;  // the last 0 -> >0 the wait saw
+    for (;;) {
+        const size_t have = available(handler, slot);
+        if (have >= prev) {
+            if (have != prev && !::testing::Test::HasFailure()) {
+                ADD_FAILURE() << "the ring holds " << have << " samples, more than the " << prev
+                              << " one block's inference returns it to";
+            }
+            return;
+        }
+        const auto now = Clock::now();
+        if (session != nullptr && matches == 1) {
+            const int seen = session->m_active_inferences->load(std::memory_order::relaxed);
+            if (seen > 0 && in_flight == 0) { went_in_flight = now - start; }
+            in_flight = seen;
+            on_ring = session->m_actor.size();
+        }
+        if (now > start + std::chrono::seconds(k_wait_s)) {
+            size_t in_use = 0;
+            size_t done = 0;
+            if (session != nullptr && matches == 1) {
+                for (const auto& chunk : session->m_struct_pool) {
+                    if (chunk->m_free.load(std::memory_order::relaxed)) { continue; }
+                    ++in_use;
+                    if (chunk->m_completion.done()) { ++done; }
+                }
+            }
+            const uint32_t units = anira::Core::num_realtime_units();
+            const uint32_t sleepers = anira::Core::num_realtime_sleepers();
+            const char* verdict = "neither a chunk on the ring nor one in flight";
+            if (on_ring > 0 && in_flight == 0 && units == 0 && sleepers > 0) {
+                verdict =
+                    "a chunk waits on the ring while a thread sleeps and no unit is posted: "
+                    "a lost wakeup";
+            } else if (on_ring > 0 && in_flight == 0) {
+                verdict = "a chunk waits on the ring and no thread runs it";
+            } else if (in_flight > 0) {
+                verdict = "a chunk is in flight: a slow inference, or a thread stalled in it";
+            }
+            const auto ms = [](Clock::duration d) {
+                return std::chrono::duration_cast<std::chrono::milliseconds>(d).count();
+            };
+            FAIL() << "timeout while waiting for " << prev << " available samples (have " << have
+                   << "); realtime run list: " << units << " units posted, " << sleepers
+                   << " threads asleep, " << anira::Core::num_realtime_wake_calls()
+                   << " kernel wakes; the session ("
+                   << (matches == 1 ? "found" : "not found exactly once") << "): " << on_ring
+                   << " chunks on its ring, " << in_flight << " in flight, " << in_use
+                   << " structs in use (" << done << " done, not collected); a chunk went in "
+                   << "flight "
+                   << (went_in_flight.has_value()
+                           ? std::to_string(ms(*went_in_flight)) + " ms into the wait"
+                           : std::string("at no point of the wait"))
+                   << ": " << verdict;
+        }
+        std::this_thread::sleep_for(std::chrono::microseconds(10));
+    }
 }
 
 /// The core freed, so the test starts with no model's figure (Core's figure index, which lives
@@ -1286,8 +1373,15 @@ private:
     void one_block(size_t index) {
         // Block 0 of the ramp starts at sample 0, which no factor shows on: the ramp starts
         // at block 1.
-        std::vector<float> block = ramp(index + 1, m_block);
-        const std::vector<float> expected = m_line.next(block);
+        const std::vector<float> input = ramp(index + 1, m_block);
+        const std::vector<float> expected = m_line.next(input);
+        // The call's memory, in place, on guarded pages (#340): writable for the call, read-only
+        // from its return. A write into it from anywhere but the call faults with the writer's
+        // backtrace; a check that reads it differently twice read it wrong, since nothing can
+        // have written it in between (the macOS x86_64 single-process pass saw a block wrong
+        // at the check and right a moment later).
+        GuardedFloats block(m_block, 0.0F);
+        std::ranges::copy(input, block.data());
         const std::array<float*, 1> planes{block.data()};
         const std::array<int64_t, 2> shape{1, static_cast<int64_t>(m_block)};
         anira_tensor io{};
@@ -1308,9 +1402,11 @@ private:
             m_entry == Entry::Process
                 ? anira_handler_process(m_handler, &io, 0, &io, 0, &delivered)
                 : anira_handler_process_wait(m_handler, &io, 0, &io, 0, &delivered, timeout_ms);
+        block.seal();
         m_inside.store(false, std::memory_order_release);
         m_statuses.push_back(status);
-        m_factors.push_back(factor_of(block, expected, index));
+        m_sealed = block.sealed();
+        m_factors.push_back(factor_of({block.data(), block.size()}, expected, index));
         if (m_entry != Entry::Process || status != ANIRA_OK) { return; }
         // The block's inference, collected, before the next call: the stream stays complete.
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(k_wait_s);
@@ -1394,11 +1490,17 @@ private:
             }
             ++off;
         }
+        // Read again for this record: on a sealed block nothing can have written it since the
+        // check, so a record that finds no sample off says the check's read went wrong (#340).
+        const char* reread = off == 0 && m_sealed
+                                 ? "; the block was read-only since the call returned: the "
+                                   "check read it wrong"
+                                 : "";
         note_break(index,
                    std::string(what) + " (out[0] " + value(out[0]) + ", expected[0] " +
                        value(expected[0]) + ", factor " + value(factor) + "; " +
                        std::to_string(off) + " of " + std::to_string(out.size()) +
-                       " samples off:" + samples + ")");
+                       " samples off:" + samples + ")" + reread);
     }
 
     void note_break(size_t index, const std::string& what) {
@@ -1417,6 +1519,7 @@ private:
     std::atomic<size_t> m_done{0};
     // The thread's own, read by the test while it is parked.
     bool m_stuck = false;
+    bool m_sealed = false;  ///< whether the block being checked is read-only (GuardedFloats)
     std::vector<anira_status> m_statuses;
     std::vector<float> m_factors;
     size_t m_broken = 0;

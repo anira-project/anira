@@ -165,6 +165,7 @@ anira_add_test_binary(test_scheduler WHITE_BOX
 	scheduler/test_InferenceThread.cpp
 	scheduler/test_Actor.cpp
 	scheduler/test_HardShares.cpp
+	scheduler/test_JobStream.cpp
 	scheduler/test_JobTable.cpp
 	scheduler/test_Reserve.cpp
 	scheduler/test_RunList.cpp
@@ -210,9 +211,11 @@ if(NOT TANH_OPERATING_SYSTEM MATCHES "^(Android|iOS|Emscripten)$")
 endif()
 
 anira_add_test_binary(test_platform WHITE_BOX
+	platform/test_MemoryOrder.cpp
 	platform/test_MemoryProbe.cpp
 )
-# The unified-memory probe (src/platform/memory_probe.h) on the machine the suite runs on.
+# The unified-memory probe (src/platform/memory_probe.h) on the machine the suite runs on, and
+# whether that machine keeps the C++ memory model for the binary's code (test_MemoryOrder.cpp).
 
 anira_add_test_binary(test_engines WHITE_BOX
 	engines/test_Adapter.cpp
@@ -285,6 +288,9 @@ anira_add_test_binary(test_abi WHITE_BOX
 	abi/test_Tensor.cpp
 	abi/test_Compat.cpp
 	abi/test_Jobs.cpp
+	abi/test_JobDeadlines.cpp
+	abi/test_JobAdmission.cpp
+	abi/test_JobAccounting.cpp
 	abi/test_JobWindows.cpp
 	abi/test_OfflineOracle.cpp
 	abi/test_JobSelection.cpp

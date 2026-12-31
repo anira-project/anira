@@ -607,7 +607,10 @@ typedef enum anira_rt_verdict {
 #endif
     /**
      * No pass and no measured figure (an explicit budget with ANIRA_WARMUP_NONE or FIXED 0):
-     * rt_factor is the declared budget's, a statement about the contract, not the machine.
+     * rt_factor is the declared budget's, a statement about the contract, not the machine. An
+     * Async plan without a figure: its contract has no deadline, or the plan is dynamic (its
+     * jobs set their extents, or an output is data-dependent), which no warm-up measures and
+     * admission never cancels; rt_factor is 0.
      */
     ANIRA_RT_UNMEASURED = 0,
     /**
@@ -825,8 +828,24 @@ typedef enum anira_late_policy : int32_t {
 #else
 typedef enum anira_late_policy {
 #endif
-    ANIRA_LATE_FINISH = 0,  /**< Finish it anyway (default). */
-    ANIRA_LATE_DROP = 1,  /**< Cancel at chunk boundaries; enables admission control at dispatch. */
+    /**
+     * Run every window of the job to its end (default): a job that ends past its deadline ends
+     * ANIRA_TICKET_LATE, one that ends within it ANIRA_TICKET_DONE.
+     */
+    ANIRA_LATE_FINISH = 0,
+    /**
+     * Cancel the job at its first chunk boundary past its deadline (the start of one of its
+     * windows, its first included): ANIRA_TICKET_CANCELLED with ANIRA_ERROR_DEADLINE, the
+     * windows before the boundary written and a running one finished; a job whose last window
+     * ends past the deadline has no boundary left and ends ANIRA_TICKET_LATE. And at admission:
+     * when a thread is about to start a job's first window, a job whose plan has a figure (one
+     * window's inference, measured by the warm-up of a prepare under a contract deadline:
+     * anira_plan_info.measured_ms) is cancelled if its projected end, now + figure *
+     * ceil(windows / parallel), lies past its deadline, ANIRA_TICKET_CANCELLED with
+     * ANIRA_ERROR_DEADLINE, no window run. A plan without a figure (a dynamic one, whose jobs
+     * set their extents, or a contract without a deadline) is cancelled at boundaries only.
+     */
+    ANIRA_LATE_DROP = 1,
     ANIRA_LATE_POLICY_FORCE32 = 0x7fffffff
 } anira_late_policy;
 
@@ -1291,7 +1310,13 @@ typedef enum anira_ticket_status {
 #endif
     ANIRA_TICKET_PENDING = 0,  /**< Submitted, not ended. */
     ANIRA_TICKET_DONE = 1,  /**< Completed, within its deadline or without one. */
-    ANIRA_TICKET_LATE = 2,  /**< Completed past its deadline, under ANIRA_LATE_FINISH. */
+    /**
+     * Completed past its deadline, its outputs written: judged by its end
+     * (anira_ticket_info.end_ms past deadline_ms), under ANIRA_LATE_FINISH, and under
+     * ANIRA_LATE_DROP for a job whose last window ended past it (no chunk boundary was left to
+     * cancel it at).
+     */
+    ANIRA_TICKET_LATE = 2,
     /**
      * Cancelled before it completed: by ANIRA_LATE_DROP at a chunk boundary or at admission
      * (ANIRA_ERROR_DEADLINE), by the host's anira_handler_ticket_cancel, by the removal of its
@@ -1337,7 +1362,9 @@ typedef enum anira_job_stream {
     /**
      * The job continues the handler's stream: it runs with the declared state the stream's
      * previous job left, a stateful model's jobs starting one at a time in submit order. The
-     * first job of a prepare continues nothing and starts from zeros.
+     * first job of a prepare continues nothing and starts from zeros. A job of a model whose
+     * Streamed anchor is an input carries the Streamed history too: its Streamed inputs go into
+     * the stream's ring at submit and its windows span jobs (anira_handler_submit).
      */
     ANIRA_JOB_STREAM_CONTINUE = 1,
     ANIRA_JOB_STREAM_FORCE32 = 0x7fffffff
@@ -1651,6 +1678,25 @@ typedef enum anira_phase {
  * slots. For a processor the bit is informational.
  */
 #define ANIRA_PREPARE_OWN_EXECUTOR 4u
+
+/**
+ * @brief anira_engine_ctx.flags bit (D32): a break comes ahead of the chunk in its stream,
+ * chunks between the one before it and this one having not run, which an engine that
+ * keeps state across calls may want to know of, to start it over. Under a Hard contract:
+ * hops a Hard session dropped under overload (no free chunk), or a chunk of it that
+ * found no room on the run list, failed its pre_process or found no room in its call's
+ * batch (those complete as zeros); a chunk that skips its inference after it was formed
+ * (a failed before_inference, a stop) is no break the next chunk carries, and one that
+ * carried the bit takes it along: no engine call sees that break, only the processor
+ * phases of the chunk that ran. Under an Async one: the first window of the continued
+ * job that reports a loss of its stream (anira_ticket_info.discontinuity: the first
+ * window behind a continued job of the stream that ended cancelled or failed); the
+ * stream goes on, the lost job's input its history, the declared state as the windows
+ * that ran left it. The sequence counts on across a break under Hard
+ * (anira_engine_ctx.sequence: dropped hops are no chunks) and skips the lost job's
+ * windows under Async. The processor's twin: anira_processor_continuity.
+ */
+#define ANIRA_ENGINE_CALL_DISCONTINUITY 2u
 
 /**
  * @brief anira_engine_ctx.flags bit: the call runs on the executor of the handler's own that

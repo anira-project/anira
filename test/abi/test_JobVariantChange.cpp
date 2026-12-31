@@ -126,13 +126,19 @@ void ANIRA_CALL count_wake(anira_handler* /*handler*/,
     wakes.m_calls.fetch_add(1);
 }
 
-/// A job's options, destroyed with the object: the variant it chooses (none: the selection's), and
-/// a wake that counts into `wakes` (none for NULL). The options borrow the extension's record,
-/// which the object holds.
+/// A job's options, destroyed with the object: the variant it chooses (none: the selection's), a
+/// wake that counts into `wakes` (none for NULL), and whether the job continues the handler's
+/// stream (ANIRA_JOB_STREAM_CONTINUE). The options borrow the extension's record, which the object
+/// holds.
 class Options {
 public:
-    explicit Options(std::optional<uint32_t> variant = std::nullopt, Wakes* wakes = nullptr) {
+    explicit Options(std::optional<uint32_t> variant = std::nullopt,
+                     Wakes* wakes = nullptr,
+                     bool continued = false) {
         EXPECT_EQ(anira_job_options_create(&m_options, nullptr), ANIRA_OK);
+        if (continued) {
+            EXPECT_EQ(anira_job_options_set_stream(m_options, ANIRA_JOB_STREAM_CONTINUE), ANIRA_OK);
+        }
         if (variant.has_value()) {
             m_variant.variant = *variant;
             EXPECT_EQ(anira_job_options_set_ext(m_options, &m_variant.header), ANIRA_OK);
@@ -468,6 +474,112 @@ TEST(AbiJobVariantChange, ARemovalCutsAStreamedJobBehindItsWindowInFlight) {
     EXPECT_EQ(counts.pending, 0U);
     for (const anira_ticket ticket : {streamed.m_ticket, queued.m_ticket, other.m_ticket}) {
         EXPECT_EQ(anira_handler_ticket_close(rig.h(), ticket), ANIRA_OK);
+    }
+}
+
+// A removal of the variant of continued jobs (#351 beside #359): their windows' output is a loss of
+// the stream, which goes on, their input in its ring. A continued job of the variant with a window
+// in flight is cut behind it, a queued one ends at once; the stream's next job, on another
+// variant, reports the break once (anira_ticket_info.discontinuity, its sequence past the removed
+// jobs' windows), and the job behind it reports none.
+TEST(AbiJobVariantChange, ARemovalOfContinuedJobsIsALossTheNextJobReports) {
+    Rig rig(/*parallel=*/1, /*max_tickets=*/8, ANIRA_SCHEDULING_REALTIME, k_hop);
+    ASSERT_EQ(rig.m_status, ANIRA_OK) << rig.m_message;
+    const Options removed_variant(1U, nullptr, /*continued=*/true);
+    const Options selected(std::nullopt, nullptr, /*continued=*/true);
+
+    // The stream's first job, of the variant, three windows, its first held at the gate; one of
+    // one window behind it.
+    rig.m_engine.m_gate_open.store(false);
+    rig.m_engine.m_gated_factor.store(k_removed_factor);
+    Stretch cut;
+    ASSERT_EQ(submit_stretch(rig.h(), cut, k_hop * 3, removed_variant), ANIRA_OK);
+    ASSERT_TRUE(eventually([&] { return rig.m_engine.m_at_gate.load() == 1; }));
+    Stretch queued;
+    ASSERT_EQ(submit_stretch(rig.h(), queued, k_hop, removed_variant), ANIRA_OK);
+
+    Remover remover(rig.h());
+    EXPECT_TRUE(eventually([&] {
+        return anira_handler_ticket_status(rig.h(), queued.m_ticket) != ANIRA_TICKET_PENDING;
+    })) << "the removal did not end the queued job";
+    rig.m_engine.m_gate_open.store(true);
+    EXPECT_EQ(remover.join(), ANIRA_OK);
+    for (const Stretch* removed : {&cut, &queued}) {
+        EXPECT_EQ(wait_ended(rig.h(), removed->m_ticket), ANIRA_TICKET_CANCELLED);
+        EXPECT_EQ(error_of(rig.h(), removed->m_ticket).status, ANIRA_ERROR_NOT_FOUND);
+    }
+    EXPECT_EQ(info_of(rig.h(), cut.m_ticket).chunks_done, 1U);
+
+    // The stream goes on, on variant 0: its next job reports the break, the one behind it none.
+    Stretch next;
+    ASSERT_EQ(submit_stretch(rig.h(), next, k_hop, selected), ANIRA_OK);
+    ASSERT_EQ(wait_ended(rig.h(), next.m_ticket), ANIRA_TICKET_DONE);
+    const anira_ticket_info reported = info_of(rig.h(), next.m_ticket);
+    EXPECT_EQ(reported.discontinuity, 1U);
+    EXPECT_EQ(reported.sequence, 4U) << "behind the removed jobs' four windows";
+    EXPECT_EQ(next.m_out.at(0), 2.0F);
+    Stretch behind;
+    ASSERT_EQ(submit_stretch(rig.h(), behind, k_hop, selected), ANIRA_OK);
+    ASSERT_EQ(wait_ended(rig.h(), behind.m_ticket), ANIRA_TICKET_DONE);
+    EXPECT_EQ(info_of(rig.h(), behind.m_ticket).discontinuity, 0U) << "one report per loss";
+    EXPECT_EQ(info_of(rig.h(), behind.m_ticket).sequence, 5U);
+    for (const Stretch* job : {&cut, &queued, &next, &behind}) {
+        EXPECT_EQ(anira_handler_ticket_close(rig.h(), job->m_ticket), ANIRA_OK);
+    }
+}
+
+// The review of #349's lane-end merge (S1): in a session whose windows run in parallel a job ahead
+// of the job that reported a break may end behind the report, and its loss is part of that break.
+// Here the removal cuts a continued job with two windows in flight and ends the two queued behind
+// it at once; one window passes, the stream's next job (variant 0) runs on the thread it freed and
+// reports the break; the cut job ends behind its last window, and its loss, ahead of the report,
+// is no second break for the job behind.
+TEST(AbiJobVariantChange, ALossAheadOfAReportOfItsStreamIsNotReportedAgain) {
+    Rig rig(/*parallel=*/2, /*max_tickets=*/8, ANIRA_SCHEDULING_REALTIME, k_hop);
+    ASSERT_EQ(rig.m_status, ANIRA_OK) << rig.m_message;
+    const Options removed_variant(1U, nullptr, /*continued=*/true);
+    const Options selected(std::nullopt, nullptr, /*continued=*/true);
+
+    rig.m_engine.m_gate_open.store(false);
+    rig.m_engine.m_gated_factor.store(k_removed_factor);
+    Stretch cut;
+    ASSERT_EQ(submit_stretch(rig.h(), cut, k_hop * 3, removed_variant), ANIRA_OK);
+    ASSERT_TRUE(eventually([&] { return rig.m_engine.m_at_gate.load() == 2; }))
+        << "two windows of the job in flight";
+    Stretch first;
+    Stretch second;
+    ASSERT_EQ(submit_stretch(rig.h(), first, k_hop, removed_variant), ANIRA_OK);
+    ASSERT_EQ(submit_stretch(rig.h(), second, k_hop, removed_variant), ANIRA_OK);
+
+    Remover remover(rig.h());
+    EXPECT_TRUE(eventually([&] {
+        return anira_handler_ticket_status(rig.h(), first.m_ticket) != ANIRA_TICKET_PENDING &&
+               anira_handler_ticket_status(rig.h(), second.m_ticket) != ANIRA_TICKET_PENDING;
+    })) << "the removal did not end the queued jobs";
+    // One window of the cut job passes; the stream's next job runs on the thread it freed.
+    rig.m_engine.m_gate_passes.store(1);
+    Stretch next;
+    ASSERT_EQ(submit_stretch(rig.h(), next, k_hop, selected), ANIRA_OK);
+    ASSERT_EQ(wait_ended(rig.h(), next.m_ticket), ANIRA_TICKET_DONE);
+    const anira_ticket_info reported = info_of(rig.h(), next.m_ticket);
+    EXPECT_EQ(reported.discontinuity, 1U);
+    EXPECT_EQ(reported.sequence, 5U);
+    EXPECT_EQ(anira_handler_ticket_status(rig.h(), cut.m_ticket), ANIRA_TICKET_PENDING)
+        << "the cut job still has a window in flight";
+
+    // Its last window ends it behind the report: its loss lies ahead of the reporter.
+    rig.m_engine.m_gate_open.store(true);
+    EXPECT_EQ(remover.join(), ANIRA_OK);
+    EXPECT_EQ(wait_ended(rig.h(), cut.m_ticket), ANIRA_TICKET_CANCELLED);
+    EXPECT_EQ(info_of(rig.h(), cut.m_ticket).chunks_done, 2U);
+    Stretch behind;
+    ASSERT_EQ(submit_stretch(rig.h(), behind, k_hop, selected), ANIRA_OK);
+    ASSERT_EQ(wait_ended(rig.h(), behind.m_ticket), ANIRA_TICKET_DONE);
+    const anira_ticket_info after = info_of(rig.h(), behind.m_ticket);
+    EXPECT_EQ(after.discontinuity, 0U) << "the late loss is part of the break reported";
+    EXPECT_EQ(after.sequence, 6U);
+    for (const Stretch* job : {&cut, &first, &second, &next, &behind}) {
+        EXPECT_EQ(anira_handler_ticket_close(rig.h(), job->m_ticket), ANIRA_OK);
     }
 }
 

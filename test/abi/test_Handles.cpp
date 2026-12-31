@@ -16,6 +16,7 @@
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -984,6 +985,28 @@ TEST(AbiContract, HardAndAsyncGateTheirSetters) {
     EXPECT_EQ(async_contract->asynchronous()->m_window_max, ANIRA_UNBOUNDED);
     EXPECT_EQ(anira_contract_async_set_window_max(hard, 48000), ANIRA_ERROR_WRONG_CONTRACT);
     EXPECT_EQ(anira_contract_async_set_window_max(nullptr, 48000), ANIRA_ERROR_INVALID_ARGUMENT);
+    // The host's block maximum: none (0) until set, a count up to 2^53 - 1 or 0 again; a negative
+    // value or one past the bound is refused and leaves the stored one.
+    EXPECT_EQ(async_contract->asynchronous()->m_host_block_max, 0);
+    EXPECT_EQ(anira_contract_async_set_host_block_max(async_contract, 1024), ANIRA_OK);
+    EXPECT_EQ(anira_contract_async_set_host_block_max(async_contract, -1),
+              ANIRA_ERROR_INVALID_ARGUMENT);
+    EXPECT_EQ(anira_contract_async_set_host_block_max(async_contract, int64_t{1} << 53),
+              ANIRA_ERROR_INVALID_ARGUMENT);
+    EXPECT_EQ(async_contract->asynchronous()->m_host_block_max, 1024) << "a refusal leaves it";
+    EXPECT_EQ(anira_contract_async_set_host_block_max(async_contract, (int64_t{1} << 53) - 1),
+              ANIRA_OK);
+    EXPECT_EQ(anira_contract_async_set_host_block_max(async_contract, 0), ANIRA_OK);
+    EXPECT_EQ(async_contract->asynchronous()->m_host_block_max, 0) << "none again";
+    EXPECT_EQ(anira_contract_async_set_host_block_max(hard, 1024), ANIRA_ERROR_WRONG_CONTRACT);
+    EXPECT_EQ(anira_contract_async_set_host_block_max(nullptr, 1024), ANIRA_ERROR_INVALID_ARGUMENT);
+    int64_t host_block_max = 7;
+    EXPECT_EQ(anira_contract_async_host_block_max(async_contract, &host_block_max), ANIRA_OK);
+    EXPECT_EQ(host_block_max, 0);
+    EXPECT_EQ(anira_contract_async_host_block_max(hard, &host_block_max),
+              ANIRA_ERROR_WRONG_CONTRACT);
+    EXPECT_EQ(anira_contract_async_host_block_max(async_contract, nullptr),
+              ANIRA_ERROR_INVALID_ARGUMENT);
     EXPECT_EQ(anira_contract_set_edge_cost(async_contract, ANIRA_EDGE_ZERO_COPY), ANIRA_OK);
     EXPECT_EQ(anira_contract_set_edge_cost(hard, bad_enum<anira_edge_class>(4)),
               ANIRA_ERROR_INVALID_ARGUMENT);
@@ -1200,7 +1223,7 @@ TEST(AbiJobOptions, ScalarsAndBorrowedExtensions) {
     anira_job_options* options = nullptr;
     anira_error err = ANIRA_ERROR_INIT;
     ASSERT_EQ(anira_job_options_create(&options, &err), ANIRA_OK);
-    EXPECT_TRUE(options->m_tail_flush);
+    EXPECT_FALSE(options->m_tail_flush.has_value()) << "unset: the job's stream decides";
     const std::array<int64_t, 2> trims{-1, 128};
     EXPECT_EQ(anira_job_options_set_head_trim(options, 2, trims.data()), ANIRA_OK);
     EXPECT_EQ(options->m_head_trim.size(), 2u);
@@ -1209,7 +1232,7 @@ TEST(AbiJobOptions, ScalarsAndBorrowedExtensions) {
               ANIRA_ERROR_INVALID_ARGUMENT);
     EXPECT_EQ(anira_job_options_set_head_trim(options, 1, nullptr), ANIRA_ERROR_INVALID_ARGUMENT);
     EXPECT_EQ(anira_job_options_set_tail_flush(options, 0), ANIRA_OK);
-    EXPECT_FALSE(options->m_tail_flush);
+    EXPECT_EQ(options->m_tail_flush, std::optional<bool>(false));
     EXPECT_EQ(options->m_pad, ANIRA_PAD_REJECT) << "the default";
     EXPECT_EQ(anira_job_options_set_pad(options, ANIRA_PAD_ZEROS), ANIRA_OK);
     EXPECT_EQ(anira_job_options_set_pad(options, bad_enum<anira_pad_policy>(2)),

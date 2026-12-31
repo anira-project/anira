@@ -1,6 +1,7 @@
 #include "Core.h"
 
 #include <anira/abi/config.h>
+#include <anira/abi/core.h>
 #include <anira/abi/engine.h>
 #include <anira/abi/enums.h>
 #include <anira/abi/export.h>
@@ -1886,7 +1887,8 @@ bool Core::release_core_if_idle() {
     // User-managed threads (make_inference_thread) reference the run lists inside the core from
     // their making to their destruction (RunLists::m_objects), whatever work they take; a
     // registered context or handler is a user; on WebAssembly a Worker may still be inside its
-    // loop after the main instance stopped it.
+    // loop after the main instance stopped it (not one stop() terminated there: its loop counts
+    // dropped at the termination).
     if (!state.m_sessions.empty() || state.m_num_contexts > 0 || state.m_num_handlers > 0 ||
         any_group_threads(state.m_groups) ||
         state.m_lists.m_objects.load(std::memory_order::seq_cst) > 0 ||
@@ -2105,6 +2107,8 @@ void Core::new_data_submitted(const std::shared_ptr<SessionElement>& session,
                 }
             }
             stream.owe_fills(dropped);
+            // A break ahead of the next chunk (D32): its engine and processor see the bit.
+            stream.m_discontinuity = true;
             static_cast<void>(session->m_rt->record_drop());
             ANIRA_LOG_RT_WARNING_ONCE(RtSite::NoFreeSlot,
                                       log_group::k_core,
@@ -2121,6 +2125,7 @@ void Core::new_data_submitted(const std::shared_ptr<SessionElement>& session,
             if (formed < stream.m_batch.size()) {
                 stream.m_batch[formed] = chunk;
             } else {
+                stream.m_discontinuity = true;  // its zeros: a break ahead of the next (D32)
                 session->complete_with_zeros(session->m_struct_pool[chunk->m_entry]);
             }
         }
@@ -2458,6 +2463,10 @@ SessionElement::ThreadSafeStruct* Core::pre_process(
             // plan's, from the chunk's copy.
             session->m_struct_pool[i]->m_state_epoch =
                 session->stamp_state_epoch(session->m_struct_pool[i]->m_variant);
+            // Its continuity (D32): its index in the stream and a break ahead of it.
+            session->m_struct_pool[i]->m_sequence = stream.m_chunk_sequence++;
+            session->m_struct_pool[i]->m_discontinuity =
+                std::exchange(stream.m_discontinuity, false);
             const anira_status formed =
                 session->m_processor.pre_process(*session->m_struct_pool[i]);
             // A reset inside the pre_process (a processor that calls anira_handler_reset, on this
@@ -2476,7 +2485,9 @@ SessionElement::ThreadSafeStruct* Core::pre_process(
                 // kept the input rings aligned) left no model input for this chunk: it keeps its
                 // struct and timestamp and completes as zeros at its stream position without
                 // being pushed, the path a ring without room takes, so exactly one chunk was
-                // consumed and exactly one (silent) chunk will be produced.
+                // consumed and exactly one (silent) chunk will be produced. Its zeros are a break
+                // ahead of the next chunk (D32).
+                if (formed != ANIRA_OK && !reset_inside) { stream.m_discontinuity = true; }
                 session->complete_with_zeros(session->m_struct_pool[i]);
             } else if (session->on_driver_thread()) {
                 // A session on the driver thread (inline or hybrid execution): the chunk stays
@@ -2530,6 +2541,11 @@ bool Core::push_chunk(const std::shared_ptr<SessionElement>& session,
                                 log_group::k_core,
                                 "A chunk found no room on its session's ring of the run list! "
                                 "Dropping the inference and zero-filling its output.");
+        // A break ahead of the next chunk (D32), as hops dropped under overload are (a stream's
+        // chunk; a warm-up's runs on no stream).
+        if (!chunk->m_timed && session->has_hard_stream()) {
+            session->hard_stream().m_discontinuity = true;
+        }
         session->complete_with_zeros(chunk);
         return false;
     }
@@ -2571,7 +2587,9 @@ struct RemovedPlans {
 /// behind the last of them, on its inference thread, its wake there (JobTable::end_unclaimed).
 bool withdraw_removed(void* context, const scheduler::ChunkRef& ref) noexcept {
     const RemovedPlans& removed = *static_cast<const RemovedPlans*>(context);
-    if (!ref.job()) { return false; }
+    // A warm-up's reference names no ticket's slot (JobTable::k_warm_up_slot): it stays, and its
+    // pass waits for it (a removal and a pass are never on one handler at once).
+    if (!ref.job() || ref.m_entry == scheduler::JobTable::k_warm_up_slot) { return false; }
     const SessionElement::PlanSlot* const plan =
         removed.m_table->pending_plan(ref.m_entry, ref.generation());
     if (plan == nullptr ||
@@ -2581,7 +2599,10 @@ bool withdraw_removed(void* context, const scheduler::ChunkRef& ref) noexcept {
                              })) {
         return false;
     }
-    removed.m_table->end_unclaimed(ref.m_entry, ref.generation(), scheduler::JobError::Removed);
+    removed.m_table->end_unclaimed(ref.m_entry,
+                                   ref.generation(),
+                                   scheduler::JobError::Removed,
+                                   ref.several_windows());
     return true;
 }
 
@@ -2738,7 +2759,8 @@ anira_status Core::call_engine(const SessionElement& session,
 
     // The engine context of the chunk, on this stack for the duration of the call: the
     // struct's descriptor arrays in slot order (State tensors included), the chunk's entry,
-    // its ticket (an Async job's; none under the Hard contract), no per-call flags; the prepared
+    // its ticket (an Async job's; none under the Hard contract), its continuity (D32: its index
+    // in its stream, a break ahead of it as the one call flag anira sets here); the prepared
     // handle writes the loaded pointer, the claimed slot and the own-executor bit into its own
     // copy.
     anira_engine_ctx ctx{};
@@ -2747,7 +2769,9 @@ anira_status Core::call_engine(const SessionElement& session,
     ctx.num_inputs = static_cast<uint32_t>(chunk.m_input_tensors.size());
     ctx.num_outputs = static_cast<uint32_t>(chunk.m_output_tensors.size());
     ctx.ticket = chunk.m_ticket;
-    ctx.flags = 0;
+    // The chunk's continuity (D32): its index in its stream, a break ahead of it.
+    ctx.sequence = chunk.m_sequence;
+    ctx.flags = chunk.m_discontinuity ? ANIRA_ENGINE_CALL_DISCONTINUITY : 0U;
     ctx.inputs = chunk.m_input_tensors.data();
     ctx.outputs = chunk.m_output_tensors.data();
 
@@ -2900,6 +2924,9 @@ InferenceTimes Core::warm_up_inference(const std::shared_ptr<SessionElement>& se
     // (a hook the processor does not fill writes none, and a job that fails ahead of its
     // after_inference leaves that one as it was).
     chunk->m_timed = true;
+    // It runs on no stream: no index, no break (D32).
+    chunk->m_sequence = 0;
+    chunk->m_discontinuity = false;
     chunk->m_inference_ns = 0;
     chunk->m_before_inference_ns = 0;
     chunk->m_after_inference_ns = 0;
@@ -2960,6 +2987,111 @@ InferenceTimes Core::warm_up_inference(const std::shared_ptr<SessionElement>& se
                               " failed; the log record of the inference says why");
     }
     return times;
+}
+
+namespace {
+
+/// Whether a thread inside its loop will take work of `work_class` (ANIRA_THREAD_REALTIME or
+/// ANIRA_THREAD_NORMAL), by the route its units take now (RunLists::route): REALTIME units, and
+/// NORMAL ones while they ride there (normal_on_realtime()), on the REALTIME semaphore, whose
+/// threads in their loops take them; NORMAL units otherwise on the NORMAL semaphore, whose
+/// threads (those that take NORMAL work alone) in their loops take them. Loop counts alone: on
+/// WebAssembly a Worker that started but has not entered its loop cannot enter it while this
+/// thread, the page's main thread, waits.
+bool loop_serves(scheduler::RunLists& lists, uint32_t work_class) noexcept {
+    if (work_class == ANIRA_THREAD_REALTIME || lists.normal_on_realtime()) {
+        return scheduler::InferenceThread::get_num_loop_active() > 0;
+    }
+    return scheduler::InferenceThread::get_num_normal_only_loops() > 0;
+}
+
+}  // namespace
+
+WarmupFigure Core::warm_up_job_plan(const std::shared_ptr<SessionElement>& session, uint32_t plan) {
+    if (plan >= session->m_plans.size() || session->m_plans[plan] == nullptr) {
+        throw StatusError(ANIRA_ERROR_INTERNAL,
+                          "the warm-up was asked for plan " + std::to_string(plan) +
+                              ", which the session does not have");
+    }
+    // The pass's inferences are taken as jobs are: some thread that serves the session's class
+    // must be inside its loop.
+    if (!loop_serves(existing_state().m_lists, session->m_work_class)) {
+        const char* const group = session->m_work_class == ANIRA_THREAD_REALTIME
+                                      ? "REALTIME work (ANIRA_THREAD_REALTIME)"
+                                      : "NORMAL work (ANIRA_THREAD_NORMAL)";
+        throw StatusError(ANIRA_ERROR_INVALID_STATE,
+                          std::string("an Async contract with a deadline warms its plans up, which "
+                                      "needs a running inference thread, and none is inside its "
+                                      "loop: a context whose thread group that runs the handler's "
+                                      "class has no threads of its own needs a host thread that "
+                                      "serves ") +
+                              group +
+                              " in anira_inference_thread_run_loop before the prepare or the add");
+    }
+    // UNTIL_STABLE (D17: the Async contract has no warm-up setting), one window length.
+    WarmupEstimator estimator(ANIRA_WARMUP_UNTIL_STABLE, 0, clock_step_ns());
+    while (!estimator.done()) { estimator.add(warm_up_job(session, plan)); }
+    WarmupFigure figure = estimator.figure();
+    // The figure's points: the anchor's one window at both ends (none without an anchor).
+    const scheduler::JobForm& form = session->jobs().form();
+    if (form.m_anchor.has_value()) {
+        figure.m_points.m_high = MeasuredPoint{.m_window = form.anchor_slot().m_window_max,
+                                               .m_ms = figure.m_measured_ms};
+        figure.m_points.m_low = figure.m_points.m_high;
+    }
+    return figure;
+}
+
+InferenceTimes Core::warm_up_job(const std::shared_ptr<SessionElement>& session, uint32_t plan) {
+    scheduler::JobTable& jobs = session->jobs();
+    SessionElement::PlanSlot* const slot = session->m_plans[plan].get();
+    jobs.arm_warm_up(plan, slot);
+    // Due at once, as a job submitted now: its deadline orders it under REALTIME alone.
+    constexpr double k_ns_per_ms = 1.0e6;
+    const int64_t order_ns = jobs.form().m_deadline_orders
+                                 ? static_cast<int64_t>(anira_now_ms() * k_ns_per_ms)
+                                 : INT64_MAX;
+    const scheduler::ChunkRef ref{
+        .m_entry = scheduler::JobTable::k_warm_up_slot,
+        .m_offer = scheduler::ChunkRef::k_job,
+        .m_model = session->inference_threads_run_own_executor() ? nullptr : slot->shared_model(),
+        .m_deadline_ns = order_ns};
+    // The ring holds twice the table and no job is on it during the prepare: room is anira's own.
+    if (!push_job(*session, ref)) {
+        throw StatusError(ANIRA_ERROR_INTERNAL,
+                          "the warm-up of plan " + std::to_string(plan) +
+                              " found no room on the session's ring of the run list");
+    }
+    // Its unit behind the push, as a submit posts its job's behind its lease.
+    post_job(*session);
+    // No time limit (Hard's k_warm_up_timeout is not this pass's): an Async inference may take
+    // minutes, and the reference may queue behind other handlers' jobs; the prepare never fails
+    // for slowness. Only threads lost while it waits end the wait.
+    detail::Backoff backoff;
+    while (!jobs.warm_up_ended()) {
+        // A thread that took the reference holds the session's count of inferences in flight from
+        // its pick (ahead of the ring's pop) to the end of its run, and nothing else of the session
+        // runs during its prepare: a taken reference runs to its end there, whatever the route
+        // does meanwhile. One that no thread took needs a thread inside its loop that would take
+        // it; else it stays the session's, and its quiesce pops it unrun. The loop's look first,
+        // the count behind it, the end last (a run that ended between gives its count back behind
+        // its end).
+        if (!loop_serves(existing_state().m_lists, session->m_work_class) &&
+            session->m_active_inferences->load(std::memory_order::seq_cst) == 0 &&
+            !jobs.warm_up_ended()) {
+            throw StatusError(ANIRA_ERROR_INVALID_STATE,
+                              "the warm-up inference of plan " + std::to_string(plan) +
+                                  " lost its inference threads: none that serves the handler's "
+                                  "class is inside its loop");
+        }
+        backoff.pause();
+    }
+    if (jobs.warm_up_failed()) {
+        throw StatusError(ANIRA_ERROR_ENGINE,
+                          "the warm-up inference of plan " + std::to_string(plan) +
+                              " failed; the log record of the inference says why");
+    }
+    return jobs.warm_up_times();
 }
 
 namespace {
@@ -3316,10 +3448,14 @@ void Core::quiesce_session(const std::shared_ptr<SessionElement>& session) {
             // skipped (the handler is prepared again or destroyed), and a job with no window in
             // flight (none taken, or every one taken ended) ends CANCELLED here, its plan slot's
             // count given back, without its wake; one with a window in flight ends behind it, on
-            // its inference thread (JobTable::end_unclaimed).
-            session->jobs().end_unclaimed(ref.m_entry,
-                                          ref.generation(),
-                                          scheduler::JobError::Quiesced);
+            // its inference thread (JobTable::end_unclaimed). A warm-up's reference names no job
+            // (its prepare or its add failed, and quiesces the session): popped unrun.
+            if (ref.m_entry != scheduler::JobTable::k_warm_up_slot) {
+                session->jobs().end_unclaimed(ref.m_entry,
+                                              ref.generation(),
+                                              scheduler::JobError::Quiesced,
+                                              ref.several_windows());
+            }
             continue;
         }
         if (ref.offer()) { scheduler::RunList::note_offer_dropped(); }
