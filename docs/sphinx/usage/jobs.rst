@@ -142,9 +142,12 @@ ended (at its next ``submit``, ``wait_ended`` or ``for_each_ended``). The memory
 borrowed tensors stays the host's to keep valid until the job ends.
 
 A tensor that carries a ``release`` (a DLPack tensor, ``Tensor::from_dlpack``) is the job's from its
-submit on: the handler calls the release once, behind the job's end and the close of its ticket
-(the host calls it on none of them; :ref:`usage-tensors`). A tensor without one is borrowed, as
-every host tensor of a Hard call is.
+submit on: the handler calls the release once, behind the job's end and the close of its ticket,
+so such a tensor goes into one submit, and the host calls its release on none of them
+(:ref:`usage-tensors`). A tensor without one is borrowed, as every host tensor of a Hard call is.
+A Ticket of a dropped table, or of a destroyed handler, answers ``ANIRA_ERROR_TICKET_STALE`` and
+holds nothing; a Ticket that ``submit`` handed out closes its job once, so an old Ticket never
+closes a later job that took its slot.
 
 **Prepare and destroy.** A prepare of the handler, and its destroy, end every job outstanding: a
 queued one ``ANIRA_TICKET_CANCELLED`` (``ANIRA_ERROR_INVALID_STATE``) **without a wake**, a
@@ -202,7 +205,7 @@ An **offline render**: submit, wait, read. The destructor closes.
     handler.submit(inputs, outputs, ticket);
     if (ticket.wait() == ANIRA_TICKET_DONE) { /* write the rendered file */ }
 
-A **GL frame**: submit while building one frame, look at the next one, never block the render
+A **GL frame**: submit while building one frame, look at the next one, never wait on the render
 thread.
 
 .. code-block:: cpp
@@ -236,14 +239,16 @@ detached job.
         handler.wait_ended(100.0);                       // full: let one end
         handler.for_each_ended([&](anira::Ticket& ended) {
             void* user_data = nullptr;
-            ended.user_data(user_data);
-            write_out(*static_cast<File*>(user_data), ended.status());
+            if (ended.user_data(user_data) == ANIRA_OK) {
+                write_out(*static_cast<File*>(user_data), ended.status());
+            }
         });                                              // closes each behind its visit
     }
-    while (handler.job_counts().pending > 0 && handler.wait_ended(1000.0) == ANIRA_OK) {
+    while (handler.job_counts().open > 0) {           // every job not visited yet
+        handler.wait_ended(1000.0);
         handler.for_each_ended([&](anira::Ticket& ended) { /* write it out as above */ });
     }
-    open.clear();                                     // their jobs were visited: stale, closed
+    open.clear();                                     // every job was visited: stale, closed
 
 A **CLAP plugin**: the audio thread submits through the C entry, which is nonblocking; the wake
 asks the host for a main-thread callback, which collects what ended. The plugin counts the jobs it
@@ -285,9 +290,13 @@ Threads
 -------
 
 ``submit``, ``for_each_ended``, ``allocate_*``, ``free_tensor``, ``prepare`` and the destructor are
-main-thread calls (they may allocate and lock). ``Ticket``'s ``status``, ``info``, ``error``,
-``user_data``, ``input_released``, ``output_ready``, ``output_extent`` and ``cancel``, and the
-handler's ``ended`` and ``job_counts``, are nonblocking and thread-safe: a real-time thread may
-call them, and so may an ``on_end`` wake. The waits block. A real-time thread that submits calls
-``anira_handler_submit`` itself, which is nonblocking; the C++ ``submit`` keeps a record per job
-for the releases and the detaching, under a lock.
+main-thread calls (they may allocate and lock), and so are a ``Ticket``'s ``close()``, its
+destructor and its move assignment, which take the handler's lock of its job records, and
+``wait_ended``, which closes the detached jobs that ended before it waits. ``Ticket``'s ``status``,
+``info``, ``error``, ``user_data``, ``input_released``, ``output_ready``, ``output_extent`` and
+``cancel``, and the handler's ``ended``, are nonblocking, thread-safe and callback-safe: a
+real-time thread may call them, and so may an ``on_end`` wake; ``job_counts`` is nonblocking and
+thread-safe. ``ticket.wait()`` blocks. One Ticket object is one thread's at a time while one of
+them closes or moves it, and no call runs beside a prepare or the destroy of the handler. A
+real-time thread that submits calls ``anira_handler_submit`` itself, which is nonblocking; the C++
+``submit`` keeps a record per job for the releases and the detaching, under a lock.

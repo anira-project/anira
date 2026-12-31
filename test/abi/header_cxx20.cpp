@@ -842,7 +842,7 @@ int anira_header_cxx20_probe() {
             [](anira::Ticket& visited) { static_cast<void>(visited.native()); }));
         anira::Tensor own = handler.allocate_output(0, ANIRA_DOMAIN_HOST, {});
         checks += handler.free_tensor(own) == ANIRA_OK ? 1 : 0;
-        checks += ticket.close() == ANIRA_OK ? 1 : 0;
+        checks += ticket.close() == ANIRA_ERROR_TICKET_STALE ? 1 : 0;  // the visit closed it
         anira::InferenceThread thread(running, ANIRA_THREAD_REALTIME | ANIRA_THREAD_NORMAL);
         thread.start();
         thread.stop();

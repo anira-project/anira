@@ -124,6 +124,15 @@ anira_status submit(InferenceHandler& handler,
     return handler.submit(inputs, outputs, ticket, options, -1.0, user_data);
 }
 
+/// The number of the handler's open tickets whose jobs have ended (InferenceHandler::ended): the
+/// list reads every job's word with acquire, so its outputs are visible behind a count that
+/// includes it.
+uint32_t ended_count(const InferenceHandler& handler) {
+    uint32_t count = 0;
+    EXPECT_EQ(handler.ended({}, count), ANIRA_OK);
+    return count;
+}
+
 /// Waits until `condition` holds; false at the timeout.
 template <class Condition>
 bool wait_until(Condition&& condition,
@@ -223,7 +232,7 @@ TEST(AbiCxxJobs, AClosedPendingTicketDetachesAndTheHandlerClosesItOnceItEnds) {
     EXPECT_EQ(ticket.close(), ANIRA_OK) << "detached, not refused";
     EXPECT_EQ(rig.m_handler.job_counts().open, 1U) << "the job runs on";
     rig.m_engine.m_open.store(true);
-    ASSERT_TRUE(wait_until([&] { return rig.m_handler.job_counts().pending == 0U; }));
+    ASSERT_TRUE(wait_until([&] { return ended_count(rig.m_handler) == 1U; }));
     EXPECT_EQ(out.m_data.at(0), 5.0F) << "the detached job wrote its output";
     EXPECT_EQ(rig.m_handler.for_each_ended([](Ticket& /*visited*/) {}), 0U)
         << "a detached job is the handler's";
@@ -262,7 +271,7 @@ TEST(AbiCxxJobs, TheHandlerCallsATensorsReleaseOnceItsJobEndedAndItsTicketClosed
             ANIRA_OK);
         EXPECT_EQ(ticket.close(), ANIRA_OK);
         rig.m_engine.m_open.store(true);
-        ASSERT_TRUE(wait_until([&] { return rig.m_handler.job_counts().pending == 0U; }));
+        ASSERT_TRUE(wait_until([&] { return ended_count(rig.m_handler) == 1U; }));
         EXPECT_EQ(releases.load(), 2) << "ended, not closed yet";
         static_cast<void>(rig.m_handler.wait_ended(0.0));
         EXPECT_EQ(releases.load(), 4);
@@ -292,9 +301,61 @@ TEST(AbiCxxJobs, TheHandlerCallsATensorsReleaseOnceItsJobEndedAndItsTicketClosed
         rig.m_handler = InferenceHandler(JobRig::handler_over(context, rig.m_engine));
         EXPECT_EQ(releases.load(), 8) << "behind the destroy";
         EXPECT_EQ(ticket.status(), ANIRA_TICKET_FAILED);
+        anira_ticket_info info{};
+        EXPECT_EQ(ticket.info(info), ANIRA_ERROR_TICKET_STALE) << "the handler is gone";
+        EXPECT_EQ(ticket.cancel(), ANIRA_ERROR_TICKET_STALE);
         EXPECT_EQ(ticket.close(), ANIRA_ERROR_TICKET_STALE);
     }
     EXPECT_EQ(releases.load(), 8);
+}
+
+// A prepare refused after it released the session (a Hard contract over Buffer tensors) ends the
+// jobs as one that succeeds: their tensors' releases are called behind it, and a Ticket of the old
+// table answers stale (the C entries' NOT_PREPARED for it). A visit's close calls the releases of
+// a submitted job once; the submit's Ticket then answers stale.
+TEST(AbiCxxJobs, ARefusedPrepareAndAVisitLetGoOfTheJobsOnce) {
+    anira::Context context = realtime_context();
+    std::atomic<int> releases{0};
+    Row in;
+    std::array<Row, 2> outs{};
+    JobRig rig(context);
+    Ticket visited;
+    ASSERT_EQ(
+        submit(rig.m_handler, releasing(in, releases), releasing(outs.at(0), releases), visited),
+        ANIRA_OK);
+    ASSERT_EQ(visited.wait(), ANIRA_TICKET_DONE);
+    EXPECT_EQ(rig.m_handler.for_each_ended([](Ticket& /*ended*/) {}), 1U);
+    EXPECT_EQ(releases.load(), 2) << "the visit closed it";
+    EXPECT_EQ(visited.close(), ANIRA_ERROR_TICKET_STALE);
+    EXPECT_EQ(releases.load(), 2) << "once";
+
+    Ticket kept;
+    ASSERT_EQ(submit(rig.m_handler, releasing(in, releases), releasing(outs.at(1), releases), kept),
+              ANIRA_OK);
+    ASSERT_EQ(kept.wait(), ANIRA_TICKET_DONE);
+    EXPECT_THROW(static_cast<void>(rig.m_handler.prepare(anira::Hard{})), anira::Error)
+        << "a Hard contract refuses every Buffer spec";
+    EXPECT_EQ(releases.load(), 4) << "behind the refused prepare";
+    anira_ticket_info info{};
+    EXPECT_EQ(kept.info(info), ANIRA_ERROR_TICKET_STALE) << "not NOT_PREPARED: the ticket is stale";
+    EXPECT_EQ(kept.status(), ANIRA_TICKET_FAILED);
+    EXPECT_EQ(kept.close(), ANIRA_ERROR_TICKET_STALE);
+    EXPECT_EQ(releases.load(), 4);
+}
+
+// One Ticket reused for job after job at max_tickets 1: submit closes the job its `out` named
+// before it claims a ticket, so every submit finds the slot free.
+TEST(AbiCxxJobs, OneTicketReusedSubmitsJobAfterJobAtOneTicket) {
+    anira::Context context = realtime_context();
+    JobRig rig(context, async_contract(1, 1));
+    Row in;
+    Row out;
+    Ticket ticket;
+    for (int job = 0; job < 4; ++job) {
+        ASSERT_EQ(submit(rig.m_handler, in.tensor(), out.tensor(), ticket), ANIRA_OK) << job;
+        ASSERT_EQ(ticket.wait(), ANIRA_TICKET_DONE);
+    }
+    EXPECT_EQ(rig.m_handler.job_counts().done, 4U);
 }
 
 // ============================================================================================
