@@ -1135,11 +1135,10 @@ ShortOutput short_output(const JobForm& form,
 }
 
 // A continued job's record beside a NEW one's (the claimed submit's, inside its lease): its
-// windows' place in the stream, each Streamed input copied into its ring (released at once: the
-// host may reuse its memory when submit returns, D30), and each Streamed output's destination
-// origin in that slot's stream positions.
+// windows' place in the stream, its copies into the rings (copy_into_rings, behind the lease),
+// and each Streamed output's destination origin in that slot's stream positions.
 void continue_stream(const JobForm& form,
-                     JobStream& stream,
+                     const JobStream& stream,
                      const JobStream::Plan& plan,
                      const anira_tensor* inputs,
                      const anira_job_options* options,
@@ -1148,22 +1147,34 @@ void continue_stream(const JobForm& form,
     record.m_stream_origin = plan.m_origin;
     record.m_data_end = plan.m_data_end;
     record.m_stream_end = plan.m_stream_end;
-    const int64_t begin = plan.m_data_end - record.m_anchor_extent;
+    // The copies into the rings count as the job's input copies (the windows' add theirs).
     uint32_t copies = 0;
     for (size_t i = 0; i < form.m_inputs.size(); ++i) {
-        if (!form.m_inputs[i].streamed() || anira::scheduler::job_tensor::is_empty(inputs[i])) {
-            continue;
+        if (form.m_inputs[i].streamed() && !anira::scheduler::job_tensor::is_empty(inputs[i])) {
+            ++copies;
         }
-        stream.write(i, inputs[i], begin);
-        ++copies;
     }
-    // The copies into the rings count as the job's input copies (the windows' add theirs).
     record.m_input_copies.store(copies, std::memory_order::relaxed);
     for (size_t o = 0; o < form.m_outputs.size(); ++o) {
         const JobSlot& slot = form.m_outputs[o];
         if (!slot.streamed()) { continue; }
         record.m_destination_start[o] =
             destination_origin(slot, stream_trim(slot, o, stream, options, plan.m_first_job), plan);
+    }
+}
+
+// A continued job's Streamed inputs into their rings, from the stream position its data begin
+// at (the claimed submit's, behind its lease and ahead of the job's publication): anira reads the
+// host's memory no more (D30), its windows read the rings.
+void copy_into_rings(const JobForm& form,
+                     JobStream& stream,
+                     const JobStream::Plan& plan,
+                     int64_t extent,
+                     const anira_tensor* inputs) noexcept ANIRA_NONBLOCKING {
+    for (size_t i = 0; i < form.m_inputs.size(); ++i) {
+        if (form.m_inputs[i].streamed() && !anira::scheduler::job_tensor::is_empty(inputs[i])) {
+            stream.write(i, inputs[i], plan.m_data_end - extent);
+        }
     }
 }
 
@@ -1493,6 +1504,9 @@ anira_status ANIRA_CALL anira_handler_submit(anira_handler* handler,
 
     const uint32_t slot = *claimed;
     const anira_ticket ticket = table.ticket_of_claimed(slot);
+    // The copy into the rings, outside the plan table's read lease (it is the submit's one
+    // stretch of work the size of the job), ahead of the publication that hands the job out.
+    if (continued) { copy_into_rings(form, *stream, stream_plan, windows.m_extent, inputs); }
     table.publish(slot);
     // A job of several windows stays at its ring's head until a pick claims its last one.
     const uint32_t several = form.m_streamed && windows.m_windows > 1

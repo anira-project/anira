@@ -9,9 +9,11 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <utility>
 
 #include "../capi/validate.h"
+#include "../utils/StatusError.h"
 #include "JobTable.h"
 #include "TensorRun.h"
 
@@ -23,11 +25,16 @@ JobStream::JobStream(const JobForm& form, uint32_t parallel, uint32_t max_ticket
     , m_jobs(2 * static_cast<size_t>(std::max<uint32_t>(max_tickets, 1)))
     , m_trims(form.m_outputs.size(), 0) {
     if (!streams(form)) { return; }
+    constexpr const char* too_large =
+        "contract: the stream's ring of a Streamed input (2 * parallel + 2 of the anchor's largest "
+        "hops) passes the address space: lower window_max or parallel";
     // The anchor's largest legal hop, 2 * parallel + 2 of them: the windows that run, as many
     // queued behind them, the stream's carried rest and the job a submit copies in.
     const int64_t hop = form.m_hops.m_last;
-    const int64_t kept = hop * ((2 * static_cast<int64_t>(std::max<uint32_t>(parallel, 1))) + 2);
-    m_max_extent = kept - hop;
+    const std::optional<int64_t> kept =
+        capi::checked_product(hop, (2 * static_cast<int64_t>(std::max<uint32_t>(parallel, 1))) + 2);
+    if (!kept.has_value()) { throw StatusError(ANIRA_ERROR_CONFIG, too_large); }
+    m_max_extent = *kept - hop;
     for (size_t i = 0; i < form.m_inputs.size(); ++i) {
         const JobSlot& slot = form.m_inputs[i];
         if (!slot.streamed() || !slot.m_time_axis.has_value()) { continue; }
@@ -38,12 +45,19 @@ JobStream::JobStream(const JobForm& form, uint32_t parallel, uint32_t max_ticket
         for (size_t axis = 0; axis < slot.m_dims.size(); ++axis) {
             if (axis != *slot.m_time_axis) { ring.m_frame_elements *= slot.m_dims[axis]; }
         }
-        ring.m_frames = at(ring, kept) + slot.m_overlap;
+        ring.m_frames = at(ring, *kept) + slot.m_overlap;
         // A window of the slot: its largest hop and its overlap.
         ring.m_mirror = at(ring, hop) + slot.m_overlap;
-        const auto bytes =
-            static_cast<size_t>((ring.m_frames + ring.m_mirror) * ring.m_frame_elements) *
-            ring.m_element_size;
+        const std::optional<int64_t> elements =
+            capi::checked_product(ring.m_frames + ring.m_mirror, ring.m_frame_elements);
+        const std::optional<int64_t> ring_bytes =
+            elements.has_value()
+                ? capi::checked_product(*elements, static_cast<int64_t>(ring.m_element_size))
+                : std::nullopt;
+        if (!ring_bytes.has_value() || std::cmp_greater(*ring_bytes, SIZE_MAX)) {
+            throw StatusError(ANIRA_ERROR_CONFIG, too_large);
+        }
+        const auto bytes = static_cast<size_t>(*ring_bytes);
         // NOLINTNEXTLINE(modernize-avoid-c-arrays) the ring, sized once
         ring.m_bytes = std::make_unique<std::byte[]>(bytes);
     }
