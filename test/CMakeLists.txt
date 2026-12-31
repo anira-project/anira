@@ -211,9 +211,11 @@ if(NOT TANH_OPERATING_SYSTEM MATCHES "^(Android|iOS|Emscripten)$")
 endif()
 
 anira_add_test_binary(test_platform WHITE_BOX
+	platform/test_MemoryOrder.cpp
 	platform/test_MemoryProbe.cpp
 )
-# The unified-memory probe (src/platform/memory_probe.h) on the machine the suite runs on.
+# The unified-memory probe (src/platform/memory_probe.h) on the machine the suite runs on, and
+# whether that machine keeps the C++ memory model for the binary's code (test_MemoryOrder.cpp).
 
 anira_add_test_binary(test_engines WHITE_BOX
 	engines/test_Adapter.cpp

@@ -39,6 +39,7 @@
 #include <utility>
 #include <vector>
 
+#include "../support/guarded_host.h"
 #include "../support/log_record_collector.h"
 #include "handler_support.h"
 #include "scheduler/Core.h"
@@ -455,7 +456,8 @@ std::vector<float> stream(anira_handler* handler,
     for (const size_t block : blocks) {
         std::vector<float> in(block);
         for (size_t i = 0; i < block; ++i) { in[i] = input_sample(position + i); }
-        std::vector<float> out(ratio * block, -1.0F);
+        // On guarded pages, read-only from the call's return (#340): another writer faults.
+        anira_test::GuardedFloats out(ratio * block, -1.0F);
         const std::array<int64_t, 2> extents{1, static_cast<int64_t>(block)};
         const std::array<int64_t, 2> out_extents{1, static_cast<int64_t>(ratio * block)};
         const Tensor source = Tensor::from_host(in.data(), ANIRA_DTYPE_F32, extents);
@@ -470,6 +472,7 @@ std::vector<float> stream(anira_handler* handler,
                                               &delivered,
                                               ANIRA_WAIT_FOREVER)
                  : anira_handler_process(handler, &source, 0, &sink, 0, &delivered);
+        out.seal();
         EXPECT_EQ(status, ANIRA_OK) << "the call of block " << block << " at " << position;
         EXPECT_EQ(delivered, ratio * block) << "the call of block " << block << " at " << position;
         output.insert(output.end(), out.begin(), out.end());
@@ -483,13 +486,14 @@ std::vector<float> stream(anira_handler* handler,
 std::vector<float> pop_stream(anira_handler* handler, const std::vector<size_t>& blocks) {
     std::vector<float> output;
     for (const size_t block : blocks) {
-        std::vector<float> out(block, -1.0F);
+        anira_test::GuardedFloats out(block, -1.0F);  // read-only from the pop's return (#340)
         const std::array<int64_t, 2> extents{1, static_cast<int64_t>(block)};
         const Tensor sink = Tensor::from_host(out.data(), ANIRA_DTYPE_F32, extents);
         size_t delivered = 0;
         EXPECT_EQ(anira_handler_pop_data_wait(handler, &sink, 0, &delivered, ANIRA_WAIT_FOREVER),
                   ANIRA_OK)
             << "the pop of block " << block;
+        out.seal();
         EXPECT_EQ(delivered, block) << "the pop of block " << block;
         output.insert(output.end(), out.begin(), out.end());
     }
@@ -803,7 +807,7 @@ std::vector<float> stream_missing(anira_handler* handler,
     for (const size_t block : blocks) {
         std::vector<float> in(block);
         for (size_t i = 0; i < block; ++i) { in[i] = input_sample(position + i); }
-        std::vector<float> out(block, -1.0F);
+        anira_test::GuardedFloats out(block, -1.0F);  // read-only from the call's return (#340)
         const std::array<int64_t, 2> extents{1, static_cast<int64_t>(block)};
         const Tensor source = Tensor::from_host(in.data(), ANIRA_DTYPE_F32, extents);
         const Tensor sink = Tensor::from_host(out.data(), ANIRA_DTYPE_F32, extents);
@@ -811,6 +815,7 @@ std::vector<float> stream_missing(anira_handler* handler,
         const anira_status status =
             pop ? anira_handler_pop_data(handler, &sink, 0, &delivered)
                 : anira_handler_process(handler, &source, 0, &sink, 0, &delivered);
+        out.seal();
         EXPECT_TRUE(status == ANIRA_OK || status == ANIRA_MISSED) << status;
         output.insert(output.end(), out.begin(), out.end());
         position += block;
@@ -866,12 +871,23 @@ TEST(AbiCallWindows, ADropUnderOverloadKeepsTheStreamAligned) {
                 generator ? pop_stream(h, blocks)
                           : stream(h, blocks, true, 1, size_t{512} * blocks.size());
             output.insert(output.end(), after.begin(), after.end());
+            // The same stream on read-only pages (#340): the macOS x86_64 single-process pass saw
+            // a sample of the heap copy that was neither the stream nor a fill and read 0 a moment
+            // later. The sealed copy cannot be written: where the heap copy and it disagree,
+            // something wrote the heap behind the test; where a read of either changes, a read
+            // went wrong.
+            anira_test::GuardedFloats sealed(output.size(), 0.0F);
+            std::ranges::copy(output, sealed.data());
+            sealed.seal();
             const size_t latency = anira_handler_get_latency(h, 0);
             for (size_t n = 0; n < output.size(); ++n) {
                 const float exact =
                     n < latency ? 0.0F : (generator ? 1.0F : input_sample(n - latency));
-                ASSERT_TRUE(output[n] == exact || output[n] == 0.0F)
-                    << "output sample " << n << " is " << output[n] << ", the stream " << exact;
+                const float got = output[n];
+                ASSERT_TRUE(got == exact || got == 0.0F)
+                    << "output sample " << n << " is " << got << ", the stream " << exact
+                    << "; read again " << *static_cast<const volatile float*>(&output[n])
+                    << ", the sealed copy " << sealed[n];
             }
             for (size_t n = output.size() - (size_t{4} * 512); n < output.size(); ++n) {
                 ASSERT_EQ(output[n], generator ? 1.0F : input_sample(n - latency))

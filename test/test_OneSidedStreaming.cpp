@@ -35,6 +35,7 @@
 #include <vector>
 
 #include "gtest/gtest.h"
+#include "support/guarded_host.h"
 
 using namespace anira::v2;
 
@@ -210,13 +211,19 @@ std::string described(float value) {
 // pop_data writes the buffer, on the calling thread, ahead of the compare (it copies the ring
 // out there), so a second read that differs means something else wrote the host's memory behind
 // the call. Lane S's macOS-universal-static leg printed "0 vs 0" here once, in the x86_64 slice's
-// single-process pass (#349): this tells such a write from a compare that went wrong.
-std::string compared_and_read_again(float compared, const float& sample) {
+// single-process pass (#349, #340): this tells such a write from a compare that went wrong. A
+// sealed buffer (anira_test::GuardedFloats) cannot be written at all: a writer faults with its
+// backtrace instead, and a second read that still differs is a read that went wrong.
+std::string compared_and_read_again(float compared, const float& sample, bool sealed) {
     const volatile float* const host = &sample;  // a real second load, not the compared value
     const float again = *host;
     std::string text = "compared " + described(compared) + ", read again " + described(again);
     if (std::bit_cast<uint32_t>(again) != std::bit_cast<uint32_t>(compared)) {
-        text += ": changed after compare: something wrote the host buffer";
+        text += sealed ? ": changed after compare though the buffer was read-only: no write, a "
+                         "read that went wrong"
+                       : ": changed after compare: something wrote the host buffer";
+    } else if (sealed) {
+        text += " (read-only since the call returned)";
     }
     return text;
 }
@@ -652,9 +659,11 @@ TEST(OneSidedStreamingStandalone, TwoSidedPushEveryBlockPopEveryBlock) {
                    static_cast<size_t>(latency) + submitted * k_hop - global_index;
         }));
 
-        std::vector<float> out(n, -1.f);
+        // On guarded pages, read-only from pop_data's return: another writer faults (#340).
+        anira_test::GuardedFloats out(n, -1.f);
         std::array<float*, 1> out_channels{out.data()};
         size_t const received = handler.pop_data(out_channels.data(), n, 0);
+        out.seal();
         ASSERT_EQ(received, n);
         for (size_t s = 0; s < n; ++s) {
             size_t const g = global_index + s;
@@ -662,7 +671,7 @@ TEST(OneSidedStreamingStandalone, TwoSidedPushEveryBlockPopEveryBlock) {
             // Read once: gtest prints the value compared, the message reads the buffer again.
             float const got = out[s];
             ASSERT_EQ(got, expected) << "block " << block << ", sample " << s << ": "
-                                     << compared_and_read_again(got, out[s]);
+                                     << compared_and_read_again(got, out[s], out.sealed());
         }
         global_index += n;
     }
