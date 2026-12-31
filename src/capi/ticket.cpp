@@ -1008,6 +1008,13 @@ anira_status ANIRA_CALL anira_handler_ticket_error(const anira_handler* handler,
                               "cancelled: the handler was prepared again or destroyed while the "
                               "job was queued");
                 break;
+            case JobError::Removed:
+                std::snprintf(message.data(),
+                              message.size(),
+                              "cancelled: the variant of the job's plan %u was removed "
+                              "(anira_handler_remove_variant) while the job was queued",
+                              plan);
+                break;
             case JobError::Phase:
                 std::snprintf(message.data(),
                               message.size(),

@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <span>
 #include <vector>
 
 #include "../utils/Backoff.h"
@@ -783,6 +784,25 @@ public:
      * no lock.
      */
     static void post_job(const SessionElement& session) noexcept ANIRA_NONBLOCKING;
+
+    /**
+     * @brief Ends the queued jobs of an Async session stamped with one of `plans` and takes them
+     * off its ring, the other jobs kept in submit order (a removal of a variant with jobs in
+     * flight, #359); how many it ended
+     *
+     * The removal's step behind its table without the plans and the wait for the submitters'
+     * leases (SessionElement::synchronize_plans), behind which every job of the plans is on the
+     * ring (push_job) or taken by a thread. The session set aside off its run list, each queued
+     * job of the plans ends CANCELLED with ANIRA_ERROR_NOT_FOUND, its count on its plan slot
+     * given back, without its on_end (scheduler::JobTable::end_unstarted, JobError::Removed),
+     * and the session goes back with a unit (scheduler::RunLists::withdraw_jobs). A job a thread
+     * took before keeps its count until its run ends: the caller waits for it
+     * (wait_until_unused), one inference. Control thread of the session's handler; blocks for one
+     * pick at most. No allocation.
+     */
+    static uint32_t withdraw_jobs(
+        SessionElement& session,
+        std::span<const std::shared_ptr<SessionElement::PlanSlot>> plans) noexcept;
 
     /**
      * @brief The figure the index holds for a key, when it answers a warm-up

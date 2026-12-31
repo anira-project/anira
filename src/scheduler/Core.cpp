@@ -25,6 +25,7 @@
 #include <new>
 #include <optional>
 #include <ranges>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -2516,6 +2517,45 @@ void Core::post_job(const SessionElement& session) noexcept ANIRA_NONBLOCKING {
     scheduler::InferenceThread::notify_work();
 }
 
+namespace {
+
+/// What withdraw_jobs() asks of each queued job (Actor::withdraw): its table and the plans whose
+/// jobs leave.
+struct RemovedPlans {
+    scheduler::JobTable* m_table = nullptr;
+    std::span<const std::shared_ptr<SessionElement::PlanSlot>> m_plans;
+};
+
+/// Whether the job `ref` names counts on one of the removed plans: then it ends here (CANCELLED,
+/// the removal's error, its count given back, no wake) and leaves the ring.
+bool withdraw_removed(void* context, const scheduler::ChunkRef& ref) noexcept {
+    const RemovedPlans& removed = *static_cast<const RemovedPlans*>(context);
+    if (!ref.job()) { return false; }
+    const SessionElement::PlanSlot* const plan =
+        removed.m_table->queued_plan(ref.m_entry, ref.generation());
+    if (plan == nullptr ||
+        std::ranges::none_of(removed.m_plans,
+                             [plan](const std::shared_ptr<SessionElement::PlanSlot>& slot) {
+                                 return slot.get() == plan;
+                             })) {
+        return false;
+    }
+    removed.m_table->end_unstarted(ref.m_entry, ref.generation(), scheduler::JobError::Removed);
+    return true;
+}
+
+}  // namespace
+
+uint32_t Core::withdraw_jobs(
+    SessionElement& session,
+    std::span<const std::shared_ptr<SessionElement::PlanSlot>> plans) noexcept {
+    RemovedPlans removed{.m_table = &session.jobs(), .m_plans = plans};
+    const uint32_t taken =
+        existing_state().m_lists.withdraw_jobs(session, &withdraw_removed, &removed);
+    scheduler::InferenceThread::notify_work();
+    return taken;
+}
+
 void Core::post_process(
     const std::shared_ptr<SessionElement>& session,
     const std::shared_ptr<SessionElement::ThreadSafeStruct>& thread_safe_struct) {
@@ -3233,7 +3273,9 @@ void Core::quiesce_session(const std::shared_ptr<SessionElement>& session) {
         if (ref.job()) {
             // An Async job nobody started: it ends CANCELLED (the handler is prepared again or
             // destroyed), its plan slot's count given back.
-            session->jobs().end_unstarted(ref.m_entry, ref.generation());
+            session->jobs().end_unstarted(ref.m_entry,
+                                          ref.generation(),
+                                          scheduler::JobError::Quiesced);
             continue;
         }
         if (ref.offer()) { scheduler::RunList::note_offer_dropped(); }

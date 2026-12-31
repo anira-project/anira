@@ -663,7 +663,9 @@ int64_t reported_extent(const JobSlot& form, const anira_tensor& tensor) noexcep
 
 }  // namespace
 
-void JobTable::end_unstarted(uint32_t slot, uint32_t generation) noexcept ANIRA_NONBLOCKING {
+void JobTable::end_unstarted(uint32_t slot,
+                             uint32_t generation,
+                             JobError why) noexcept ANIRA_NONBLOCKING {
     JobRecord& record = m_records[slot];
     const uint32_t word = record.m_word.load(std::memory_order::acquire);
     if (generation_of_word(word) != generation ||
@@ -671,11 +673,26 @@ void JobTable::end_unstarted(uint32_t slot, uint32_t generation) noexcept ANIRA_
         return;
     }
     if (SessionElement::PlanSlot* plan = record.m_plan_slot) { plan->release_chunk(); }
-    record.m_error_status.store(ANIRA_ERROR_INVALID_STATE, std::memory_order::relaxed);
-    record.m_error.store(static_cast<uint32_t>(JobError::Quiesced), std::memory_order::relaxed);
-    // No wake: the ticket goes stale with the prepare or the destroy that cancels it, on whose
-    // thread no function of the host's runs.
+    record.m_error_status.store(
+        why == JobError::Removed ? ANIRA_ERROR_NOT_FOUND : ANIRA_ERROR_INVALID_STATE,
+        std::memory_order::relaxed);
+    record.m_error.store(static_cast<uint32_t>(why), std::memory_order::relaxed);
+    // No wake: the control thread that cancels the job, inside a call of the host's own (a
+    // prepare, a destroy, a removal of the variant), runs no function of the host's.
     static_cast<void>(end_record(slot, ANIRA_TICKET_CANCELLED));
+}
+
+SessionElement::PlanSlot* JobTable::queued_plan(uint32_t slot, uint32_t generation) const noexcept
+    ANIRA_NONBLOCKING {
+    const JobRecord& record = m_records[slot];
+    // Acquire: the submitter's stamp, written before its publication, is this thread's to read.
+    // A queued job keeps its record until a thread starts it or the control thread ends it.
+    const uint32_t word = record.m_word.load(std::memory_order::acquire);
+    if (generation_of_word(word) != generation ||
+        state_of(word) != static_cast<uint32_t>(JobState::Queued)) {
+        return nullptr;
+    }
+    return record.m_plan_slot;
 }
 
 SessionElement::PlanSlot* JobTable::run(SessionElement& session,

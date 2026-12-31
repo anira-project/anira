@@ -481,6 +481,63 @@ TEST(JobTable, CancelStopsAJobOnlyBeforeItStarts) {
     EXPECT_EQ(table.cancel(ANIRA_TICKET_INVALID), ANIRA_ERROR_TICKET_STALE);
 }
 
+// The control thread's end of a queued job (end_unstarted): CANCELLED with the error of its
+// cause, a quiesce's ANIRA_ERROR_INVALID_STATE or a removal's ANIRA_ERROR_NOT_FOUND (#359), its
+// ticket open and listed as ended, its slot freed at once where the host closed it while pending;
+// nothing for a job that is not queued or of another generation. queued_plan reads a queued job's
+// plan slot alone.
+TEST(JobTable, AControlThreadEndsAQueuedJobWithItsCause) {
+    using anira::scheduler::JobError;
+    JobTable table = table_of(4);
+    const anira_ticket quiesced = submit(table);
+    const anira_ticket removed = submit(table);
+    const anira_ticket detached = submit(table);
+    const anira_ticket running = submit(table);
+    const auto slot_of = [](anira_ticket ticket) { return JobTable::slot_of(ticket); };
+    const auto generation_of = [](anira_ticket ticket) { return JobTable::generation_of(ticket); };
+    EXPECT_EQ(table.queued_plan(slot_of(removed), generation_of(removed)), nullptr)
+        << "a job without a plan slot (a white-box submit)";
+    EXPECT_EQ(table.queued_plan(slot_of(removed), generation_of(removed) + 1), nullptr);
+    ASSERT_EQ(table.start(slot_of(running), generation_of(running)), JobTable::Start::Run);
+
+    table.end_unstarted(slot_of(quiesced), generation_of(quiesced), JobError::Quiesced);
+    table.end_unstarted(slot_of(removed), generation_of(removed), JobError::Removed);
+    const auto error_of = [&table](anira_ticket ticket) {
+        return static_cast<JobError>(table.record(JobTable::slot_of(ticket)).m_error.load());
+    };
+    const auto status_of = [&table](anira_ticket ticket) {
+        return table.record(JobTable::slot_of(ticket)).m_error_status.load();
+    };
+    EXPECT_EQ(error_of(quiesced), JobError::Quiesced);
+    EXPECT_EQ(status_of(quiesced), ANIRA_ERROR_INVALID_STATE);
+    EXPECT_EQ(error_of(removed), JobError::Removed);
+    EXPECT_EQ(status_of(removed), ANIRA_ERROR_NOT_FOUND);
+    for (const anira_ticket ended : {quiesced, removed}) {
+        EXPECT_EQ(state_of(table, ended), static_cast<uint32_t>(JobState::Ended));
+        EXPECT_EQ(table.record(slot_of(ended)).m_status.load(), ANIRA_TICKET_CANCELLED);
+    }
+    std::array<anira_ticket, 4> listed{};
+    const JobTable::Ended found = table.ended(listed.data(), 4);
+    EXPECT_EQ(found.m_written, 2U);
+    EXPECT_EQ(listed[0], quiesced);
+    EXPECT_EQ(listed[1], removed);
+
+    ASSERT_EQ(table.close(detached), ANIRA_OK);
+    table.end_unstarted(slot_of(detached), generation_of(detached), JobError::Removed);
+    EXPECT_EQ(state_of(table, detached), static_cast<uint32_t>(JobState::Free))
+        << "a ticket closed while pending frees at its end";
+
+    table.end_unstarted(slot_of(running), generation_of(running), JobError::Removed);
+    EXPECT_EQ(state_of(table, running), static_cast<uint32_t>(JobState::Running))
+        << "a running job is its thread's";
+    table.end_unstarted(slot_of(removed), generation_of(removed), JobError::Quiesced);
+    EXPECT_EQ(error_of(removed), JobError::Removed) << "an ended job is not ended twice";
+    const JobTable::Counts counts = table.counts();
+    EXPECT_EQ(counts.m_cancelled, 3U);
+    EXPECT_EQ(counts.m_pending, 1U);
+    table.end(slot_of(running), ANIRA_TICKET_DONE);
+}
+
 // A pending ticket closes as a detached one when its job borrows nothing: its end frees the slot.
 // One whose job borrows host memory does not close until it has ended (D29).
 TEST(JobTable, APendingTicketClosesOnlyWithoutHostMemory) {

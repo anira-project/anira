@@ -259,6 +259,35 @@ public:
     void synchronize() noexcept;
 
     /**
+     * @brief A session set aside: off the list for a control step on its ring, and back in the
+     * same entry when the object goes
+     *
+     * The constructor clears the session's entry and waits for the grace period, as remove()
+     * does, but keeps the entry for the session: from there on no pick reads the session's ring,
+     * until the destructor names the session in its entry again (sequentially consistent), which
+     * allocates nothing and cannot fail. Control thread, under the list's own mutex for each of
+     * the two steps, never inside a pick; blocks for as long as one pick takes. A session not on
+     * the list is set aside as nothing. What the threads' looks miss meanwhile (a pick that took a
+     * unit and did not see the session, a look behind a chunk that read the session away) is the
+     * caller's to post for behind it (RunLists::withdraw_jobs).
+     */
+    class Aside {
+    public:
+        Aside(RunList& list, SessionElement& session) noexcept;
+        ~Aside();
+        Aside(const Aside&) = delete;
+        Aside& operator=(const Aside&) = delete;
+        Aside(Aside&&) = delete;
+        Aside& operator=(Aside&&) = delete;
+
+    private:
+        RunList& m_list;
+        SessionElement& m_session;
+        /// The session's entry, cleared; null for a session not on the list.
+        std::atomic<SessionElement*>* m_entry = nullptr;
+    };
+
+    /**
      * @brief A reader slot of the table, for one reader (an inference thread object) at a time
      *
      * Control thread: a slot given back before (release_reader()), or a new one (allocates; the

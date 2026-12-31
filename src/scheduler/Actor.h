@@ -134,6 +134,26 @@ public:
     /// Consumer: takes the entry at `head` (peek()'s); false when another consumer took it.
     bool pop(uint64_t head) noexcept ANIRA_NONBLOCKING;
 
+    /// Whether withdraw() takes an entry off the ring: `context` is withdraw()'s.
+    using Withdrawn = bool (*)(void* context, const ChunkRef& ref) noexcept;
+
+    /**
+     * @brief Takes the entries `withdrawn` names off a multi-producer ring and keeps the others
+     * in their order (an Async session's, at a removal of a variant: RunLists::withdraw_jobs)
+     *
+     * The control thread, as the ring's one consumer: its session is off its run list
+     * (RunList::Aside), so no pick reads the ring, while its producers may still push behind
+     * the tail. Over the entries from the head to the tail as the call first reads it: it waits
+     * until each is published (a producer between its claim of the position and its
+     * publication, a few stores), asks `withdrawn(context, ref)` of each in ring order, then
+     * moves the kept ones toward that tail, in order, and pops as many positions at the head as
+     * it took entries off (their producers' next lap may reuse them). An entry pushed behind
+     * that tail is not looked at. No allocation.
+     *
+     * @return How many entries it took off
+     */
+    uint32_t withdraw(Withdrawn withdrawn, void* context) noexcept;
+
     /// Whether the ring holds no chunk (sequentially consistent: the run list's posts pair it
     /// with the hold and the instances).
     bool empty() const noexcept ANIRA_NONBLOCKING {
@@ -227,6 +247,10 @@ private:
         /// for its producer at p, published at p + 1, free again for position p + capacity.
         std::atomic<uint64_t> m_sequence{0};
     };
+
+    /// What withdraw() marks an entry it takes off with, between its two passes: no reference has
+    /// both k_offer and k_job.
+    static constexpr uint64_t k_withdrawn = ~uint64_t{0};
 
     /// Writes `ref` into `slot` (relaxed: the publication orders it).
     static void write(Slot& slot, const ChunkRef& ref) noexcept ANIRA_NONBLOCKING;

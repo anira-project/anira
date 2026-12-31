@@ -286,6 +286,29 @@ void RunList::synchronize() noexcept {
     grace_period();
 }
 
+RunList::Aside::Aside(RunList& list, SessionElement& session) noexcept
+    : m_list(list), m_session(session) {
+    const std::scoped_lock lock(list.m_mutex);
+    for (const std::unique_ptr<Entry>& owned : list.m_owned_entries) {
+        if (owned->m_session.load(std::memory_order::relaxed) != &session) { continue; }
+        // Cleared, then the grace period, as remove() does; the entry stays in use (no add()
+        // takes it), so putting the session back needs nothing.
+        owned->m_session.store(nullptr, std::memory_order::seq_cst);
+        list.grace_period();
+        m_entry = &owned->m_session;
+        return;
+    }
+}
+
+RunList::Aside::~Aside() {
+    if (m_entry == nullptr) { return; }
+    const std::scoped_lock lock(m_list.m_mutex);
+    // Sequentially consistent: a thread's look behind a release that reads the session back sees
+    // the ring as the control step left it, and the caller's post behind this store pairs with a
+    // look that read it away.
+    m_entry->store(&m_session, std::memory_order::seq_cst);
+}
+
 RunList::Reader RunList::acquire_reader() {
     const std::scoped_lock lock(m_mutex);
     if (!m_spare_readers.empty()) {
