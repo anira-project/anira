@@ -771,7 +771,8 @@ A handler prepared under an Async contract loads its models apart from a Hard ha
 model (an offline job never holds an instance a Hard latency was sized for); Async handlers of one
 model share their load. A prepare or a destroy of the handler ends every job outstanding, one with
 no window in flight (queued, or a Streamed job between two of its windows)
-``ANIRA_TICKET_CANCELLED`` without a wake, and drops the ticket table: the tickets do not outlive
+``ANIRA_TICKET_CANCELLED`` without a wake, waits for the ones with a window in flight (``CANCELLED``
+too, their wakes before the call returns), and drops the ticket table: the tickets do not outlive
 the session (:ref:`usage-jobs`).
 
 .. _usage-async-windows:
