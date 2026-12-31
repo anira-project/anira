@@ -12,6 +12,7 @@
 #include <memory>
 #include <optional>
 #include <utility>
+#include <vector>
 
 #include "../capi/validate.h"
 #include "../utils/StatusError.h"
