@@ -979,6 +979,55 @@ TEST(AbiJobAdmission, WithoutAThreadOfTheHandlersClassThePrepareFailsAtOnce) {
     }
 }
 
+// A warm-up inference a thread took runs to its end there, whatever the route of the class's units
+// does meanwhile: a NORMAL handler's pass runs on the realtime threads (the normal group SHARED);
+// while its first inference is held in the engine, a host thread of ANIRA_THREAD_NORMAL is made, so
+// NORMAL units go to the NORMAL semaphore, where nobody is in a loop yet. The pass waits for the
+// taken inference instead of failing; the host thread then runs its loop and takes the rest.
+TEST(AbiJobAdmission, ATakenWarmUpInferenceRunsToItsEndWhenTheRouteMoves) {
+    ASSERT_TRUE(anira_test::fresh_core());
+    const Context context(Context::Groups{.m_realtime = 1, .m_normal = ANIRA_THREADS_SHARED});
+    CostEngine engine;
+    engine.m_open.store(false);
+    Handler handler(context, stream_model(), custom_candidates(), {}, engine.engine());
+    std::future<anira_status> preparing = std::async(std::launch::async, [&handler] {
+        return handler.prepare(
+            contract_of(ANIRA_LATE_DROP, std::chrono::seconds(60), ANIRA_SCHEDULING_NORMAL));
+    });
+    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (engine.m_in_process.load() == 0 && std::chrono::steady_clock::now() < until) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    if (engine.m_in_process.load() == 0) {
+        engine.m_open.store(true);
+        static_cast<void>(result_or_abort(preparing));
+        FAIL() << "the pass's first inference never reached the engine";
+    }
+    // The route moves while the taken inference is held, and the pass looks at it meanwhile.
+    anira_inference_thread* host = nullptr;
+    anira_error err = ANIRA_ERROR_INIT;
+    if (anira_inference_thread_create(context.m_context, ANIRA_THREAD_NORMAL, &host, &err) !=
+        ANIRA_OK) {
+        // The prepare is let go first: the future's destructor would wait for it.
+        engine.m_open.store(true);
+        static_cast<void>(result_or_abort(preparing));
+        FAIL() << err.message;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    std::thread loop([host] { anira_inference_thread_run_loop(host); });
+    while (anira::scheduler::InferenceThread::get_num_normal_only_loops() == 0 &&
+           std::chrono::steady_clock::now() < until) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    engine.m_open.store(true);
+    const anira_status status = result_or_abort(preparing);
+    anira_inference_thread_stop(host);
+    loop.join();
+    anira_inference_thread_destroy(host);
+    EXPECT_EQ(status, ANIRA_OK) << handler.m_err.message;
+    EXPECT_GE(engine.m_calls.load(), 2) << "the host thread ran the pass's later inferences";
+}
+
 // The only thread that takes the handler's class leaves its loop while the pass's inference waits
 // behind another handler's job on it: the prepare fails (ANIRA_ERROR_INVALID_STATE, its threads
 // lost) and its quiesce pops the reference left on the ring, which names no job, unrun.
