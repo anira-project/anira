@@ -411,19 +411,20 @@ ANIRA_API const char* ANIRA_CALL anira_em_inference_thread_boot_failure(void)
 
 /**
  * @brief The handler's end word: a 32-bit counter in the module's shared memory that the thread
- * which ends one of the handler's jobs (an inference Worker, or a thread that pumps the
- * inference with anira_inference_thread_execute; anira_handler_ticket_cancel never ends
- * one itself) increments, wrapping, behind the job's end, and then notifies every waiter
- * on (memory.atomic.notify: wait-free, no message, legal on a Worker and in the
- * worklet). A page waits on it with Atomics.waitAsync on the main thread, which may not
- * block, and then reads anira_handler_ended: the word says that an end happened, never
- * which, and an end that comes between a read of the word and the wait changes it, so a
- * waiter that compares against the value it read before its look at anira_handler_ended
- * loses none. The word belongs to the handler for its life, across its prepares; it
- * starts at 0. The jobs a prepare or a destroy of the handler ends without a wake (the
- * queued ones, anira_handler_prepare) do not move it. The web package's end pump waits
- * on it (InferenceHandler.submit, Ticket.done); natively anira_handler_wait_ended is the
- * wait, and this entry does not exist.
+ * which ends one of the handler's jobs (an inference Worker, a thread that pumps the
+ * inference with anira_inference_thread_execute, or the thread of a prepare or a destroy
+ * of the handler, which ends the queued jobs; anira_handler_ticket_cancel never ends one
+ * itself) increments, wrapping, behind the job's end, and then notifies every waiter on
+ * (memory.atomic.notify: wait-free, no message, legal on a Worker and in the worklet). A
+ * page waits on it with Atomics.waitAsync on the main thread, which may not block, and
+ * then reads anira_handler_ended: the word says that an end happened, never which, and
+ * an end that comes between a read of the word and the wait changes it, so a waiter that
+ * compares against the value it read before its look at anira_handler_ended loses none.
+ * The word belongs to the handler for its life, across its prepares; it starts at 0.
+ * Every end of a job moves it once, the ends of the queued jobs a prepare or a destroy
+ * cancels included (which get no on_end wake, anira_handler_prepare). The web package's
+ * end pump waits on it (InferenceHandler.submit, Ticket.done); natively
+ * anira_handler_wait_ended is the wait, and this entry does not exist.
  * @param handler The handler.
  * @return The word's address, 4-byte aligned, valid until the handler's destroy; NULL for a
  *         NULL handler.

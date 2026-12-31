@@ -6,14 +6,17 @@
  * anira_handler_ended, the status, the outputs and the close.
  * - The job options refuse an on_end function (ANIRA_ERROR_NOT_SUPPORTED: a wake in a Worker's
  *   realm cannot settle the page's Promise) and take NULL.
- * - A Wasm Worker of the test asleep on the end word in memory.atomic.wait32 (what the page's
- *   Atomics.waitAsync waits on) is woken by the end of a job the gate held, not by its timeout,
- *   and finds the word one higher.
+ * - A Wasm Worker of the test asleep on the end word in memory.atomic.wait32 is woken by the end
+ *   of a job the gate held, not by its timeout, and finds the word one higher.
+ * - What the page does: JavaScript's Atomics.waitAsync on the word, armed on a Wasm Worker of the
+ *   test whose event loop then idles, settles at the inference Worker's memory.atomic.notify.
  * - Sixteen jobs move the word by sixteen, and anira_handler_ended lists the sixteen tickets,
  *   each DONE with its input doubled.
  * - A job cancelled while it is queued ends CANCELLED on an inference thread, which moves the
  *   word as well.
- * - The word keeps its address and its value across a prepare of the handler.
+ * - A prepare with a job running and one queued moves the word by two (the queued one ended by
+ *   the prepare itself, the running one by its inference Worker), and the word keeps its address;
+ *   a prepare without jobs keeps its value.
  * Exit code 0 on success; every failed check prints one line.
  */
 #include <anira/abi/config.h>
@@ -26,6 +29,7 @@
 #include <anira/abi/thread.h>
 #include <anira/abi/ticket.h>
 #include <anira/anira_em.h>
+#include <emscripten/em_js.h>
 #include <emscripten/emscripten.h>
 #include <emscripten/wasm_worker.h>
 #include <stdatomic.h>
@@ -79,6 +83,22 @@ static atomic_int s_at_gate = 0;
 static const uint32_t* s_word = NULL;
 static atomic_int s_waiter_ready = 0;
 static atomic_int s_waiter_result = -1;
+/* What the JavaScript wait answered: 0 pending, 1 woken, 2 timed out, 3 the word had changed. */
+static atomic_int s_async_armed = 0;
+static atomic_int s_async_result = 0;
+
+/* The page's wait: Atomics.waitAsync on the word in this scope's memory, which stores what it
+   answers into `result_index` (an index of HEAP32) once it settles. The EM_JS macros end their
+   own definitions: no semicolon follows them (-pedantic). */
+EM_JS(void, jobs_wait_async, (int word_index, int seen, int result_index), {
+    const wait = Atomics.waitAsync(HEAP32, word_index, seen);
+    if (!wait.async) {
+        Atomics.store(HEAP32, result_index, 3);
+        return;
+    }
+    /* "==", not "===": clang-format reads this body as C and splits the latter. */
+    wait.value.then(function(how) { Atomics.store(HEAP32, result_index, how == 'ok' ? 1 : 2); });
+})
 
 static void check(int ok, const char* what) {
     if (!ok) {
@@ -123,6 +143,12 @@ static int waiter_ready(void) {
 static int waiter_returned(void) {
     return atomic_load(&s_waiter_result) != -1;
 }
+static int async_armed(void) {
+    return atomic_load(&s_async_armed) != 0;
+}
+static int async_settled(void) {
+    return atomic_load(&s_async_result) != 0;
+}
 
 /* out = 2 * in, after the gate. */
 static anira_status ANIRA_CALL doubled(const anira_engine_ctx* ctx,
@@ -150,6 +176,23 @@ static void waiter(void) {
     const int result =
         __builtin_wasm_memory_atomic_wait32((int*)(uintptr_t)s_word, (int)seen, 10000000000LL);
     atomic_store(&s_waiter_result, result);
+}
+
+/* The page's waiter on a Wasm Worker: arms Atomics.waitAsync and returns, so that the Worker's
+   event loop idles until the wait settles. */
+static void async_waiter(void) {
+    jobs_wait_async((int)((uintptr_t)s_word >> 2),
+                    (int)word_now(),
+                    (int)((uintptr_t)&s_async_result >> 2));
+    atomic_store(&s_async_armed, 1);
+}
+
+/* Opens the gate a while after it starts: a prepare on the main thread waits for the job the
+   gate holds meanwhile. */
+static void opener(void) {
+    const double open_at = emscripten_get_now() + 200.0;
+    while (emscripten_get_now() < open_at) {}
+    atomic_store(&s_gate_open, 1);
 }
 
 static void ANIRA_CALL on_end(anira_handler* handler,
@@ -280,8 +323,11 @@ int main(void) {
             check(word_now() == 0u, "no end before the gate opens");
             atomic_store(&s_gate_open, 1);
             check(until(waiter_returned), "the waiter returned");
-            printf("the waiter's wait returned %d (0: woken)\n", atomic_load(&s_waiter_result));
-            check(atomic_load(&s_waiter_result) == 0,
+            printf("the waiter's wait returned %d (0: woken, 1: the word had changed)\n",
+                   atomic_load(&s_waiter_result));
+            /* 1 only where the waiter came late to its wait (a loaded runner); never the
+               timeout. */
+            check(atomic_load(&s_waiter_result) != 2,
                   "the end's notify woke the waiter, not its timeout");
             emscripten_terminate_wasm_worker(worker);
         } else {
@@ -296,6 +342,36 @@ int main(void) {
         check(anira_handler_ticket_status(handler, held) == ANIRA_TICKET_DONE,
               "the held job ended DONE");
         check(doubled_out(in[0], out[0]), "the held job's output is its input doubled");
+        check_status(anira_handler_ticket_close(handler, held), NULL, "anira_handler_ticket_close");
+    }
+
+    /* The page's wait: JavaScript's Atomics.waitAsync settles at a Worker's end of a job. */
+    {
+        atomic_store(&s_gate_open, 0);
+        const uint32_t before = word_now();
+        const anira_ticket held = submit(handler, 5.0f, in[0], out[0]);
+        check(until(one_at_gate), "the held job reached the engine");
+        const emscripten_wasm_worker_t worker = emscripten_malloc_wasm_worker(1u << 16);
+        check(worker != 0, "emscripten_malloc_wasm_worker");
+        if (worker != 0) {
+            emscripten_wasm_worker_post_function_v(worker, async_waiter);
+            check(until(async_armed), "the JavaScript wait is armed");
+            /* The Worker returns to its event loop. */
+            const double idle = emscripten_get_now() + 200.0;
+            while (emscripten_get_now() < idle) {}
+        }
+        atomic_store(&s_gate_open, 1);
+        if (worker != 0) {
+            check(until(async_settled), "the JavaScript wait settled");
+            printf(
+                "Atomics.waitAsync answered %d (1: woken by the notify, 3: the word had changed)\n",
+                atomic_load(&s_async_result));
+            check(atomic_load(&s_async_result) == 1 || atomic_load(&s_async_result) == 3,
+                  "the inference Worker's notify settled Atomics.waitAsync");
+            emscripten_terminate_wasm_worker(worker);
+        }
+        s_word_target = before + 1u;
+        check(until(word_reached), "the end moved the word by one");
         check_status(anira_handler_ticket_close(handler, held), NULL, "anira_handler_ticket_close");
     }
 
@@ -326,7 +402,8 @@ int main(void) {
         check(done == JOBS_MANY, "every job ended DONE with its input doubled");
         anira_job_counts counts = ANIRA_JOB_COUNTS_INIT;
         check_status(anira_handler_job_counts(handler, &counts), NULL, "anira_handler_job_counts");
-        check(counts.done == JOBS_MANY + 1u && counts.open == 0u, "the counts say so");
+        /* The sixteen, the held job and the one the JavaScript wait saw end. */
+        check(counts.done == JOBS_MANY + 2u && counts.open == 0u, "the counts say so");
     }
 
     /* A cancel: the queued job ends CANCELLED on an inference thread, a move of the word too. */
@@ -353,12 +430,31 @@ int main(void) {
                      "anira_handler_ticket_close");
     }
 
-    /* The handler's word, across a prepare. */
+    /* The handler's word, across a prepare: one with a job running and one queued moves it by
+       two (the queued one ended by the prepare on this thread, the running one by its Worker
+       once a Worker of the test opens the gate); one without jobs keeps it. */
     {
+        atomic_store(&s_gate_open, 0);
         const uint32_t before = word_now();
+        submit(handler, 300.0f, in[0], out[0]);
+        check(until(one_at_gate), "the held job reached the engine");
+        submit(handler, 400.0f, in[1], out[1]);
+        const emscripten_wasm_worker_t worker = emscripten_malloc_wasm_worker(1u << 16);
+        check(worker != 0, "emscripten_malloc_wasm_worker");
+        if (worker != 0) {
+            emscripten_wasm_worker_post_function_v(worker, opener);
+        } else {
+            atomic_store(&s_gate_open, 1);
+        }
         check_status(anira_handler_prepare(handler, contract, &err), &err, "anira_handler_prepare");
+        if (worker != 0) { emscripten_terminate_wasm_worker(worker); }
+        printf("moves of the word across a prepare with a job running and one queued: %u\n",
+               word_now() - before);
+        check(word_now() == before + 2u, "both ends moved the word, the queued one's too");
         check(anira_em_handler_end_word(handler) == s_word, "the word keeps its address");
-        check(word_now() == before, "the word keeps its value");
+        const uint32_t idle = word_now();
+        check_status(anira_handler_prepare(handler, contract, &err), &err, "anira_handler_prepare");
+        check(word_now() == idle, "a prepare without jobs keeps its value");
     }
 
     anira_handler_destroy(handler);
