@@ -1291,7 +1291,7 @@
             {
               "name": "ANIRA_RT_UNMEASURED",
               "value": 0,
-              "doc": "No pass and no measured figure (an explicit budget with ANIRA_WARMUP_NONE or FIXED 0): rt_factor is the declared budget's, a statement about the contract, not the machine."
+              "doc": "No pass and no measured figure (an explicit budget with ANIRA_WARMUP_NONE or FIXED 0): rt_factor is the declared budget's, a statement about the contract, not the machine. An Async plan without a figure: its contract has no deadline, or the plan is dynamic (its jobs set their extents, or an output is data-dependent), which no warm-up measures and admission never cancels; rt_factor is 0."
             },
             {
               "name": "ANIRA_RT_COMFORTABLE",
@@ -1436,7 +1436,7 @@
             {
               "name": "ANIRA_LATE_DROP",
               "value": 1,
-              "doc": "Cancel the job at its first chunk boundary past its deadline (the start of one of its windows, its first included): ANIRA_TICKET_CANCELLED with ANIRA_ERROR_DEADLINE, the windows before the boundary written and a running one finished; a job whose last window ends past the deadline has no boundary left and ends ANIRA_TICKET_LATE. Admission control at dispatch (a job cancelled before its first window when the plan's measured time says it cannot end in time) is not in this pre-release."
+              "doc": "Cancel the job at its first chunk boundary past its deadline (the start of one of its windows, its first included): ANIRA_TICKET_CANCELLED with ANIRA_ERROR_DEADLINE, the windows before the boundary written and a running one finished; a job whose last window ends past the deadline has no boundary left and ends ANIRA_TICKET_LATE. And at admission: when a thread is about to start a job's first window, a job whose plan has a figure (one window's inference, measured by the warm-up of a prepare under a contract deadline: anira_plan_info.measured_ms) is cancelled if now + figure * ceil(windows / parallel) lies past its deadline, ANIRA_TICKET_CANCELLED with ANIRA_ERROR_DEADLINE, no window run. A plan without a figure (a dynamic one, whose jobs set their extents, or a contract without a deadline) is cancelled at boundaries only."
             },
             {
               "name": "ANIRA_LATE_POLICY_FORCE32",
@@ -4602,7 +4602,7 @@
           "thread": "main-thread",
           "status": "promised",
           "since": "0.1",
-          "doc": "The per-job deadline of an Async contract (the contract file's \"deadline_ms\" of the async object); an absolute per-job override is the deadline_ms argument of anira_handler_submit. A refusal leaves the deadline as it was.",
+          "doc": "The per-job deadline of an Async contract (the contract file's \"deadline_ms\" of the async object); an absolute per-job override is the deadline_ms argument of anira_handler_submit. A contract deadline also warms the handler's plans up at anira_handler_prepare: each fixed-shape plan (no Time axis the job sets runs more than one window, no output is data-dependent) runs ordinary inferences on the thread group that runs the handler's class under ANIRA_WARMUP_UNTIL_STABLE (or takes the model's figure an earlier prepare measured), and its plan row reports the figure and its verdict against this deadline (anira_plan_info.rt_factor, rt_verdict); the prepare never fails for slowness, and a figure lets ANIRA_LATE_DROP cancel a job at admission. A refusal leaves the deadline as it was.",
           "return_doc": "ANIRA_OK; ANIRA_ERROR_WRONG_CONTRACT on a Hard contract; ANIRA_ERROR_INVALID_ARGUMENT for a NULL contract, or a deadline that is NaN, infinite or above 9223372036854 ms (no read-back could hold it)."
         },
         {
@@ -4618,7 +4618,7 @@
             {
               "type": "anira_late_policy",
               "name": "on_late",
-              "doc": "FINISH (default: every window runs, a job ends DONE or LATE by its end) or DROP (cancels a job at its first chunk boundary past its deadline, ANIRA_ERROR_DEADLINE; admission control is not in this pre-release). Under either class, REALTIME or NORMAL."
+              "doc": "FINISH (default: every window runs, a job ends DONE or LATE by its end) or DROP (cancels a job at its first chunk boundary past its deadline, or at admission when its plan's figure says it cannot end in time: ANIRA_ERROR_DEADLINE). Under either class, REALTIME or NORMAL."
             },
             {
               "type": "uint32_t",
@@ -4634,7 +4634,7 @@
           "thread": "main-thread",
           "status": "promised",
           "since": "0.5",
-          "doc": "The scheduling policy of an Async contract: what a job past its deadline does, how many of the handler's inferences run at once, and how many tickets it holds open (the contract file's \"on_late\", \"parallel\" and \"max_tickets\" of the async object). Read at anira_handler_prepare, which resolves the two autos and refuses a parallel above 1 for a stateful model (ANIRA_ERROR_NOT_SUPPORTED) and a max_tickets above 65536, the slots a ticket's 16 bits number (ANIRA_ERROR_CONFIG). A job's deadline is its submit's (anira_handler_submit's deadline_ms), else the submit time plus the contract's relative one (anira_contract_async_set_deadline); a job without one is never late. In this pre-release on_late acts at chunk boundaries alone: no job is cancelled at admission. A refusal leaves the policy as it was.",
+          "doc": "The scheduling policy of an Async contract: what a job past its deadline does, how many of the handler's inferences run at once, and how many tickets it holds open (the contract file's \"on_late\", \"parallel\" and \"max_tickets\" of the async object). Read at anira_handler_prepare, which resolves the two autos and refuses a parallel above 1 for a stateful model (ANIRA_ERROR_NOT_SUPPORTED) and a max_tickets above 65536, the slots a ticket's 16 bits number (ANIRA_ERROR_CONFIG). A job's deadline is its submit's (anira_handler_submit's deadline_ms), else the submit time plus the contract's relative one (anira_contract_async_set_deadline); a job without one is never late. ANIRA_LATE_DROP cancels a job at its first chunk boundary past its deadline, and at admission where its plan has a figure (a contract deadline's warm-up, anira_contract_async_set_deadline). A refusal leaves the policy as it was.",
           "return_doc": "ANIRA_OK; ANIRA_ERROR_WRONG_CONTRACT on a Hard contract; ANIRA_ERROR_INVALID_ARGUMENT for a NULL contract or an on_late that anira_late_policy does not name."
         },
         {
@@ -10211,7 +10211,7 @@
             {
               "name": "budget_ms",
               "type": "double",
-              "doc": "The per-inference budget of this plan in milliseconds: its warm-up figure under a MEASURED budget (measured_ms: the maximum of its last four inferences), the contract's figure under an EXPLICIT one. For a flexible window, whose calls vary in length, under a MEASURED budget the estimate at the largest window a call runs, measured_high_ms (the line's value there); the session is sized at each window for an estimate at or above every plan's there (the line through the larger figure at each end, with the larger bow), and each band of the contract's blocks for the largest that estimate gives a window its calls can hold."
+              "doc": "The per-inference budget of this plan in milliseconds: its warm-up figure under a MEASURED budget (measured_ms: the maximum of its last four inferences), the contract's figure under an EXPLICIT one. For a flexible window, whose calls vary in length, under a MEASURED budget the estimate at the largest window a call runs, measured_high_ms (the line's value there); the session is sized at each window for an estimate at or above every plan's there (the line through the larger figure at each end, with the larger bow), and each band of the contract's blocks for the largest that estimate gives a window its calls can hold. For an Async plan its figure under a contract deadline (measured_ms), else 0."
             },
             {
               "name": "engine_flags",
@@ -10261,12 +10261,12 @@
             {
               "name": "rt_factor",
               "type": "double",
-              "doc": "The real-time factor: the plan's inference time over the anchor's hop period (T * host_rate / (1000 * hop), the latency model's kappa), T being measured_ms, or budget_ms without a measurement (ANIRA_RT_UNMEASURED). For a flexible window, whose calls vary in length, the worst over the windows they run: the largest T_est(L) * host_rate / (1000 * h) over the legal anchor hops h, L the anchor's window at h and T_est the estimate through the measured points (budget_ms for every window without a measurement), usually at the smallest window, where an inference's overhead weighs most. 1.0 is an inference as long as the audio it produces; the plan keeps up while rt_factor / rt_parallel stays below 1. A tail field: a caller whose header ends before it gets its rows without it."
+              "doc": "The real-time factor: the plan's inference time over the anchor's hop period (T * host_rate / (1000 * hop), the latency model's kappa), T being measured_ms, or budget_ms without a measurement (ANIRA_RT_UNMEASURED). For a flexible window, whose calls vary in length, the worst over the windows they run: the largest T_est(L) * host_rate / (1000 * h) over the legal anchor hops h, L the anchor's window at h and T_est the estimate through the measured points (budget_ms for every window without a measurement), usually at the smallest window, where an inference's overhead weighs most. 1.0 is an inference as long as the audio it produces; the plan keeps up while rt_factor / rt_parallel stays below 1. For an Async plan under a contract deadline: one window's figure (measured_ms) over the contract's relative deadline (a deadline of 0 counts as a nanosecond), 1.0 a window as long as the deadline; 0 without a figure. A tail field: a caller whose header ends before it gets its rows without it."
             },
             {
               "name": "rt_verdict",
               "type": "uint32_t",
-              "doc": "anira_rt_verdict: the thresholds applied to rt_factor / rt_parallel (below 0.75 comfortable, below 1 marginal, else not real-time; hybrid execution's too, of its k parallel inferences, unless the driver thread's share against the resolved driver_ratio is worse: the worse of the two), under inline execution to the inline load (below the resolved driver_ratio comfortable, below 1 marginal, else not real-time: anira_rt_verdict), or ANIRA_RT_UNMEASURED without a measurement. A host that plays live holds a NOT_REALTIME plan until its user agrees, and never gates an offline render. A tail field: a caller whose header ends before it gets its rows without it."
+              "doc": "anira_rt_verdict: the thresholds applied to rt_factor / rt_parallel (below 0.75 comfortable, below 1 marginal, else not real-time; hybrid execution's too, of its k parallel inferences, unless the driver thread's share against the resolved driver_ratio is worse: the worse of the two), under inline execution to the inline load (below the resolved driver_ratio comfortable, below 1 marginal, else not real-time: anira_rt_verdict), or ANIRA_RT_UNMEASURED without a measurement. For an Async plan the thresholds applied to rt_factor itself (a job runs one window at least, whatever parallel; a job of n windows takes about ceil(n / rt_parallel) of them), and ANIRA_RT_UNMEASURED without a figure. A host that plays live holds a NOT_REALTIME plan until its user agrees, and never gates an offline render. A tail field: a caller whose header ends before it gets its rows without it."
             },
             {
               "name": "reserved2",
@@ -10311,7 +10311,7 @@
             {
               "name": "measured_low_window",
               "type": "int64_t",
-              "doc": "The smallest window the warm-up measured, the anchor's window in anchor elements: for a flexible window, whose calls vary in length, the smallest legal window; for a fixed window its one window, which measured_high_window repeats; 0 without a measurement (no pass and no stored figure: ANIRA_RT_UNMEASURED). A reused figure (ANIRA_WARMUP_OUTCOME_REUSED) brings the points it was measured with. A tail field: a caller whose header ends before it gets its rows without it."
+              "doc": "The smallest window the warm-up measured, the anchor's window in anchor elements: for a flexible window, whose calls vary in length, the smallest legal window; for a fixed window its one window, which measured_high_window repeats (an Async plan's: the anchor's one window, 0 for a model without an anchor); 0 without a measurement (no pass and no stored figure: ANIRA_RT_UNMEASURED). A reused figure (ANIRA_WARMUP_OUTCOME_REUSED) brings the points it was measured with. A tail field: a caller whose header ends before it gets its rows without it."
             },
             {
               "name": "measured_mid_window",
@@ -11927,7 +11927,7 @@
             {
               "type": "double",
               "name": "deadline_ms",
-              "doc": "The job's absolute deadline in anira_now_ms; negative for the contract's relative deadline from now (anira_contract_async_set_deadline), or none without one. It orders the job among its handler's priority's jobs (earliest first) under REALTIME, and nothing under NORMAL (a handler's jobs start in submit order, the handlers by their fair share); one past the clock's range (about 292 years) is none; not finite is refused. Under both classes it judges the job: a job that completes past it ends ANIRA_TICKET_LATE, and under the contract's ANIRA_LATE_DROP the job's first chunk boundary past it cancels the job (ANIRA_TICKET_CANCELLED, ANIRA_ERROR_DEADLINE; anira_contract_async_set_policy)."
+              "doc": "The job's absolute deadline in anira_now_ms; negative for the contract's relative deadline from now (anira_contract_async_set_deadline), or none without one. It orders the job among its handler's priority's jobs (earliest first) under REALTIME, and nothing under NORMAL (a handler's jobs start in submit order, the handlers by their fair share); one past the clock's range (about 292 years) is none; not finite is refused. Under both classes it judges the job: a job that completes past it ends ANIRA_TICKET_LATE, and under the contract's ANIRA_LATE_DROP the job's first chunk boundary past it cancels the job (ANIRA_TICKET_CANCELLED, ANIRA_ERROR_DEADLINE; anira_contract_async_set_policy), as does admission where the job's plan has a figure and its estimate ends past it."
             },
             {
               "type": "void*",
@@ -12053,7 +12053,7 @@
           "nonblocking": true,
           "status": "promised",
           "since": "0.5",
-          "doc": "Why a ticket's job ended CANCELLED or FAILED. CANCELLED: ANIRA_OK with \"cancelled\" for the host's anira_handler_ticket_cancel; ANIRA_ERROR_DEADLINE for a job ANIRA_LATE_DROP cancelled at a chunk boundary past its deadline, the message naming how far past the deadline the boundary came, the deadline (anira_now_ms) and the windows that ran of the job's (a job a prepare or a destroy of the handler cancelled goes with the handler's ticket table in this pre-release: its ticket answers ANIRA_ERROR_TICKET_STALE). FAILED: the status of what failed with a message naming it: an engine's status (ANIRA_ERROR_ENGINE and the like, naming the plan), a processor's inference hook's, ANIRA_ERROR_CAPACITY for a data-dependent output the model made past its destination's capacity (the message names the slot, the axis, the capacity and the extent it needs), ANIRA_ERROR_EXTENSION_UNCONSUMED for an extension of the job's options that nothing consumes. The message is composed on the call, into the caller's record: no allocation, no lock.",
+          "doc": "Why a ticket's job ended CANCELLED or FAILED. CANCELLED: ANIRA_OK with \"cancelled\" for the host's anira_handler_ticket_cancel; ANIRA_ERROR_DEADLINE for a job ANIRA_LATE_DROP cancelled at a chunk boundary past its deadline, the message naming how far past the deadline the boundary came, the deadline (anira_now_ms) and the windows that ran of the job's, or at admission, the message naming its windows, parallel, the rounds of the plan's figure they take, the figure, how far past the deadline that estimate ends and the deadline (a job a prepare or a destroy of the handler cancelled goes with the handler's ticket table in this pre-release: its ticket answers ANIRA_ERROR_TICKET_STALE). FAILED: the status of what failed with a message naming it: an engine's status (ANIRA_ERROR_ENGINE and the like, naming the plan), a processor's inference hook's, ANIRA_ERROR_CAPACITY for a data-dependent output the model made past its destination's capacity (the message names the slot, the axis, the capacity and the extent it needs), ANIRA_ERROR_EXTENSION_UNCONSUMED for an extension of the job's options that nothing consumes. The message is composed on the call, into the caller's record: no allocation, no lock.",
           "return_doc": "ANIRA_OK; ANIRA_ERROR_INVALID_ARGUMENT for a NULL handler or out; ANIRA_ERROR_NOT_PREPARED; ANIRA_ERROR_WRONG_CONTRACT; ANIRA_ERROR_TICKET_STALE for ANIRA_TICKET_INVALID and a stale ticket (out untouched)."
         },
         {

@@ -607,7 +607,10 @@ typedef enum anira_rt_verdict {
 #endif
     /**
      * No pass and no measured figure (an explicit budget with ANIRA_WARMUP_NONE or FIXED 0):
-     * rt_factor is the declared budget's, a statement about the contract, not the machine.
+     * rt_factor is the declared budget's, a statement about the contract, not the machine. An
+     * Async plan without a figure: its contract has no deadline, or the plan is dynamic (its
+     * jobs set their extents, or an output is data-dependent), which no warm-up measures and
+     * admission never cancels; rt_factor is 0.
      */
     ANIRA_RT_UNMEASURED = 0,
     /**
@@ -834,9 +837,13 @@ typedef enum anira_late_policy {
      * Cancel the job at its first chunk boundary past its deadline (the start of one of its
      * windows, its first included): ANIRA_TICKET_CANCELLED with ANIRA_ERROR_DEADLINE, the
      * windows before the boundary written and a running one finished; a job whose last window
-     * ends past the deadline has no boundary left and ends ANIRA_TICKET_LATE. Admission control
-     * at dispatch (a job cancelled before its first window when the plan's measured time says
-     * it cannot end in time) is not in this pre-release.
+     * ends past the deadline has no boundary left and ends ANIRA_TICKET_LATE. And at admission:
+     * when a thread is about to start a job's first window, a job whose plan has a figure (one
+     * window's inference, measured by the warm-up of a prepare under a contract deadline:
+     * anira_plan_info.measured_ms) is cancelled if now + figure * ceil(windows / parallel) lies
+     * past its deadline, ANIRA_TICKET_CANCELLED with ANIRA_ERROR_DEADLINE, no window run. A
+     * plan without a figure (a dynamic one, whose jobs set their extents, or a contract without
+     * a deadline) is cancelled at boundaries only.
      */
     ANIRA_LATE_DROP = 1,
     ANIRA_LATE_POLICY_FORCE32 = 0x7fffffff

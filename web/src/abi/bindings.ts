@@ -1898,7 +1898,14 @@ export class AniraBindings {
   /**
    * The per-job deadline of an Async contract (the contract file's "deadline_ms" of the
    * async object); an absolute per-job override is the deadline_ms argument of
-   * anira_handler_submit. A refusal leaves the deadline as it was.
+   * anira_handler_submit. A contract deadline also warms the handler's plans up at
+   * anira_handler_prepare: each fixed-shape plan (no Time axis the job sets runs more
+   * than one window, no output is data-dependent) runs ordinary inferences on the thread
+   * group that runs the handler's class under ANIRA_WARMUP_UNTIL_STABLE (or takes the
+   * model's figure an earlier prepare measured), and its plan row reports the figure and
+   * its verdict against this deadline (anira_plan_info.rt_factor, rt_verdict); the
+   * prepare never fails for slowness, and a figure lets ANIRA_LATE_DROP cancel a job at
+   * admission. A refusal leaves the deadline as it was.
    *
    * @param contract An Async contract.
    * @param deadline_ms The relative deadline in milliseconds, the clock starting at
@@ -1928,14 +1935,15 @@ export class AniraBindings {
    * slots a ticket's 16 bits number (ANIRA_ERROR_CONFIG). A job's deadline is its
    * submit's (anira_handler_submit's deadline_ms), else the submit time plus the
    * contract's relative one (anira_contract_async_set_deadline); a job without one is
-   * never late. In this pre-release on_late acts at chunk boundaries alone: no job is
-   * cancelled at admission. A refusal leaves the policy as it was.
+   * never late. ANIRA_LATE_DROP cancels a job at its first chunk boundary past its
+   * deadline, and at admission where its plan has a figure (a contract deadline's
+   * warm-up, anira_contract_async_set_deadline). A refusal leaves the policy as it was.
    *
    * @param contract An Async contract.
    * @param on_late FINISH (default: every window runs, a job ends DONE or LATE by its
-   *   end) or DROP (cancels a job at its first chunk boundary past its deadline,
-   *   ANIRA_ERROR_DEADLINE; admission control is not in this pre-release). Under either
-   *   class, REALTIME or NORMAL.
+   *   end) or DROP (cancels a job at its first chunk boundary past its deadline, or at
+   *   admission when its plan's figure says it cannot end in time: ANIRA_ERROR_DEADLINE).
+   *   Under either class, REALTIME or NORMAL.
    * @param parallel The most inferences of the handler that run at once, the plan row's
    *   rt_parallel; 0 (the default) = auto, the resolved instance count of the load the
    *   handler runs on (max_instances), so a stateless job's chunks fill every instance. A
@@ -8431,7 +8439,8 @@ export class AniraBindings {
    *   not finite is refused. Under both classes it judges the job: a job that completes
    *   past it ends ANIRA_TICKET_LATE, and under the contract's ANIRA_LATE_DROP the job's
    *   first chunk boundary past it cancels the job (ANIRA_TICKET_CANCELLED,
-   *   ANIRA_ERROR_DEADLINE; anira_contract_async_set_policy).
+   *   ANIRA_ERROR_DEADLINE; anira_contract_async_set_policy), as does admission where the
+   *   job's plan has a figure and its estimate ends past it.
    * @param job_user_data The host's pointer for the job, read back by
    *   anira_handler_ticket_user_data; never dereferenced.
    * @returns What the entry writes to out. A failed status throws an AniraError.
@@ -8549,15 +8558,17 @@ export class AniraBindings {
    * for the host's anira_handler_ticket_cancel; ANIRA_ERROR_DEADLINE for a job
    * ANIRA_LATE_DROP cancelled at a chunk boundary past its deadline, the message naming
    * how far past the deadline the boundary came, the deadline (anira_now_ms) and the
-   * windows that ran of the job's (a job a prepare or a destroy of the handler cancelled
-   * goes with the handler's ticket table in this pre-release: its ticket answers
-   * ANIRA_ERROR_TICKET_STALE). FAILED: the status of what failed with a message naming
-   * it: an engine's status (ANIRA_ERROR_ENGINE and the like, naming the plan), a
-   * processor's inference hook's, ANIRA_ERROR_CAPACITY for a data-dependent output the
-   * model made past its destination's capacity (the message names the slot, the axis, the
-   * capacity and the extent it needs), ANIRA_ERROR_EXTENSION_UNCONSUMED for an extension
-   * of the job's options that nothing consumes. The message is composed on the call, into
-   * the caller's record: no allocation, no lock.
+   * windows that ran of the job's, or at admission, the message naming its windows,
+   * parallel, the rounds of the plan's figure they take, the figure, how far past the
+   * deadline that estimate ends and the deadline (a job a prepare or a destroy of the
+   * handler cancelled goes with the handler's ticket table in this pre-release: its
+   * ticket answers ANIRA_ERROR_TICKET_STALE). FAILED: the status of what failed with a
+   * message naming it: an engine's status (ANIRA_ERROR_ENGINE and the like, naming the
+   * plan), a processor's inference hook's, ANIRA_ERROR_CAPACITY for a data-dependent
+   * output the model made past its destination's capacity (the message names the slot,
+   * the axis, the capacity and the extent it needs), ANIRA_ERROR_EXTENSION_UNCONSUMED for
+   * an extension of the job's options that nothing consumes. The message is composed on
+   * the call, into the caller's record: no allocation, no lock.
    *
    * @param handler A handler prepared under an Async contract.
    * @param ticket A ticket anira_handler_submit handed out.
