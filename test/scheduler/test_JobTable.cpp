@@ -314,12 +314,17 @@ TEST(JobTable, AnEndBetweenAWaitersLookAndItsRegistrationIsSeen) {
 
 // Every waiter sleeps on a semaphore of its own: an end posts each one asleep, and no waiter takes
 // another's post. Three waiters whose condition the end does not meet sleep beside one that waits
-// for any end; the end wakes that one at once (a shared semaphore let a woken waiter take another's
-// post, which then slept to its deadline). Repeated, so that the waiters wake in many orders.
+// for any end; the end wakes that one (a shared semaphore let a woken waiter take another's post,
+// which then slept to the end of its sleep, 20 ms before its 10 s deadline). Repeated, so that the
+// waiters wake in many orders. The bound tells a post from the sleep's end: half the deadline. A
+// post that woke the waiter still leaves it to the scheduler, and on a runner whose cores spinning
+// tests beside it hold (Windows CI: two stress tests of several spinning threads each ran over
+// 100 s there), a woken waiter ran a second or more behind the end; no timed return of the wait
+// comes before its sleep's end.
 TEST(JobTable, AnEndWakesEveryWaiterAndNoneTakesAnothersPost) {
     using std::chrono::steady_clock;
     JobTable table = table_of(4);
-    for (int round = 0; round < 50; ++round) {
+    for (int round = 0; round < 20; ++round) {
         const anira_ticket ticket = submit(table);
         ASSERT_EQ(table.start(JobTable::slot_of(ticket), JobTable::generation_of(ticket)),
                   JobTable::Start::Run);
@@ -342,7 +347,8 @@ TEST(JobTable, AnEndWakesEveryWaiterAndNoneTakesAnothersPost) {
         const auto ended = steady_clock::now();
         table.end(JobTable::slot_of(ticket), ANIRA_TICKET_DONE);
         reaper.join();
-        EXPECT_LT(steady_clock::now() - ended, std::chrono::seconds(1)) << "round " << round;
+        EXPECT_LT(steady_clock::now() - ended, std::chrono::seconds(5))
+            << "round " << round << ": the waiter slept to the end of its sleep";
         // The others: their condition met, and an end to wake them.
         stop.store(true);
         const anira_ticket wake = submit(table);

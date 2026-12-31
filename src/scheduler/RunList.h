@@ -391,6 +391,9 @@ public:
 
     /// How many wakes called into the kernel (a test seam, counted in a build with tests).
     uint32_t wake_calls() const noexcept { return m_units.wake_calls(); }
+
+    /// How many units are posted and not taken yet (a test seam).
+    uint32_t units() const noexcept { return m_units.count(); }
 #endif
 
     /// How many sessions the list holds (a test seam): a count add() and remove() keep, which
