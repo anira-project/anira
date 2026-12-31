@@ -434,6 +434,10 @@ public:
         return wait_for_unit(&until, accuracy);
     }
 
+    /// How many units are counted now, posted and not taken (a test seam).
+    [[nodiscard]] uint32_t count() const noexcept {
+        return m_count.load(std::memory_order::seq_cst);
+    }
     /// How many waiters are registered (a test seam).
     [[nodiscard]] uint32_t waiters() const noexcept {
         return m_waiters.load(std::memory_order::seq_cst);
