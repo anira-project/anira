@@ -1294,13 +1294,13 @@ void wait_inside(const GateEngine& engine, int count) {
 TEST(AbiJobWindows, APrepareBesideARunningWindowEndsTheJob) {
     const Context context;
     // Ahead of the handler: a job's on_end may run after a wait saw its end, until the handler's
-    // destroy returns.
+    // destroy returns; and the job's memory, which a window in flight writes until then (#340).
     Ended ended;
+    Aligned<float> in(size_t{64} * 8);
+    Aligned<float> out(size_t{64} * 8);
     Rig rig(context, filter_model(64, 0), realtime_async_contract(1));
     ASSERT_EQ(rig.m_status, ANIRA_OK) << rig.m_handler.m_err.message;
     rig.m_engine.m_open.store(false);
-    Aligned<float> in(size_t{64} * 8);
-    Aligned<float> out(size_t{64} * 8);
     const Options raw(0, false);
     ASSERT_EQ(anira_job_options_set_on_end(raw.m_options, &record_end, &ended), ANIRA_OK);
     const anira_ticket ticket = submit(rig.get(),
@@ -1335,15 +1335,15 @@ TEST(AbiJobWindows, APrepareBesideARunningWindowEndsTheJob) {
 // while its job waits for window 1.
 TEST(AbiJobWindows, APrepareBetweenTwoWindowsEndsTheJobWithoutItsOnEnd) {
     const Context context(1);
-    Ended ended;  // ahead of the handlers, as every on_end's user_data
+    Ended ended;             // ahead of the handlers, as every on_end's user_data
+    Aligned<float> in(192);  // and the jobs' memory, which a window in flight writes (#340)
+    Aligned<float> out(192);
     Rig first(context, filter_model(64, 0), realtime_async_contract(1));
     Rig second(context, filter_model(64, 0), realtime_async_contract(1));
     ASSERT_EQ(first.m_status, ANIRA_OK) << first.m_handler.m_err.message;
     ASSERT_EQ(second.m_status, ANIRA_OK) << second.m_handler.m_err.message;
     first.m_engine.m_open.store(false);
     second.m_engine.m_open.store(false);
-    Aligned<float> in(192);
-    Aligned<float> out(192);
     const Options raw(0, false);
     ASSERT_EQ(anira_job_options_set_on_end(raw.m_options, &record_end, &ended), ANIRA_OK);
     const anira_ticket job =
