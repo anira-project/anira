@@ -391,9 +391,12 @@ which frees its destination for a later block.
 
 A submit refused with ``ANIRA_ERROR_CAPACITY`` (the jobs ahead still read the ring, or every
 ticket is open) leaves the block out of the stream, and no job reports it. Keep it and submit it
-joined to the next callback's block while the two fit ``host_block_max`` (a longer job is
-``ANIRA_ERROR_CONFIG``), else drop the older: a dropped block is a gap in the input that the host
-alone knows of, and the windows' ``sequence`` counts past it as if it had not been.
+joined to the next callback's block while the two fit ``host_block_max`` (always within the
+longest continued job, ``2 * parallel + 1`` of the anchor's largest hops and ``host_block_max``; a
+job past that is ``ANIRA_ERROR_CONFIG``), else drop the older: a dropped block is a gap in the
+input that the host alone knows of, and the windows' ``sequence`` counts past it as if it had not
+been, so every window behind a dropped block of N samples lies N samples later in the host's time
+than its ``sequence`` says.
 
 .. code-block:: cpp
 
@@ -423,8 +426,10 @@ alone knows of, and the windows' ``sequence`` counts past it as if it had not be
         anira_ticket_info info = ANIRA_TICKET_INFO_INIT;
         void* user_data = nullptr;
         size_t made = 0;
-        anira_handler_ticket_info(handler.native(), ended[i], &info);
-        anira_handler_ticket_user_data(handler.native(), ended[i], &user_data);
+        if (anira_handler_ticket_info(handler.native(), ended[i], &info) != ANIRA_OK ||
+            anira_handler_ticket_user_data(handler.native(), ended[i], &user_data) != ANIRA_OK) {
+            continue;                                 // stale: not this reaper's ticket
+        }
         auto* done = static_cast<Destination*>(user_data);
         if (info.status == ANIRA_TICKET_DONE &&
             anira_handler_ticket_output_extent(handler.native(), ended[i], 0, &made) == ANIRA_OK) {

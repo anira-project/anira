@@ -230,6 +230,10 @@ int main() {
                     // open); the next pass reaps it and submits the block again. (A host's audio
                     // thread would not wait: it would keep the block for its next call.)
                     static_cast<void>(handler.wait_ended(10.0));
+                } else if (status == ANIRA_ERROR_CAPACITY) {
+                    std::cerr << "anira: the stream did not drain: the block at sample " << at
+                              << " was refused 1000 times in a row\n";
+                    return EXIT_FAILURE;
                 } else {
                     std::cerr << "anira: submit refused the block at sample " << at << ": "
                               << anira_status_string(status) << '\n';
@@ -252,14 +256,17 @@ int main() {
                 anira_ticket_info info = ANIRA_TICKET_INFO_INIT;
                 void* user_data = nullptr;
                 size_t extent = 0;
-                static_cast<void>(anira_handler_ticket_info(h, ended.at(i), &info));
-                static_cast<void>(anira_handler_ticket_user_data(h, ended.at(i), &user_data));
-                static_cast<void>(anira_handler_ticket_output_extent(h, ended.at(i), 0, &extent));
-                const auto& levels_made = *static_cast<const std::vector<float>*>(user_data);
+                // This loop is the one reaper, so the ticket is open until its close below.
+                const bool read =
+                    anira_handler_ticket_info(h, ended.at(i), &info) == ANIRA_OK &&
+                    anira_handler_ticket_user_data(h, ended.at(i), &user_data) == ANIRA_OK &&
+                    anira_handler_ticket_output_extent(h, ended.at(i), 0, &extent) == ANIRA_OK;
                 // No job was cancelled or failed, so no break was reported: the stream is whole.
-                const bool done = info.status == ANIRA_TICKET_DONE && info.discontinuity == 0U &&
+                const bool done = read && info.status == ANIRA_TICKET_DONE &&
+                                  info.discontinuity == 0U &&
                                   info.sequence + extent <= stream.size();
                 if (done) {
+                    const auto& levels_made = *static_cast<const std::vector<float>*>(user_data);
                     std::copy_n(levels_made.begin(),
                                 extent,
                                 stream.begin() + static_cast<std::ptrdiff_t>(info.sequence));
