@@ -880,8 +880,8 @@ other.
 .. code-block:: cpp
 
     anira::JobOptionsHandle options;
-    options.ext(anira::ext::JobBackend{.engine = ANIRA_ENGINE_ONNXRUNTIME,
-                                       .provider = ANIRA_PROVIDER_CPU});   // kept by the handle
+    options.ext(anira::ext::JobBackend{.backend = {.engine = ANIRA_ENGINE_ONNXRUNTIME}});
+    // the backend as set_backend takes it (PlanQuery::Backend); the handle copies the ids
 
 Concurrent submitters of one handler read its plan table through eight reader slots of their own,
 each claimed by one compare-and-swap for the call: no lock, no allocation, on any thread. A submit
