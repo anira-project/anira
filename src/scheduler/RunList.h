@@ -60,7 +60,11 @@
  *   instance, and the look posts nothing; that pick owes its unit instead (below);
  * - by a submit, for its job, always (RunLists::post_for_job): a pick may take the job between
  *   its push and this post, holding a unit that stood for another chunk, which this unit then
- *   stands for; a job that may not start now makes it a spurious one;
+ *   stands for; a job that may not start now makes it a spurious one. A job of several windows
+ *   (ChunkRef::k_windows, #346) is one reference that stays at its ring's head until the pick of
+ *   its last window pops it: the pick that takes an earlier window owes the next window's unit
+ *   where that window may start now (take()), and a next window that may not start yet gets its
+ *   unit from the look of whoever gives back what it waits for (below);
  * - by a thread behind every chunk it took, once it gave back what the pick took (the instance,
  *   the hold), when a chunk may start now that it finds anywhere on the list (any_startable(),
  *   release-then-look): the chunk its release or let-go made startable, and one whose unit its
