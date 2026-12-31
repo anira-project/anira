@@ -789,19 +789,23 @@ TEST(InferenceThreadUnits, AFinisherInItsLoopTakesItsOwnUnitWithoutAWake) {
 }
 
 // A loop that ends wakes one thread asleep on the run list, for a unit it added for itself and
-// had no turn left to take: two threads asleep, one stopped, and the other is woken.
+// had no turn left to take: a thread in its loop and a waiter asleep, the thread stopped, and the
+// waiter is woken. The waiter is the test's (one sleep in the kernel, registered throughout): a
+// second inference thread sleeps in slices of 5 ms and is no waiter between two of them, and the
+// two threads' slices, started together, end together, so the ending loop's wake (a system call
+// only while a thread sleeps there) found none under load (7 of 200).
 TEST(InferenceThreadUnits, ALoopThatEndsWakesAThreadAsleep) {
     scheduler::RunLists lists;
     scheduler::RunList& list = lists.m_realtime;
-    scheduler::InferenceThread first(lists, ANIRA_WAIT_BLOCKING);
-    scheduler::InferenceThread second(lists, ANIRA_WAIT_BLOCKING);
-    ASSERT_TRUE(first.start());
-    ASSERT_TRUE(second.start());
-    ASSERT_TRUE(eventually([&list] { return list.sleepers() == 2; }));
+    scheduler::InferenceThread thread(lists, ANIRA_WAIT_BLOCKING);
+    ASSERT_TRUE(thread.start());
+    Waiter waiter(list);
+    ASSERT_TRUE(asleep(list, 2));
     const uint32_t wakes = list.wake_calls();
-    first.stop();
+    thread.stop();
     EXPECT_GE(list.wake_calls() - wakes, 1U) << "the ending loop woke nobody";
-    second.stop();
+    list.post(1);  // the waiter's end: the wake added no unit
+    EXPECT_TRUE(waiter.took());
 }
 
 // A host's execute() that runs a chunk posts for the chunk behind its release with a wake: it
