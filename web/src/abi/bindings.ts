@@ -2253,10 +2253,12 @@ export class AniraBindings {
    * The realtime threads (named "anira-realtime"): the thread group that runs REALTIME
    * work, every Hard handler's, at the real-time OS class (SCHED_FIFO where the system
    * grants it, Apple's time-constraint policy, Windows' TIME_CRITICAL). The group starts
-   * at the first prepare of a handler whose work it runs and stops with the last session;
-   * each group's size is the largest count among the live contexts: a prepare grows the
-   * group to its context's count, and no running group shrinks. anira_context_create
-   * refuses both groups ANIRA_THREADS_SHARED (ANIRA_ERROR_CONFIG).
+   * at the first prepare of a handler whose work it runs and stops with the last session
+   * (on WebAssembly a group with threads of its own starts with the first context and
+   * lives while a context does); each group's size is the largest count among the live
+   * contexts: a prepare grows the group to its context's count, and no running group
+   * shrinks. anira_context_create refuses both groups ANIRA_THREADS_SHARED
+   * (ANIRA_ERROR_CONFIG).
    *
    * @param config The config.
    * @param count The realtime threads anira starts: a count, ANIRA_THREADS_AUTO (the
@@ -2311,8 +2313,10 @@ export class AniraBindings {
    * sets them aside whenever a realtime thread needs the core. The group starts at the
    * first prepare of a handler whose work it runs, so a host of Hard handlers never has
    * normal threads, unless the realtime group is ANIRA_THREADS_SHARED (its work then runs
-   * here); it grows as the realtime group does and never shrinks while it runs.
-   * anira_context_create refuses both groups ANIRA_THREADS_SHARED (ANIRA_ERROR_CONFIG).
+   * here); on WebAssembly a count above 0 starts it with the context, as the realtime
+   * group starts there; it grows as the realtime group does and never shrinks while it
+   * runs. anira_context_create refuses both groups ANIRA_THREADS_SHARED
+   * (ANIRA_ERROR_CONFIG).
    *
    * @param config The config.
    * @param count The normal threads anira starts: a count, ANIRA_THREADS_AUTO (the
@@ -5084,11 +5088,12 @@ export class AniraBindings {
    * probes the capabilities. A device block on the config is refused in this pre-release,
    * and so are both thread groups ANIRA_THREADS_SHARED and an idle wait set for a SHARED
    * group (on WebAssembly, where the normal group's ANIRA_THREADS_AUTO is SHARED, a
-   * realtime SHARED needs a normal count). On WebAssembly the threads of the group that
-   * runs REALTIME work are Wasm Workers (anira_em_context_config_set_worker_module names
-   * the module they import), started here and kept while a context or a handler's session
-   * lives (natively a group starts at a session's prepare); a Worker enters its loop only
-   * once the main thread yields, which a prepare that warms up needs
+   * realtime SHARED needs a normal count). On WebAssembly the inference threads are Wasm
+   * Workers (anira_em_context_config_set_worker_module names the module they import), and
+   * each group with threads of its own (the realtime threads, and the normal threads
+   * under a count above 0) is started here and kept while a context or a handler's
+   * session lives (natively a group starts at a session's prepare); a Worker enters its
+   * loop only once the main thread yields, which a prepare that warms up needs
    * (anira_em_inference_threads_in_loop, Context.ready() of the web package); an
    * ANIRA_WAIT_BLOCKING the config sets (the default there is SPIN_BACKOFF) and
    * ANIRA_LOG_DRAIN_THREAD are coerced to SPIN_BACKOFF and MANUAL with a warning.
@@ -5653,8 +5658,8 @@ export class AniraBindings {
   /**
    * The realtime threads anira runs in this copy now: a group's threads exist while a
    * session that runs on them does, so 0 before the first prepare of a handler whose work
-   * they run, and under a count of 0 or ANIRA_THREADS_SHARED (on WebAssembly the group
-   * that runs REALTIME work starts with the first context). Host threads
+   * they run, and under a count of 0 or ANIRA_THREADS_SHARED (on WebAssembly a group with
+   * threads of its own starts with the first context). Host threads
    * (anira_inference_thread_create) are not counted.
    *
    * @returns The realtime threads' count.
@@ -5668,9 +5673,9 @@ export class AniraBindings {
   /**
    * The normal threads anira runs in this copy now: 0 before the first prepare of a
    * handler whose work they run (NORMAL work, or REALTIME work under a realtime
-   * ANIRA_THREADS_SHARED, so a host of Hard handlers alone has none), and under a count
-   * of 0 or ANIRA_THREADS_SHARED. Host threads (anira_inference_thread_create) are not
-   * counted.
+   * ANIRA_THREADS_SHARED, so a host of Hard handlers alone has none; on WebAssembly a
+   * group of their own starts with the first context), and under a count of 0 or
+   * ANIRA_THREADS_SHARED. Host threads (anira_inference_thread_create) are not counted.
    *
    * @returns The normal threads' count.
    * Thread: [thread-safe]

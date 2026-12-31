@@ -18,7 +18,10 @@
 // - the wake: a job whose gate the page opens once submit has returned (the end pump's wait is
 //   armed inside submit), then the main thread does nothing but await its done: the pump's
 //   Atomics.waitAsync is woken by the Worker's end ("ok"), no timer is set;
-// - NORMAL beside Hard, on a second module whose context has one Worker: an Async handler's
+// - a normal group of its own (normalThreads 2, on a module of its own): its Workers start with
+//   the context and ready() resolves only once they are in their loops, before any prepare; a
+//   NORMAL handler's job runs to its end;
+// - NORMAL beside Hard, on another module whose context has one Worker: an Async handler's
 //   NORMAL jobs and a Hard stream rendered offline through an audio node share it. The context
 //   runs no normal thread (the web's default shares the realtime Workers), so the one Worker runs
 //   both; jobs' inferences end between the stream's first and last, and both are exact. (The scheduler warns that the Async work takes the Worker the Hard
@@ -406,7 +409,50 @@ const run = async () => {
     config.destroy()
   }
 
-  // NORMAL beside Hard: a second module whose context has one Worker, which the stream and the
+  // A normal group of its own, on a module of its own (which group is shared is the first
+  // context's, per module): its Workers start with the context, and ready() awaits them, so a
+  // NORMAL handler's prepare finds them in their loops.
+  {
+    const NORMAL_THREADS = 2
+    const normalAnira = await Anira.create()
+    const normalContext = Context.create(normalAnira, {
+      realtimeThreads: 1,
+      normalThreads: NORMAL_THREADS,
+      workerModule: WORKER_MODULE,
+    })
+    const atCreate = normalContext.numNormalThreads()
+    await normalContext.ready()
+    const inLoop = normalAnira.abi.anira_em_inference_threads_in_loop()
+    const normal = helpersFor(normalAnira, normalContext)
+    const config = await normal.model(streamed, 2)
+    const handler = normal.asyncHandler(config)
+    const samples = signal(4 * QUANTUM, 9)
+    const input = normal.input(samples)
+    const output = normal.destination(samples.length)
+    const status = await handler.submit([input], [output]).done
+    const worst = worstError(output.data(), scaled(samples, 2))
+    const scheduling = handler.getScheduling()
+    check(
+      atCreate === NORMAL_THREADS &&
+        inLoop === 1 + NORMAL_THREADS &&
+        scheduling.policy === anira_scheduling.ANIRA_SCHEDULING_NORMAL &&
+        status === ANIRA_TICKET_DONE &&
+        worst === 0,
+      `a normal group of its own (normalThreads ${NORMAL_THREADS}): ${atCreate} normal ` +
+        `threads from the context's creation on, ${inLoop} of ${1 + NORMAL_THREADS} Workers in ` +
+        `their loops once ready() resolved, before any prepare; a NORMAL handler's job ` +
+        `(scheduling policy ${scheduling.policy}) ends ${statusName(status)} (worst error ` +
+        `${worst})`
+    )
+    input.destroy()
+    output.destroy()
+    handler.destroy()
+    config.destroy()
+    normal.release()
+    normalContext.destroy()
+  }
+
+  // NORMAL beside Hard: another module whose context has one Worker, which the stream and the
   // jobs share.
   {
     const QUANTA = 375

@@ -64,8 +64,8 @@ typedef struct anira_init_info {
      * The normal threads likewise, what anira_num_normal_threads answers once the prepare is
      * done (in an engine's query, the count the context asks for): 0 until a handler whose work
      * they run is prepared (NORMAL work, or REALTIME work under a realtime
-     * ANIRA_THREADS_SHARED), and when the group is ANIRA_THREADS_SHARED or its threads are the
-     * host's.
+     * ANIRA_THREADS_SHARED; on WebAssembly a group of their own starts with the context), and
+     * when the group is ANIRA_THREADS_SHARED or its threads are the host's.
      */
     uint32_t normal_threads;
     /**

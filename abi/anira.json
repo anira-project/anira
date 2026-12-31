@@ -4932,7 +4932,7 @@
           "thread": "main-thread",
           "status": "promised",
           "since": "0.5",
-          "doc": "The realtime threads (named \"anira-realtime\"): the thread group that runs REALTIME work, every Hard handler's, at the real-time OS class (SCHED_FIFO where the system grants it, Apple's time-constraint policy, Windows' TIME_CRITICAL). The group starts at the first prepare of a handler whose work it runs and stops with the last session; each group's size is the largest count among the live contexts: a prepare grows the group to its context's count, and no running group shrinks. anira_context_create refuses both groups ANIRA_THREADS_SHARED (ANIRA_ERROR_CONFIG).",
+          "doc": "The realtime threads (named \"anira-realtime\"): the thread group that runs REALTIME work, every Hard handler's, at the real-time OS class (SCHED_FIFO where the system grants it, Apple's time-constraint policy, Windows' TIME_CRITICAL). The group starts at the first prepare of a handler whose work it runs and stops with the last session (on WebAssembly a group with threads of its own starts with the first context and lives while a context does); each group's size is the largest count among the live contexts: a prepare grows the group to its context's count, and no running group shrinks. anira_context_create refuses both groups ANIRA_THREADS_SHARED (ANIRA_ERROR_CONFIG).",
           "return_doc": "ANIRA_OK, or ANIRA_ERROR_INVALID_ARGUMENT for a NULL config."
         },
         {
@@ -4976,7 +4976,7 @@
           "thread": "main-thread",
           "status": "promised",
           "since": "0.5",
-          "doc": "The normal threads (named \"anira-normal\"): the thread group that runs NORMAL work (the Async contract's background jobs) at the normal OS class, so that the kernel sets them aside whenever a realtime thread needs the core. The group starts at the first prepare of a handler whose work it runs, so a host of Hard handlers never has normal threads, unless the realtime group is ANIRA_THREADS_SHARED (its work then runs here); it grows as the realtime group does and never shrinks while it runs. anira_context_create refuses both groups ANIRA_THREADS_SHARED (ANIRA_ERROR_CONFIG).",
+          "doc": "The normal threads (named \"anira-normal\"): the thread group that runs NORMAL work (the Async contract's background jobs) at the normal OS class, so that the kernel sets them aside whenever a realtime thread needs the core. The group starts at the first prepare of a handler whose work it runs, so a host of Hard handlers never has normal threads, unless the realtime group is ANIRA_THREADS_SHARED (its work then runs here); on WebAssembly a count above 0 starts it with the context, as the realtime group starts there; it grows as the realtime group does and never shrinks while it runs. anira_context_create refuses both groups ANIRA_THREADS_SHARED (ANIRA_ERROR_CONFIG).",
           "return_doc": "ANIRA_OK, or ANIRA_ERROR_INVALID_ARGUMENT for a NULL config."
         },
         {
@@ -7646,7 +7646,7 @@
       "file": "context.h",
       "guard": "ANIRA_ABI_CONTEXT_H",
       "brief": "The context handle over the core, its capabilities and the probe.",
-      "doc": "anira_context is a refcounted handle over the immortal core, one core per copy of anira (a shared library has one, every static embedding its own). anira_context_create reconciles the context config into the core (the first context's config takes effect whole; later contexts reconcile per field: which thread group is ANIRA_THREADS_SHARED and the groups' idle waits first win with a warning, each group's count grows to the largest a prepare's context asks for and never shrinks while the group runs, log level most verbose wins, drain mode, queue capacity and drain interval first win with a warning), registers the config's log sink and probes the capabilities. The clock and the shutdown family of the core are abi/core.h. Two contexts in one copy are two views of one core with two log sinks. The thread groups and the run list are core-owned; natively a group's threads exist while a session that runs on them does (on WebAssembly the group that runs REALTIME work while a context does too); anira_shutdown is refused while a context or a handler lives. In this pre-release every context is Host-only (the host domain alone): the probe reports the compiled-in engines on the providers their runtimes report usable here (every engine on ANIRA_PROVIDER_CPU, its first row; ONNX Runtime's available execution providers, the enum's value where one fits and ANIRA_PROVIDER_CUSTOM with the runtime's own name in provider_id else; LiteRT's registered accelerators by hardware, \"gpu\", \"npu\", \"webnn\"), and two edges per backend row, from the host domain to the backend and from the backend back to it; a device block on the config is ANIRA_ERROR_NOT_SUPPORTED at create.",
+      "doc": "anira_context is a refcounted handle over the immortal core, one core per copy of anira (a shared library has one, every static embedding its own). anira_context_create reconciles the context config into the core (the first context's config takes effect whole; later contexts reconcile per field: which thread group is ANIRA_THREADS_SHARED and the groups' idle waits first win with a warning, each group's count grows to the largest a prepare's context asks for and never shrinks while the group runs, log level most verbose wins, drain mode, queue capacity and drain interval first win with a warning), registers the config's log sink and probes the capabilities. The clock and the shutdown family of the core are abi/core.h. Two contexts in one copy are two views of one core with two log sinks. The thread groups and the run list are core-owned; natively a group's threads exist while a session that runs on them does (on WebAssembly every group with threads of its own while a context does too); anira_shutdown is refused while a context or a handler lives. In this pre-release every context is Host-only (the host domain alone): the probe reports the compiled-in engines on the providers their runtimes report usable here (every engine on ANIRA_PROVIDER_CPU, its first row; ONNX Runtime's available execution providers, the enum's value where one fits and ANIRA_PROVIDER_CUSTOM with the runtime's own name in provider_id else; LiteRT's registered accelerators by hardware, \"gpu\", \"npu\", \"webnn\"), and two edges per backend row, from the host domain to the backend and from the backend back to it; a device block on the config is ANIRA_ERROR_NOT_SUPPORTED at create.",
       "includes": [
         "<stddef.h>",
         "<stdint.h>",
@@ -7817,7 +7817,7 @@
           "thread": "main-thread",
           "status": "promised",
           "since": "0.2",
-          "doc": "Creates a context over this copy's core: reconciles the config into the core (see the file comment), registers the config's log sink so that it receives every record from here on, applies the config's ANIRA_LOG_FLAG_* switches while the context lives, and probes the capabilities. A device block on the config is refused in this pre-release, and so are both thread groups ANIRA_THREADS_SHARED and an idle wait set for a SHARED group (on WebAssembly, where the normal group's ANIRA_THREADS_AUTO is SHARED, a realtime SHARED needs a normal count). On WebAssembly the threads of the group that runs REALTIME work are Wasm Workers (anira_em_context_config_set_worker_module names the module they import), started here and kept while a context or a handler's session lives (natively a group starts at a session's prepare); a Worker enters its loop only once the main thread yields, which a prepare that warms up needs (anira_em_inference_threads_in_loop, Context.ready() of the web package); an ANIRA_WAIT_BLOCKING the config sets (the default there is SPIN_BACKOFF) and ANIRA_LOG_DRAIN_THREAD are coerced to SPIN_BACKOFF and MANUAL with a warning.",
+          "doc": "Creates a context over this copy's core: reconciles the config into the core (see the file comment), registers the config's log sink so that it receives every record from here on, applies the config's ANIRA_LOG_FLAG_* switches while the context lives, and probes the capabilities. A device block on the config is refused in this pre-release, and so are both thread groups ANIRA_THREADS_SHARED and an idle wait set for a SHARED group (on WebAssembly, where the normal group's ANIRA_THREADS_AUTO is SHARED, a realtime SHARED needs a normal count). On WebAssembly the inference threads are Wasm Workers (anira_em_context_config_set_worker_module names the module they import), and each group with threads of its own (the realtime threads, and the normal threads under a count above 0) is started here and kept while a context or a handler's session lives (natively a group starts at a session's prepare); a Worker enters its loop only once the main thread yields, which a prepare that warms up needs (anira_em_inference_threads_in_loop, Context.ready() of the web package); an ANIRA_WAIT_BLOCKING the config sets (the default there is SPIN_BACKOFF) and ANIRA_LOG_DRAIN_THREAD are coerced to SPIN_BACKOFF and MANUAL with a warning.",
           "return_doc": "ANIRA_OK; ANIRA_ERROR_INVALID_ARGUMENT for a NULL config or out, ANIRA_ERROR_NOT_SUPPORTED for a device block, ANIRA_ERROR_CONFIG for both thread groups ANIRA_THREADS_SHARED or an idle wait set for a SHARED group (the message names the settings), ANIRA_ERROR_EXTENSION_UNCONSUMED for a context extension nothing consumes."
         },
         {
@@ -8349,7 +8349,7 @@
           "thread": "thread-safe",
           "status": "promised",
           "since": "0.5",
-          "doc": "The realtime threads anira runs in this copy now: a group's threads exist while a session that runs on them does, so 0 before the first prepare of a handler whose work they run, and under a count of 0 or ANIRA_THREADS_SHARED (on WebAssembly the group that runs REALTIME work starts with the first context). Host threads (anira_inference_thread_create) are not counted.",
+          "doc": "The realtime threads anira runs in this copy now: a group's threads exist while a session that runs on them does, so 0 before the first prepare of a handler whose work they run, and under a count of 0 or ANIRA_THREADS_SHARED (on WebAssembly a group with threads of its own starts with the first context). Host threads (anira_inference_thread_create) are not counted.",
           "return_doc": "The realtime threads' count."
         },
         {
@@ -8360,7 +8360,7 @@
           "thread": "thread-safe",
           "status": "promised",
           "since": "0.5",
-          "doc": "The normal threads anira runs in this copy now: 0 before the first prepare of a handler whose work they run (NORMAL work, or REALTIME work under a realtime ANIRA_THREADS_SHARED, so a host of Hard handlers alone has none), and under a count of 0 or ANIRA_THREADS_SHARED. Host threads (anira_inference_thread_create) are not counted.",
+          "doc": "The normal threads anira runs in this copy now: 0 before the first prepare of a handler whose work they run (NORMAL work, or REALTIME work under a realtime ANIRA_THREADS_SHARED, so a host of Hard handlers alone has none; on WebAssembly a group of their own starts with the first context), and under a count of 0 or ANIRA_THREADS_SHARED. Host threads (anira_inference_thread_create) are not counted.",
           "return_doc": "The normal threads' count."
         }
       ]
@@ -8403,7 +8403,7 @@
             {
               "name": "normal_threads",
               "type": "uint32_t",
-              "doc": "The normal threads likewise, what anira_num_normal_threads answers once the prepare is done (in an engine's query, the count the context asks for): 0 until a handler whose work they run is prepared (NORMAL work, or REALTIME work under a realtime ANIRA_THREADS_SHARED), and when the group is ANIRA_THREADS_SHARED or its threads are the host's."
+              "doc": "The normal threads likewise, what anira_num_normal_threads answers once the prepare is done (in an engine's query, the count the context asks for): 0 until a handler whose work they run is prepared (NORMAL work, or REALTIME work under a realtime ANIRA_THREADS_SHARED; on WebAssembly a group of their own starts with the context), and when the group is ANIRA_THREADS_SHARED or its threads are the host's."
             },
             {
               "name": "context",

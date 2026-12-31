@@ -210,8 +210,8 @@ ANIRA_API void ANIRA_CALL anira_inference_thread_destroy(anira_inference_thread*
 /**
  * @brief The realtime threads anira runs in this copy now: a group's threads exist while a
  * session that runs on them does, so 0 before the first prepare of a handler whose work
- * they run, and under a count of 0 or ANIRA_THREADS_SHARED (on WebAssembly the group
- * that runs REALTIME work starts with the first context). Host threads
+ * they run, and under a count of 0 or ANIRA_THREADS_SHARED (on WebAssembly a group with
+ * threads of its own starts with the first context). Host threads
  * (anira_inference_thread_create) are not counted.
  * @return The realtime threads' count.
  * @par Thread contract
@@ -223,9 +223,9 @@ ANIRA_API uint32_t ANIRA_CALL anira_num_realtime_threads(void) ANIRA_NOEXCEPT;
 /**
  * @brief The normal threads anira runs in this copy now: 0 before the first prepare of a
  * handler whose work they run (NORMAL work, or REALTIME work under a realtime
- * ANIRA_THREADS_SHARED, so a host of Hard handlers alone has none), and under a count of
- * 0 or ANIRA_THREADS_SHARED. Host threads (anira_inference_thread_create) are not
- * counted.
+ * ANIRA_THREADS_SHARED, so a host of Hard handlers alone has none; on WebAssembly a
+ * group of their own starts with the first context), and under a count of 0 or
+ * ANIRA_THREADS_SHARED. Host threads (anira_inference_thread_create) are not counted.
  * @return The normal threads' count.
  * @par Thread contract
  * [thread-safe]

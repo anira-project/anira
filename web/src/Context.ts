@@ -149,10 +149,10 @@ const pageUrl = (): string | undefined =>
  * its two groups of inference threads, Wasm Workers on the web. Where the web differs: the options
  * are the context config's fields in one object (`anira::ContextConfig` on the C++ side), the
  * worker module is a web-only field, the log is drained by the host (`ANIRA_LOG_DRAIN_MANUAL`:
- * `anira.startLogPump()`), the Workers of the group that runs REALTIME work (the realtime threads,
- * or the normal threads under `realtimeThreads: 'shared'`) start with the context and `ready()`
- * waits for them, since they enter their loops only once the main thread yields, and the context is
- * destroyed with `destroy()`.
+ * `anira.startLogPump()`), the Workers of every group with threads of its own (the realtime
+ * threads, and the normal threads under a `normalThreads` count) start with the context and
+ * `ready()` waits for them, since they enter their loops only once the main thread yields, and the
+ * context is destroyed with `destroy()`.
  */
 export class Context {
   readonly abi: AniraBindings
@@ -223,7 +223,7 @@ export class Context {
   /**
    * The realtime threads anira runs (`anira_num_realtime_threads`; the free function
    * `anira::num_realtime_threads()` in C++, a member here, where the module is reached through a
-   * context). On the web the group that runs REALTIME work starts with the context.
+   * context). On the web a group with threads of its own starts with the context.
    */
   numRealtimeThreads(): number {
     return this.abi.anira_num_realtime_threads()
@@ -231,7 +231,8 @@ export class Context {
 
   /**
    * The normal threads anira runs (`anira_num_normal_threads`, `anira::num_normal_threads()`):
-   * none under the web's default `'shared'`.
+   * none under the web's default `'shared'`; under a `normalThreads` count, that many from the
+   * context's creation on.
    */
   numNormalThreads(): number {
     return this.abi.anira_num_normal_threads()
@@ -239,7 +240,8 @@ export class Context {
 
   /**
    * Resolve once every inference thread of the thread groups is inside its loop, and at least one:
-   * the group that runs REALTIME work starts with the context, but a Wasm Worker enters its loop
+   * every group with threads of its own starts with the context (a normal group of its own too,
+   * which a NORMAL handler's pass at its prepare needs), but a Wasm Worker enters its loop
    * only after this thread yields and imports its module first. A context without threads of its
    * own (`realtimeThreads: 0`) resolves once one of the page's own threads is. Await it before a
    * prepare whose contract warms up (the default: its pass runs on the Workers, else

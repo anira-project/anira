@@ -19,7 +19,7 @@
  * probes the capabilities. The clock and the shutdown family of the core are abi/core.h. Two
  * contexts in one copy are two views of one core with two log sinks. The thread groups and the
  * run list are core-owned; natively a group's threads exist while a session that runs on them
- * does (on WebAssembly the group that runs REALTIME work while a context does too);
+ * does (on WebAssembly every group with threads of its own while a context does too);
  * anira_shutdown is refused while a context or a handler lives. In this pre-release every
  * context is Host-only (the host domain alone): the probe reports the compiled-in engines on
  * the providers their runtimes report usable here (every engine on ANIRA_PROVIDER_CPU, its
@@ -180,11 +180,12 @@ typedef struct anira_edge_info {
  * probes the capabilities. A device block on the config is refused in this pre-release,
  * and so are both thread groups ANIRA_THREADS_SHARED and an idle wait set for a SHARED
  * group (on WebAssembly, where the normal group's ANIRA_THREADS_AUTO is SHARED, a
- * realtime SHARED needs a normal count). On WebAssembly the threads of the group that
- * runs REALTIME work are Wasm Workers (anira_em_context_config_set_worker_module names
- * the module they import), started here and kept while a context or a handler's session
- * lives (natively a group starts at a session's prepare); a Worker enters its loop only
- * once the main thread yields, which a prepare that warms up needs
+ * realtime SHARED needs a normal count). On WebAssembly the inference threads are Wasm
+ * Workers (anira_em_context_config_set_worker_module names the module they import), and
+ * each group with threads of its own (the realtime threads, and the normal threads under
+ * a count above 0) is started here and kept while a context or a handler's session lives
+ * (natively a group starts at a session's prepare); a Worker enters its loop only once
+ * the main thread yields, which a prepare that warms up needs
  * (anira_em_inference_threads_in_loop, Context.ready() of the web package); an
  * ANIRA_WAIT_BLOCKING the config sets (the default there is SPIN_BACKOFF) and
  * ANIRA_LOG_DRAIN_THREAD are coerced to SPIN_BACKOFF and MANUAL with a warning.

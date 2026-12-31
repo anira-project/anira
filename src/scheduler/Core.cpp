@@ -192,8 +192,8 @@ struct Core::State {
     /// realtime threads, then the normal threads). A group starts at the first prepare of a
     /// session whose work it runs, grows at every later one to the largest count asked
     /// (group_target_locked), never shrinks while it runs, and stops with the last session
-    /// (natively; on WebAssembly the group that runs REALTIME work lives while a context does
-    /// too), or at shutdown().
+    /// (natively; on WebAssembly every group with threads of its own starts with the first
+    /// context and lives while a context does too), or at shutdown().
     ThreadGroups m_groups;
 
     /// The two thread counts of every live context, as register_context() resolved them
@@ -853,15 +853,18 @@ scheduler::GroupSizes Core::register_context(const anira_context_config& context
     const scheduler::GroupSizes counts = counts_of(config);
     state.m_context_counts.push_back(counts);
 #ifdef __EMSCRIPTEN__
-    // On the web the group that runs REALTIME work starts with the context and lives while a
+    // On the web every group with threads of its own starts with the context and lives while a
     // context does: a Wasm Worker enters its loop only once the main thread yields, so the
-    // Workers boot while the page awaits its next promise, and a prepare whose warm-up pass needs
-    // a running thread finds them there once it awaited Context.ready(). So a context grows it
-    // here as a prepare does natively; natively a group starts at a session's prepare, which
-    // waits for its threads.
+    // Workers boot while the page awaits its next promise, and a prepare whose pass needs a
+    // running thread of its class of work (a Hard warm-up, a NORMAL handler's on normal threads
+    // of their own) finds them there once it awaited Context.ready(). So a context grows them
+    // here as a prepare does natively (a SHARED group's target is 0); natively a group starts at
+    // a session's prepare, which waits for its threads.
     try {
-        const scheduler::ThreadGroup group = realtime_work_group(state.m_core_config);
-        grow_group_locked(state, group, group_target_locked(state, config, group));
+        for (const scheduler::ThreadGroup group :
+             {scheduler::ThreadGroup::Realtime, scheduler::ThreadGroup::Normal}) {
+            grow_group_locked(state, group, group_target_locked(state, config, group));
+        }
         start_groups_locked(state);
     } catch (...) {
         state.m_context_counts.pop_back();
