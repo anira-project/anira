@@ -307,6 +307,7 @@ export interface AbiModule {
   _anira_em_set_log_hook(_0: number): void
   _anira_em_context_config_set_worker_module(_0: number, _1: number, _2: number): number
   _anira_em_inference_threads_in_loop(): number
+  _anira_em_group_threads_in_loop(): number
   _anira_em_realtime_work_threads_in_loop(): number
   _anira_em_inference_thread_boot_failure(): number
   _anira_em_handler_end_word(_0: number): number
@@ -5107,9 +5108,10 @@ export class AniraBindings {
    * under a count above 0) is started here and kept while a context or a handler's
    * session lives (natively a group starts at a session's prepare); a Worker enters its
    * loop only once the main thread yields, which a prepare that warms up needs
-   * (anira_em_inference_threads_in_loop, Context.ready() of the web package); an
-   * ANIRA_WAIT_BLOCKING the config sets (the default there is SPIN_BACKOFF) and
-   * ANIRA_LOG_DRAIN_THREAD are coerced to SPIN_BACKOFF and MANUAL with a warning.
+   * (anira_em_group_threads_in_loop, anira_em_realtime_work_threads_in_loop,
+   * Context.ready() of the web package); an ANIRA_WAIT_BLOCKING the config sets (the
+   * default there is SPIN_BACKOFF) and ANIRA_LOG_DRAIN_THREAD are coerced to SPIN_BACKOFF
+   * and MANUAL with a warning.
    *
    * @param config The context config; copied, destroyable right after.
    * @returns What the entry writes to out. A failed status throws an AniraError with the
@@ -9435,10 +9437,12 @@ export class AniraBindings {
    * has started it (the main thread must yield to its event loop first) and its worker
    * module is imported and booted: a host that waits for the inferences of a prepared
    * handler on the main thread (an offline render, anira_handler_process_wait) first
-   * waits, yielding, until this reaches anira_num_realtime_threads plus
-   * anira_num_normal_threads; natively the thread groups are inside their loops by the
-   * time anira_handler_prepare returns. A Worker whose boot failed enters its loop too
-   * and is counted: read anira_em_inference_thread_boot_failure beside the count.
+   * waits, yielding, until anira_em_group_threads_in_loop reaches
+   * anira_num_realtime_threads plus anira_num_normal_threads (this count, which the
+   * user-driven threads join, can reach it first); natively the thread groups are inside
+   * their loops by the time anira_handler_prepare returns. A Worker whose boot failed
+   * enters its loop too and is counted: read anira_em_inference_thread_boot_failure
+   * beside the count.
    *
    * @returns The count.
    * Thread: [thread-safe] ANIRA_NONBLOCKING
@@ -9449,13 +9453,32 @@ export class AniraBindings {
   }
 
   /**
+   * The threads of the two thread groups inside their loops now, the realtime and the
+   * normal threads anira started, the user-driven ones left out: a host that waits for
+   * the groups' Workers to boot (a prepare whose pass runs on them, an offline render
+   * that waits for its inferences) waits, yielding, until this reaches
+   * anira_num_realtime_threads plus anira_num_normal_threads, as Context.ready() of the
+   * web package does (anira_em_inference_threads_in_loop counts the user-driven threads
+   * beside them, so it can reach that sum first). Takes the core's lifecycle lock.
+   *
+   * @returns The count.
+   * Thread: [main-thread]
+   */
+  anira_em_group_threads_in_loop(): number {
+    const m = this.module
+    return m._anira_em_group_threads_in_loop() >>> 0
+  }
+
+  /**
    * The inference threads inside their loops now that take REALTIME work: a thread
    * group's that runs it (the realtime threads, or the normal threads under a realtime
-   * ANIRA_THREADS_SHARED) and a user-driven thread of ANIRA_THREAD_REALTIME. A Hard
-   * handler's warm-up pass and the _wait twins run on one of these: a host that prepares
-   * a Hard handler whose contract warms up waits, yielding, until this is at least 1 as
-   * well (Context.ready() of the web package does); under realtime threads of 0 that is
-   * one of the host's own threads. Never more than anira_em_inference_threads_in_loop.
+   * ANIRA_THREADS_SHARED) and a user-driven thread whose classes take REALTIME work
+   * (ANIRA_THREAD_REALTIME, or ANIRA_THREAD_NORMAL under a realtime
+   * ANIRA_THREADS_SHARED). A Hard handler's warm-up pass and the _wait twins run on one
+   * of these: a host that prepares a Hard handler whose contract warms up waits,
+   * yielding, until this is at least 1 as well (Context.ready() of the web package does);
+   * under realtime threads of 0 that is one of the host's own threads. Never more than
+   * anira_em_inference_threads_in_loop.
    *
    * @returns The count.
    * Thread: [thread-safe] ANIRA_NONBLOCKING
@@ -9470,8 +9493,8 @@ export class AniraBindings {
    * group's or a user-driven one) whose worker module failed to import, or whose scope
    * registry's boot rejected (a JavaScript engine's init threw), since the module started
    * or the thread groups last stopped. The Worker still enters its loop, without what the
-   * module defines; it records the failure before it does, so a host that sees the count
-   * of anira_em_inference_threads_in_loop reach anira_num_realtime_threads plus
+   * module defines; it records the failure before it does, so a host that sees
+   * anira_em_group_threads_in_loop reach anira_num_realtime_threads plus
    * anira_num_normal_threads sees the failure of every Worker counted there. Kept until
    * the thread groups stop (the last context destroyed, its sessions gone), when it is
    * forgotten and the next groups' Workers boot afresh; a Worker whose boot a stop

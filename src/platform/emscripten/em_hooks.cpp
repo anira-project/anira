@@ -28,6 +28,7 @@
 
 #include "../../capi/capi_internal.h"
 #include "../../capi/handles.h"
+#include "../../scheduler/Core.h"
 #include "../../scheduler/InferenceThread.h"
 #include "../../utils/Backoff.h"
 #include "../../utils/Logger.h"
@@ -661,6 +662,10 @@ uint32_t ANIRA_CALL anira_em_inference_threads_in_loop(void) ANIRA_NOEXCEPT ANIR
     // (anira_em_realtime_work_threads_in_loop counts the threads that take REALTIME work alone).
     return anira::scheduler::InferenceThread::get_num_loops();
 }
+
+uint32_t ANIRA_CALL anira_em_group_threads_in_loop(void) ANIRA_NOEXCEPT try {
+    return anira::Core::get_num_group_threads_in_loop();
+} catch (...) { return 0; }
 
 uint32_t ANIRA_CALL anira_em_realtime_work_threads_in_loop(void) ANIRA_NOEXCEPT ANIRA_NONBLOCKING {
     return anira::scheduler::InferenceThread::get_num_loop_active();

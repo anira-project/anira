@@ -240,13 +240,13 @@ export class Context {
   }
 
   /**
-   * Resolve once every inference thread of the thread groups is inside its loop
-   * (`anira_em_inference_threads_in_loop`), and at least one thread that takes REALTIME work
+   * Resolve once every thread of the thread groups is inside its loop
+   * (`anira_em_group_threads_in_loop`), and at least one thread that takes REALTIME work
    * (`anira_em_realtime_work_threads_in_loop`): every group with threads of its own starts with
    * the context (a normal group of its own too), but a Wasm Worker enters its loop only after
    * this thread yields and imports its module first. Under `realtimeThreads: 0` the REALTIME work
    * runs on the page's own threads: it resolves once one of them of `ANIRA_THREAD_REALTIME` is in
-   * its loop too. Await it before a prepare whose contract warms up (the default: its pass runs
+   * its loop too, so a page there that runs NORMAL work alone (no Hard handler) does not await it. Await it before a prepare whose contract warms up (the default: its pass runs
    * on the Workers, else `ANIRA_ERROR_INVALID_STATE`) and before a render that waits for its
    * inferences (an `OfflineAudioContext`).
    *
@@ -267,7 +267,7 @@ export class Context {
     while (true) {
       // The counts first: a Worker records its failure before it enters its loop, so the
       // failure of every Worker counted is read below.
-      const inLoop = this.abi.anira_em_inference_threads_in_loop()
+      const inLoop = this.abi.anira_em_group_threads_in_loop()
       const realtimeWork = this.abi.anira_em_realtime_work_threads_in_loop()
       const failure = this.abi.anira_em_inference_thread_boot_failure()
       if (failure !== null) {
@@ -276,8 +276,10 @@ export class Context {
       if (inLoop >= wanted && realtimeWork >= 1) return
       if (performance.now() > deadline) {
         throw new Error(
-          `anira: the inference Workers did not start in time: ${inLoop} of ${wanted} in ` +
-            `their loops, ${realtimeWork} that take REALTIME work, after ${timeoutMs} ms`
+          `anira: the inference threads did not start in time: ${inLoop} of the thread ` +
+            `groups' ${wanted} Workers in their loops, ${realtimeWork} threads that take ` +
+            `REALTIME work (one needed: under realtimeThreads 0 one of the page's own, of ` +
+            `ANIRA_THREAD_REALTIME), after ${timeoutMs} ms`
         )
       }
       await new Promise((resolve) => setTimeout(resolve, 5))

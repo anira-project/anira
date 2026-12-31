@@ -911,6 +911,20 @@ unsigned int Core::get_num_contexts() {
     return state.m_num_contexts;
 }
 
+unsigned int Core::get_num_group_threads_in_loop() {
+    void* existing = s_state.load(std::memory_order_acquire);
+    if (existing == nullptr) { return 0; }
+    State& state = *static_cast<State*>(existing);
+    const std::scoped_lock<detail::LifecycleMutex> lifecycle_lock(state.m_lifecycle_mutex);
+    unsigned int count = 0;
+    for (const GroupThreads& threads : state.m_groups) {
+        for (const std::unique_ptr<scheduler::InferenceThread>& thread : threads) {
+            if (thread->is_in_loop()) { ++count; }
+        }
+    }
+    return count;
+}
+
 void Core::register_handler() {
     // Nothing but the count: no pool, no drain. A context exists whenever a handler is
     // created, so the queue and the drain already exist; the handler's session brings the

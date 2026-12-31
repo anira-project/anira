@@ -503,6 +503,12 @@ public:
     /// Number of registered contexts (0 without a core).
     static unsigned int get_num_contexts();
 
+    /// Number of the two thread groups' threads inside their loops now
+    /// (InferenceThread::is_in_loop), the user-driven ones left out: on WebAssembly what
+    /// Context.ready() waits for to reach the groups' sizes. Takes the lifecycle lock; 0 without
+    /// a core.
+    static unsigned int get_num_group_threads_in_loop();
+
     /**
      * @brief Registers a 3.x handler as a user of the core
      *

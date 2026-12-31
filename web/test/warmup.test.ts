@@ -111,8 +111,9 @@ test('hardBudget and hardWarmup set the budget and the warm-up of a handle', () 
 })
 
 // A context over a module whose realtime threads are `pool`, whose normal threads are `normal`,
-// whose loop count is `inLoop()` (of which `realtimeWork()` take REALTIME work, all of them unless
-// it says otherwise) and whose recorded boot failure is `bootFailure()`, created with
+// whose groups' threads in their loops are `inLoop()` (the threads in their loops that take
+// REALTIME work, the page's own included, are `realtimeWork()`: the groups' ones unless it says
+// otherwise) and whose recorded boot failure is `bootFailure()`, created with
 // `options` (`realtimeThreads: pool` unless they say otherwise); every call of a thread group's
 // count or idle wait setter lands in `setThreads` as [the setter, its value], every thread policy
 // in `policies` as [the setter, its record's fields].
@@ -187,7 +188,7 @@ const contextOn = (
     },
     _anira_num_realtime_threads: () => pool,
     _anira_num_normal_threads: () => normal,
-    _anira_em_inference_threads_in_loop: () => inLoop(),
+    _anira_em_group_threads_in_loop: () => inLoop(),
     _anira_em_realtime_work_threads_in_loop: () => realtimeWork(),
     _anira_em_inference_thread_boot_failure: () => (bootFailure() === null ? 0 : FAILURE),
   }
@@ -306,18 +307,27 @@ test('ready() waits for the Workers of both thread groups', async () => {
 })
 
 test('without threads of its own, ready() waits for one thread of the page in its loop', async () => {
-  let inLoop = 0
-  const context = contextOn(0, () => inLoop)
+  let pageThreads = 0
+  const context = contextOn(
+    0,
+    () => 0,
+    { realtimeThreads: 0 },
+    [],
+    0,
+    [],
+    () => null,
+    () => pageThreads
+  )
   let resolved = false
   const ready = context.ready(2000).then(() => (resolved = true))
   await new Promise((resolve) => setTimeout(resolve, 30))
   assert.equal(resolved, false, 'no thread runs: a warm-up could not run')
-  inLoop = 1
+  pageThreads = 1
   await ready
   assert.equal(resolved, true)
   await assert.rejects(
     contextOn(0, () => 0).ready(50),
-    /^Error: anira: the inference Workers did not start in time: 0 of 0 in their loops, 0 that take REALTIME work, after 50 ms$/
+    /^Error: anira: the inference threads did not start in time: 0 of the thread groups' 0 Workers in their loops, 0 threads that take REALTIME work \(one needed: under realtimeThreads 0 one of the page's own, of ANIRA_THREAD_REALTIME\), after 50 ms$/
   )
 })
 
@@ -346,8 +356,35 @@ test('normal Workers alone do not make ready(): one thread takes REALTIME work',
     false,
     'both normal Workers in their loops, none takes REALTIME work'
   )
-  inLoop = 3
   realtimeWork = 1
+  await ready
+  assert.equal(resolved, true)
+})
+
+// The page's own thread of ANIRA_THREAD_REALTIME in its loop, beside a normal group of its own
+// (realtimeThreads 0, normalThreads 1): it is not one of the group's Workers, so ready() waits for
+// the normal Worker too.
+test("the page's own thread does not stand in for a Worker of the groups", async () => {
+  let groupsInLoop = 0
+  const context = contextOn(
+    0,
+    () => groupsInLoop,
+    { realtimeThreads: 0 },
+    [],
+    1,
+    [],
+    () => null,
+    () => 1
+  )
+  let resolved = false
+  const ready = context.ready(2000).then(() => (resolved = true))
+  await new Promise((resolve) => setTimeout(resolve, 30))
+  assert.equal(
+    resolved,
+    false,
+    "the page's thread in its loop, the normal Worker not yet"
+  )
+  groupsInLoop = 1
   await ready
   assert.equal(resolved, true)
 })
@@ -357,7 +394,7 @@ test('normal Workers alone do not make ready(): one thread takes REALTIME work',
 test('ready(timeoutMs) rejects after the limit, saying how many Workers are in their loops', async () => {
   await assert.rejects(
     contextOn(3, () => 1).ready(40),
-    /^Error: anira: the inference Workers did not start in time: 1 of 3 in their loops, 1 that take REALTIME work, after 40 ms$/
+    /^Error: anira: the inference threads did not start in time: 1 of the thread groups' 3 Workers in their loops, 1 threads that take REALTIME work \(one needed: under realtimeThreads 0 one of the page's own, of ANIRA_THREAD_REALTIME\), after 40 ms$/
   )
 })
 

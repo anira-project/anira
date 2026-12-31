@@ -21,6 +21,9 @@
 // - a normal group of its own (normalThreads 2, on a module of its own): its Workers start with
 //   the context and ready() resolves only once they are in their loops, before any prepare; a
 //   NORMAL handler's job runs to its end;
+// - the loop counts, on a module of its own (realtimeThreads 0, normalThreads 1): ready() waits
+//   for a thread of the page's of ANIRA_THREAD_REALTIME and for the normal Worker, and the three
+//   counts (the groups' threads, every thread, those that take REALTIME work) read 1, 2 and 1;
 // - NORMAL beside Hard, on another module whose context has one Worker: an Async handler's
 //   NORMAL jobs and a Hard stream rendered offline through an audio node share it. The context
 //   runs no normal thread (the web's default shares the realtime Workers), so the one Worker runs
@@ -30,6 +33,7 @@
 // The verdict is window.anira_test_result.
 import {
   ANIRA_DTYPE_F32,
+  ANIRA_THREAD_REALTIME,
   Anira,
   AniraError,
   Context,
@@ -458,6 +462,57 @@ const run = async () => {
     config.destroy()
     normal.release()
     normalContext.destroy()
+  }
+
+  // The three loop counts, on a module of its own whose REALTIME work runs on the page's own
+  // threads (realtimeThreads 0) beside a normal group of one: ready() waits for a thread of the
+  // page's of ANIRA_THREAD_REALTIME and for the normal Worker, the one not standing in for the
+  // other; then the groups' count is the normal Worker, the count of every thread in its loop
+  // both, and the count of those that take REALTIME work the page's thread.
+  {
+    const pageAnira = await Anira.create()
+    const pageContext = Context.create(pageAnira, {
+      realtimeThreads: 0,
+      normalThreads: 1,
+      workerModule: WORKER_MODULE,
+    })
+    const { abi } = pageAnira
+    let withoutPageThread = null
+    try {
+      await pageContext.ready(300)
+    } catch (error) {
+      withoutPageThread = error
+    }
+    const thread = abi.anira_inference_thread_create(
+      pageContext.native(),
+      ANIRA_THREAD_REALTIME
+    )
+    abi.anira_inference_thread_start(thread)
+    let readyError = null
+    try {
+      await pageContext.ready(10000)
+    } catch (error) {
+      readyError = error
+    }
+    const groups = abi.anira_em_group_threads_in_loop()
+    const all = abi.anira_em_inference_threads_in_loop()
+    const realtimeWork = abi.anira_em_realtime_work_threads_in_loop()
+    check(
+      withoutPageThread instanceof Error &&
+        /threads that take REALTIME work/.test(withoutPageThread.message) &&
+        readyError === null &&
+        groups === 1 &&
+        all === 2 &&
+        realtimeWork === 1,
+      `the loop counts under realtimeThreads 0 and normalThreads 1: without a thread of the ` +
+        `page's, ready() refuses (${withoutPageThread?.message}); with one of ` +
+        `ANIRA_THREAD_REALTIME it resolves (${readyError === null ? 'it did' : readyError}), ` +
+        `the groups' threads in their loops ${groups} (the normal Worker), every thread ${all}, ` +
+        `those that take REALTIME work ${realtimeWork} (the page's)`
+    )
+    abi.anira_inference_thread_stop(thread)
+    abi.anira_inference_thread_destroy(thread)
+    pageContext.destroy()
   }
 
   // NORMAL beside Hard: another module whose context has one Worker, which the stream and the
