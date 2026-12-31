@@ -9,6 +9,9 @@ endif()
 
 if(ANIRA_WITH_EXAMPLES)
     add_subdirectory(minimal-inference)
+    # Continued streams of an Async handler: a file fed in blocks as continued jobs, on an engine
+    # of the example's own. Every build has it.
+    add_subdirectory(async-stream)
     add_subdirectory(juce-audio-plugin)
     add_subdirectory(clap-audio-plugin)
 endif()

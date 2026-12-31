@@ -3155,14 +3155,17 @@ TEST(VariantSet, AnAutoInlineAddNamesAPlansMissingPromiseWhateverItsLoad) {
     expect_auto_inline_add_records(6'000);
 }
 
-// Under an explicit driver ratio auto's rule reads that ratio: a plan whose inline load lies
-// between it and 1 (a model whose calls busy-wait 0.25 hop periods against a ratio of 0.2) is
-// named, and its verdict is marginal, not real-time. A busy wait on the steady clock, not a
-// sleep: a sleep ends late by a timer's whim (Windows rounds it up to its 15.6 ms period; on the
-// macOS CI machine 30 ms measured 88 to 110 ms), a busy wait when the clock passes, so the load
-// is at least 0.25 for certain. The hop lasts 100 ms (k_hop at 640 Hz): the wait may run 75 ms
-// long, preempted, before the load reaches 1, and the gain model's calls take microseconds
-// against the ratio's 20 ms.
+// Under an explicit driver ratio auto's rule reads that ratio: a plan whose inline load is not
+// below it (a model whose calls busy-wait 0.25 hop periods against a ratio of 0.2) is named
+// against 0.20, and its verdict is the inline load's against that ratio: marginal below 1,
+// never comfortable (against the default ratio of 0.5 a load below 0.5 would be). A busy wait on
+// the steady clock, not a sleep: a sleep ends late by a timer's whim (Windows rounds it up to its
+// 15.6 ms period; on the macOS CI machine 30 ms measured 88 to 110 ms), a busy wait when the
+// clock passes, so the load is at least 0.25 for certain. Its upper end is the machine's: the
+// hop lasts 100 ms (k_hop at 640 Hz), and the iOS simulator's CI runner, preempting the wait,
+// measured an inline load of 3.07 once, a verdict of not real-time. So the case asserts the
+// verdict the measured load gives, and the load's lower bound, not a value a slow machine moves
+// (#319).
 TEST(VariantSet, AnAutoInlineAddReadsAnExplicitDriverRatio) {
     constexpr double k_long_hop_rate = 640.0;
     ASSERT_TRUE(anira_test::fresh_core());
@@ -3181,11 +3184,23 @@ TEST(VariantSet, AnAutoInlineAddReadsAnExplicitDriverRatio) {
     EXPECT_EQ(anira_handler_get_driver_ratio(rig.h()), 0.2);
     const AddRecords between = add_records(rig, collector, slower);
     expect_contains(between.m_auto,
-                    "for its plan: plan 1 (" + std::string(k_engine) + "): an inline load of 0.");
+                    "for its plan: plan 1 (" + std::string(k_engine) + "): an inline load of ");
     expect_contains(between.m_auto, ", not below the driver ratio 0.20; the next prepare");
     const std::vector<anira_plan_info> rows = rows_of(anira_handler_plan_report(rig.h()));
     ASSERT_EQ(rows.size(), 2U);
-    EXPECT_EQ(rows[1].rt_verdict, static_cast<uint32_t>(ANIRA_RT_MARGINAL));
+    // The inline load the verdict reads, as the record prints it (two decimals).
+    const std::string marker = "an inline load of ";
+    const size_t at = between.m_auto.find(marker);
+    ASSERT_NE(at, std::string::npos) << between.m_auto;
+    const double load = std::stod(between.m_auto.substr(at + marker.size()));
+    EXPECT_GE(load, 0.25) << "the busy wait alone is a quarter of the hop";
+    EXPECT_NE(rows[1].rt_verdict, static_cast<uint32_t>(ANIRA_RT_COMFORTABLE))
+        << "the explicit ratio was read: comfortable is below 0.2 alone";
+    if (load != 1.0) {  // 1.00 printed: the two decimals hide which side of 1 it lies on
+        const auto verdict = load < 1.0 ? ANIRA_RT_MARGINAL : ANIRA_RT_NOT_REALTIME;
+        EXPECT_EQ(rows[1].rt_verdict, static_cast<uint32_t>(verdict))
+            << "the inline load " << load << " against the driver ratio 0.2 and 1";
+    }
     EXPECT_EQ(rows[1].execution, static_cast<uint32_t>(ANIRA_EXECUTION_INLINE));
 }
 
