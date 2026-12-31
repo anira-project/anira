@@ -74,6 +74,8 @@ void HardStream::clear() {
     m_next_time_stamp = 0;
     m_pending_pull_samples = 0;
     m_pending_fills = 0;
+    m_chunk_sequence = 0;
+    m_broken = false;
 
     // Re-seed the latency zero-padding (matches prepare()'s seed). Only a streamable
     // output has a ring to seed.
@@ -215,6 +217,8 @@ size_t HardStream::prepare(const CustomLatencies& custom_latencies, const RingDt
     m_time_stamps.clear();
     m_time_stamps.reserve(num_chunks);
     m_pending_pull_samples = 0;
+    m_chunk_sequence = 0;
+    m_broken = false;
     return num_chunks;
 }
 

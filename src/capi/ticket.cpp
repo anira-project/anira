@@ -1447,6 +1447,10 @@ anira_status ANIRA_CALL anira_handler_submit(anira_handler* handler,
         record.m_feeds_stream = continued;
         record.m_no_window.store(continued && stream_plan.m_windows == 0,
                                  std::memory_order::relaxed);
+        record.m_sequence.store(continued ? stream_plan.m_sequence : 0U,
+                                std::memory_order::relaxed);
+        record.m_discontinuity.store(continued && stream_plan.m_discontinuity,
+                                     std::memory_order::relaxed);
         record.m_stream_start = 0;
         record.m_stream_origin = 0;
         record.m_data_end = 0;
@@ -1593,6 +1597,8 @@ anira_status ANIRA_CALL anira_handler_ticket_info(const anira_handler* handler,
         // windows claimed and not ended (JobTable::chunks_in_order), at most the count read
         // before it (a window that completes between the two reads would lift it past), once it
         // ended up to its first window that did not complete.
+        info.sequence = record.m_sequence.load(std::memory_order::relaxed);
+        info.discontinuity = record.m_discontinuity.load(std::memory_order::relaxed) ? 1U : 0U;
         info.chunks = record.m_no_window.load(std::memory_order::relaxed)
                           ? 0U
                           : record.m_window_count.load(std::memory_order::relaxed);

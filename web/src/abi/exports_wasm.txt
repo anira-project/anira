@@ -219,6 +219,7 @@ _anira_plan_report_find
 _anira_plan_report_num_plans
 _anira_plan_report_plans
 _anira_plan_report_slots
+_anira_processor_continuity
 _anira_processor_default_post_process
 _anira_processor_default_pre_process
 _anira_processor_engine

@@ -230,6 +230,7 @@ export interface AbiModule {
   _anira_processor_output_tensor(_0: number, _1: number, _2: number): number
   _anira_processor_input_view(_0: number, _1: number, _2: number, _3: number): number
   _anira_processor_output_view(_0: number, _1: number, _2: number, _3: number): number
+  _anira_processor_continuity(_0: number, _1: number, _2: number): number
   _anira_processor_engine(_0: number, _1: number, _2: number): number
   _anira_processor_provider(_0: number, _1: number, _2: number): number
   _anira_processor_default_pre_process(_0: number): number
@@ -3730,8 +3731,10 @@ export class AniraBindings {
    * anchor is an input carries the Streamed history as well, its windows spanning jobs
    * (anira_handler_submit: continued jobs); a NEW job, and a continued one that flushes
    * its tail, ends that history, so the next continued job's windows start with zeros
-   * while its declared state carries on. In this pre-release anira_ticket_info.sequence
-   * and discontinuity stay 0.
+   * while its declared state carries on. anira_ticket_info.sequence counts a continued
+   * stream's windows, and a continued job that restarts its stream behind a cancelled or
+   * failed one reports anira_ticket_info.discontinuity, starting with zero Streamed
+   * history.
    *
    * @param options The options.
    * @param stream ANIRA_JOB_STREAM_NEW (default) or ANIRA_JOB_STREAM_CONTINUE.
@@ -6255,6 +6258,40 @@ export class AniraBindings {
         'anira_processor_output_view'
       )
       return heap(m).HEAP64[offset_ >>> 3]
+    } finally {
+      m.stackRestore(sp)
+    }
+  }
+
+  /**
+   * Fills the chunk's continuity (D32), what its engine call carries too: its index in
+   * its stream (a Hard session's chunks since its prepare or its last reset; an Async
+   * job's window in its stream) and whether a break comes ahead of it (hops a Hard
+   * session dropped under overload, or a chunk it completed as zeros; the first window of
+   * a continued job that restarted its stream behind a cancelled or failed one). A
+   * processor that keeps state across chunks starts it over at a break, if it wants to.
+   * In every phase of a chunk; a reset call, which runs on no chunk, answers 0 and 0.
+   *
+   * @param ctx The context the phase callback received.
+   * @returns What the entry writes to sequence, discontinuity. A failed status throws an
+   *   AniraError.
+   * Thread: [driver-thread | inference-thread] [callback-safe] ANIRA_NONBLOCKING
+   */
+  anira_processor_continuity(ctx: number): { sequence: number; discontinuity: boolean } {
+    const m = this.module
+    const sp = m.stackSave()
+    try {
+      const sequence_ = stackSlot(m)
+      const discontinuity_ = stackSlot(m)
+      checkStatus(
+        m,
+        m._anira_processor_continuity(ctx, sequence_, discontinuity_),
+        'anira_processor_continuity'
+      )
+      return {
+        sequence: heap(m).HEAPU32[sequence_ >>> 2],
+        discontinuity: heap(m).HEAPU32[discontinuity_ >>> 2] !== 0,
+      }
     } finally {
       m.stackRestore(sp)
     }

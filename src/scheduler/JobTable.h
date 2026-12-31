@@ -395,6 +395,12 @@ struct JobRecord {
     /// that ends DONE.
     bool m_feeds_stream = false;
     std::atomic<bool> m_no_window{false};
+    /// The job's place in its stream for the host (anira_ticket_info.sequence, .discontinuity;
+    /// D9): the index of its first window in its stream (0 for a job that is its own stream) and
+    /// whether its stream restarted behind a broken job. Written by the submitter, read by
+    /// ticket_info and the job's windows.
+    std::atomic<uint32_t> m_sequence{0};
+    std::atomic<bool> m_discontinuity{false};
     /// The wake of the job's end (anira_job_options_set_on_end) and its user data: null for none.
     anira_job_end_fn m_on_end = nullptr;
     void* m_on_end_user_data = nullptr;

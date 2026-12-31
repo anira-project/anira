@@ -646,6 +646,30 @@ ANIRA_API anira_status ANIRA_CALL anira_processor_output_view(const anira_proces
                                                               int64_t* offset) ANIRA_NOEXCEPT ANIRA_NONBLOCKING;
 
 /**
+ * @brief Fills the chunk's continuity (D32), what its engine call carries too: its index in its
+ * stream (a Hard session's chunks since its prepare or its last reset; an Async job's
+ * window in its stream) and whether a break comes ahead of it (hops a Hard session
+ * dropped under overload, or a chunk it completed as zeros; the first window of a
+ * continued job that restarted its stream behind a cancelled or failed one). A processor
+ * that keeps state across chunks starts it over at a break, if it wants to. In every
+ * phase of a chunk; a reset call, which runs on no chunk, answers 0 and 0.
+ * @param ctx The context the phase callback received.
+ * @param sequence Receives the chunk's index in its stream, as anira_engine_ctx.sequence
+ *        carries it; 0 whenever the status is not ANIRA_OK.
+ * @param discontinuity Receives 1 where a break comes ahead of the chunk
+ *        (ANIRA_ENGINE_CALL_DISCONTINUITY in its engine call's flags), else 0; 0
+ *        whenever the status is not ANIRA_OK.
+ * @return ANIRA_OK; ANIRA_ERROR_INVALID_ARGUMENT for a NULL ctx, a ctx without a frame, or a
+ *         NULL sequence or discontinuity (recorded).
+ * @par Thread contract
+ * [driver-thread | inference-thread] [callback-safe] ANIRA_NONBLOCKING
+ * @since ABI 0.5
+ */
+ANIRA_API anira_status ANIRA_CALL anira_processor_continuity(const anira_processor_ctx* ctx,
+                                                             uint32_t* sequence,
+                                                             anira_bool* discontinuity) ANIRA_NOEXCEPT ANIRA_NONBLOCKING;
+
+/**
  * @brief Fills the pair of the engine of the plan the chunk was submitted under (anira_engine's
  * pair rule): the value anira_processor_ctx.engine carries, and the id
  * anira_plan_info.engine_id carries for that plan, the reverse-URI id of a custom engine

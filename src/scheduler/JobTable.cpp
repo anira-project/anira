@@ -1051,6 +1051,10 @@ bool JobTable::run_window(SessionElement& session,
     // the slot reports, copied as a stream's stamp copies it.
     SessionElement::stamp_counted_slot(chunk, record.m_plan, plan);
     chunk.m_ticket = (generation << k_generation_shift) | slot;
+    // The chunk's continuity (D32): the window's index in its stream; a break ahead of the first
+    // window of a job whose stream restarted behind a broken one.
+    chunk.m_sequence = record.m_sequence.load(std::memory_order::relaxed) + window;
+    chunk.m_discontinuity = window == 0 && record.m_discontinuity.load(std::memory_order::relaxed);
     // The job's stream stamp, taken by its first window to run (stream_for()): a NEW job's starts
     // the declared state, a stateful engine and the processor over at its inference, a CONTINUE
     // job's carries them. A stateful session's jobs start one at a time in submit order (and its
@@ -1432,6 +1436,13 @@ void JobTable::end_job(uint32_t slot, bool wake) noexcept {
         record.m_error.store(static_cast<uint32_t>(JobError::Cancelled),
                              std::memory_order::relaxed);
         status = ANIRA_TICKET_CANCELLED;
+    }
+    // A continued job that lost its samples (cancelled, failed) breaks its stream: the next
+    // continued submit restarts it with zero history and reports it (D5, D9). A quiesce takes the
+    // stream with the table.
+    if (status != ANIRA_TICKET_DONE && error != JobError::Quiesced && record.m_feeds_stream &&
+        m_stream != nullptr) {
+        m_stream->mark_broken();
     }
     if (status == ANIRA_TICKET_DONE) {
         // Every output's extent; a Streamed destination's tail past the stream (a head trim

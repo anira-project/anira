@@ -528,6 +528,21 @@ anira_status ANIRA_CALL anira_processor_output_view(const anira_processor_ctx* c
     return ctx_view(ctx, /*input=*/false, slot, out, offset, __func__);
 }
 
+anira_status ANIRA_CALL anira_processor_continuity(const anira_processor_ctx* ctx,
+                                                   uint32_t* sequence,
+                                                   anira_bool* discontinuity)
+    ANIRA_NOEXCEPT ANIRA_NONBLOCKING {
+    if (sequence != nullptr) { *sequence = 0; }
+    if (discontinuity != nullptr) { *discontinuity = 0; }
+    if (!pair_answerable(ctx, sequence == nullptr || discontinuity == nullptr, __func__)) {
+        return ANIRA_ERROR_INVALID_ARGUMENT;
+    }
+    const ProcessorFrame& frame = *frame_of(ctx);
+    *sequence = frame.m_sequence;
+    *discontinuity = frame.m_discontinuity ? 1U : 0U;
+    return ANIRA_OK;
+}
+
 // The pairs of the chunk's plan: the record's value field and its id slot, which make_ctx
 // filled from the chunk's copies of its plan slot's (the pair rule: the id is set beside CUSTOM
 // alone). The id out-parameter may be NULL; both are reset on a refusal.
@@ -751,6 +766,8 @@ ProcessorFrame ProcessorRunner::make_frame_with_inputs(const Chunk& chunk) const
     ANIRA_NONBLOCKING {
     ProcessorFrame frame = make_frame();
     frame.m_input_tensors = &chunk.m_input_tensors;
+    frame.m_sequence = chunk.m_sequence;
+    frame.m_discontinuity = chunk.m_discontinuity;
     return frame;
 }
 
@@ -758,6 +775,8 @@ ProcessorFrame ProcessorRunner::make_frame_with_outputs(const Chunk& chunk) cons
     ANIRA_NONBLOCKING {
     ProcessorFrame frame = make_frame();
     frame.m_output_tensors = &chunk.m_output_tensors;
+    frame.m_sequence = chunk.m_sequence;
+    frame.m_discontinuity = chunk.m_discontinuity;
     return frame;
 }
 

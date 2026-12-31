@@ -68,6 +68,10 @@ public:
         int64_t m_origin = 0;      ///< where the stream began (zeros ahead of it)
         bool m_first_job = false;  ///< the stream's first job: its head trims apply
         bool m_flushes = false;    ///< its tail flush ends the stream
+        /// The index of the job's first window in its stream (anira_ticket_info.sequence), and
+        /// whether its stream restarts behind a broken one (anira_ticket_info.discontinuity).
+        uint32_t m_sequence = 0;
+        bool m_discontinuity = false;
     };
 
     /**
@@ -109,6 +113,12 @@ public:
     void end_by_new() noexcept ANIRA_NONBLOCKING {
         m_ended_by_new.store(true, std::memory_order::relaxed);
     }
+    /// A continued job of the stream ended CANCELLED or FAILED (its samples are lost): the next
+    /// continued submit restarts the stream with zero history and reports the discontinuity
+    /// (D5, D9). The ender's (JobTable::end_job).
+    void mark_broken() noexcept ANIRA_NONBLOCKING {
+        m_broken.store(true, std::memory_order::relaxed);
+    }
 
     /**
      * @brief The claimed submit's look at the stream ahead of its plan: ends it when a NEW job
@@ -118,6 +128,12 @@ public:
     template <class Ended>
     void release(const Ended& ended) noexcept ANIRA_NONBLOCKING {
         if (m_ended_by_new.exchange(false, std::memory_order::relaxed)) { m_open = false; }
+        // A break since the last look: the stream restarts here, its next job reports it (kept
+        // until a job is on the run list behind it, a refused submit's aside).
+        if (m_broken.exchange(false, std::memory_order::relaxed)) {
+            m_open = false;
+            m_restart_broken = true;
+        }
         while (m_head != m_tail) {
             const Entry& entry = m_jobs[m_head % m_jobs.size()];
             if (!ended(entry.m_slot, entry.m_generation)) { break; }
@@ -225,6 +241,11 @@ private:
     bool m_open = false;
     std::atomic<bool> m_submitting{false};
     std::atomic<bool> m_ended_by_new{false};
+    std::atomic<bool> m_broken{false};
+    /// The windows the open stream planned (the next job's sequence), and whether the stream the
+    /// next job starts follows a break. The claimed submit's.
+    uint32_t m_windows_planned = 0;
+    bool m_restart_broken = false;
 };
 
 }  // namespace anira::scheduler

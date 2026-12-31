@@ -101,6 +101,8 @@ JobStream::Fit JobStream::plan(int64_t extent,
     const capi::AnchorHops& hops = m_form.m_hops;
     out = Plan{};
     out.m_first_job = !m_open;
+    out.m_sequence = m_open ? m_windows_planned : 0U;
+    out.m_discontinuity = !m_open && m_restart_broken;
     out.m_flushes = flush;
     const int64_t first = m_open ? m_next : restart();
     out.m_origin = m_open ? m_origin : first;
@@ -220,7 +222,10 @@ void JobStream::commit(const Plan& plan,
     if (plan.m_first_job) {
         m_origin = plan.m_origin;
         m_open = true;
+        m_windows_planned = 0;
+        m_restart_broken = false;
     }
+    m_windows_planned += plan.m_windows;
     m_end = plan.m_data_end;
     m_next = plan.m_windows_end;
     if (plan.m_windows > 0) {

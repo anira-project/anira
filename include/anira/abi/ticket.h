@@ -182,13 +182,22 @@ typedef struct anira_ticket_info {
      */
     double deadline_ms;
     /**
-     * The index of the job's first window in its stream; 0 in this pre-release (continued jobs
-     * carry the Streamed history, anira_job_options_set_stream, but do not count it yet).
+     * The index of the job's first window in its stream (D9), modulo 2^32: the windows the
+     * stream's continued jobs before it planned, since the stream began
+     * (anira_job_options_set_stream), consecutive across them; 0 for a job that starts a stream
+     * or is a stretch of its own (a NEW job, a job without a Streamed input anchor). The
+     * window's chunk carries the index plus the window's (anira_engine_ctx.sequence).
      */
     uint32_t sequence;
     /**
-     * 1 where the stream's windows broke before this job; 0 in this pre-release (a cancelled or
-     * a failed continued job leaves its elements to its successors' windows).
+     * 1 where the job restarted its stream behind a break (D9): it is the first continued job
+     * submitted after a continued job of the stream ended ANIRA_TICKET_CANCELLED
+     * (anira_handler_ticket_cancel, ANIRA_LATE_DROP) or ANIRA_TICKET_FAILED. That job's samples
+     * are lost, and this one starts the stream over with zero Streamed history and sequence 0
+     * (the declared state as the lost job left it); its first window's engine call carries
+     * ANIRA_ENGINE_CALL_DISCONTINUITY. A job submitted while the lost one was still pending
+     * continues the stream (its windows read the lost job's input) and reports none; the one
+     * behind it restarts. 0 otherwise.
      */
     uint32_t discontinuity;
 } anira_ticket_info;

@@ -2301,8 +2301,10 @@ ANIRA_API anira_status ANIRA_CALL anira_job_options_set_pad(anira_job_options* o
  * an input carries the Streamed history as well, its windows spanning jobs
  * (anira_handler_submit: continued jobs); a NEW job, and a continued one that flushes
  * its tail, ends that history, so the next continued job's windows start with zeros
- * while its declared state carries on. In this pre-release anira_ticket_info.sequence
- * and discontinuity stay 0.
+ * while its declared state carries on. anira_ticket_info.sequence counts a continued
+ * stream's windows, and a continued job that restarts its stream behind a cancelled or
+ * failed one reports anira_ticket_info.discontinuity, starting with zero Streamed
+ * history.
  * @param options The options.
  * @param stream ANIRA_JOB_STREAM_NEW (default) or ANIRA_JOB_STREAM_CONTINUE.
  * @return ANIRA_OK, or ANIRA_ERROR_INVALID_ARGUMENT for a NULL options or an unknown value.

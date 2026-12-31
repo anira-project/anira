@@ -31,6 +31,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <mutex>
 #include <ratio>
 #include <span>
 #include <string>
@@ -277,10 +278,20 @@ void wait_at_gate() noexcept {
 }
 
 /// The gated engine: the pass-through, or the ones engine of a generator, behind g_gate_open.
+/// Each gated call's continuity words (anira_engine_ctx::sequence, its
+/// ANIRA_ENGINE_CALL_DISCONTINUITY bit), in the order the calls ran.
+std::mutex g_continuity_mutex;
+std::vector<std::pair<uint32_t, bool>> g_continuity;
+
 anira_status ANIRA_CALL gated_process(const anira_engine_ctx* ctx,
                                       void* /*prepared*/,
                                       void* user_data) noexcept {
     wait_at_gate();
+    {
+        const std::scoped_lock lock(g_continuity_mutex);
+        g_continuity.emplace_back(ctx->sequence,
+                                  (ctx->flags & ANIRA_ENGINE_CALL_DISCONTINUITY) != 0U);
+    }
     return user_data != nullptr ? ones_process(ctx, nullptr, nullptr)
                                 : anira_test::passthrough(*ctx);
 }
@@ -787,6 +798,11 @@ TEST(AbiCallWindows, ADropUnderOverloadKeepsTheStreamAligned) {
                     engine);
             ASSERT_NO_FATAL_FAILURE(rig.prepare(
                 range_contract(1.0, 512.0, anira_test::k_rate, ANIRA_EXECUTION_WORKER, 0.1)));
+            {
+                // The warm-up's calls run on no stream.
+                const std::scoped_lock lock(g_continuity_mutex);
+                g_continuity.clear();
+            }
             anira_handler* h = rig.m_handler.m_handler;
             // Enough calls of two windows each to run out of the session's chunks, whatever the
             // latency over sequences of blocks (#330) sized them for.
@@ -812,6 +828,20 @@ TEST(AbiCallWindows, ADropUnderOverloadKeepsTheStreamAligned) {
                 ASSERT_EQ(output[n], generator ? 1.0F : input_sample(n - latency))
                     << "output sample " << n << ": back at the latency";
             }
+            // The chunks' continuity (D32): their sequences count every chunk formed, 0 on,
+            // dropped hops being none, and a break (the drop) comes ahead of at least one of them.
+            const std::scoped_lock lock(g_continuity_mutex);
+            std::vector<uint32_t> sequences;
+            size_t breaks = 0;
+            for (const auto& [sequence, discontinuity] : g_continuity) {
+                sequences.push_back(sequence);
+                breaks += discontinuity ? 1U : 0U;
+            }
+            std::ranges::sort(sequences);
+            for (size_t k = 0; k < sequences.size(); ++k) {
+                ASSERT_EQ(sequences[k], k) << "the chunks' sequence";
+            }
+            EXPECT_GE(breaks, 1U) << "a break ahead of the chunk after the dropped hops";
         }
         anira_custom_engine_destroy(engine);
     }

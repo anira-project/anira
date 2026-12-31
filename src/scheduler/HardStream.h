@@ -347,6 +347,12 @@ public:
 
     unsigned long m_next_time_stamp = 0;       ///< The time stamp of the next submitted chunk
     std::vector<unsigned long> m_time_stamps;  ///< Vector of timestamps for performance monitoring
+    /// The stream's continuity (D32): the chunks formed since the prepare or the last reset (the
+    /// next one's sequence, modulo 2^32), and whether a break comes ahead of the next one (hops
+    /// dropped under overload, a chunk whose pre_process failed or that found no room on the run
+    /// list). Plain fields of the driver thread, as the others here.
+    uint32_t m_chunk_sequence = 0;
+    bool m_broken = false;
     size_t m_pending_pull_samples = 0;  ///< Generator sessions only (!m_input_driven): samples of
                                         ///< the reference output the driver thread has demanded
                                         ///< that no submitted inference covers yet. Plain field,
