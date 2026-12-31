@@ -3840,8 +3840,9 @@ void streamed_job_form(const anira_model_config& model,
     const anira::capi::DerivedSpec& anchor_row =
         (derived.m_anchor_is_input ? derived.m_inputs : derived.m_outputs)[derived.m_anchor_index];
     const anira::capi::AnchorHops& hops = derived.m_anchor_hops;
-    const std::string anchor_text =
-        job_slot_text(derived.m_anchor_is_input, derived.m_anchor_index, anchor_spec);
+    const auto anchor_text = [&]() {
+        return job_slot_text(derived.m_anchor_is_input, derived.m_anchor_index, anchor_spec);
+    };
     // The largest legal anchor hop under the cap: the full window's.
     int64_t largest = hops.m_last;
     if (contract.m_window_max != ANIRA_UNBOUNDED) {
@@ -3849,7 +3850,7 @@ void streamed_job_form(const anira_model_config& model,
         if (cap < hops.m_first) {
             throw StatusError(ANIRA_ERROR_CONFIG,
                               "contract: window_max " + std::to_string(contract.m_window_max) +
-                                  " is below the smallest window of the anchor, " + anchor_text +
+                                  " is below the smallest window of the anchor, " + anchor_text() +
                                   " (" + std::to_string(hops.m_first + anchor_row.m_overlap) +
                                   ": its smallest legal hop " + std::to_string(hops.m_first) +
                                   " plus its overlap " + std::to_string(anchor_row.m_overlap) +
@@ -3882,23 +3883,23 @@ void streamed_job_form(const anira_model_config& model,
             slot.m_role = spec.m_role;
             slot.m_dtype = spec.m_dtype;
             slot.m_dims = row.m_dims;
-            const std::string text = job_slot_text(is_input, i, spec);
-            for (size_t axis = 0; axis < slot.m_dims.size(); ++axis) {
-                if (slot.m_dims[axis] != ANIRA_DATA_DEPENDENT) { continue; }
+            const auto text = [&]() { return job_slot_text(is_input, i, spec); };
+            for (const int64_t extent : slot.m_dims) {
+                if (extent != ANIRA_DATA_DEPENDENT) { continue; }
                 throw StatusError(ANIRA_ERROR_NOT_SUPPORTED,
-                                  "model: " + text +
+                                  "model: " + text() +
                                       " is data-dependent beside the Streamed anchor " +
-                                      anchor_text +
+                                      anchor_text() +
                                       "; in this pre-release a job of several windows keeps a "
                                       "Buffer output of fixed extents");
             }
             if (spec.m_role == ANIRA_ROLE_BUFFER && row.m_window_min > 0 &&
                 row.m_time_axis.has_value()) {
                 throw StatusError(ANIRA_ERROR_NOT_SUPPORTED,
-                                  "model: " + text +
+                                  "model: " + text() +
                                       " is a Buffer tensor with a Time axis the job sets beside "
                                       "the Streamed anchor " +
-                                      anchor_text +
+                                      anchor_text() +
                                       "; in this pre-release a Buffer tensor beside a Streamed "
                                       "one has fixed extents (it is fed whole to every window)");
             }
@@ -3921,10 +3922,10 @@ void streamed_job_form(const anira_model_config& model,
                     // fixed anchor hop, which a flexible anchor does not have.
                     if (varies) {
                         throw StatusError(ANIRA_ERROR_CONFIG,
-                                          "model: " + text +
+                                          "model: " + text() +
                                               " has a fixed window without a time ratio, which "
                                               "keeps a hop of its own, but the anchor " +
-                                              anchor_text +
+                                              anchor_text() +
                                               " runs windows of more than one hop: declare its "
                                               "time ratio, or a fixed window on the anchor");
                     }
@@ -3941,7 +3942,7 @@ void streamed_job_form(const anira_model_config& model,
                     const std::optional<int64_t> hop = checked_product(largest / den, num);
                     if (!hop.has_value() || *hop > INT64_MAX - slot.m_overlap) {
                         throw StatusError(ANIRA_ERROR_CONFIG,
-                                          "contract: " + text + " at the anchor's largest hop " +
+                                          "contract: " + text() + " at the anchor's largest hop " +
                                               std::to_string(largest) +
                                               " passes int64 by its time ratio: set a smaller "
                                               "window_max");
@@ -3967,7 +3968,7 @@ void streamed_job_form(const anira_model_config& model,
                         throw StatusError(ANIRA_ERROR_CONFIG,
                                           "contract: window_max is unbounded (ANIRA_UNBOUNDED), "
                                           "so every job is one window bound in place, and " +
-                                              text + " has " + why +
+                                              text() + " has " + why +
                                               ", which stages: set a window_max");
                     }
                 }

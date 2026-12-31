@@ -28,6 +28,7 @@
 #include "../utils/RcuReaderSlot.h"
 #include "../utils/RealtimeSanitizer.h"
 #include "Core.h"
+#include "JobView.h"
 #include "SessionElement.h"
 #include "TensorRun.h"
 
@@ -817,12 +818,18 @@ JobTable::WindowClaim JobTable::claim_windows(uint32_t slot,
     JobRecord& record = m_records[slot];
     uint64_t windows = record.m_windows.load(std::memory_order::acquire);
     const uint64_t ticket = (generation << k_generation_shift) | slot;
+    // A claim of nothing leaves no mark (a mark of a lost race would hold the prefix back).
+    const auto nothing = [&chunk]() noexcept {
+        chunk.m_job_window.store(SessionElement::ThreadSafeStruct::k_no_job_window,
+                                 std::memory_order::seq_cst);
+        return WindowClaim{};
+    };
     for (;;) {
         // A reference of another job (the slot reused behind a stale look) claims nothing.
-        if ((windows >> 32U) != generation) { return {}; }
+        if ((windows >> 32U) != generation) { return nothing(); }
         const auto claimed = static_cast<uint32_t>(windows);
         const uint32_t count = record.m_chunks.load(std::memory_order::relaxed);
-        if (claimed >= count) { return {}; }
+        if (claimed >= count) { return nothing(); }
         // A cancelled or failed job: every window left at once, each skipped by its run (a hint
         // read relaxed: a window claimed alone finds the same at its run's first look).
         const bool cut = (record.m_word.load(std::memory_order::relaxed) & k_cancel) != 0U ||
@@ -913,7 +920,7 @@ void JobTable::end_unclaimed(uint32_t slot, uint32_t generation) noexcept ANIRA_
         record.m_error_status.store(ANIRA_ERROR_INVALID_STATE, std::memory_order::relaxed);
         record.m_error.store(static_cast<uint32_t>(JobError::Quiesced), std::memory_order::relaxed);
     } else {
-        uint32_t none = static_cast<uint32_t>(JobError::None);
+        auto none = static_cast<uint32_t>(JobError::None);
         if (record.m_error.compare_exchange_strong(none,
                                                    static_cast<uint32_t>(JobError::Quiesced),
                                                    std::memory_order::relaxed)) {
@@ -1038,7 +1045,7 @@ bool JobTable::run_window(SessionElement& session,
         if (form.streamed()) {
             // The window's span of the slot's stream: its overlap ahead of its hop, from its
             // position on; the part inside the job is its view, the rest zeros (D5).
-            const size_t time = *form.m_time_axis;
+            const size_t time = form.m_time_axis.value_or(0);
             const int64_t position = form.at_anchor(span.m_position);
             const int64_t begin = position - form.m_overlap;
             const int64_t end = position + form.at_anchor(span.m_hop);
@@ -1147,7 +1154,7 @@ bool JobTable::run_window(SessionElement& session,
         if (form.streamed()) {
             // The window writes the newest hop of its model end at the slot's stream position:
             // the part the destination holds from the head trim on is its view.
-            const size_t time = *form.m_time_axis;
+            const size_t time = form.m_time_axis.value_or(0);
             const int64_t position = form.at_anchor(span.m_position);
             const int64_t hop = form.at_anchor(span.m_hop);
             const int64_t window_extent = hop + form.m_overlap;
@@ -1271,7 +1278,7 @@ bool JobTable::run_window(SessionElement& session,
                 }
             }
         }
-        uint32_t none = static_cast<uint32_t>(JobError::None);
+        auto none = static_cast<uint32_t>(JobError::None);
         if (record.m_error.compare_exchange_strong(none,
                                                    static_cast<uint32_t>(error),
                                                    std::memory_order::relaxed)) {
@@ -1282,7 +1289,8 @@ bool JobTable::run_window(SessionElement& session,
                 record.m_error_slot.store(static_cast<uint32_t>(failed_slot),
                                           std::memory_order::relaxed);
                 record.m_error_axis.store(
-                    static_cast<uint32_t>(*m_form.m_outputs[failed_slot].m_data_dependent_axis),
+                    static_cast<uint32_t>(
+                        m_form.m_outputs[failed_slot].m_data_dependent_axis.value_or(0)),
                     std::memory_order::relaxed);
                 record.m_error_capacity.store(capacity, std::memory_order::relaxed);
                 record.m_error_needed.store(needed, std::memory_order::relaxed);
@@ -1348,7 +1356,7 @@ void JobTable::end_job(uint32_t slot, bool wake) noexcept {
             if (form.m_role == ANIRA_ROLE_STATE) {
                 extent = 0;
             } else if (form.streamed()) {
-                const size_t time = *form.m_time_axis;
+                const size_t time = form.m_time_axis.value_or(0);
                 if (job_tensor::is_empty(host)) {
                     extent = 0;
                 } else {

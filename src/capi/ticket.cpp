@@ -531,7 +531,7 @@ anira_status window_plan(const JobForm& form,
         plan.m_full_hop = form.m_hop_max;
         plan.m_last_hop = next_hop(form, stream - ((windows - 1) * form.m_hop_max));
     }
-    if (windows > static_cast<int64_t>(UINT32_MAX) || plan.m_last_hop <= 0) {
+    if (std::cmp_greater(windows, UINT32_MAX) || plan.m_last_hop <= 0) {
         why = "the job's stream makes more windows than anira counts (2^32 - 1)";
         return ANIRA_ERROR_CONFIG;
     }
@@ -561,7 +561,7 @@ anira_status streamed_status(const anira_tensor& tensor,
                              const char*& why) noexcept ANIRA_NONBLOCKING {
     const anira_status described = host_tensor_status(tensor, slot, output, why, any_dtype);
     if (described != ANIRA_OK) { return described; }
-    const size_t time = *slot.m_time_axis;
+    const size_t time = slot.m_time_axis.value_or(0);
     if (anira::tensor_run::is_planar(tensor) && time == 0) {
         why = "a planar tensor's planes are its first axis, which is the Time axis here";
         return ANIRA_ERROR_CONFIG;
@@ -596,9 +596,9 @@ bool every_window_in_place(const JobSlot& slot,
     if (slot.m_overlap != 0 || !anira::scheduler::job_tensor::conforms(tensor, alignment)) {
         return false;
     }
-    const size_t time = *slot.m_time_axis;
+    const size_t time = slot.m_time_axis.value_or(0);
     // The bytes of one step along the Time axis (a run of the packed memory).
-    int64_t step = static_cast<int64_t>(anira::tensor_run::dtype_size(tensor.dtype));
+    auto step = static_cast<int64_t>(anira::tensor_run::dtype_size(tensor.dtype));
     for (size_t axis = time + 1; axis < tensor.ndim; ++axis) { step *= tensor.shape[axis]; }
     const int64_t full = slot.at_anchor(plan.m_full_hop);
     const int64_t windows = plan.m_windows;
@@ -728,7 +728,7 @@ anira_status streamed_side_status(anira_handler& handler,
         const JobSlot& slot = slots[i];
         if (!slot.streamed()) { continue; }
         const anira_tensor& tensor = tensors[i];
-        const bool is_anchor = input == form.m_anchor_is_input && *form.m_anchor == i;
+        const bool is_anchor = input == form.m_anchor_is_input && form.m_anchor == i;
         if (anira::scheduler::job_tensor::is_empty(tensor)) {
             if (input || is_anchor) {
                 return refuse(handler,
@@ -809,17 +809,20 @@ anira_status bind_side(anira_handler& handler,
             record.m_borrows.store(true, std::memory_order::relaxed);
             const bool hooked = input && form.m_stage_inputs;
             const bool moved = moved_by_processor(form, slot, input);
-            const bool binds = i < in_place.size() && in_place[i] != 0 && !hooked && !moved &&
-                               anira::scheduler::job_tensor::runs_along(tensor, *slot.m_time_axis);
+            const bool binds =
+                i < in_place.size() && in_place[i] != 0 && !hooked && !moved &&
+                anira::scheduler::job_tensor::runs_along(tensor, slot.m_time_axis.value_or(0));
             bindings[i] = binds ? JobBinding::InPlace : JobBinding::Staged;
             const bool zero_copy = form.m_edge_cost == ANIRA_EDGE_ZERO_COPY;
+            // A Streamed slot's job has its windows' plan (submit made it).
             if ((zero_copy || !slot.has_storage()) &&
-                (!binds || !every_window_in_place(slot,
-                                                  tensor,
-                                                  input,
-                                                  *windows,
-                                                  input ? 0 : record.m_trim[i],
-                                                  plan.m_buffer_alignment))) {
+                (!binds || windows == nullptr ||
+                 !every_window_in_place(slot,
+                                        tensor,
+                                        input,
+                                        *windows,
+                                        input ? 0 : record.m_trim[i],
+                                        plan.m_buffer_alignment))) {
                 return refuse(
                     handler,
                     ANIRA_ERROR_CONFIG,
@@ -1034,11 +1037,11 @@ anira_status ANIRA_CALL anira_handler_submit(anira_handler* handler,
     if (status != ANIRA_OK) { return status; }
     WindowPlan windows;
     if (form.m_streamed) {
-        const auto anchor_slot = static_cast<uint32_t>(*form.m_anchor);
+        const auto anchor_slot = static_cast<uint32_t>(form.m_anchor.value_or(0));
         const anira_tensor& stretch = (form.m_anchor_is_input ? inputs : outputs)[anchor_slot];
         const JobSlot& anchor_form = form.anchor_slot();
-        const int64_t extent = stretch.ndim == anchor_form.m_dims.size()
-                                   ? stretch.shape[*anchor_form.m_time_axis]
+        const int64_t extent = std::cmp_equal(stretch.ndim, anchor_form.m_dims.size())
+                                   ? stretch.shape[anchor_form.m_time_axis.value_or(0)]
                                    : -1;
         status = streamed_side_status(*handler, form, inputs, true, extent);
         if (status == ANIRA_OK) {

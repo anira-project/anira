@@ -281,7 +281,8 @@ struct JobForm {
     }
     /// The anchor's slot.
     const JobSlot& anchor_slot() const noexcept {
-        return m_anchor_is_input ? m_inputs[*m_anchor] : m_outputs[*m_anchor];
+        const size_t anchor = m_anchor.value_or(0);
+        return m_anchor_is_input ? m_inputs[anchor] : m_outputs[anchor];
     }
 };
 

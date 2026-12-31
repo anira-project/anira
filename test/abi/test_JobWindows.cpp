@@ -5,7 +5,6 @@
 // (anira_processor_input_view, _output_view) and the default bodies under an Async contract.
 #include <anira/abi/config.h>
 #include <anira/abi/context.h>
-#include <anira/abi/core.h>
 #include <anira/abi/engine.h>
 #include <anira/abi/enums.h>
 #include <anira/abi/export.h>
@@ -25,7 +24,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
-#include <memory>
+#include <initializer_list>
 #include <mutex>
 #include <new>
 #include <optional>
@@ -182,7 +181,7 @@ public:
     }
 
     /// The Time extents of the inputs of the calls so far, in their order.
-    std::vector<size_t> windows() {
+    std::vector<size_t> windows() const {
         const std::scoped_lock lock(m_mutex);
         return m_windows;
     }
@@ -192,7 +191,7 @@ public:
 
 private:
     size_t m_time_axis;
-    std::mutex m_mutex;
+    mutable std::mutex m_mutex;
     std::vector<size_t> m_windows = [] {
         std::vector<size_t> windows;
         windows.reserve(1024);
@@ -356,7 +355,7 @@ TEST(AbiJobWindows, TheRawStreamEqualsTheHardPathsFirstSamples) {
     }
 
     // The Async job: the first k_length samples, the raw stream.
-    Rig rig(context, model, async_contract());
+    const Rig rig(context, model, async_contract());
     ASSERT_EQ(rig.m_status, ANIRA_OK) << rig.m_handler.m_err.message;
     Aligned<float> in(k_length);
     Aligned<float> out(k_length);
@@ -392,7 +391,7 @@ TEST(AbiJobWindows, AHeadTrimAndATailFlushAlignTheOutput) {
     constexpr int64_t k_trim = 20;
     constexpr size_t k_length = 200;
     const Context context;
-    Rig rig(context, filter_model(k_window, 0), async_contract());
+    const Rig rig(context, filter_model(k_window, 0), async_contract());
     ASSERT_EQ(rig.m_status, ANIRA_OK) << rig.m_handler.m_err.message;
     Aligned<float> in(k_length);
     for (size_t i = 0; i < k_length; ++i) { in[i] = sample(i); }
@@ -405,7 +404,7 @@ TEST(AbiJobWindows, AHeadTrimAndATailFlushAlignTheOutput) {
                                            options.m_options);
         ASSERT_EQ(wait_ended(rig.get(), ticket), ANIRA_TICKET_DONE);
         // The flush adds the trim's elements to the stream: (200 + 20) / 32, rounded up.
-        EXPECT_EQ(info_of(rig.get(), ticket).chunks, flush ? 7U : 7U);
+        EXPECT_EQ(info_of(rig.get(), ticket).chunks, 7U);
         for (size_t n = 0; n < k_length; ++n) {
             const float want = n + k_trim < k_length ? sample(n + k_trim) : 0.0F;
             // Without a flush the stream ends at 7 windows * 32 = 224 >= 200 + 20 here too; a
@@ -458,19 +457,55 @@ TEST(AbiJobWindows, TheStagedCountsFollowTheConformanceRule) {
         uint32_t m_outputs_staged;
     };
     const std::array<Case, 6> cases{{
-        {"mono", 1, false, false, 0, 0, 0},
-        {"mono with an overlap", 1, false, false, 16, 1, 0},  // the first window's history
-        {"interleaved", 2, true, false, 0, 0, 0},
-        {"interleaved with an overlap", 2, true, false, 16, 1, 0},
-        {"channel-major", 2, false, false, 0, 10, 10},
-        {"planar", 2, false, true, 0, 10, 10},
+        {.m_name = "mono",
+         .m_channels = 1,
+         .m_interleaved = false,
+         .m_planar = false,
+         .m_overlap = 0,
+         .m_inputs_staged = 0,
+         .m_outputs_staged = 0},
+        {.m_name = "mono with an overlap",
+         .m_channels = 1,
+         .m_interleaved = false,
+         .m_planar = false,
+         .m_overlap = 16,
+         .m_inputs_staged = 1,
+         .m_outputs_staged = 0},  // the first window's history
+        {.m_name = "interleaved",
+         .m_channels = 2,
+         .m_interleaved = true,
+         .m_planar = false,
+         .m_overlap = 0,
+         .m_inputs_staged = 0,
+         .m_outputs_staged = 0},
+        {.m_name = "interleaved with an overlap",
+         .m_channels = 2,
+         .m_interleaved = true,
+         .m_planar = false,
+         .m_overlap = 16,
+         .m_inputs_staged = 1,
+         .m_outputs_staged = 0},
+        {.m_name = "channel-major",
+         .m_channels = 2,
+         .m_interleaved = false,
+         .m_planar = false,
+         .m_overlap = 0,
+         .m_inputs_staged = 10,
+         .m_outputs_staged = 10},
+        {.m_name = "planar",
+         .m_channels = 2,
+         .m_interleaved = false,
+         .m_planar = true,
+         .m_overlap = 0,
+         .m_inputs_staged = 10,
+         .m_outputs_staged = 10},
     }};
     for (const Case& c : cases) {
         SCOPED_TRACE(c.m_name);
-        Rig rig(context,
-                filter_model(k_hop + c.m_overlap, c.m_overlap, c.m_channels, c.m_interleaved),
-                async_contract(),
-                c.m_interleaved ? 0 : 1);
+        const Rig rig(context,
+                      filter_model(k_hop + c.m_overlap, c.m_overlap, c.m_channels, c.m_interleaved),
+                      async_contract(),
+                      c.m_interleaved ? 0 : 1);
         ASSERT_EQ(rig.m_status, ANIRA_OK) << rig.m_handler.m_err.message;
         const auto channels = static_cast<size_t>(c.m_channels);
         Aligned<float> in(channels * k_length);
@@ -544,7 +579,7 @@ TEST(AbiJobWindows, TheStagedCountsFollowTheConformanceRule) {
 // a window that would be staged is refused at submit, naming why.
 TEST(AbiJobWindows, ZeroCopyRefusesAJobWithAStagedWindow) {
     const Context context;
-    Rig rig(context, filter_model(64, 0), async_contract(0, {}, ANIRA_EDGE_ZERO_COPY));
+    const Rig rig(context, filter_model(64, 0), async_contract(0, {}, ANIRA_EDGE_ZERO_COPY));
     ASSERT_EQ(rig.m_status, ANIRA_OK) << rig.m_handler.m_err.message;
     Aligned<float> in(640);
     Aligned<float> out(640);
@@ -582,9 +617,9 @@ TEST(AbiJobWindows, AContractWindowMaxCutsALongJobIntoLegalWindows) {
     const Context context;
     // The input window [32, 4096] on 16's grid with an overlap of 8; the contract caps it at 270:
     // the largest legal window below is 256 (a hop of 248).
-    Rig rig(context,
-            filter_model(32, k_overlap, 1, false, 4096, k_quantum),
-            async_contract(0, 270));
+    const Rig rig(context,
+                  filter_model(32, k_overlap, 1, false, 4096, k_quantum),
+                  async_contract(0, 270));
     ASSERT_EQ(rig.m_status, ANIRA_OK) << rig.m_handler.m_err.message;
     Aligned<float> in(k_length);
     Aligned<float> out(k_length);
@@ -619,7 +654,7 @@ TEST(AbiJobWindows, AContractWindowMaxCutsALongJobIntoLegalWindows) {
 // zeros up to the next legal one (ANIRA_PAD_ZEROS), its output trimmed back.
 TEST(AbiJobWindows, AJobWithinOneWindowRunsInOneShot) {
     const Context context;
-    Rig rig(context, filter_model(16, 0, 1, false, 4096, 16), async_contract(0, 4096));
+    const Rig rig(context, filter_model(16, 0, 1, false, 4096, 16), async_contract(0, 4096));
     ASSERT_EQ(rig.m_status, ANIRA_OK) << rig.m_handler.m_err.message;
     Aligned<float> in(256);
     Aligned<float> out(256);
@@ -667,12 +702,12 @@ TEST(AbiJobWindows, AStatelessModelsWindowsRunInParallel) {
         Rig rig(context, filter_model(64, 0, 1, false, 64, 0, 2), async_contract(parallel));
         ASSERT_EQ(rig.m_status, ANIRA_OK) << rig.m_handler.m_err.message;
         rig.m_engine.m_open.store(false);
-        Aligned<float> in(64 * 8);
-        Aligned<float> out(64 * 8);
+        Aligned<float> in(size_t{64} * 8);
+        Aligned<float> out(size_t{64} * 8);
         const Options raw(0, false);
         const anira_ticket ticket = submit(rig.get(),
-                                           host(in.data(), {1, 64 * 8}),
-                                           host(out.data(), {1, 64 * 8}),
+                                           host(in.data(), {1, int64_t{64} * 8}),
+                                           host(out.data(), {1, int64_t{64} * 8}),
                                            raw.m_options);
         ASSERT_NE(ticket, ANIRA_TICKET_INVALID);
         const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(10);
@@ -697,16 +732,16 @@ TEST(AbiJobWindows, ACancelStopsAJobAtItsNextWindow) {
     Rig rig(context, filter_model(64, 0), async_contract(1));
     ASSERT_EQ(rig.m_status, ANIRA_OK) << rig.m_handler.m_err.message;
     rig.m_engine.m_open.store(false);
-    Aligned<float> in(64 * 6);
-    Aligned<float> out(64 * 6);
-    for (size_t i = 0; i < 64 * 6; ++i) {
+    Aligned<float> in(size_t{64} * 6);
+    Aligned<float> out(size_t{64} * 6);
+    for (size_t i = 0; i < size_t{64} * 6; ++i) {
         in[i] = sample(i);
         out[i] = -1.0F;
     }
     const Options raw(0, false);
     const anira_ticket ticket = submit(rig.get(),
-                                       host(in.data(), {1, 64 * 6}),
-                                       host(out.data(), {1, 64 * 6}),
+                                       host(in.data(), {1, int64_t{64} * 6}),
+                                       host(out.data(), {1, int64_t{64} * 6}),
                                        raw.m_options);
     ASSERT_NE(ticket, ANIRA_TICKET_INVALID);
     const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(10);
@@ -723,7 +758,9 @@ TEST(AbiJobWindows, ACancelStopsAJobAtItsNextWindow) {
     for (size_t n = 0; n < 64; ++n) {
         ASSERT_EQ(out[n], in[n]) << "the first window's sample " << n;
     }
-    for (size_t n = 64; n < 64 * 6; ++n) { ASSERT_EQ(out[n], -1.0F) << "an unrun window, " << n; }
+    for (size_t n = 64; n < size_t{64} * 6; ++n) {
+        ASSERT_EQ(out[n], -1.0F) << "an unrun window, " << n;
+    }
     anira_handler_ticket_close(rig.get(), ticket);
 }
 
@@ -915,10 +952,12 @@ TEST(AbiJobWindows, AProcessorReadingItsViewsConvertsASlotItFills) {
     const std::vector<anira_backend_id> candidates = custom_candidates();
     Handler handler(context, model, candidates, std::span(&desc, 1), engine.engine());
     ASSERT_EQ(handler.prepare(async_contract()), ANIRA_OK) << handler.m_err.message;
-    constexpr size_t k_length = 32 * 5;
+    constexpr size_t k_length = size_t{32} * 5;
     Aligned<int16_t> in(k_length);
     Aligned<int16_t> out(k_length);
-    for (size_t i = 0; i < k_length; ++i) { in[i] = static_cast<int16_t>((i * 37) % 2000) - 1000; }
+    for (size_t i = 0; i < k_length; ++i) {
+        in[i] = static_cast<int16_t>(static_cast<int>((i * 37) % 2000) - 1000);
+    }
     const anira_tensor source = host(in.data(), {1, k_length}, ANIRA_DTYPE_I16);
     const anira_tensor sink = host(out.data(), {1, k_length}, ANIRA_DTYPE_I16);
     const Options raw(0, false);
@@ -965,9 +1004,9 @@ TEST(AbiJobWindows, TheDefaultBodiesMoveTheViews) {
     anira_processor_desc desc = ANIRA_PROCESSOR_DESC_INIT;
     desc.pre_process = &super_pre;
     desc.post_process = &super_post;
-    Rig rig(context, filter_model(64, 16), async_contract(), 1, std::span(&desc, 1));
+    const Rig rig(context, filter_model(64, 16), async_contract(), 1, std::span(&desc, 1));
     ASSERT_EQ(rig.m_status, ANIRA_OK) << rig.m_handler.m_err.message;
-    constexpr size_t k_length = 48 * 7;
+    constexpr size_t k_length = size_t{48} * 7;
     Aligned<float> in(k_length);
     Aligned<float> out(k_length);
     std::vector<float> x(k_length);
@@ -986,6 +1025,187 @@ TEST(AbiJobWindows, TheDefaultBodiesMoveTheViews) {
 }
 
 // ============================================================================================
+// Time ratios, state across windows, a prepare beside a running window
+// ============================================================================================
+
+/// A decimator: element j of output 0 is element 2j of input 0 (an output of half the rate).
+class Decimator : public GateEngine {
+public:
+    Decimator() { m_flags = ANIRA_ENGINE_FLAG_DYNAMIC_TIME; }
+    anira_status run(const anira_engine_ctx& ctx) noexcept override {
+        const float* x = anira_tensor_data_f32(&ctx.inputs[0]);
+        float* y = anira_tensor_data_f32(&ctx.outputs[0]);
+        if (x == nullptr || y == nullptr) { return ANIRA_ERROR_INVALID_ARGUMENT; }
+        for (size_t j = 0; j < anira_test::elements_of(ctx.outputs[0]); ++j) { y[j] = x[2 * j]; }
+        return ANIRA_OK;
+    }
+};
+
+// A Streamed output that follows the anchor by a time ratio of 1/2 runs half the anchor's extent:
+// its destination is the job's extent by the ratio, every window writes half its hop.
+TEST(AbiJobWindows, AnOutputFollowsTheAnchorByItsTimeRatio) {
+    const Context context;
+    Decimator engine;
+    ModelConfig model = custom_model(2);
+    model.input(stream("in", 1, 64, 64, 0));
+    TensorSpec half = stream("out", 1, 32, 32, 0);
+    half.time_ratio(1, 2);
+    model.output(half);
+    const std::vector<anira_backend_id> candidates = custom_candidates();
+    Handler handler(context, model, candidates, {}, engine.engine());
+    ASSERT_EQ(handler.prepare(async_contract()), ANIRA_OK) << handler.m_err.message;
+    constexpr size_t k_length = 300;
+    Aligned<float> in(k_length);
+    Aligned<float> out(k_length / 2);
+    for (size_t i = 0; i < k_length; ++i) { in[i] = sample(i); }
+    const Options raw(0, false);
+    anira_status status = ANIRA_OK;
+    EXPECT_EQ(submit(handler.m_handler,
+                     host(in.data(), {1, k_length}),
+                     host(out.data(), {1, k_length}),
+                     raw.m_options,
+                     &status),
+              ANIRA_TICKET_INVALID)
+        << "an output of the anchor's extent, not half of it";
+    EXPECT_EQ(status, ANIRA_ERROR_CONFIG);
+    const anira_ticket ticket = submit(handler.m_handler,
+                                       host(in.data(), {1, k_length}),
+                                       host(out.data(), {1, k_length / 2}),
+                                       raw.m_options);
+    ASSERT_NE(ticket, ANIRA_TICKET_INVALID);
+    ASSERT_EQ(wait_ended(handler.m_handler, ticket), ANIRA_TICKET_DONE);
+    EXPECT_EQ(info_of(handler.m_handler, ticket).chunks, 5U);
+    for (size_t j = 0; j < k_length / 2; ++j) { ASSERT_EQ(out[j], in[2 * j]) << "sample " << j; }
+    anira_handler_ticket_close(handler.m_handler, ticket);
+}
+
+/// A stateful stream: element j of output 0 is input 0's plus the state's first element, which
+/// every inference counts up by one.
+class Counting : public GateEngine {
+public:
+    anira_status run(const anira_engine_ctx& ctx) noexcept override {
+        const float* x = anira_tensor_data_f32(&ctx.inputs[0]);
+        const float* state_in = anira_tensor_data_f32(&ctx.inputs[1]);
+        float* y = anira_tensor_data_f32(&ctx.outputs[0]);
+        float* state_out = anira_tensor_data_f32(&ctx.outputs[1]);
+        if (x == nullptr || state_in == nullptr || y == nullptr || state_out == nullptr) {
+            return ANIRA_ERROR_INVALID_ARGUMENT;
+        }
+        for (size_t j = 0; j < anira_test::elements_of(ctx.outputs[0]); ++j) {
+            y[j] = x[j] + state_in[0];
+        }
+        state_out[0] = state_in[0] + 1.0F;
+        return ANIRA_OK;
+    }
+};
+
+std::atomic<int> g_resets{0};
+
+void ANIRA_CALL count_reset(const anira_processor_ctx* /*ctx*/, void*, void*) noexcept {
+    g_resets.fetch_add(1);
+}
+
+// A stateful model's windows run one at a time, in order, the state carried from window to
+// window within a job: window k sees k earlier inferences of its job. A NEW job starts over (the
+// processor's reset once per job, ahead of its first window); a CONTINUE job carries on.
+TEST(AbiJobWindows, AStatefulModelsWindowsCarryTheStateInOrder) {
+    const Context context(3);
+    Counting engine;
+    ModelConfig model = custom_model(1);
+    model.input(stream("in", 1, 16, 16, 0));
+    TensorSpec state_in("state_in", ANIRA_DTYPE_F32, ANIRA_ROLE_STATE);
+    state_in.axis(0, ANIRA_AXIS_ANY, 1);
+    ASSERT_EQ(anira_tensor_spec_set_state_source(state_in.native(), "state_out"), ANIRA_OK);
+    model.input(state_in);
+    TensorSpec out = stream("out", 1, 16, 16, 0);
+    out.time_ratio(1, 1);
+    model.output(out);
+    TensorSpec state_out("state_out", ANIRA_DTYPE_F32, ANIRA_ROLE_STATE);
+    state_out.axis(0, ANIRA_AXIS_ANY, 1);
+    model.output(state_out);
+    g_resets.store(0);
+    anira_processor_desc desc = ANIRA_PROCESSOR_DESC_INIT;
+    desc.reset = &count_reset;
+    const std::vector<anira_backend_id> candidates = custom_candidates();
+    Handler handler(context, model, candidates, std::span(&desc, 1), engine.engine());
+    ASSERT_EQ(handler.prepare(async_contract()), ANIRA_OK) << handler.m_err.message;
+    constexpr size_t k_length = size_t{16} * 5;
+    Aligned<float> in(k_length);
+    for (size_t i = 0; i < k_length; ++i) { in[i] = static_cast<float>(i); }
+    const anira_tensor none = empty_tensor();
+    const auto run = [&](anira_job_stream stream, Aligned<float>& out) {
+        anira_job_options* options = nullptr;
+        EXPECT_EQ(anira_job_options_create(&options, nullptr), ANIRA_OK);
+        EXPECT_EQ(anira_job_options_set_stream(options, stream), ANIRA_OK);
+        const std::array<anira_tensor, 2> inputs{host(in.data(), {1, k_length}), none};
+        const std::array<anira_tensor, 2> outputs{host(out.data(), {1, k_length}), none};
+        anira_ticket ticket = ANIRA_TICKET_INVALID;
+        EXPECT_EQ(anira_handler_submit(handler.m_handler,
+                                       inputs.data(),
+                                       2,
+                                       outputs.data(),
+                                       2,
+                                       options,
+                                       -1.0,
+                                       nullptr,
+                                       &ticket),
+                  ANIRA_OK);
+        anira_job_options_destroy(options);
+        EXPECT_EQ(wait_ended(handler.m_handler, ticket), ANIRA_TICKET_DONE);
+        anira_handler_ticket_close(handler.m_handler, ticket);
+    };
+    Aligned<float> first(k_length);
+    Aligned<float> second(k_length);
+    Aligned<float> continued(k_length);
+    run(ANIRA_JOB_STREAM_NEW, first);
+    run(ANIRA_JOB_STREAM_NEW, second);
+    run(ANIRA_JOB_STREAM_CONTINUE, continued);
+    for (size_t i = 0; i < k_length; ++i) {
+        const size_t index = i / 16;  // the window of sample i
+        const auto window = static_cast<float>(index);
+        ASSERT_EQ(first[i], in[i] + window) << "sample " << i;
+        ASSERT_EQ(second[i], in[i] + window) << "a NEW job starts over, sample " << i;
+        ASSERT_EQ(continued[i], in[i] + 5.0F + window) << "a CONTINUE job carries on, " << i;
+    }
+    EXPECT_EQ(g_resets.load(), 2) << "the processor's reset once per NEW job";
+}
+
+// A prepare while a window of a job runs: the windows no pick claimed end skipped, the running one
+// is waited for and ends the job, and the handler prepares and runs a job again.
+TEST(AbiJobWindows, APrepareBesideARunningWindowEndsTheJob) {
+    const Context context;
+    Rig rig(context, filter_model(64, 0), async_contract(1));
+    ASSERT_EQ(rig.m_status, ANIRA_OK) << rig.m_handler.m_err.message;
+    rig.m_engine.m_open.store(false);
+    Aligned<float> in(size_t{64} * 8);
+    Aligned<float> out(size_t{64} * 8);
+    const Options raw(0, false);
+    const anira_ticket ticket = submit(rig.get(),
+                                       host(in.data(), {1, int64_t{64} * 8}),
+                                       host(out.data(), {1, int64_t{64} * 8}),
+                                       raw.m_options);
+    ASSERT_NE(ticket, ANIRA_TICKET_INVALID);
+    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (rig.m_engine.m_in_process.load() < 1 && std::chrono::steady_clock::now() < until) {
+        std::this_thread::sleep_for(std::chrono::microseconds(100));
+    }
+    std::thread opener([&rig] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        rig.m_engine.m_open.store(true);
+    });
+    EXPECT_EQ(rig.m_handler.prepare(async_contract(1)), ANIRA_OK) << rig.m_handler.m_err.message;
+    opener.join();
+    EXPECT_EQ(anira_handler_ticket_status(rig.get(), ticket), ANIRA_TICKET_FAILED)
+        << "the ticket of the dropped table is stale";
+    const anira_ticket again = submit(rig.get(),
+                                      host(in.data(), {1, int64_t{64} * 8}),
+                                      host(out.data(), {1, int64_t{64} * 8}),
+                                      raw.m_options);
+    ASSERT_EQ(wait_ended(rig.get(), again), ANIRA_TICKET_DONE);
+    anira_handler_ticket_close(rig.get(), again);
+}
+
+// ============================================================================================
 // Refusals
 // ============================================================================================
 
@@ -994,7 +1214,7 @@ TEST(AbiJobWindows, TheDefaultBodiesMoveTheViews) {
 // leaving no ticket.
 TEST(AbiJobWindows, SubmitRefusesAStretchOfAnotherLength) {
     const Context context;
-    Rig rig(context, filter_model(64, 0), async_contract());
+    const Rig rig(context, filter_model(64, 0), async_contract());
     ASSERT_EQ(rig.m_status, ANIRA_OK) << rig.m_handler.m_err.message;
     Aligned<float> in(256);
     Aligned<float> out(256);
