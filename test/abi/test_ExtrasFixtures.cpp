@@ -638,6 +638,55 @@ TEST(ExtrasFixtures, TypedGain) {
         << k_quantized_gain_int8_tflite;
 }
 
+// The bundled TinyImageNetwork files, an image model for the Async contract (3.x-only, checked
+// field by field): one ONNX Runtime row over the export in the fetched tree, a Buffer image
+// [1, 3, 32, 32] in and a Buffer luma [1, 1, 16, 16] out, both float32 with fixed extents, and an
+// Async contract file on the library's defaults.
+TEST(ExtrasFixtures, TinyImage) {
+    const anira::ModelConfig loaded = anira::ModelConfig::from_file(k_tiny_image_model_json);
+    EXPECT_FALSE(loaded.upgraded()) << "a 3.x document";
+    const anira_model_config& cfg = *loaded.native();
+    ASSERT_EQ(cfg.m_models.size(), 1U);
+    const anira::capi::ModelEntry& entry = cfg.m_models[0];
+    EXPECT_EQ(entry.m_engine, ANIRA_ENGINE_ONNXRUNTIME);
+    EXPECT_TRUE(entry.m_tensors.empty());
+    EXPECT_NE(entry.m_path.find("TinyImageNetwork/models/tiny_image_network.onnx"),
+              std::string::npos)
+        << entry.m_path;
+    EXPECT_TRUE(std::filesystem::exists(entry.m_path)) << entry.m_path;
+    ASSERT_EQ(cfg.m_inputs.size(), 1U);
+    ASSERT_EQ(cfg.m_outputs.size(), 1U);
+    const auto expect_image =
+        [](const anira_tensor_spec& spec, const char* name, int64_t channels, int64_t side) {
+            EXPECT_EQ(spec.m_name, name);
+            EXPECT_EQ(spec.m_dtype, ANIRA_DTYPE_F32);
+            EXPECT_EQ(spec.m_role, ANIRA_ROLE_BUFFER);
+            ASSERT_EQ(spec.m_ndim, 4U);
+            const std::array<std::pair<anira_axis_tag, int64_t>, 4> axes{
+                {{ANIRA_AXIS_BATCH, 1},
+                 {ANIRA_AXIS_CHANNEL, channels},
+                 {ANIRA_AXIS_HEIGHT, side},
+                 {ANIRA_AXIS_WIDTH, side}}};
+            for (size_t axis = 0; axis < axes.size(); ++axis) {
+                EXPECT_EQ(spec.m_axes.at(axis).m_tag, axes.at(axis).first) << "axis " << axis;
+                EXPECT_EQ(spec.m_axes.at(axis).m_extent, axes.at(axis).second) << "axis " << axis;
+            }
+        };
+    expect_image(cfg.m_inputs[0], "image", 3, 32);
+    expect_image(cfg.m_outputs[0], "luma", 1, 16);
+
+    const anira::ContractHandle contract =
+        anira::ContractHandle::from_file(k_tiny_image_contract_json);
+    EXPECT_FALSE(contract.upgraded());
+    const anira::capi::AsyncContract* async = contract.native()->asynchronous();
+    ASSERT_NE(async, nullptr) << "an Async contract";
+    EXPECT_LT(async->m_deadline_ms, 0.0) << "the library's defaults";
+    EXPECT_EQ(async->m_parallel, 0U);
+    EXPECT_EQ(async->m_max_tickets, 0U);
+    EXPECT_EQ(async->m_window_max, ANIRA_UNBOUNDED);
+    EXPECT_EQ(contract.native()->m_edge_cost, ANIRA_EDGE_UNKNOWN) << "no limit";
+}
+
 TEST(ExtrasFixtures, RaveFunkDrum) {
     check_files(k_rave_funk_drum_model_json,
                 k_rave_funk_drum_contract_json,

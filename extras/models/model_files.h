@@ -124,6 +124,15 @@ inline constexpr const char* k_variant_gain_invert_model_json =
 inline constexpr const char* k_variant_gain_contract_json =
     ANIRA_EXTRAS_MODEL_FILE("model-pool/variant_gain.contract.json");
 
+// TinyImageNetwork (example-models; ONNX Runtime only): an image model for the Async contract, a
+// Buffer image [1, 3, 32, 32] in and a Buffer luma [1, 1, 16, 16] out (0.25 R + 0.5 G + 0.25 B,
+// averaged over each 2x2 block, exact in float32 for 8-bit pixels). One job is one inference; the
+// contract file is an Async contract on its defaults.
+inline constexpr const char* k_tiny_image_model_json =
+    ANIRA_EXTRAS_MODEL_FILE("model-pool/tiny_image.model.json");
+inline constexpr const char* k_tiny_image_contract_json =
+    ANIRA_EXTRAS_MODEL_FILE("model-pool/tiny_image.contract.json");
+
 // RAVE funk drum (IRCAM ACIDS; LibTorch only): the whole model, and its encoder and decoder
 // halves as two entry points of the same TorchScript file. The decoder anchors on its audio
 // output: the host's block and rate are audio samples, its input is latent frames.
