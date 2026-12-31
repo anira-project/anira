@@ -282,8 +282,15 @@ anira_tensor row(float* data, int64_t n) {
 }
 
 /// Waits for a ticket's job to end; its status (ANIRA_TICKET_PENDING at the timeout).
-anira_ticket_status wait_ended(const anira_handler* handler, anira_ticket ticket) {
-    return anira_handler_ticket_wait(handler, ticket, 10000.0);
+/// Waits for a ticket's job to end; its status. A job still pending after 10 s (a test that
+/// failed) is cancelled and waited for without a bound before ANIRA_TICKET_PENDING is answered, so
+/// the caller's buffers outlive it.
+anira_ticket_status wait_ended(anira_handler* handler, anira_ticket ticket) {
+    const anira_ticket_status status = anira_handler_ticket_wait(handler, ticket, 10000.0);
+    if (status != ANIRA_TICKET_PENDING) { return status; }
+    static_cast<void>(anira_handler_ticket_cancel(handler, ticket));
+    static_cast<void>(anira_handler_ticket_wait(handler, ticket, ANIRA_WAIT_FOREVER));
+    return ANIRA_TICKET_PENDING;
 }
 
 constexpr int64_t k_n = 16;
@@ -859,15 +866,11 @@ TEST(AbiJobSelection, EightConcurrentSubmittersEachGetThePlanOfTheirOwnChoice) {
                     continue;
                 }
                 ASSERT_EQ(status, ANIRA_OK);
+                // A job that did not end has ended once wait_ended returns: its output is
+                // this thread's.
                 const anira_ticket_status ended = wait_ended(rig.h(), ticket);
                 EXPECT_EQ(ended, ANIRA_TICKET_DONE);
-                if (ended == ANIRA_TICKET_PENDING) {
-                    // Its output is this thread's: the job ends before the thread leaves.
-                    static_cast<void>(anira_handler_ticket_cancel(rig.h(), ticket));
-                    static_cast<void>(
-                        anira_handler_ticket_wait(rig.h(), ticket, ANIRA_WAIT_FOREVER));
-                    return;
-                }
+                if (ended == ANIRA_TICKET_PENDING) { return; }
                 anira_ticket_info info = ANIRA_TICKET_INFO_INIT;
                 EXPECT_EQ(anira_handler_ticket_info(rig.h(), ticket, &info), ANIRA_OK);
                 const auto at = std::ranges::find(choice.m_plans, static_cast<int>(info.plan));
@@ -941,12 +944,13 @@ private:
 // counted as refused, not recorded, with no ticket; with one of them free it is accepted.
 // White-box: eight threads of the test hold the leases, as eight submits inside at once would.
 TEST(AbiJobSelection, AllEightReaderSlotsHeldAnswerCapacity) {
+    // The buffers before the rig: the handler's destroy ends every job before they go.
+    std::vector<float> in(k_n, 1.0F);
+    std::vector<float> out(k_n, -1.0F);
     const Rig rig;
     ASSERT_EQ(rig.m_status, ANIRA_OK) << rig.m_message;
     const anira::scheduler::JobTable& table = rig.h()->m_jobs->session().jobs();
     ASSERT_EQ(anira::scheduler::JobTable::k_plan_readers, 8U);
-    std::vector<float> in(k_n, 1.0F);
-    std::vector<float> out(k_n, -1.0F);
     const anira_tensor input = row(in.data(), k_n);
     const anira_tensor output = row(out.data(), k_n);
     const Options options;
@@ -1023,12 +1027,13 @@ bool submit_choices(anira_handler* handler,
 }  // namespace
 
 TEST(AbiJobSelection, ASubmitWithAChoiceRunsInsideANonblockingScope) {
-    const Rig rig;
-    ASSERT_EQ(rig.m_status, ANIRA_OK) << rig.m_message;
+    // The buffers before the rig: the handler's destroy ends every job before they go.
     std::vector<float> in(k_n, 1.0F);
     std::array<std::vector<float>, 3> outs{std::vector<float>(k_n),
                                            std::vector<float>(k_n),
                                            std::vector<float>(k_n, -1.0F)};
+    const Rig rig;
+    ASSERT_EQ(rig.m_status, ANIRA_OK) << rig.m_message;
     const anira_tensor input = row(in.data(), k_n);
     const std::array<anira_tensor, 3> outputs{row(outs[0].data(), k_n),
                                               row(outs[1].data(), k_n),

@@ -2677,6 +2677,14 @@ struct ExtTraits<ext::JobVariant> {
 /// on its own for as long as it lives (a job options handle keeps it).
 struct JobBackendNative : anira_ext_job_backend {
     std::vector<std::string> m_ids;  ///< the ids, at stable addresses (reserved once)
+
+    JobBackendNative() = default;
+    ~JobBackendNative() = default;
+    /// A copy's ids would point into the source's strings; a move keeps the vector's buffer.
+    JobBackendNative(const JobBackendNative&) = delete;
+    JobBackendNative& operator=(const JobBackendNative&) = delete;
+    JobBackendNative(JobBackendNative&&) noexcept = default;
+    JobBackendNative& operator=(JobBackendNative&&) noexcept = default;
 };
 
 template <>
