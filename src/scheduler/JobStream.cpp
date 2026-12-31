@@ -1,5 +1,6 @@
 #include "JobStream.h"
 
+#include <anira/abi/enums.h>
 #include <anira/abi/export.h>
 #include <anira/abi/tensor.h>
 
@@ -8,10 +9,10 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <utility>
 
 #include "../capi/validate.h"
 #include "JobTable.h"
-#include "JobView.h"
 #include "TensorRun.h"
 
 namespace anira::scheduler {
@@ -107,7 +108,7 @@ bool JobStream::plan(int64_t extent,
             if (full == 0) { out.m_full_hop = last; }
         }
     }
-    if (windows > static_cast<int64_t>(UINT32_MAX)) { return false; }
+    if (std::cmp_greater(windows, UINT32_MAX)) { return false; }
     out.m_windows = static_cast<uint32_t>(windows);
     const int64_t windows_end =
         windows == 0 ? m_next : m_next + ((windows - 1) * out.m_full_hop) + out.m_last_hop;

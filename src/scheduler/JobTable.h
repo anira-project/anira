@@ -366,15 +366,11 @@ struct JobRecord {
     int64_t m_stream_extent = 0;
     int64_t m_full_hop = 0;
     int64_t m_last_hop = 0;
-    /// A continued job of the stream (JobStream, #350): its Streamed inputs read the rings, not
-    /// m_inputs (copied at submit, released at once); its windows start at the stream's position
-    /// m_stream_start (0 for any other job: the job's own stretch), the stream began at
-    /// m_stream_origin and its elements end at m_data_end (zeros ahead of the one and from the
-    /// other on); and m_trim[o] is where the job's destination of output o starts in that slot's
-    /// stream positions. A job that completes no window (m_no_window) runs no inference: it is
-    /// taken as one window that ends DONE.
-    bool m_continued = false;
-    std::atomic<bool> m_no_window{false};  ///< read by ticket_info too
+    /// A continued job's place in its stream (m_continued; JobStream, #350): its windows start at
+    /// the stream's position m_stream_start (0 for any other job: the job's own stretch), the
+    /// stream began at m_stream_origin and its elements end at m_data_end (zeros ahead of the one
+    /// and from the other on); m_stream_extent is the stream's end too, and m_trim[o] where the
+    /// job's destination of output o starts in that slot's stream positions.
     int64_t m_stream_start = 0;
     int64_t m_stream_origin = 0;
     int64_t m_data_end = 0;
@@ -388,6 +384,11 @@ struct JobRecord {
     /// Whether the job continues the handler's stream (ANIRA_JOB_STREAM_CONTINUE) or starts one:
     /// its stream stamp is taken when it starts (JobTable::stream_for).
     bool m_continue_stream = false;
+    /// A continued job of the stream of a Streamed input anchor (#350): its Streamed inputs read
+    /// the stream's rings, not m_inputs (copied at submit, released at once). One that completes no
+    /// window (m_no_window, read by ticket_info too) runs no inference: one window that ends DONE.
+    bool m_continued = false;
+    std::atomic<bool> m_no_window{false};
     /// The wake of the job's end (anira_job_options_set_on_end) and its user data: null for none.
     anira_job_end_fn m_on_end = nullptr;
     void* m_on_end_user_data = nullptr;

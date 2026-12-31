@@ -28,6 +28,7 @@
 #include "../scheduler/ChunkMark.h"
 #include "../scheduler/ChunkStorage.h"
 #include "../scheduler/Core.h"
+#include "../scheduler/JobStream.h"
 #include "../scheduler/JobTable.h"
 #include "../scheduler/SessionElement.h"
 #include "../scheduler/TensorRun.h"
@@ -1054,7 +1055,7 @@ int64_t stream_flush(const JobForm& form,
         const JobSlot& slot = form.m_outputs[o];
         if (!slot.streamed() || anira::scheduler::job_tensor::is_empty(outputs[o])) { continue; }
         const int64_t trim = stream_trim(slot, o, stream, options, first);
-        flush = std::max(flush, std::max<int64_t>(slot.anchor_elements(trim), 0));
+        flush = std::max({flush, slot.anchor_elements(trim), int64_t{0}});
     }
     return flush;
 }

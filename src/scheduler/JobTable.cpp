@@ -29,6 +29,7 @@
 #include "../utils/RealtimeSanitizer.h"
 #include "Actor.h"
 #include "Core.h"
+#include "JobStream.h"
 #include "JobView.h"
 #include "SessionElement.h"
 #include "TensorRun.h"
