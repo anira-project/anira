@@ -5591,13 +5591,16 @@ export class AniraBindings {
 
   /**
    * Requests the loop to exit and joins the thread anira_inference_thread_start started
-   * (WebAssembly: waits for its Wasm Worker to leave the loop, then terminates it; a
-   * Worker still booting, its module's import or its engines' init in flight, is never
-   * terminated there: the stop cancels its boot and returns, the Worker finishes the boot
-   * without entering the loop, and a main-thread timer frees its region once it is done,
-   * terminating one that has not finished within 10 s and leaving its region allocated).
-   * A loop the host runs itself (anira_inference_thread_run_loop) is asked to return
-   * only; poll anira_inference_thread_has_exited.
+   * (WebAssembly: waits up to 5 s for its Wasm Worker to leave the loop, then terminates
+   * it, inside its loop if it has not left: an engine call that does not return; the
+   * thread then counts as out of its loop for every wait and warm-up, and
+   * anira_inference_thread_has_exited answers nonzero; a Worker still booting, its
+   * module's import or its engines' init in flight, is never terminated there: the stop
+   * cancels its boot and returns, the Worker finishes the boot without entering the loop,
+   * and a main-thread timer frees its region once it is done, terminating one that has
+   * not finished within 10 s and leaving its region allocated). A loop the host runs
+   * itself (anira_inference_thread_run_loop) is asked to return only; poll
+   * anira_inference_thread_has_exited.
    *
    * @param thread The object.
    * Thread: [main-thread]
@@ -5608,11 +5611,14 @@ export class AniraBindings {
   }
 
   /**
-   * Nonzero once a run of the loop returned (a shared-memory atomic, readable from every
-   * WebAssembly instance); required before anira_inference_thread_destroy on WebAssembly.
+   * Nonzero once a run of the loop returned, or (WebAssembly) once
+   * anira_inference_thread_stop terminated its Worker inside the loop (a shared-memory
+   * atomic, readable from every WebAssembly instance); required before
+   * anira_inference_thread_destroy on WebAssembly.
    *
    * @param thread The object.
-   * @returns Nonzero after the loop returned; 0 before it ran and while it runs.
+   * @returns Nonzero after the loop returned or its Worker was terminated; 0 before it
+   *   ran and while it runs.
    * Thread: [thread-safe] ANIRA_NONBLOCKING
    */
   anira_inference_thread_has_exited(thread: number): boolean {

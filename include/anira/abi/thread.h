@@ -142,13 +142,16 @@ ANIRA_API anira_status ANIRA_CALL anira_inference_thread_start(anira_inference_t
 
 /**
  * @brief Requests the loop to exit and joins the thread anira_inference_thread_start started
- * (WebAssembly: waits for its Wasm Worker to leave the loop, then terminates it; a
- * Worker still booting, its module's import or its engines' init in flight, is never
- * terminated there: the stop cancels its boot and returns, the Worker finishes the boot
- * without entering the loop, and a main-thread timer frees its region once it is done,
- * terminating one that has not finished within 10 s and leaving its region allocated). A
- * loop the host runs itself (anira_inference_thread_run_loop) is asked to return only;
- * poll anira_inference_thread_has_exited.
+ * (WebAssembly: waits up to 5 s for its Wasm Worker to leave the loop, then terminates
+ * it, inside its loop if it has not left: an engine call that does not return; the
+ * thread then counts as out of its loop for every wait and warm-up, and
+ * anira_inference_thread_has_exited answers nonzero; a Worker still booting, its
+ * module's import or its engines' init in flight, is never terminated there: the stop
+ * cancels its boot and returns, the Worker finishes the boot without entering the loop,
+ * and a main-thread timer frees its region once it is done, terminating one that has not
+ * finished within 10 s and leaving its region allocated). A loop the host runs itself
+ * (anira_inference_thread_run_loop) is asked to return only; poll
+ * anira_inference_thread_has_exited.
  * @param thread The object.
  * @par Thread contract
  * [main-thread]
@@ -158,10 +161,13 @@ ANIRA_API void ANIRA_CALL anira_inference_thread_stop(anira_inference_thread* th
                                                       ANIRA_NOEXCEPT;
 
 /**
- * @brief Nonzero once a run of the loop returned (a shared-memory atomic, readable from every
- * WebAssembly instance); required before anira_inference_thread_destroy on WebAssembly.
+ * @brief Nonzero once a run of the loop returned, or (WebAssembly) once
+ * anira_inference_thread_stop terminated its Worker inside the loop (a shared-memory
+ * atomic, readable from every WebAssembly instance); required before
+ * anira_inference_thread_destroy on WebAssembly.
  * @param thread The object.
- * @return Nonzero after the loop returned; 0 before it ran and while it runs.
+ * @return Nonzero after the loop returned or its Worker was terminated; 0 before it ran and
+ *         while it runs.
  * @par Thread contract
  * [thread-safe] ANIRA_NONBLOCKING
  * @since ABI 0.2

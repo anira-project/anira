@@ -705,9 +705,11 @@ public:
      * stateful engine's) is the caller's to clear: a stateful plan's engine resets at the first
      * job's inference, whose stream stamp no warm-up has (scheduler::JobTable::k_warm_up_stream).
      *
-     * @throws StatusError ANIRA_ERROR_INVALID_STATE when no inference thread that takes the
-     * session's class of work is inside its loop, and at once when every such thread left its
-     * loop while the pass waits (the reference left on the ring is the quiesce's to pop);
+     * @throws StatusError ANIRA_ERROR_INVALID_STATE when no inference thread inside its loop
+     * would take the session's class of work by that class's route (RunLists::route), and at
+     * once when, while the pass waits, no such thread is left (its threads left their loops,
+     * or the route moved) and none took the reference (the reference left on the ring is the
+     * quiesce's to pop);
      * ANIRA_ERROR_ENGINE when an inference failed (its hook or its engine; the inference logged
      * why); ANIRA_ERROR_INTERNAL for a plan the session does not have or a ring without room
      */

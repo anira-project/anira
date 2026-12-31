@@ -308,9 +308,10 @@ public:
     bool is_running() const;
 
     /**
-     * @brief True once a run of run_loop() has returned; false before the loop ran and
-     * while it runs. A shared-memory atomic on WebAssembly, so the main instance can see
-     * that a Worker left the loop before it destroys the object.
+     * @brief True once a run of run_loop() has returned, or (WebAssembly) once stop() terminated
+     * the Worker inside its loop; false before the loop ran and while it runs. A shared-memory
+     * atomic on WebAssembly, so the main instance can see that a Worker left the loop before it
+     * destroys the object.
      */
     bool has_exited() const;
 
@@ -681,7 +682,9 @@ private:
     // variable would be bound STB_GNU_UNIQUE by GCC, which makes glibc refuse to ever
     // unload the library (see Core).
 
-    std::atomic<bool> m_has_exited{false};  ///< Set by run_loop() on return, cleared on entry
+    std::atomic<bool> m_has_exited{false};  ///< Set by run_loop() on return (or by stop()'s
+                                            ///< termination of a Worker inside it), cleared on
+                                            ///< entry
     std::atomic<bool> m_in_loop{false};     ///< Set on run_loop() entry, cleared on return (or
                                             ///< by stop()'s termination of a Worker inside it)
 #ifdef __EMSCRIPTEN__
