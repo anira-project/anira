@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <span>
 #include <vector>
 
 #include "../utils/Backoff.h"
@@ -477,7 +478,7 @@ public:
      * ANIRA_LOG_DRAIN_THREAD, the drain thread exist while any user does. The context's two
      * thread counts join the ones a later prepare grows a group to while it lives
      * (group_target_locked). A thread group still starts at the first session that runs on it
-     * and stops with the last one (on WebAssembly the group that runs REALTIME work starts
+     * and stops with the last one (on WebAssembly every group with threads of its own starts
      * here and lives while a context does).
      *
      * @param context_config The context's configuration, the C struct itself (its
@@ -501,6 +502,12 @@ public:
 
     /// Number of registered contexts (0 without a core).
     static unsigned int get_num_contexts();
+
+    /// Number of the two thread groups' threads inside their loops now
+    /// (InferenceThread::is_in_loop), the user-driven ones left out: on WebAssembly what
+    /// Context.ready() waits for to reach the groups' sizes. Takes the lifecycle lock; 0 without
+    /// a core.
+    static unsigned int get_num_group_threads_in_loop();
 
     /**
      * @brief Registers a 3.x handler as a user of the core
@@ -769,13 +776,13 @@ public:
                                           engine::StopSignal stop) noexcept;
 
     /**
-     * @brief Puts an Async job on its session's ring of the run list and posts its unit
+     * @brief Puts an Async job on its session's ring of the run list
      *
-     * A submit's step behind its publication (scheduler::JobTable::publish), on any thread: the
-     * push (scheduler::Actor::push_shared), then one unit on the semaphore of the threads that take
-     * the session's class and the wake of one thread asleep there, whether the job may start now or
-     * not (scheduler::RunLists::post_for_job: one system call while one sleeps, outside
-     * RealtimeSanitizer's scope for that call alone). No allocation, no lock.
+     * A submit's step behind its publication (scheduler::JobTable::publish), on any thread, inside
+     * its lease on the session's plan table (scheduler::JobTable::with_plans): a removal of a
+     * variant that waited for the leases finds every job of its plans on the ring. The push alone
+     * (scheduler::Actor::push_shared); its unit is post_job()'s, behind the lease. No
+     * allocation, no lock.
      *
      * @return Whether the ring took the job: a refusal means a position a pop preempted between
      * its two steps holds back (the ring is twice the ticket table, so this is rare), and the
@@ -783,6 +790,43 @@ public:
      */
     static bool push_job(SessionElement& session,
                          const scheduler::ChunkRef& ref) noexcept ANIRA_NONBLOCKING;
+
+    /**
+     * @brief The unit of a job push_job() put on its session's ring
+     *
+     * One unit on the semaphore of the threads that take the session's class and the wake of one
+     * thread asleep there, whether the job may start now or not (scheduler::RunLists::post_for_job:
+     * one system call while one sleeps, outside RealtimeSanitizer's scope for that call alone),
+     * and the wake of a parked Worker. Behind the push, on the submitting thread. No allocation,
+     * no lock.
+     */
+    static void post_job(const SessionElement& session) noexcept ANIRA_NONBLOCKING;
+
+    /**
+     * @brief Cuts the jobs on an Async session's ring stamped with one of `plans` and takes them
+     * off it, the other jobs kept in submit order (a removal of a variant with jobs in flight,
+     * #359); how many references it took off
+     *
+     * The removal's step behind its table without the plans and the wait for the submitters'
+     * leases (SessionElement::synchronize_plans), behind which every job of the plans is on the
+     * ring (push_job) or taken by a thread. The session set aside off its run list, every window
+     * of a job of the plans that no pick claimed is cut, a queued job's every window and a
+     * partly claimed job's rest (a job of several windows stays at the ring's head until a pick
+     * claims its last one, #346): a job with no window in flight ends CANCELLED with
+     * ANIRA_ERROR_NOT_FOUND, its count on its plan slot given back, without its on_end; one with
+     * a window in flight ends behind the last of them, on its inference thread, its on_end there
+     * (scheduler::JobTable::end_unclaimed, JobError::Removed). The session goes back with a unit
+     * (scheduler::RunLists::withdraw_jobs). A window a thread took before keeps its job's count
+     * until its run ends: the caller waits for the windows in flight (wait_until_unused), one
+     * inference each. A job whose end an earlier cause decided keeps it: one the host cancelled
+     * ends with the host's ANIRA_OK, one with a failure, its submit's or a window's, FAILED with
+     * its own error. Control thread of the session's handler; blocks for one pick at most and for
+     * a submit between its claim of a ring position and its publication (a few stores). No
+     * allocation.
+     */
+    static uint32_t withdraw_jobs(
+        SessionElement& session,
+        std::span<const std::shared_ptr<SessionElement::PlanSlot>> plans) noexcept;
 
     /**
      * @brief The figure the index holds for a key, when it answers a warm-up

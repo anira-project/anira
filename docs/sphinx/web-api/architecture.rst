@@ -20,9 +20,10 @@ The main thread
    on the web: :js:meth:`Anira.startLogPump` drains the real-time records on an interval.
 
 The context's inference Workers
-   The context starts the thread group that runs REALTIME work (the realtime threads, or the normal
-   threads under a realtime ``SHARED``) when it is created (natively a group starts at a session's
-   prepare), and the group lives while a context or a handler's session does, so a re-prepare while
+   The context starts every thread group with threads of its own (the realtime threads, or the
+   normal threads under a realtime ``SHARED``, and a normal group of its own under a count) when it
+   is created (natively a group starts at a session's prepare), and the groups live while a context
+   or a handler's session does, so a re-prepare while
    a context lives keeps its booted Workers. ``InferenceThread::start`` creates each as a Wasm
    Worker (``src/platform/emscripten/em_worker.cpp``): Emscripten loads the module's glue into a
    module Worker on the same memory with a stack and a thread-local block of its own. Its first
@@ -36,8 +37,10 @@ The context's inference Workers
    the groups apart, so the realtime threads run both groups' work), and
    ``anira_inference_thread_start`` starts a Worker for a user-driven thread. A Worker starts
    only once the main thread yields to its event loop: :js:meth:`Context.ready` waits for every
-   Worker to be inside its loop (``anira_em_inference_threads_in_loop``), with no time limit of its
-   own, since the wait includes the engines' ``init`` and the model downloads in it. A Worker whose
+   Worker of the thread groups to be inside its loop (``anira_em_group_threads_in_loop``) and for
+   one thread that takes REALTIME work (``anira_em_realtime_work_threads_in_loop``; under
+   ``realtimeThreads: 0`` one of the page's own), with no time limit of its own, since the wait
+   includes the engines' ``init`` and the model downloads in it. A Worker whose
    import of the worker module or whose engine's ``init`` fails records the failure in the shared
    memory (the first one wins: the module's URL, the engine's id and the error) and enters its
    loop all the same, so the thread groups' accounting stays as it is. :js:meth:`Context.ready`

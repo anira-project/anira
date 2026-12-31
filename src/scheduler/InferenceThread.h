@@ -330,7 +330,10 @@ public:
      * Worker that is still inside its loop after the main instance called stop() is
      * counted until it leaves (there get_num_active_threads() already says 0). A thread that
      * takes no REALTIME work is left out: a wait or a warm-up pass that asks whether a thread
-     * will run its job never counts on it (get_num_loops() counts it).
+     * will run its job never counts on it (get_num_loops() counts it, and so does
+     * anira_em_inference_threads_in_loop). On WebAssembly anira_em_realtime_work_threads_in_loop
+     * answers this count, which Context.ready() reads beside the groups' count
+     * (Core::get_num_group_threads_in_loop).
      */
     static unsigned int get_num_loop_active();
 

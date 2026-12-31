@@ -4,7 +4,10 @@
 // open (matches), and is read within the caller's struct_size; a selection by axis resolves its
 // plan with the same rule over the handler's published plan rows, through a read lease of their
 // own (anira_handler::m_plan_row_reader), so that neither the selection entries nor the driver
-// thread's entries (hard.cpp) hold the other up.
+// thread's entries (hard.cpp) hold the other up. The rule and the resolver are selection.h's, so
+// that a job's own choice of its variant or backend (ticket.cpp) resolves with them too.
+#include "selection.h"
+
 #include <anira/abi/context.h>
 #include <anira/abi/enums.h>
 #include <anira/abi/export.h>
@@ -23,35 +26,23 @@
 #include <vector>
 
 #include "../scheduler/SessionElement.h"
+#include "backend_id.h"
 #include "entry.h"
 #include "handler.h"
 
-using anira::capi::has_arguments;
+using anira::capi::accepted_backend;
 using anira::capi::is_prepared;
 using anira::capi::k_backend_id_head;
+using anira::capi::keeps_pair_rule;
+using anira::capi::moved_query;
+using anira::capi::readable_backend;
+using anira::capi::resolve_plan;
 using anira::capi::rt_refuse;
 
 namespace {
 
 // The fixed head of anira_plan_query: struct_size, variant.
 constexpr uint32_t k_plan_query_head = 2 * sizeof(uint32_t);
-
-/// A backend record as its caller's header holds it, of which `readable` bytes may be read
-/// (at least k_backend_id_head): the engine and the provider, and each id where the record
-/// reaches its slot; a slot it ends before reads as ANIRA_BACKEND_ID_INIT holds it.
-anira_backend_id readable_backend(const anira_backend_id& backend,
-                                  size_t readable) noexcept ANIRA_NONBLOCKING {
-    anira_backend_id read = ANIRA_BACKEND_ID_INIT;
-    read.engine = backend.engine;
-    read.provider = backend.provider;
-    if (readable >= offsetof(anira_backend_id, engine_id) + sizeof(const char*)) {
-        read.engine_id = backend.engine_id;
-    }
-    if (readable >= offsetof(anira_backend_id, provider_id) + sizeof(const char*)) {
-        read.provider_id = backend.provider_id;
-    }
-    return read;
-}
 
 /// The query as the caller's header holds it: every field its record (or its backend record)
 /// ends before reads as ANIRA_PLAN_QUERY_INIT holds it.
@@ -69,13 +60,6 @@ anira_plan_query readable_query(const anira_plan_query& query) noexcept ANIRA_NO
     return read;
 }
 
-/// The pair rule of each axis of a backend a query names: an id exactly beside its CUSTOM
-/// value.
-bool keeps_pair_rule(const anira_backend_id& backend) noexcept ANIRA_NONBLOCKING {
-    return (backend.engine == ANIRA_ENGINE_CUSTOM) == (backend.engine_id != nullptr) &&
-           (backend.provider == ANIRA_PROVIDER_CUSTOM) == (backend.provider_id != nullptr);
-}
-
 /// Two NUL-terminated names are equal (NULL equals nothing).
 bool same_name(const char* a, const char* b) noexcept ANIRA_NONBLOCKING {
     if (a == nullptr || b == nullptr) { return false; }
@@ -86,9 +70,26 @@ bool same_name(const char* a, const char* b) noexcept ANIRA_NONBLOCKING {
     return *a == *b;
 }
 
-/// Whether a plan has every property the (readable) query names. A plan that was removed
-/// (ANIRA_PLAN_REMOVED: its variant left the handler) has none: no lookup finds it and no
-/// selection by axis resolves to it.
+}  // namespace
+
+namespace anira::capi {
+
+anira_plan_info plan_row(const SessionElement::PlanSlot* slot) noexcept ANIRA_NONBLOCKING {
+    anira_plan_info row = ANIRA_PLAN_INFO_INIT;
+    if (slot == nullptr) {
+        row.state = static_cast<uint32_t>(ANIRA_PLAN_REMOVED);
+        return row;
+    }
+    row.variant = slot->m_variant;
+    row.engine = static_cast<uint32_t>(slot->m_engine);
+    row.provider = static_cast<uint32_t>(slot->m_provider);
+    row.engine_id = slot->m_engine_id;
+    row.provider_id = slot->m_provider_id;
+    return row;
+}
+
+// A plan that was removed (ANIRA_PLAN_REMOVED: its variant left the handler) has none of the
+// properties: no lookup finds it and no selection by axis resolves to it.
 bool matches(const anira_plan_info& plan,
              const anira_plan_query& query) noexcept ANIRA_NONBLOCKING {
     if (plan.state != static_cast<uint32_t>(ANIRA_PLAN_READY)) { return false; }
@@ -110,7 +111,29 @@ bool matches(const anira_plan_info& plan,
     }
     return true;
 }
-}  // namespace
+
+bool matches(const SessionElement::PlanSlot* slot,
+             const anira_plan_query& query) noexcept ANIRA_NONBLOCKING {
+    return matches(plan_row(slot), query);
+}
+
+anira_plan_query moved_query(const anira_plan_info& kept,
+                             const uint32_t* variant,
+                             const anira_backend_id* backend) noexcept ANIRA_NONBLOCKING {
+    anira_plan_query query = ANIRA_PLAN_QUERY_INIT;
+    query.variant = variant != nullptr ? *variant : kept.variant;
+    if (backend != nullptr) {
+        query.backend = *backend;
+    } else {
+        query.backend.engine = kept.engine;
+        query.backend.provider = kept.provider;
+        query.backend.engine_id = kept.engine_id;
+        query.backend.provider_id = kept.provider_id;
+    }
+    return query;
+}
+
+}  // namespace anira::capi
 
 anira_status ANIRA_CALL anira_plan_report_find(const anira_plan_report* report,
                                                const anira_plan_query* query,
@@ -121,36 +144,12 @@ anira_status ANIRA_CALL anira_plan_report_find(const anira_plan_report* report,
     }
     const anira_plan_query read = readable_query(*query);
     if (!keeps_pair_rule(read.backend)) { return ANIRA_ERROR_INVALID_ARGUMENT; }
-    const std::vector<anira_plan_info>& plans = report->m_plans;
-    for (size_t i = 0; i < plans.size(); ++i) {
-        if (matches(plans[i], read)) {
-            *plan = static_cast<uint32_t>(i);
-            return ANIRA_OK;
-        }
-    }
-    return ANIRA_ERROR_NOT_FOUND;
+    return resolve_plan(report->m_plans, read, *plan) ? ANIRA_OK : ANIRA_ERROR_NOT_FOUND;
 }
 
 // ==== the plan selection ======================================================================
 
 namespace {
-
-// The one resolver of a selection by its axes: the first plan of `rows`, in dense-index order,
-// that runs the variant on the backend `query` names (matches(): a variant, an engine and a
-// provider each exact or left open, as anira_plan_report_find reads them). False when the rows
-// have none. What anira_handler_set_variant and anira_handler_set_backend resolve with, over the
-// version of the plan rows their lease holds: no allocation, no lock.
-bool resolve_plan(const std::vector<anira_plan_info>& rows,
-                  const anira_plan_query& query,
-                  uint32_t& plan) noexcept ANIRA_NONBLOCKING {
-    for (size_t i = 0; i < rows.size(); ++i) {
-        if (matches(rows[i], query)) {
-            plan = static_cast<uint32_t>(i);
-            return true;
-        }
-    }
-    return false;
-}
 
 // How often a selection by axis reads the plan rows before it gives up. It reads them again
 // only when the selected plan is none of the version it holds, a plan of a table published
@@ -183,17 +182,7 @@ anira_status select_along_axis(anira_handler& handler,
         anira::SessionElement& session = anira::capi::prepared_session(handler);
         uint32_t selected = session.m_current_plan.load(std::memory_order_relaxed);
         while (selected < rows.size()) {
-            const anira_plan_info& current = rows[selected];
-            anira_plan_query query = ANIRA_PLAN_QUERY_INIT;
-            query.variant = variant != nullptr ? *variant : current.variant;
-            if (backend != nullptr) {
-                query.backend = *backend;
-            } else {
-                query.backend.engine = current.engine;
-                query.backend.provider = current.provider;
-                query.backend.engine_id = current.engine_id;
-                query.backend.provider_id = current.provider_id;
-            }
+            const anira_plan_query query = moved_query(rows[selected], variant, backend);
             uint32_t plan = 0;
             if (!resolve_plan(rows, query, plan)) {
                 rt_refuse(handler, ANIRA_ERROR_NOT_FOUND, entry);
@@ -266,15 +255,12 @@ anira_status ANIRA_CALL anira_handler_set_backend(anira_handler* handler,
     if (handler == nullptr) { return ANIRA_ERROR_INVALID_ARGUMENT; }
     if (!is_prepared(*handler, __func__)) { return ANIRA_ERROR_NOT_PREPARED; }
     // The record within its own struct_size, under the pair rule of each axis, as the backend
-    // of a plan query is read.
-    if (!has_arguments(*handler,
-                       backend != nullptr && backend->struct_size >= k_backend_id_head,
-                       __func__)) {
+    // of a plan query is read and a job's own backend is accepted.
+    const std::optional<anira_backend_id> read =
+        backend != nullptr ? accepted_backend(*backend, backend->struct_size) : std::nullopt;
+    if (!read.has_value()) {
+        rt_refuse(*handler, ANIRA_ERROR_INVALID_ARGUMENT, __func__);
         return ANIRA_ERROR_INVALID_ARGUMENT;
     }
-    const anira_backend_id read = readable_backend(*backend, backend->struct_size);
-    if (!has_arguments(*handler, keeps_pair_rule(read), __func__)) {
-        return ANIRA_ERROR_INVALID_ARGUMENT;
-    }
-    return select_along_axis(*handler, nullptr, &read, __func__);
+    return select_along_axis(*handler, nullptr, &*read, __func__);
 }

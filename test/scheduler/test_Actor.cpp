@@ -1,7 +1,7 @@
 // A session's ring of chunk references on the run list (src/scheduler/Actor.h, #337), white-box:
 // bounded and first in first out, a prepare that starts over, and every reference popped exactly
 // once under several popping threads; the multi-producer ring of an Async session (#341) alike,
-// under several pushing threads too.
+// under several pushing threads too, and its withdrawal of the jobs of a removed variant (#359).
 
 #include <gtest/gtest.h>
 
@@ -224,6 +224,184 @@ TEST(Actor, EveryReferenceIsPoppedOnceUnderSeveralProducersAndPoppers) {
     EXPECT_TRUE(std::ranges::all_of(seen, [](const std::atomic<uint32_t>& count) {
         return count.load() == 1;
     })) << "a reference lost or taken twice";
+}
+
+namespace {
+
+/// A withdrawal's question (Actor::withdraw): every reference it is asked of, in order, into a
+/// list with room made ahead; an odd m_entry leaves the ring.
+struct OddEntries {
+    std::vector<uint32_t> m_asked;
+
+    static bool withdrawn(void* context, const ChunkRef& ref) noexcept {
+        auto& self = *static_cast<OddEntries*>(context);
+        if (self.m_asked.size() < self.m_asked.capacity()) { self.m_asked.push_back(ref.m_entry); }
+        return ref.m_entry % 2 == 1;
+    }
+};
+
+/// Pops every reference of a ring whose one consumer the caller is; their m_entry in order.
+std::vector<uint32_t> pop_all(Actor& actor) {
+    std::vector<uint32_t> entries;
+    uint64_t head = 0;
+    ChunkRef ref;
+    while (actor.peek(head, ref)) {
+        EXPECT_TRUE(actor.pop(head));
+        entries.push_back(ref.m_entry);
+    }
+    return entries;
+}
+
+}  // namespace
+
+// A withdrawal asks of every reference in ring order, takes the ones it names off and keeps the
+// others in their order, their fields whole, across the ring's wrap; the positions it took give
+// room to as many pushes again, which land behind the kept ones. One that names none changes
+// nothing (#359).
+TEST(Actor, AWithdrawalKeepsTheOtherReferencesInOrderAcrossTheWrap) {
+    Actor actor;
+    actor.prepare(8, 50, false, /*multi_producer=*/true);
+    // The head at 5: the seven references below wrap.
+    for (uint32_t i = 0; i < 5; ++i) {
+        ASSERT_TRUE(actor.push_shared(ChunkRef{.m_entry = 100, .m_offer = ChunkRef::k_job}));
+        uint64_t head = 0;
+        ChunkRef ref;
+        ASSERT_TRUE(actor.peek(head, ref));
+        ASSERT_TRUE(actor.pop(head));
+    }
+    SlotsOnly model;
+    for (uint32_t entry = 0; entry < 7; ++entry) {
+        ASSERT_TRUE(actor.push_shared(ChunkRef{.m_entry = entry,
+                                               .m_offer = ChunkRef::k_job | (10U + entry),
+                                               .m_model = &model,
+                                               .m_deadline_ns = 1000 + entry}));
+    }
+    OddEntries odd;
+    odd.m_asked.reserve(16);
+    EXPECT_EQ(actor.withdraw(&OddEntries::withdrawn, &odd), 3U);
+    EXPECT_EQ(odd.m_asked, (std::vector<uint32_t>{0, 1, 2, 3, 4, 5, 6})) << "asked in ring order";
+    EXPECT_EQ(actor.size(), 4U);
+    for (uint32_t entry = 10; entry < 14; ++entry) {
+        EXPECT_TRUE(actor.push_shared(ChunkRef{.m_entry = entry, .m_offer = ChunkRef::k_job}))
+            << "a position the withdrawal took is free again";
+    }
+    EXPECT_FALSE(actor.push_shared(ChunkRef{.m_entry = 99})) << "the ring is full again";
+    for (const uint32_t kept : {0U, 2U, 4U, 6U}) {
+        uint64_t head = 0;
+        ChunkRef ref;
+        ASSERT_TRUE(actor.peek(head, ref));
+        EXPECT_EQ(ref.m_entry, kept);
+        EXPECT_TRUE(ref.job());
+        EXPECT_EQ(ref.generation(), 10U + kept);
+        EXPECT_EQ(ref.m_model, &model);
+        EXPECT_EQ(ref.m_deadline_ns, 1000 + kept);
+        ASSERT_TRUE(actor.pop(head));
+    }
+    EXPECT_EQ(pop_all(actor), (std::vector<uint32_t>{10, 11, 12, 13}));
+
+    for (const uint32_t entry : {2U, 4U}) {
+        ASSERT_TRUE(actor.push_shared(ChunkRef{.m_entry = entry, .m_offer = ChunkRef::k_job}));
+    }
+    odd.m_asked.clear();
+    EXPECT_EQ(actor.withdraw(&OddEntries::withdrawn, &odd), 0U);
+    EXPECT_EQ(odd.m_asked, (std::vector<uint32_t>{2, 4}));
+    EXPECT_EQ(pop_all(actor), (std::vector<uint32_t>{2, 4}));
+    EXPECT_EQ(actor.withdraw(&OddEntries::withdrawn, &odd), 0U) << "an empty ring";
+
+    // A single-producer ring (a Hard session's) has no jobs to withdraw: nothing is asked.
+    Actor hard;
+    hard.prepare(4, 80, false);
+    ASSERT_TRUE(hard.push(ChunkRef{.m_entry = 1}));
+    odd.m_asked.clear();
+    EXPECT_EQ(hard.withdraw(&OddEntries::withdrawn, &odd), 0U);
+    EXPECT_TRUE(odd.m_asked.empty());
+    EXPECT_EQ(pop_all(hard), (std::vector<uint32_t>{1}));
+}
+
+// Producers push while the ring's one consumer withdraws (an Async session's control thread, the
+// session off its run list), round after round: the references of the removed variant, all pushed
+// before the withdrawal (a submit pushes inside its lease on the plan table, which the removal
+// waits for), are withdrawn once and never popped; every other reference, pushed before, beside
+// or behind the withdrawal, comes out once, each producer's in the order it pushed them (#359).
+TEST(Actor, AWithdrawalBesideProducersLosesNothingAndKeepsTheirOrder) {
+    constexpr uint32_t k_producers = 2;
+    constexpr uint32_t k_rounds = 200;
+    constexpr uint32_t k_before = 32;  ///< per producer and round: every second one is removed
+    constexpr uint32_t k_after = 64;   ///< per producer and round, kept
+    Actor actor;
+    actor.prepare(static_cast<size_t>(k_producers) * k_before * 2,
+                  50,
+                  false,
+                  /*multi_producer=*/true);
+    // m_entry is the producer, m_deadline_ns its sequence, the generation 1 for a reference of
+    // the removed variant.
+    static constexpr Actor::Withdrawn k_removed = [](void* context, const ChunkRef& ref) noexcept {
+        if (ref.generation() != 1U) { return false; }
+        static_cast<std::atomic<uint32_t>*>(context)->fetch_add(1, std::memory_order::relaxed);
+        return true;
+    };
+    std::atomic<uint32_t> round{0};
+    std::atomic<uint32_t> before_done{0};
+    std::atomic<uint32_t> after_done{0};
+    std::vector<std::thread> producers;
+    producers.reserve(k_producers);
+    for (uint32_t producer = 0; producer < k_producers; ++producer) {
+        producers.emplace_back([&, producer] {
+            int64_t sequence = 0;
+            const auto push = [&](bool removed) {
+                while (!actor.push_shared(ChunkRef{.m_entry = producer,
+                                                   .m_offer = ChunkRef::k_job | (removed ? 1U : 0U),
+                                                   .m_deadline_ns = sequence})) {
+                    std::this_thread::yield();
+                }
+                ++sequence;
+            };
+            for (uint32_t r = 0; r < k_rounds; ++r) {
+                while (round.load(std::memory_order::acquire) != r) { std::this_thread::yield(); }
+                for (uint32_t i = 0; i < k_before; ++i) { push(i % 2 == 1); }
+                before_done.fetch_add(1, std::memory_order::release);
+                for (uint32_t i = 0; i < k_after; ++i) { push(false); }
+                after_done.fetch_add(1, std::memory_order::release);
+            }
+        });
+    }
+    std::atomic<uint32_t> withdrawn{0};
+    std::vector<int64_t> last(k_producers, -1);
+    uint32_t popped = 0;
+    bool out_of_order = false;
+    bool removed_popped = false;
+    const auto pop_one = [&]() {
+        uint64_t head = 0;
+        ChunkRef ref;
+        if (!actor.peek(head, ref)) { return false; }
+        if (!actor.pop(head)) {
+            ADD_FAILURE() << "the one consumer lost a pop";
+            return false;
+        }
+        if (ref.m_deadline_ns <= last[ref.m_entry]) { out_of_order = true; }
+        if (ref.generation() == 1U) { removed_popped = true; }
+        last[ref.m_entry] = ref.m_deadline_ns;
+        ++popped;
+        return true;
+    };
+    for (uint32_t r = 0; r < k_rounds; ++r) {
+        round.store(r, std::memory_order::release);
+        while (before_done.load(std::memory_order::acquire) < k_producers * (r + 1)) {
+            std::this_thread::yield();
+        }
+        // Beside the producers' kept pushes of the round.
+        static_cast<void>(actor.withdraw(k_removed, &withdrawn));
+        while (after_done.load(std::memory_order::acquire) < k_producers * (r + 1) ||
+               !actor.empty()) {
+            if (!pop_one()) { std::this_thread::yield(); }
+        }
+    }
+    for (std::thread& producer : producers) { producer.join(); }
+    EXPECT_FALSE(out_of_order) << "a producer's references out of its order";
+    EXPECT_FALSE(removed_popped) << "a reference the withdrawal names was popped";
+    EXPECT_EQ(withdrawn.load(), k_rounds * k_producers * k_before / 2);
+    EXPECT_EQ(popped, k_rounds * k_producers * (k_before / 2 + k_after));
+    EXPECT_TRUE(actor.empty());
 }
 
 // The fair share's weights are the kernel's of the nice values (sched_prio_to_weight): nice 0 is

@@ -442,5 +442,12 @@ context then plays into the browser's fake output, a timer that asks for callbac
 on a regular grid, on a machine with a sound card as on a CI runner without one. ``live.html``
 compares ``measureRenderGeometry`` with the context's ``baseLatency``, which describes that output;
 a real device may hand the browser its callbacks in bunches (two or three at a time from an ALSA
-card), and the page's comparisons then fail on every run. The wasm gates are listed in
-:doc:`abi`.
+card), and the page's comparisons then fail on every run.
+
+A page that changes something in the middle of an offline render needs a known point to do it at,
+never a timer: a render runs some hundred times faster than real time, and Firefox has no
+``OfflineAudioContext.suspend``. Hold the render thread instead: with a worklet node of the page's
+ahead of anira's (``render-gate.js``, ``growth.html``), outside every anira callback, so a re-prepare
+can run while the render stands still; or with a JavaScript processor whose ``pre_process`` holds a
+chunk (``variants-worklet.js``), where a call that waits for the render callback must open the gate
+first. The wasm gates are listed in :doc:`abi`.

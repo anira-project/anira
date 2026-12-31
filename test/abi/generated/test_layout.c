@@ -537,6 +537,12 @@ _Static_assert(sizeof(anira_job_counts) ==
                    sizeof(((const anira_job_counts*)0)->failed),
                "anira_job_counts has no implicit padding");
 
+_Static_assert(offsetof(anira_ext_job_variant, header) == 0, "anira_ext_job_variant.header (an anira_ext_header) first");
+_Static_assert(offsetof(anira_ext_job_variant, header.struct_size) == 0, "anira_ext_job_variant: struct_size first through the header");
+
+_Static_assert(offsetof(anira_ext_job_backend, header) == 0, "anira_ext_job_backend.header (an anira_ext_header) first");
+_Static_assert(offsetof(anira_ext_job_backend, header.struct_size) == 0, "anira_ext_job_backend: struct_size first through the header");
+
 int main(void) {
     printf("struct anira_error size %u align %u\n", (unsigned)sizeof(anira_error), (unsigned)_Alignof(anira_error));
     printf("field anira_error.status offset %u size %u\n", (unsigned)offsetof(anira_error, status), (unsigned)sizeof(((const anira_error*)0)->status));

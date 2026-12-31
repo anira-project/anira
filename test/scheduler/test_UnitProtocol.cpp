@@ -47,7 +47,15 @@
 //               empty its work is pushed and a third thread may pick: the pick lets it go with work
 //               on its ring; a race or a single step armed at FoundEmpty reaches it only so, and
 //               runs behind the pick otherwise); a job's or a chunk's end; a Hard session's places
-//               added or taken back (RunLists::add_hard), at most two;
+//               added or taken back (RunLists::add_hard), at most two; a removal of a variant
+//               with jobs in flight (#359) on an Async session (RunLists::withdraw_jobs): the
+//               session set aside, inside the aside one other thread's step (a job of the session
+//               ends and its look reads the session away, a job of it is submitted, an idle thread
+//               takes a unit and picks without seeing it) or none, the first job on its ring
+//               withdrawn or none (a job of two windows a pick partly claimed included: its
+//               reference at the head leaves, the rest of its windows cut, JobTable::end_unclaimed,
+//               while the window claimed runs on its thread), the session back on its list with
+//               the removal's unit;
 //   the units   on each semaphore after every event, three at most (three wake every thread):
 //               an inference thread's post never raises the count above the threads that take
 //               units there (InferenceThread::owe_unit), a driver's or a submit's may;
@@ -68,6 +76,7 @@
 #if !defined(__EMSCRIPTEN__)
 
 #include <anira/abi/enums.h>
+#include <anira/abi/status.h>
 #include <anira/abi/thread.h>
 #include <gtest/gtest.h>
 
@@ -87,6 +96,7 @@
 #include "run_list_support.h"
 #include "scheduler/Actor.h"
 #include "scheduler/InferenceThread.h"
+#include "scheduler/JobTable.h"
 #include "scheduler/Reserve.h"
 #include "scheduler/RunList.h"
 #include "scheduler/RunLists.h"
@@ -188,6 +198,10 @@ struct Event {
         End,               ///< a job or chunk of m_session on an m_kind thread ends
         HardUp,            ///< a Hard place added
         HardDown,          ///< a Hard place taken back
+        Withdraw,          ///< a removal on Async m_session: set aside, the step m_inner (End
+                           ///< of its job on an m_second thread, Submit of it, Picks of an idle
+                           ///< m_second thread; Withdraw for none) inside the aside, with
+                           ///< m_three its ring's first job withdrawn, back with its unit
     };
     Type m_type = Type::Join;
     Kind m_kind = Kind::Realtime;
@@ -264,6 +278,18 @@ std::string text_of(const Event& event) {
             break;
         case Event::Type::HardUp: text << "hard +1"; break;
         case Event::Type::HardDown: text << "hard -1"; break;
+        case Event::Type::Withdraw:
+            text << "remove a variant of " << name_of(event.m_session) << " (withdraws "
+                 << (event.m_three ? "its first job" : "no job") << "); while it is aside: ";
+            switch (event.m_inner) {
+                case Event::Type::End:
+                    text << "end " << name_of(event.m_session) << " on " << name_of(event.m_second);
+                    break;
+                case Event::Type::Submit: text << "submit " << name_of(event.m_session); break;
+                case Event::Type::Picks: text << name_of(event.m_second) << " picks"; break;
+                default: text << "nothing"; break;
+            }
+            break;
     }
     return text.str();
 }
@@ -388,6 +414,29 @@ std::vector<Event> every_event() {
     }
     events.push_back({.m_type = Event::Type::HardUp});
     events.push_back({.m_type = Event::Type::HardDown});
+    // A removal of a variant on each Async session, with one other thread's step inside the
+    // aside or none, withdrawing the ring's first job or none.
+    for (const Session session : {Session::R, Session::R2, Session::N}) {
+        for (const bool one : {false, true}) {
+            events.push_back({.m_type = Event::Type::Withdraw,
+                              .m_three = one,
+                              .m_session = session,
+                              .m_inner = Event::Type::Withdraw});
+            events.push_back({.m_type = Event::Type::Withdraw,
+                              .m_three = one,
+                              .m_session = session,
+                              .m_inner = Event::Type::Submit});
+            for (const Kind kind : k_kinds) {
+                for (const Event::Type inner : {Event::Type::End, Event::Type::Picks}) {
+                    events.push_back({.m_type = Event::Type::Withdraw,
+                                      .m_second = kind,
+                                      .m_three = one,
+                                      .m_session = session,
+                                      .m_inner = inner});
+                }
+            }
+        }
+    }
     return events;
 }
 
@@ -438,6 +487,15 @@ uint64_t g_late_look_spent = 0;
 /// How often a pick took a window of a job of several windows (#346) that stayed at its ring's
 /// head: the pick that owes the next window's unit where it may start (RunList::take).
 uint64_t g_window_stayed = 0;
+/// How often a removal's withdrawal ran another thread's step while its session was aside, and
+/// how many jobs the withdrawals took off (#359).
+uint64_t g_aside_steps = 0;
+uint64_t g_withdrawn_jobs = 0;
+/// How often a withdrawal took a job of several windows off with a window of it claimed (the
+/// reference at its ring's head, the rest of its windows cut), and with that window still
+/// running on a thread.
+uint64_t g_withdrawn_partly = 0;
+uint64_t g_withdrawn_running = 0;
 
 bool held_queued_without_unit(World& world);
 
@@ -572,6 +630,7 @@ public:
                        may_submit(event.m_session) &&
                        find(event.m_second, /*idle=*/true, picker->m_object.get()) != nullptr;
             }
+            case Event::Type::Withdraw: return withdraw_applies(event);
             case Event::Type::Picks:
             case Event::Type::Look: return false;  // a step inside a pick only
         }
@@ -673,6 +732,14 @@ public:
         return key;
     }
 
+    /// Whether a thread runs a window of the job of `session` that names ticket slot `slot` now.
+    bool runs_window_of(Session session, uint32_t slot) {
+        return std::ranges::any_of(m_threads, [&](const Thread& thread) {
+            return thread.m_job.has_value() && thread.m_job->m_job &&
+                   session_of(*thread.m_job) == session && thread.m_job->m_ticket_slot == slot;
+        });
+    }
+
     /// Whether the ring of the world's session whose work runs one at a time (R2, the stateful H)
     /// holds work and the REALTIME semaphore no unit.
     bool held_queued_without_unit() {
@@ -729,10 +796,103 @@ private:
             case Event::Type::End: return end(event.m_kind, event.m_session);
             case Event::Type::HardUp: return hard(1);
             case Event::Type::HardDown: return hard(-1);
+            case Event::Type::Withdraw: return withdraw(event);
             case Event::Type::Picks:
             case Event::Type::Look: return false;  // a step inside a pick only
         }
         return false;
+    }
+
+    /// Whether a removal on an Async session applies: the session is the world's, a job is on its
+    /// ring when it withdraws one, and its step applies before the aside (the aside changes
+    /// nothing it reads: an end, a submit, an idle thread with a unit).
+    bool withdraw_applies(const Event& event) {
+        if (!holds(event.m_session) || event.m_session == Session::H) { return false; }
+        if (event.m_three && pending(event.m_session) == 0 &&
+            event.m_inner != Event::Type::Submit) {
+            return false;
+        }
+        switch (event.m_inner) {
+            case Event::Type::End:
+                return std::ranges::any_of(m_threads, [&](const Thread& thread) {
+                    return thread.m_kind == event.m_second && thread.m_job.has_value() &&
+                           session_of(*thread.m_job) == event.m_session;
+                });
+            case Event::Type::Submit: return may_submit(event.m_session);
+            case Event::Type::Picks: {
+                const Thread* const other = find(event.m_second, /*idle=*/true);
+                return other != nullptr && units(other->m_object->sleep_list()) > 0;
+            }
+            default: return true;
+        }
+    }
+
+    /// What a removal's withdrawal runs while its session is aside, and which job it takes off.
+    struct Withdrawal {
+        World* m_world = nullptr;
+        Event m_event;
+        Session m_session = Session::R;
+        bool m_take = false;
+        bool m_taken = false;
+        uint32_t m_windows = 0;  ///< the windows the job it took off had left
+
+        static bool withdrawn(void* context, const ChunkRef& ref) noexcept {
+            auto& self = *static_cast<Withdrawal*>(context);
+            if (!self.m_take || self.m_taken) { return false; }
+            self.m_taken = true;
+            self.m_windows = 1;
+            if (ref.several_windows()) {
+                // A job of several windows: every window no pick claimed is cut, as Core's
+                // withdrawal cuts it (JobTable::end_unclaimed); the windows a pick claimed run
+                // on their threads, and their ends look at the ring as every job's end does.
+                anira::scheduler::JobTable& jobs = self.m_world->element(self.m_session).jobs();
+                const anira::scheduler::JobRecord& record = jobs.record(ref.m_entry);
+                const auto claimed = static_cast<uint32_t>(record.m_window_claims.load());
+                self.m_windows = record.m_window_count.load() - claimed;
+                if (claimed > 0) {
+                    ++g_withdrawn_partly;
+                    if (self.m_world->runs_window_of(self.m_session, ref.m_entry)) {
+                        ++g_withdrawn_running;
+                    }
+                }
+                jobs.end_unclaimed(ref.m_entry,
+                                   ref.generation(),
+                                   anira::scheduler::JobError::Removed);
+            }
+            return true;
+        }
+
+        static void aside(void* context, const anira::SessionElement& session) {
+            static_cast<void>(session);
+            auto& self = *static_cast<Withdrawal*>(context);
+            World& world = *self.m_world;
+            const Event& event = self.m_event;
+            bool applied = false;
+            switch (event.m_inner) {
+                case Event::Type::End: applied = world.end(event.m_second, event.m_session); break;
+                case Event::Type::Submit: applied = world.submit(event.m_session, nullptr); break;
+                case Event::Type::Picks: applied = world.picks(event.m_second, nullptr); break;
+                default: return;
+            }
+            if (applied) { ++g_aside_steps; }
+        }
+    };
+
+    /// A removal of a variant on an Async session (RunLists::withdraw_jobs): its step inside the
+    /// aside, the ring's first job withdrawn or none.
+    bool withdraw(const Event& event) {
+        Withdrawal withdrawal{.m_world = this,
+                              .m_event = event,
+                              .m_session = event.m_session,
+                              .m_take = event.m_three};
+        RunLists::set_withdraw_seam(&Withdrawal::aside, &withdrawal);
+        const uint32_t taken =
+            m_lists.withdraw_jobs(element(event.m_session), &Withdrawal::withdrawn, &withdrawal);
+        RunLists::set_withdraw_seam(nullptr, nullptr);
+        // The windows the job taken off had left (one for a job of one window).
+        pending(event.m_session) -= taken > 0 ? withdrawal.m_windows : 0U;
+        g_withdrawn_jobs += taken;
+        return true;
     }
 
     /// A Hard place added (+1) or taken back (-1).
@@ -963,6 +1123,12 @@ private:
         uint32_t slot = 0;
         if (windows > 1) {
             slot = m_next_slot++ % k_window_slots;
+            // The record's error afresh, as a submit writes it: a removal's cut of an earlier
+            // job of the slot (JobTable::end_unclaimed) left its own, which would cut this job's
+            // windows at its first claim.
+            anira::scheduler::JobRecord& record = pushed.jobs().record(slot);
+            record.m_error.store(static_cast<uint32_t>(anira::scheduler::JobError::None));
+            record.m_error_status.store(ANIRA_OK);
             pushed.jobs().open_windows(slot, windows);
         }
         const ChunkRef ref{.m_entry = slot,
@@ -1238,6 +1404,10 @@ void search(World& world, size_t& states) {
     g_push_look_spent = 0;
     g_late_look_spent = 0;
     g_window_stayed = 0;
+    g_aside_steps = 0;
+    g_withdrawn_jobs = 0;
+    g_withdrawn_partly = 0;
+    g_withdrawn_running = 0;
     const std::vector<Event> events = every_event();
     world.reset();
     std::unordered_map<uint64_t, size_t> seen{{world.key(), 0}};
@@ -1301,6 +1471,15 @@ TEST(UnitProtocol, EverySmallStateKeepsAUnitForWorkAThreadMayStart) {
     // A pick that took a window of a job of several, which stayed at its ring's head (#346): it
     // owes the next window's unit where that window may start (RunList::take).
     EXPECT_GT(g_window_stayed, 0U) << "no pick took a window of a job that stayed at the head";
+    EXPECT_GT(g_aside_steps, 0U) << "no step ran while a removal held its session aside";
+    EXPECT_GT(g_withdrawn_jobs, 0U) << "no removal withdrew a job";
+    // A removal of a job of several windows that a pick partly claimed (#346 beside #359): its
+    // reference at the ring's head leaves with the rest of its windows cut, while the window
+    // claimed runs on its thread.
+    EXPECT_GT(g_withdrawn_partly, 0U)
+        << "no removal withdrew a job of several windows with a window of it claimed";
+    EXPECT_GT(g_withdrawn_running, 0U)
+        << "no removal withdrew a job of several windows with a window of it running";
     RecordProperty("states", static_cast<int>(states));
     std::printf(
         "[ UnitProtocol ] %zu states; something ran inside a pick at Chosen %llu, Held %llu, "

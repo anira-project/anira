@@ -25,6 +25,7 @@
 #include <new>
 #include <optional>
 #include <ranges>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -192,8 +193,8 @@ struct Core::State {
     /// realtime threads, then the normal threads). A group starts at the first prepare of a
     /// session whose work it runs, grows at every later one to the largest count asked
     /// (group_target_locked), never shrinks while it runs, and stops with the last session
-    /// (natively; on WebAssembly the group that runs REALTIME work lives while a context does
-    /// too), or at shutdown().
+    /// (natively; on WebAssembly every group with threads of its own starts with the first
+    /// context and lives while a context does too), or at shutdown().
     ThreadGroups m_groups;
 
     /// The two thread counts of every live context, as register_context() resolved them
@@ -853,20 +854,33 @@ scheduler::GroupSizes Core::register_context(const anira_context_config& context
     const scheduler::GroupSizes counts = counts_of(config);
     state.m_context_counts.push_back(counts);
 #ifdef __EMSCRIPTEN__
-    // On the web the group that runs REALTIME work starts with the context and lives while a
+    // On the web every group with threads of its own starts with the context and lives while a
     // context does: a Wasm Worker enters its loop only once the main thread yields, so the
-    // Workers boot while the page awaits its next promise, and a prepare whose warm-up pass needs
-    // a running thread finds them there once it awaited Context.ready(). So a context grows it
-    // here as a prepare does natively; natively a group starts at a session's prepare, which
-    // waits for its threads.
+    // Workers boot while the page awaits its next promise, and whatever needs a running thread
+    // of a class of work (a Hard warm-up, a wait for a chunk, a NORMAL job) finds the group's
+    // Workers there once it awaited Context.ready(), which counts both groups. So a context grows
+    // them here as a prepare does natively (a SHARED group's target is 0); natively a group
+    // starts at a session's prepare, which waits for its threads.
     try {
-        const scheduler::ThreadGroup group = realtime_work_group(state.m_core_config);
-        grow_group_locked(state, group, group_target_locked(state, config, group));
+        for (const scheduler::ThreadGroup group :
+             {scheduler::ThreadGroup::Realtime, scheduler::ThreadGroup::Normal}) {
+            grow_group_locked(state, group, group_target_locked(state, config, group));
+        }
         start_groups_locked(state);
     } catch (...) {
         state.m_context_counts.pop_back();
         if (state.m_sessions.empty() && state.m_num_contexts == 0) {
             stop_and_join(state.m_groups);
+        } else {
+            // A later context's growth that failed part of the way: the threads it made but did
+            // not start leave their groups, whose sizes the thread counts and Context.ready()
+            // read.
+            for (GroupThreads& threads : state.m_groups) {
+                std::erase_if(threads,
+                              [](const std::unique_ptr<scheduler::InferenceThread>& thread) {
+                                  return !thread->is_running();
+                              });
+            }
         }
         throw;
     }
@@ -895,6 +909,20 @@ unsigned int Core::get_num_contexts() {
     State& state = *static_cast<State*>(existing);
     const std::scoped_lock<detail::LifecycleMutex> lifecycle_lock(state.m_lifecycle_mutex);
     return state.m_num_contexts;
+}
+
+unsigned int Core::get_num_group_threads_in_loop() {
+    void* existing = s_state.load(std::memory_order_acquire);
+    if (existing == nullptr) { return 0; }
+    State& state = *static_cast<State*>(existing);
+    const std::scoped_lock<detail::LifecycleMutex> lifecycle_lock(state.m_lifecycle_mutex);
+    unsigned int count = 0;
+    for (const GroupThreads& threads : state.m_groups) {
+        for (const std::unique_ptr<scheduler::InferenceThread>& thread : threads) {
+            if (thread->is_in_loop()) { ++count; }
+        }
+    }
+    return count;
 }
 
 void Core::register_handler() {
@@ -2516,12 +2544,57 @@ bool Core::push_chunk(const std::shared_ptr<SessionElement>& session,
 
 bool Core::push_job(SessionElement& session,
                     const scheduler::ChunkRef& ref) noexcept ANIRA_NONBLOCKING {
-    if (!session.m_actor.push_shared(ref)) { return false; }
+    return session.m_actor.push_shared(ref);
+}
+
+void Core::post_job(const SessionElement& session) noexcept ANIRA_NONBLOCKING {
     // Behind the push (sequentially consistent, Actor::push_shared), its unit, whether the job
     // may start now or not (RunLists::post_for_job).
     existing_state().m_lists.post_for_job(session);
     scheduler::InferenceThread::notify_work();
+}
+
+namespace {
+
+/// What withdraw_jobs() asks of each job on the ring (Actor::withdraw): its table and the plans
+/// whose jobs leave.
+struct RemovedPlans {
+    scheduler::JobTable* m_table = nullptr;
+    std::span<const std::shared_ptr<SessionElement::PlanSlot>> m_plans;
+};
+
+/// Whether the job `ref` names counts on one of the removed plans: then every window of it that
+/// no pick claimed is cut, and its reference leaves the ring (a job of several windows partly
+/// claimed included: its reference stays at the head until a pick claims its last window, which
+/// now none does). A job with no window in flight ends here (CANCELLED, the removal's error unless
+/// a cause of its own came first, its count given back, no wake); one with a window in flight ends
+/// behind the last of them, on its inference thread, its wake there (JobTable::end_unclaimed).
+bool withdraw_removed(void* context, const scheduler::ChunkRef& ref) noexcept {
+    const RemovedPlans& removed = *static_cast<const RemovedPlans*>(context);
+    if (!ref.job()) { return false; }
+    const SessionElement::PlanSlot* const plan =
+        removed.m_table->pending_plan(ref.m_entry, ref.generation());
+    if (plan == nullptr ||
+        std::ranges::none_of(removed.m_plans,
+                             [plan](const std::shared_ptr<SessionElement::PlanSlot>& slot) {
+                                 return slot.get() == plan;
+                             })) {
+        return false;
+    }
+    removed.m_table->end_unclaimed(ref.m_entry, ref.generation(), scheduler::JobError::Removed);
     return true;
+}
+
+}  // namespace
+
+uint32_t Core::withdraw_jobs(
+    SessionElement& session,
+    std::span<const std::shared_ptr<SessionElement::PlanSlot>> plans) noexcept {
+    RemovedPlans removed{.m_table = &session.jobs(), .m_plans = plans};
+    const uint32_t taken =
+        existing_state().m_lists.withdraw_jobs(session, &withdraw_removed, &removed);
+    scheduler::InferenceThread::notify_work();
+    return taken;
 }
 
 void Core::post_process(
@@ -3244,7 +3317,9 @@ void Core::quiesce_session(const std::shared_ptr<SessionElement>& session) {
             // flight (none taken, or every one taken ended) ends CANCELLED here, its plan slot's
             // count given back, without its wake; one with a window in flight ends behind it, on
             // its inference thread (JobTable::end_unclaimed).
-            session->jobs().end_unclaimed(ref.m_entry, ref.generation());
+            session->jobs().end_unclaimed(ref.m_entry,
+                                          ref.generation(),
+                                          scheduler::JobError::Quiesced);
             continue;
         }
         if (ref.offer()) { scheduler::RunList::note_offer_dropped(); }
