@@ -1,12 +1,12 @@
-// The M3 exit oracle (#347, REVIEW §6): an Async job (a head trim of -1 on every output, the tail
-// flush on) equals the Hard path's non-real-time output (a worker handler whose calls wait for
-// every inference) advanced by that handler's reported latency, sample for sample, over twin
-// configurations and never literals: the gain fixture, an overlap model, the stateful accumulator,
-// two inputs and two outputs, a time ratio, and every built-in engine over the typed gain fixtures;
-// lengths on the hop, off it and shorter than a hop; two jobs of each length with different inputs,
-// the second checked against the first for a stale output. The bundled models run on every
-// built-in engine of the build (none: the custom-row cases alone run); test_Compat.cpp holds the
-// same against the 2.x shim's non-real-time mode.
+// The offline oracle, the M3 exit (#347): an Async job's Streamed outputs (a head trim of -1 on
+// every output, the tail flush on) equal the Hard path's non-real-time output (a worker handler
+// whose calls wait for every inference) advanced by that handler's reported latency, sample for
+// sample, over twin configurations and never literals: the gain fixture, an overlap model, the
+// stateful accumulator, two inputs and two outputs, a time ratio, and every built-in engine over
+// the typed gain fixtures; lengths on the hop, off it and shorter than a hop; two jobs of each
+// length with different inputs, the second checked against the first for a stale output. The
+// bundled models run on every built-in engine of the build (none: the custom-row cases alone run);
+// test_Compat.cpp holds the same against the 2.x shim's non-real-time mode.
 #include <anira/abi/context.h>
 #include <anira/abi/engine.h>
 #include <anira/abi/enums.h>
@@ -15,16 +15,14 @@
 #include <gtest/gtest.h>
 
 #include <anira/anira.hpp>
-#include <array>
-#include <chrono>
 #include <cstddef>
 #include <cstdint>
-#include <ratio>
 #include <string>
 #include <utility>
 #include <vector>
 
 #include "../../extras/models/model_files.h"
+#include "capi/words.h"
 #include "handler_support.h"
 #include "offline_oracle.h"
 
@@ -38,29 +36,17 @@ using anira_test::GateEngine;
 using anira_test::Handler;
 namespace offline = anira_test::offline;
 
-/// The Hard twin's contract: host blocks of one hop, worker execution (the inference threads'
-/// floating-point mode, #306), an explicit budget and no warm-up.
+/// The Hard twin's contract: host blocks of one hop, an explicit budget, no warm-up, and worker
+/// execution (the inference threads' floating-point mode, #306).
 ContractHandle worker_contract(int64_t hop) {
-    anira::Hard hard{.host_block_min = static_cast<double>(hop),
-                     .host_block_max = static_cast<double>(hop),
-                     .host_rate = 48000.0,
-                     .budget = std::chrono::duration<double, std::milli>(5.0)};
-    hard.warmup = ANIRA_WARMUP_FIXED;
-    hard.warmup_iterations = 0;
-    hard.execution = ANIRA_EXECUTION_WORKER;
-    return ContractHandle(hard);
-}
-
-/// The Async handler's contract: REALTIME 50, the model's own windows.
-ContractHandle job_contract() {
-    anira::Async async;
-    async.scheduling = anira::Scheduling{.policy = ANIRA_SCHEDULING_REALTIME, .value = 50};
-    return ContractHandle(async);
+    ContractHandle contract = anira_test::explicit_contract(static_cast<uint32_t>(hop));
+    contract.hard_execution(ANIRA_EXECUTION_WORKER);
+    return contract;
 }
 
 /// One oracle case: a model, the candidates both handlers run it on, its slots, the Static
 /// inputs, the anchor hop.
-struct Fixture {
+struct OracleCase {
     std::string m_name;
     ModelConfig m_model;
     std::vector<anira_backend_id> m_candidates;
@@ -69,28 +55,29 @@ struct Fixture {
     int64_t m_hop = 0;
 };
 
-/// The oracle over one fixture: a Hard twin and an Async handler of the model (each over its own
-/// custom engine where the fixture has one), and for every oracle length two jobs of different
+/// The oracle over one case: a Hard twin and an Async handler of the model (each over its own
+/// custom engine where the case has one), and for every oracle length two jobs of different
 /// inputs. Each job's Streamed outputs equal the Hard twin's, rendered from a fresh stream of the
 /// same input, advanced by its latency, and differ from the previous job's.
 void run_oracle(const Context& context,
-                const Fixture& fixture,
+                const OracleCase& oracle,
                 const anira_custom_engine* hard_engine = nullptr,
                 const anira_custom_engine* async_engine = nullptr) {
-    SCOPED_TRACE(fixture.m_name);
-    Handler hard(context, fixture.m_model, fixture.m_candidates, {}, hard_engine);
-    ASSERT_EQ(hard.prepare(worker_contract(fixture.m_hop)), ANIRA_OK) << hard.m_err.message;
-    Handler async(context, fixture.m_model, fixture.m_candidates, {}, async_engine);
-    ASSERT_EQ(async.prepare(job_contract()), ANIRA_OK) << async.m_err.message;
+    SCOPED_TRACE(oracle.m_name);
+    Handler hard(context, oracle.m_model, oracle.m_candidates, {}, hard_engine);
+    ASSERT_EQ(hard.prepare(worker_contract(oracle.m_hop)), ANIRA_OK) << hard.m_err.message;
+    Handler async(context, oracle.m_model, oracle.m_candidates, {}, async_engine);
+    ASSERT_EQ(async.prepare(anira_test::realtime_async_contract()), ANIRA_OK)
+        << async.m_err.message;
     offline::StaleCheck stale;
     uint32_t seed = 1;
-    for (const int64_t length : offline::oracle_lengths(fixture.m_hop)) {
+    for (const int64_t length : offline::oracle_lengths(oracle.m_hop)) {
         for (int job = 0; job < 2; ++job, ++seed) {
-            const std::string what = fixture.m_name + ", " + std::to_string(length) +
+            const std::string what = oracle.m_name + ", " + std::to_string(length) +
                                      " elements, seed " + std::to_string(seed);
-            std::vector<offline::Stream> inputs(fixture.m_layout.m_inputs.size());
+            std::vector<offline::Stream> inputs(oracle.m_layout.m_inputs.size());
             for (size_t i = 0; i < inputs.size(); ++i) {
-                const offline::Slot& slot = fixture.m_layout.m_inputs[i];
+                const offline::Slot& slot = oracle.m_layout.m_inputs[i];
                 if (slot.m_role != ANIRA_ROLE_STREAMED) { continue; }
                 inputs[i] = offline::input_stream(slot,
                                                   slot.extent_of(length),
@@ -98,20 +85,20 @@ void run_oracle(const Context& context,
             }
             std::vector<size_t> latencies;
             const std::vector<offline::Stream> reference = offline::hard_render(hard.m_handler,
-                                                                                fixture.m_layout,
+                                                                                oracle.m_layout,
                                                                                 inputs,
-                                                                                fixture.m_statics,
+                                                                                oracle.m_statics,
                                                                                 length,
-                                                                                fixture.m_hop,
+                                                                                oracle.m_hop,
                                                                                 latencies);
             const std::vector<offline::Stream> rendered = offline::async_render(async.m_handler,
-                                                                                fixture.m_layout,
+                                                                                oracle.m_layout,
                                                                                 inputs,
-                                                                                fixture.m_statics,
+                                                                                oracle.m_statics,
                                                                                 length);
             ASSERT_FALSE(::testing::Test::HasFatalFailure()) << what;
             for (size_t o = 0; o < rendered.size(); ++o) {
-                if (fixture.m_layout.m_outputs[o].m_role != ANIRA_ROLE_STREAMED) { continue; }
+                if (oracle.m_layout.m_outputs[o].m_role != ANIRA_ROLE_STREAMED) { continue; }
                 const std::string output = what + ", output " + std::to_string(o);
                 offline::expect_advanced(rendered[o], reference[o], latencies[o], output.c_str());
             }
@@ -129,10 +116,7 @@ std::vector<anira_backend_id> on(anira_engine engine) {
 
 /// A Streamed tensor of one channel, [Channel, Time], whose window is `window` with `overlap`.
 TensorSpec mono_stream(const char* name, int64_t window, int64_t overlap) {
-    TensorSpec spec(name, ANIRA_DTYPE_F32, ANIRA_ROLE_STREAMED);
-    spec.axis(0, ANIRA_AXIS_CHANNEL, 1).axis(1, ANIRA_AXIS_TIME, window);
-    spec.window(window, window, overlap);
-    return spec;
+    return anira_test::window_stream(name, 1, window, window, overlap);
 }
 
 /// Two streams in, two out, over a receptive field: per window of hop H and overlap O,
@@ -159,7 +143,7 @@ public:
     }
 };
 
-Fixture two_by_two() {
+OracleCase two_by_two() {
     constexpr int64_t k_window = 48;
     constexpr int64_t k_overlap = 16;
     ModelConfig model = anira_test::custom_model(2);
@@ -172,12 +156,12 @@ Fixture two_by_two() {
     model.output(sum);
     model.output(diff);
     const offline::Slot stream{.m_shape = {1, -1}};
-    return Fixture{.m_name = "two inputs and two outputs, an overlap, a declared latency",
-                   .m_model = std::move(model),
-                   .m_candidates = anira_test::custom_candidates(),
-                   .m_layout = {.m_inputs = {stream, stream}, .m_outputs = {stream, stream}},
-                   .m_statics = offline::Statics(2),
-                   .m_hop = k_window - k_overlap};
+    return OracleCase{.m_name = "two inputs and two outputs, an overlap, a declared latency",
+                      .m_model = std::move(model),
+                      .m_candidates = anira_test::custom_candidates(),
+                      .m_layout = {.m_inputs = {stream, stream}, .m_outputs = {stream, stream}},
+                      .m_statics = offline::Statics(2),
+                      .m_hop = k_window - k_overlap};
 }
 
 /// A time ratio of 1/2: element j of the output is the mean of the input's elements 2j and
@@ -195,39 +179,39 @@ public:
     }
 };
 
-Fixture time_ratio() {
+OracleCase time_ratio() {
     constexpr int64_t k_window = 64;
     ModelConfig model = anira_test::custom_model(2);
     model.input(mono_stream("in", k_window, 0));
     TensorSpec half = mono_stream("out", k_window / 2, 0);
     half.time_ratio(1, 2);
     model.output(half);
-    return Fixture{.m_name = "a time ratio of 1/2",
-                   .m_model = std::move(model),
-                   .m_candidates = anira_test::custom_candidates(),
-                   .m_layout = {.m_inputs = {offline::Slot{.m_shape = {1, -1}}},
-                                .m_outputs = {offline::Slot{.m_shape = {1, -1}, .m_den = 2}}},
-                   .m_statics = offline::Statics(1),
-                   .m_hop = k_window};
+    return OracleCase{.m_name = "a time ratio of 1/2",
+                      .m_model = std::move(model),
+                      .m_candidates = anira_test::custom_candidates(),
+                      .m_layout = {.m_inputs = {offline::Slot{.m_shape = {1, -1}}},
+                                   .m_outputs = {offline::Slot{.m_shape = {1, -1}, .m_den = 2}}},
+                      .m_statics = offline::Statics(1),
+                      .m_hop = k_window};
 }
 
 // ---- the bundled models
 // --------------------------------------------------------------------------
 
 /// The gain fixture (gain.model.json): the stream times the Static gain, 2.
-Fixture gain(std::vector<anira_backend_id> candidates, std::string name, ModelConfig model) {
-    return Fixture{.m_name = std::move(name),
-                   .m_model = std::move(model),
-                   .m_candidates = std::move(candidates),
-                   .m_layout = offline::gain_layout(),
-                   .m_statics = offline::gain_statics(ANIRA_DTYPE_F32, 2.0F),
-                   .m_hop = 512};
+OracleCase gain(std::vector<anira_backend_id> candidates, std::string name, ModelConfig model) {
+    return OracleCase{.m_name = std::move(name),
+                      .m_model = std::move(model),
+                      .m_candidates = std::move(candidates),
+                      .m_layout = offline::gain_layout(),
+                      .m_statics = offline::gain_statics(ANIRA_DTYPE_F32, 2.0F),
+                      .m_hop = static_cast<int64_t>(anira_test::k_block)};
 }
 
 /// The overlap model (small_cnn.model.json): a window of 2180 over a hop of 2048.
-Fixture small_cnn(anira_engine engine) {
+OracleCase small_cnn(anira_engine engine) {
     const offline::Slot stream{.m_shape = {1, 1, -1}};
-    return Fixture{
+    return OracleCase{
         .m_name = std::string("the small CNN (an overlap) on ") + anira_test::engine_word(engine),
         .m_model = ModelConfig::from_file(k_small_cnn_model_json),
         .m_candidates = on(engine),
@@ -238,10 +222,10 @@ Fixture small_cnn(anira_engine engine) {
 
 /// The stateful accumulator (stateful_accumulator.model.json): stereo, a window of 64, its
 /// state carried from window to window, from zeros at a NEW job and at the Hard twin's reset.
-Fixture accumulator(anira_engine engine) {
+OracleCase accumulator(anira_engine engine) {
     const offline::Slot state{.m_role = ANIRA_ROLE_STATE, .m_shape = {1, 2, 2}};
     const offline::Slot stream{.m_shape = {1, 2, -1}};
-    return Fixture{
+    return OracleCase{
         .m_name = std::string("the stateful accumulator on ") + anira_test::engine_word(engine),
         .m_model = ModelConfig::from_file(k_stateful_accumulator_model_json),
         .m_candidates = on(engine),
@@ -250,26 +234,16 @@ Fixture accumulator(anira_engine engine) {
         .m_hop = 64};
 }
 
-/// The name of a typed gain fixture's dtype.
-const char* dtype_name(anira_dtype dtype) {
-    switch (dtype) {
-        case ANIRA_DTYPE_I16: return "int16";
-        case ANIRA_DTYPE_I8: return "int8";
-        case ANIRA_DTYPE_F16: return "float16";
-        default: return "float32";
-    }
-}
-
 /// A typed gain fixture (typed_gain_*.model.json): the stream times the Static gain, 2, in the
 /// file's dtype.
-Fixture typed_gain(anira_engine engine, const char* model_json, anira_dtype dtype) {
-    return Fixture{.m_name = std::string("the typed gain (") + dtype_name(dtype) + ") on " +
-                             anira_test::engine_word(engine),
-                   .m_model = ModelConfig::from_file(model_json),
-                   .m_candidates = on(engine),
-                   .m_layout = offline::gain_layout(dtype),
-                   .m_statics = offline::gain_statics(dtype, 2.0F),
-                   .m_hop = 512};
+OracleCase typed_gain(anira_engine engine, const char* model_json, anira_dtype dtype) {
+    return OracleCase{.m_name = std::string("the typed gain (") + anira::capi::dtype_word(dtype) +
+                                ") on " + anira_test::engine_word(engine),
+                      .m_model = ModelConfig::from_file(model_json),
+                      .m_candidates = on(engine),
+                      .m_layout = offline::gain_layout(dtype),
+                      .m_statics = offline::gain_statics(dtype, 2.0F),
+                      .m_hop = static_cast<int64_t>(anira_test::k_block)};
 }
 
 }  // namespace
@@ -330,13 +304,8 @@ TEST(AbiOfflineOracle, TheTypedGainFixturesEqualTheirHardTwinsOnEveryEngine) {
     const std::vector<anira_engine> engines = anira_test::built_in_engines();
     if (engines.empty()) { GTEST_SKIP() << "no built-in engine in this build"; }
     const Context context;
-    const std::array<std::pair<const char*, anira_dtype>, 3> sets{{
-        {k_typed_gain_int16_model_json, ANIRA_DTYPE_I16},
-        {k_typed_gain_int8_model_json, ANIRA_DTYPE_I8},
-        {k_typed_gain_float16_model_json, ANIRA_DTYPE_F16},
-    }};
     for (const anira_engine engine : engines) {
-        for (const auto& [model_json, dtype] : sets) {
+        for (const auto& [model_json, dtype] : anira_test::k_typed_gain_models) {
             run_oracle(context, typed_gain(engine, model_json, dtype));
         }
     }
