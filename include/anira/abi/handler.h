@@ -338,7 +338,8 @@ typedef struct anira_plan_info {
      * line's value there); the session is sized at each window for an estimate at or above
      * every plan's there (the line through the larger figure at each end, with the larger bow),
      * and each band of the contract's blocks for the largest that estimate gives a window its
-     * calls can hold.
+     * calls can hold. For an Async plan its figure under a contract deadline (measured_ms),
+     * else 0.
      */
     double budget_ms;
     /**
@@ -420,7 +421,10 @@ typedef struct anira_plan_info {
      * through the measured points (budget_ms for every window without a measurement), usually
      * at the smallest window, where an inference's overhead weighs most. 1.0 is an inference as
      * long as the audio it produces; the plan keeps up while rt_factor / rt_parallel stays
-     * below 1. A tail field: a caller whose header ends before it gets its rows without it.
+     * below 1. For an Async plan under a contract deadline: one window's figure (measured_ms)
+     * over the contract's relative deadline (a deadline of 0 counts as a nanosecond), 1.0 a
+     * window as long as the deadline; 0 without a figure. A tail field: a caller whose header
+     * ends before it gets its rows without it.
      */
     double rt_factor;
     /**
@@ -429,9 +433,12 @@ typedef struct anira_plan_info {
      * parallel inferences, unless the driver thread's share against the resolved driver_ratio
      * is worse: the worse of the two), under inline execution to the inline load (below the
      * resolved driver_ratio comfortable, below 1 marginal, else not real-time:
-     * anira_rt_verdict), or ANIRA_RT_UNMEASURED without a measurement. A host that plays live
-     * holds a NOT_REALTIME plan until its user agrees, and never gates an offline render. A
-     * tail field: a caller whose header ends before it gets its rows without it.
+     * anira_rt_verdict), or ANIRA_RT_UNMEASURED without a measurement. For an Async plan the
+     * thresholds applied to rt_factor itself (a job runs one window at least, whatever
+     * parallel; a job of n windows takes about ceil(n / rt_parallel) of them), and
+     * ANIRA_RT_UNMEASURED without a figure. A host that plays live holds a NOT_REALTIME plan
+     * until its user agrees, and never gates an offline render. A tail field: a caller whose
+     * header ends before it gets its rows without it.
      */
     uint32_t rt_verdict;
     uint32_t reserved2;  /**< 0. */
@@ -500,10 +507,11 @@ typedef struct anira_plan_info {
     /**
      * The smallest window the warm-up measured, the anchor's window in anchor elements: for a
      * flexible window, whose calls vary in length, the smallest legal window; for a fixed
-     * window its one window, which measured_high_window repeats; 0 without a measurement (no
-     * pass and no stored figure: ANIRA_RT_UNMEASURED). A reused figure
-     * (ANIRA_WARMUP_OUTCOME_REUSED) brings the points it was measured with. A tail field: a
-     * caller whose header ends before it gets its rows without it.
+     * window its one window, which measured_high_window repeats (an Async plan's: the anchor's
+     * one window, 0 for a model without an anchor); 0 without a measurement (no pass and no
+     * stored figure: ANIRA_RT_UNMEASURED). A reused figure (ANIRA_WARMUP_OUTCOME_REUSED) brings
+     * the points it was measured with. A tail field: a caller whose header ends before it gets
+     * its rows without it.
      */
     int64_t measured_low_window;
     /**
@@ -1065,7 +1073,12 @@ ANIRA_API void ANIRA_CALL anira_handler_destroy(anira_handler* handler) ANIRA_NO
  * unbounded, for a data-dependent output, for a State slot, and for a Buffer input under
  * the edge cost ANIRA_EDGE_ZERO_COPY, which no job can stage), prepares the registered
  * engines and the processor, and puts the handler's session on the run list by its
- * scheduling class; it runs no warm-up pass in this pre-release. It refuses there:
+ * scheduling class. Under a contract deadline it then warms each fixed-shape plan up on
+ * the thread group that runs the handler's class (anira_contract_async_set_deadline: the
+ * row's figure and its verdict; never a refusal for slowness, and no time limit on an
+ * inference), and fails with ANIRA_ERROR_INVALID_STATE when no thread that takes the
+ * handler's class of work is inside its loop (or every one left it while the pass
+ * waits), and with ANIRA_ERROR_ENGINE when a warm-up inference fails. It refuses there:
  * beside a Streamed anchor a Buffer tensor with a Time axis the job sets and a
  * data-dependent output (ANIRA_ERROR_NOT_SUPPORTED in this pre-release, naming the
  * tensor: a job of several windows feeds a Buffer input whole to every window and takes
@@ -1121,11 +1134,12 @@ ANIRA_API void ANIRA_CALL anira_handler_destroy(anira_handler* handler) ANIRA_NO
  *         the contract, the model or a spec that this build does not know or nothing consumes;
  *         ANIRA_ERROR_NO_SUCH_FILE, ANIRA_ERROR_MODEL_LOAD or ANIRA_ERROR_ENGINE when a model
  *         does not load; ANIRA_ERROR_ENGINE when an inference of the warm-up pass fails,
- *         ANIRA_ERROR_INVALID_STATE when a warm-up finds no inference thread inside its loop or
- *         an inference of it does not complete within 10 s; ANIRA_ERROR_EDGE_UNREACHABLE when
- *         no plan is within the contract's edge cost, every dropped plan's slots named in the
- *         message; the status a processor's prepare function returned;
- *         ANIRA_ERROR_INVALID_STATE while an audio node streams through the handler
+ *         ANIRA_ERROR_INVALID_STATE when a warm-up finds no inference thread inside its loop
+ *         that takes the handler's class of work, or (a Hard handler's) an inference of it does
+ *         not complete within 10 s (an Async handler's pass has no time limit);
+ *         ANIRA_ERROR_EDGE_UNREACHABLE when no plan is within the contract's edge cost, every
+ *         dropped plan's slots named in the message; the status a processor's prepare function
+ *         returned; ANIRA_ERROR_INVALID_STATE while an audio node streams through the handler
  *         (WebAssembly: its render callback may be inside a process call; re-prepare through
  *         anira_em_audio_node_prepare), and when called from inside a callback of a control
  *         entry of the same handler, or from inside a driver-thread entry of it (a processor's

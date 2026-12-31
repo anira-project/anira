@@ -126,6 +126,15 @@ public:
         return (m_work_classes & ANIRA_THREAD_REALTIME) != 0;
     }
 
+    /// Whether the thread takes NORMAL work, the normal run list's (alone, or beside REALTIME
+    /// work).
+    bool takes_normal_work() const noexcept { return (m_work_classes & ANIRA_THREAD_NORMAL) != 0; }
+
+    /// Whether the thread takes NORMAL work alone (it sleeps on the NORMAL list's semaphore).
+    bool takes_normal_work_alone() const noexcept {
+        return takes_normal_work() && !takes_realtime_work();
+    }
+
     /// The list whose semaphore the thread sleeps on: the REALTIME list for a thread that takes
     /// REALTIME work, the NORMAL list for one that takes NORMAL work alone.
     RunList& sleep_list() const noexcept {
@@ -299,9 +308,10 @@ public:
     bool is_running() const;
 
     /**
-     * @brief True once a run of run_loop() has returned; false before the loop ran and
-     * while it runs. A shared-memory atomic on WebAssembly, so the main instance can see
-     * that a Worker left the loop before it destroys the object.
+     * @brief True once a run of run_loop() has returned, or (WebAssembly) once stop() terminated
+     * the Worker inside its loop; false before the loop ran and while it runs. A shared-memory
+     * atomic on WebAssembly, so the main instance can see that a Worker left the loop before it
+     * destroys the object.
      */
     bool has_exited() const;
 
@@ -328,7 +338,9 @@ public:
      *
      * Counts run_loop() entries and exits wherever they happen, so on WebAssembly a
      * Worker that is still inside its loop after the main instance called stop() is
-     * counted until it leaves (there get_num_active_threads() already says 0). A thread that
+     * counted until it leaves (there get_num_active_threads() already says 0), or until stop()
+     * terminates it inside its loop (its count dropped there; it may still run C code until the
+     * termination takes effect, em_worker.h). A thread that
      * takes no REALTIME work is left out: a wait or a warm-up pass that asks whether a thread
      * will run its job never counts on it (get_num_loops() counts it).
      */
@@ -340,6 +352,15 @@ public:
      * while one runs.
      */
     static unsigned int get_num_loops();
+
+    /**
+     * @brief Number of threads inside run_loop() right now that take NORMAL work alone (they
+     * sleep on the NORMAL list's semaphore), on every platform: while NORMAL units go to that
+     * semaphore (RunLists::route), a NORMAL Async handler's warm-up pass asks it whether a thread
+     * will take its inference (Core::warm_up_job_plan); while they ride on the REALTIME
+     * semaphore, get_num_loop_active() answers.
+     */
+    static unsigned int get_num_normal_only_loops();
 
     /**
      * @brief How often an idle thread of the process waited for work, by strategy (test seams)
@@ -661,8 +682,11 @@ private:
     // variable would be bound STB_GNU_UNIQUE by GCC, which makes glibc refuse to ever
     // unload the library (see Core).
 
-    std::atomic<bool> m_has_exited{false};  ///< Set by run_loop() on return, cleared on entry
-    std::atomic<bool> m_in_loop{false};     ///< Set on run_loop() entry, cleared on return
+    std::atomic<bool> m_has_exited{false};  ///< Set by run_loop() on return (or by stop()'s
+                                            ///< termination of a Worker inside it), cleared on
+                                            ///< entry
+    std::atomic<bool> m_in_loop{false};     ///< Set on run_loop() entry, cleared on return (or
+                                            ///< by stop()'s termination of a Worker inside it)
 #ifdef __EMSCRIPTEN__
     /// The Wasm Worker's entry: the loop (the bootstrap skips it when stop() cancelled the
     /// worker during its boot).

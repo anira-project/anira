@@ -254,11 +254,17 @@ things:
   ``ticket.error()`` answers ``ANIRA_ERROR_DEADLINE`` with how far past the deadline the boundary
   came and how many of its windows ran. A job whose last window ends past the deadline has no
   boundary left: it completes, ``LATE``.
+- **Under ANIRA_LATE_DROP it also decides admission**, where the job's plan has a figure (the
+  warm-up's, below). When a thread is about to start the job's first window, the job is cancelled
+  if its **projected end**, *now + figure × ⌈windows / parallel⌉*, lies past its deadline: the
+  figure is one window's inference, and a job of *n* windows runs them ``parallel`` at a time. It
+  ends ``CANCELLED`` without running a window, and ``ticket.error()`` answers
+  ``ANIRA_ERROR_DEADLINE`` with the numbers: its windows, ``parallel``, the rounds of the figure
+  they take, the figure, how far past the deadline its projected end lies, and the deadline. A plan
+  without a figure is cancelled at boundaries only.
 
 ``job_counts()`` counts the ends (``done``, ``late``, ``cancelled``), and the wake (``on_end``) runs
-with the status on the inference thread that ended the job. In this pre-release no job is
-cancelled at admission (before its first window, from the plan's measured time): only a boundary
-past the deadline cancels it.
+with the status on the inference thread that ended the job.
 
 .. code-block:: cpp
 
@@ -267,7 +273,49 @@ past the deadline cancels it.
     anira::Ticket frame;
     handler.submit(inputs, outputs, frame);                   // due 40 ms from now
     // a frame later: DONE; LATE (its last window ended past 40 ms); or CANCELLED, a boundary
-    // past 40 ms (frame.error(err) fills err.status == ANIRA_ERROR_DEADLINE)
+    // past 40 ms or admission (frame.error(err) fills err.status == ANIRA_ERROR_DEADLINE)
+
+.. _usage-job-warm-up:
+
+The warm-up under a contract deadline
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+A contract with a ``deadline`` warms its handler up at ``prepare``, as a Hard ``MEASURED`` budget
+does. Each **fixed-shape** plan, one whose jobs all run their windows at one set of extents (no
+Time axis the job sets runs more than one window, no output is data-dependent), runs ordinary
+inferences over zeros on the thread group that runs the handler's class (the realtime threads
+unless the contract sets ``NORMAL``), under ``ANIRA_WARMUP_UNTIL_STABLE``; a plan whose model an
+earlier prepare measured takes that figure instead (``ANIRA_WARMUP_OUTCOME_REUSED``). The pass times
+the inference alone, as Hard's does: the processor's two inference hooks and the engine, no
+``pre_process`` or ``post_process``. Its plan row reports what came out:
+
+- ``measured_ms`` (and ``budget_ms``): the **figure**, one window's inference;
+- ``rt_factor``: the figure over the contract's relative deadline, 1.0 a window as long as the
+  deadline;
+- ``rt_verdict``: the thresholds of ``anira_rt_verdict`` over ``rt_factor`` itself (a job runs one
+  window at least, whatever ``parallel``), and ``rt_parallel`` the handler's ``parallel``.
+
+The prepare never fails for slowness: a deadline one window cannot meet prepares, its rows say
+``ANIRA_RT_NOT_REALTIME``, and the log says so at Warning. A **dynamic** plan, whose jobs set their
+extents, gets no figure: its rows stay ``ANIRA_RT_UNMEASURED`` (a Warning says why), and its
+jobs are cancelled at chunk boundaries only, never at admission. Without a contract deadline
+nothing is measured. The pass needs a thread inside its loop that takes the handler's class of
+work (``ANIRA_ERROR_INVALID_STATE`` at once without one), and on WebAssembly ``await
+context.ready()`` first, as every measuring prepare does; it waits as long as an inference
+takes, with no time limit. On the web ``ready()`` awaits the Workers of the group that runs
+REALTIME work: a NORMAL handler's pass on normal Workers of their own finds them outside their
+loops at its first prepare, and fails, and no promise awaits those Workers yet. On the web, give a
+handler with a contract deadline the REALTIME class, or create its context with the normal threads
+``ANIRA_THREADS_SHARED``. A thread that dies inside an inference of the pass (an engine's trap on
+the web) leaves the prepare waiting for it: the pass has no time limit.
+
+.. code-block:: cpp
+
+    handler.prepare(anira::Async{.deadline = std::chrono::milliseconds{40},
+                                 .on_late = ANIRA_LATE_DROP});
+    const anira_plan_info row = handler.plan_report().plans().front();
+    // row.measured_ms: one window's figure; row.rt_factor: that over 40 ms;
+    // row.rt_verdict: ANIRA_RT_NOT_REALTIME where one window takes 40 ms or more
 
 .. _usage-job-stream:
 

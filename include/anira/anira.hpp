@@ -1102,13 +1102,17 @@ struct Async {
     /// The per-job deadline, the clock starting at submit (anira_contract_async_set_deadline,
     /// the contract file's "deadline_ms"); std::nullopt, the default, is none. At most
     /// 9223372036854 ms (about 292 years), a little below std::chrono::nanoseconds::max(): a
-    /// longer one makes the ContractHandle throw Error{ANIRA_ERROR_INVALID_ARGUMENT}.
+    /// longer one makes the ContractHandle throw Error{ANIRA_ERROR_INVALID_ARGUMENT}. A deadline
+    /// also warms the handler's fixed-shape plans up at prepare (each plan row then reports one
+    /// window's figure and its verdict against this deadline; the prepare never fails for
+    /// slowness).
     std::optional<std::chrono::nanoseconds> deadline;
     /// What a job past its deadline does (the contract file's "on_late"), under either scheduling
     /// class: ANIRA_LATE_FINISH, the default, runs it to its end, which judges it DONE or LATE;
     /// ANIRA_LATE_DROP cancels it at its first chunk boundary past the deadline (CANCELLED with
-    /// ANIRA_ERROR_DEADLINE; a job whose last window ends past it is LATE). Admission (a cancel
-    /// before the first window by the plan's measured time) comes later in this pre-release.
+    /// ANIRA_ERROR_DEADLINE; a job whose last window ends past it is LATE), and at admission: a
+    /// job whose plan has a figure (the warm-up's under a contract deadline) is cancelled before
+    /// its first window when now + figure * ceil(windows / parallel) lies past its deadline.
     anira_late_policy on_late = ANIRA_LATE_FINISH;
     /// The most inferences of the handler that run at once (anira_contract_async_set_policy, the
     /// contract file's "parallel"): 0, the default, is auto, the instance count of the load the
@@ -5555,7 +5559,8 @@ public:
         detail::check(anira_inference_thread_start(m_thread, &err), err);
     }
     /// anira_inference_thread_stop: asks the loop to return and joins the thread start() started
-    /// (WebAssembly: waits for its Worker to leave the loop); a run_loop() on a thread of the
+    /// (WebAssembly: waits up to 5 s for its Worker to leave the loop, then terminates it, inside
+    /// the loop if it has not left; has_exited() is true then); a run_loop() on a thread of the
     /// host's is asked to return only (poll has_exited()).
     void stop() noexcept { anira_inference_thread_stop(m_thread); }
     /// anira_inference_thread_execute: one pick from the run list on the caller's thread; whether

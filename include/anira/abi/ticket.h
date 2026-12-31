@@ -357,7 +357,9 @@ ANIRA_API anira_status ANIRA_CALL anira_job_options_set_on_end(anira_job_options
  *        both classes it judges the job: a job that completes past it ends
  *        ANIRA_TICKET_LATE, and under the contract's ANIRA_LATE_DROP the job's
  *        first chunk boundary past it cancels the job (ANIRA_TICKET_CANCELLED,
- *        ANIRA_ERROR_DEADLINE; anira_contract_async_set_policy).
+ *        ANIRA_ERROR_DEADLINE; anira_contract_async_set_policy), as does admission
+ *        where the job's plan has a figure and the job's projected end lies past
+ *        it.
  * @param job_user_data The host's pointer for the job, read back by
  *        anira_handler_ticket_user_data; never dereferenced.
  * @param out Receives the ticket; ANIRA_TICKET_INVALID on every failure.
@@ -478,8 +480,10 @@ ANIRA_API anira_status ANIRA_CALL anira_handler_ticket_info(const anira_handler*
  * the host's anira_handler_ticket_cancel; ANIRA_ERROR_DEADLINE for a job ANIRA_LATE_DROP
  * cancelled at a chunk boundary past its deadline, the message naming how far past the
  * deadline the boundary came, the deadline (anira_now_ms) and the windows that ran of
- * the job's (a job a prepare or a destroy of the handler cancelled goes with the
- * handler's ticket table in this pre-release: its ticket answers
+ * the job's, or at admission, the message naming its windows, parallel, the rounds of
+ * the plan's figure they take, the figure, how far past the deadline its projected end
+ * lies and the deadline (a job a prepare or a destroy of the handler cancelled goes with
+ * the handler's ticket table in this pre-release: its ticket answers
  * ANIRA_ERROR_TICKET_STALE). FAILED: the status of what failed with a message naming it:
  * an engine's status (ANIRA_ERROR_ENGINE and the like, naming the plan), a processor's
  * inference hook's, ANIRA_ERROR_CAPACITY for a data-dependent output the model made past

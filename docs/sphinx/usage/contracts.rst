@@ -789,13 +789,15 @@ without a wake, and drops the ticket table: the tickets do not outlive the sessi
   the time a job has from its submit. ``std::nullopt``, the default, is none. A deadline above
   9223372036854 ms (about 292 years: the range of a signed 64-bit count of nanoseconds, which the
   read-back holds it in), a NaN or an infinite one is ``ANIRA_ERROR_INVALID_ARGUMENT``
-  (``ANIRA_ERROR_JSON`` in a contract file).
+  (``ANIRA_ERROR_JSON`` in a contract file). A deadline also warms the handler's plans up at
+  prepare, and each plan row reports its verdict against it (:ref:`usage-job-warm-up`).
 - **Late policy** (``on_late``; ``"on_late"``: ``"finish"`` or ``"drop"``): ``ANIRA_LATE_FINISH``,
   the default, runs a job past its deadline to its end and ends it ``ANIRA_TICKET_LATE``;
   ``ANIRA_LATE_DROP`` cancels it at its first chunk boundary past the deadline
   (``ANIRA_TICKET_CANCELLED`` with ``ANIRA_ERROR_DEADLINE``), and a job whose last window ends past
-  it ends ``LATE``. The same under ``REALTIME`` and ``NORMAL`` (:ref:`usage-job-deadlines`). The
-  cancel at admission, when the plan's measured time says a job cannot end in time, comes later.
+  it ends ``LATE``; where the plan has a figure (the warm-up's, under a contract deadline) it also
+  cancels a job at admission, before its first window, when the figure says it cannot end in time.
+  The same under ``REALTIME`` and ``NORMAL`` (:ref:`usage-job-deadlines`).
 - **Parallel** (``parallel``; ``"parallel"``): the most inferences of the handler that run at once.
   0, the default, is auto: the instance count of the load the handler runs on, so a stateless job's
   chunks fill every instance; a stateful handler runs one at a time. A value below auto leaves

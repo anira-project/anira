@@ -52,6 +52,20 @@ std::atomic<unsigned int> s_num_loop_active{0};
 // Process-wide count of every thread inside run_loop() right now, whatever work it takes: each
 // reads the core's run lists, so the core is not freed while one runs (Core::release_core_if_idle).
 std::atomic<unsigned int> s_num_loops{0};
+// Process-wide count of threads inside run_loop() right now that take NORMAL work alone (on the
+// NORMAL list's semaphore): what a NORMAL Async handler's warm-up pass counts on while NORMAL
+// units go to that semaphore (RunLists::route).
+std::atomic<unsigned int> s_num_normal_only_loops{0};
+
+/// The counts of a thread that leaves its loop: the loops, the REALTIME takers' (`realtime`), the
+/// threads that take NORMAL work alone (`normal_only`). Once per entry: the loop guard's
+/// destructor, or the termination of a Worker that did not leave (InferenceThread::stop).
+void leave_loop_counts(bool realtime, bool normal_only) noexcept {
+    if (normal_only) { s_num_normal_only_loops.fetch_sub(1, std::memory_order::acq_rel); }
+    if (realtime) { s_num_loop_active.fetch_sub(1, std::memory_order::acq_rel); }
+    s_num_loops.fetch_sub(1, std::memory_order::acq_rel);
+}
+
 // Process-wide count of inferences in flight: a thread holds one from its pick of a chunk to
 // the chunk's end (InferenceThread::run_taken), idle threads none. The unload hook waits on it.
 std::atomic<unsigned int> s_num_in_flight{0};
@@ -275,7 +289,18 @@ void InferenceThread::stop() {
                 break;
             }
         }
-        em::terminate_worker(worker, em::has_left(worker));
+        const bool left = em::has_left(worker);
+        em::terminate_worker(worker, left);
+        // Terminated inside its loop, the Worker never runs its loop guard's destructor: its
+        // counts drop here, once (the guard's destructor and this exchange the one in-loop mark),
+        // so that no wait and no warm-up counts on a thread that is gone, and it counts as exited
+        // (anira_inference_thread_has_exited, which a destroy waits for).
+        if (!left) {
+            if (m_in_loop.exchange(false, std::memory_order::acq_rel)) {
+                leave_loop_counts(takes_realtime_work(), takes_normal_work_alone());
+            }
+            m_has_exited.store(true, std::memory_order::release);
+        }
     }
     if (m_is_running.exchange(false, std::memory_order::acq_rel) && takes_realtime_work()) {
         s_num_active_threads.fetch_sub(1, std::memory_order::relaxed);
@@ -309,6 +334,10 @@ unsigned int InferenceThread::get_num_loop_active() {
 
 unsigned int InferenceThread::get_num_loops() {
     return s_num_loops.load(std::memory_order::acquire);
+}
+
+unsigned int InferenceThread::get_num_normal_only_loops() {
+    return s_num_normal_only_loops.load(std::memory_order::acquire);
 }
 
 uint64_t InferenceThread::num_blocking_waits() noexcept {
@@ -411,17 +440,25 @@ void InferenceThread::run_loop() {
     // Count this thread as inside its loop, and mark the exit on the object, on every
     // platform: natively the active count, everywhere what release_core_if_idle() and
     // (on WebAssembly) the destroy of a user-driven thread consult. A thread that takes no
-    // REALTIME work counts among the loops alone (get_num_loops()): no wait and no warm-up pass
-    // may count on it.
+    // REALTIME work counts among the loops alone (get_num_loops()): no wait and no Hard warm-up
+    // pass may count on it; one that takes NORMAL work alone counts for a NORMAL Async handler's
+    // warm-up too, while NORMAL units go to its semaphore (get_num_normal_only_loops()).
     // The count first, the in-loop mark behind it (a release): start() returns once it reads the
     // mark (an acquire), so a _wait twin or a warm-up called right after the prepare that started
     // the thread finds it counted. Marked first, a thread taken off its CPU between the two left
     // start() returned and the count at 0, and every _wait twin refused INVALID_STATE meanwhile.
     struct LoopGuard {
-        LoopGuard(std::atomic<bool>& has_exited, std::atomic<bool>& in_loop, bool counted)
-            : m_has_exited(has_exited), m_in_loop(in_loop), m_counted(counted) {
+        LoopGuard(std::atomic<bool>& has_exited,
+                  std::atomic<bool>& in_loop,
+                  bool counted,
+                  bool normal_only)
+            : m_has_exited(has_exited)
+            , m_in_loop(in_loop)
+            , m_counted(counted)
+            , m_normal_only(normal_only) {
             s_num_loops.fetch_add(1, std::memory_order::acq_rel);
             if (m_counted) { s_num_loop_active.fetch_add(1, std::memory_order::acq_rel); }
+            if (m_normal_only) { s_num_normal_only_loops.fetch_add(1, std::memory_order::acq_rel); }
 #ifdef ANIRA_TEST_SEAMS
             if (void (*const seam)(void*) noexcept =
                     s_loop_entry_seam.load(std::memory_order::acquire);
@@ -433,9 +470,11 @@ void InferenceThread::run_loop() {
             m_in_loop.store(true, std::memory_order::release);
         }
         ~LoopGuard() {
-            if (m_counted) { s_num_loop_active.fetch_sub(1, std::memory_order::acq_rel); }
-            s_num_loops.fetch_sub(1, std::memory_order::acq_rel);
-            m_in_loop.store(false, std::memory_order::release);
+            // The counts drop once: here, or (WebAssembly) at the termination of a Worker that
+            // did not leave its loop, whichever clears the in-loop mark first (stop()).
+            if (m_in_loop.exchange(false, std::memory_order::acq_rel)) {
+                leave_loop_counts(m_counted, m_normal_only);
+            }
             m_has_exited.store(true, std::memory_order::release);
         }
         LoopGuard(const LoopGuard&) = delete;
@@ -443,7 +482,8 @@ void InferenceThread::run_loop() {
         std::atomic<bool>& m_has_exited;
         std::atomic<bool>& m_in_loop;
         bool m_counted;
-    } const loop_guard(m_has_exited, m_in_loop, takes_realtime_work());
+        bool m_normal_only;
+    } const loop_guard(m_has_exited, m_in_loop, takes_realtime_work(), takes_normal_work_alone());
 #ifndef __EMSCRIPTEN__
     if (m_wait_strategy == ANIRA_WAIT_BLOCKING) {
         run_loop_blocking();
@@ -757,8 +797,10 @@ void InferenceThread::run_job(const Taken& taken, bool looping) noexcept {
     const engine::StopSignal stop = stop_signal_of(this);
     const uint32_t executor = executor_of(taken, session);
     SessionElement::PlanSlot* counted = nullptr;
-    // A NORMAL session's share of the threads is its run time (the fair share, RunList::Order).
-    const bool fair_share = session.m_work_class == ANIRA_THREAD_NORMAL;
+    // A NORMAL session's share of the threads is its run time (the fair share, RunList::Order);
+    // its prepare's warm-up (JobTable::k_warm_up_slot) is no job of its share.
+    const bool fair_share = session.m_work_class == ANIRA_THREAD_NORMAL &&
+                            taken.m_ticket_slot != JobTable::k_warm_up_slot;
     const auto started =
         fair_share ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     {
