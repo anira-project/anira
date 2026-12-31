@@ -1,0 +1,194 @@
+#include "JobStream.h"
+
+#include <anira/abi/export.h>
+#include <anira/abi/tensor.h>
+
+#include <algorithm>
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+
+#include "../capi/validate.h"
+#include "JobTable.h"
+#include "JobView.h"
+#include "TensorRun.h"
+
+namespace anira::scheduler {
+
+JobStream::JobStream(const JobForm& form, uint32_t parallel, uint32_t max_tickets)
+    : m_form(form)
+    , m_rings(form.m_inputs.size())
+    , m_jobs(2 * static_cast<size_t>(std::max<uint32_t>(max_tickets, 1)))
+    , m_trims(form.m_outputs.size(), 0) {
+    if (!streams(form)) { return; }
+    // The anchor's largest legal hop, 2 * parallel + 2 of them: the windows that run, as many
+    // queued behind them, the stream's carried rest and the job a submit copies in.
+    const int64_t hop = form.m_hops.m_last;
+    const int64_t kept = hop * ((2 * static_cast<int64_t>(std::max<uint32_t>(parallel, 1))) + 2);
+    m_max_extent = kept - hop;
+    for (size_t i = 0; i < form.m_inputs.size(); ++i) {
+        const JobSlot& slot = form.m_inputs[i];
+        if (!slot.streamed() || !slot.m_time_axis.has_value()) { continue; }
+        Ring& ring = m_rings[i];
+        ring.m_dtype = slot.m_dtype;
+        ring.m_element_size = tensor_run::dtype_size(slot.m_dtype);
+        ring.m_ndim = static_cast<uint32_t>(slot.m_dims.size());
+        ring.m_time_axis = *slot.m_time_axis;
+        ring.m_dims = slot.m_dims;
+        ring.m_overlap = slot.m_overlap;
+        ring.m_ratio_num = slot.m_ratio_num;
+        ring.m_ratio_den = slot.m_ratio_den;
+        ring.m_frame_elements = 1;
+        for (size_t axis = 0; axis < slot.m_dims.size(); ++axis) {
+            if (axis != ring.m_time_axis) { ring.m_frame_elements *= slot.m_dims[axis]; }
+        }
+        ring.m_frames = at(ring, kept) + slot.m_overlap;
+        // A window of the slot: its largest hop and its overlap.
+        ring.m_mirror = at(ring, hop) + slot.m_overlap;
+        const auto bytes =
+            static_cast<size_t>((ring.m_frames + ring.m_mirror) * ring.m_frame_elements) *
+            ring.m_element_size;
+        // NOLINTNEXTLINE(modernize-avoid-c-arrays) the ring, sized once
+        ring.m_bytes = std::make_unique<std::byte[]>(bytes);
+    }
+}
+
+bool JobStream::streams(const JobForm& form) noexcept {
+    return form.m_streamed && form.m_anchor_is_input && !form.m_hops.unbounded() &&
+           form.m_hops.m_last > 0;
+}
+
+bool JobStream::plan(int64_t extent,
+                     bool flush,
+                     int64_t flush_extent,
+                     Plan& out) const noexcept ANIRA_NONBLOCKING {
+    const capi::AnchorHops& hops = m_form.m_hops;
+    out = Plan{};
+    out.m_first_job = !m_open;
+    out.m_origin = m_open ? m_origin : m_next;
+    out.m_first = m_next;
+    // A stream that starts begins at the next window's start (what an ended one carried is
+    // dropped: no window of it reads past its windows' end).
+    out.m_data_end = (m_open ? m_end : m_next) + extent;
+    out.m_flushes = flush;
+    // The rings keep what a job on the list may read, from its first window's start less the
+    // slot's overlap (the next window's start for an empty list): the job's elements behind.
+    if (m_tail - m_head >= m_jobs.size()) { return false; }
+    const int64_t kept = m_head != m_tail ? m_jobs[m_head % m_jobs.size()].m_first : m_next;
+    for (const Ring& ring : m_rings) {
+        if (ring.m_frames == 0) { continue; }
+        if (at(ring, out.m_data_end) - (at(ring, kept) - ring.m_overlap) > ring.m_frames) {
+            return false;
+        }
+    }
+    // The windows the stream completes: the largest hop while it holds one, then the largest
+    // legal hop the rest holds, the rest carried; a flush runs the rest and the flush as a NEW
+    // job runs its stretch (window_plan), its last window over zeros.
+    const int64_t data = out.m_data_end - m_next;
+    const int64_t available = data + (flush ? flush_extent : 0);
+    int64_t windows = 0;
+    if (!hops.varies()) {
+        windows = flush ? capi::ceil_div(available, hops.m_first) : available / hops.m_first;
+        out.m_full_hop = hops.m_first;
+        out.m_last_hop = hops.m_first;
+    } else {
+        const int64_t full = available / hops.m_last;
+        const int64_t rest = available - (full * hops.m_last);
+        windows = full;
+        out.m_full_hop = hops.m_last;
+        out.m_last_hop = hops.m_last;
+        const int64_t last = rest == 0 ? 0
+                             : flush   ? hops.at_or_above(rest)
+                                       : hops.at_or_below(rest);
+        if (last > 0) {
+            ++windows;
+            out.m_last_hop = last;
+            if (full == 0) { out.m_full_hop = last; }
+        }
+    }
+    if (windows > static_cast<int64_t>(UINT32_MAX)) { return false; }
+    out.m_windows = static_cast<uint32_t>(windows);
+    const int64_t windows_end =
+        windows == 0 ? m_next : m_next + ((windows - 1) * out.m_full_hop) + out.m_last_hop;
+    out.m_stream_end = std::min(windows_end, out.m_data_end + (flush ? flush_extent : 0));
+    return true;
+}
+
+anira_tensor JobStream::region(const Ring& ring,
+                               int64_t frame,
+                               int64_t count) noexcept ANIRA_NONBLOCKING {
+    std::array<int64_t, ANIRA_MAX_RANK> shape{};
+    for (uint32_t axis = 0; axis < ring.m_ndim; ++axis) {
+        shape.at(axis) = axis == ring.m_time_axis ? count : ring.m_dims[axis];
+    }
+    anira_tensor tensor{};
+    std::byte* const first =
+        ring.m_bytes.get() +
+        (static_cast<size_t>(frame * ring.m_frame_elements) * ring.m_element_size);
+    anira_tensor_init_host(&tensor, first, ring.m_dtype, ring.m_ndim, shape.data());
+    // Time-major: a frame per Time position, the other axes packed inside it in their order.
+    int64_t stride = 1;
+    for (uint32_t axis = ring.m_ndim; axis-- > 0;) {
+        if (axis == ring.m_time_axis) { continue; }
+        tensor.strides[axis] = stride;
+        stride *= ring.m_dims[axis];
+    }
+    tensor.strides[ring.m_time_axis] = ring.m_frame_elements;
+    return tensor;
+}
+
+void JobStream::write(size_t i,
+                      const anira_tensor& tensor,
+                      int64_t begin) noexcept ANIRA_NONBLOCKING {
+    const Ring& ring = m_rings[i];
+    const size_t time = ring.m_time_axis;
+    const int64_t count = tensor.shape[time];
+    const int64_t frame = at(ring, begin) % ring.m_frames;
+    // The job's elements [from, to) into the ring's frames from `to_frame` on (no wrap).
+    const auto copy = [&](int64_t from, int64_t to, int64_t to_frame) noexcept {
+        if (to <= from) { return; }
+        const anira_tensor part = job_tensor::slice(tensor, time, from, to, ring.m_element_size);
+        const anira_tensor target = region(ring, to_frame, to - from);
+        job_tensor::copy_box(part, target, part.shape, ring.m_element_size);
+    };
+    // Up to the ring's end, the rest from its start (plan() found room for all of it).
+    const int64_t before_wrap = std::min(count, ring.m_frames - frame);
+    copy(0, before_wrap, frame);
+    copy(before_wrap, count, 0);
+    // The frames below m_mirror once more behind the ring's end.
+    if (frame < ring.m_mirror) {
+        copy(0, std::min(before_wrap, ring.m_mirror - frame), ring.m_frames + frame);
+    }
+    copy(before_wrap, before_wrap + std::min(count - before_wrap, ring.m_mirror), ring.m_frames);
+}
+
+void JobStream::commit(const Plan& plan,
+                       uint32_t slot,
+                       uint32_t generation) noexcept ANIRA_NONBLOCKING {
+    if (plan.m_first_job) {
+        m_origin = plan.m_origin;
+        m_open = true;
+    }
+    m_end = plan.m_data_end;
+    m_next = plan.m_windows == 0
+                 ? plan.m_first
+                 : plan.m_first + ((static_cast<int64_t>(plan.m_windows) - 1) * plan.m_full_hop) +
+                       plan.m_last_hop;
+    if (plan.m_windows > 0) {
+        m_jobs[m_tail % m_jobs.size()] =
+            Entry{.m_slot = slot, .m_generation = generation, .m_first = plan.m_first};
+        ++m_tail;
+    }
+    // A flush ends the stream: the next continued job starts one at the next window's start.
+    if (plan.m_flushes) { m_open = false; }
+}
+
+anira_tensor JobStream::view(size_t i,
+                             int64_t begin,
+                             int64_t end) const noexcept ANIRA_NONBLOCKING {
+    const Ring& ring = m_rings[i];
+    return region(ring, begin % ring.m_frames, end - begin);
+}
+
+}  // namespace anira::scheduler

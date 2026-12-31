@@ -104,6 +104,7 @@
 #include "../utils/Backoff.h"
 #include "../utils/RcuReaderSlot.h"
 #include "Actor.h"
+#include "JobStream.h"
 #include "SessionElement.h"
 
 #if !defined(__EMSCRIPTEN__)
@@ -365,6 +366,18 @@ struct JobRecord {
     int64_t m_stream_extent = 0;
     int64_t m_full_hop = 0;
     int64_t m_last_hop = 0;
+    /// A continued job of the stream (JobStream, #350): its Streamed inputs read the rings, not
+    /// m_inputs (copied at submit, released at once); its windows start at the stream's position
+    /// m_stream_start (0 for any other job: the job's own stretch), the stream began at
+    /// m_stream_origin and its elements end at m_data_end (zeros ahead of the one and from the
+    /// other on); and m_trim[o] is where the job's destination of output o starts in that slot's
+    /// stream positions. A job that completes no window (m_no_window) runs no inference: it is
+    /// taken as one window that ends DONE.
+    bool m_continued = false;
+    std::atomic<bool> m_no_window{false};  ///< read by ticket_info too
+    int64_t m_stream_start = 0;
+    int64_t m_stream_origin = 0;
+    int64_t m_data_end = 0;
     std::unique_ptr<int64_t[]> m_trim;  // NOLINT(modernize-avoid-c-arrays)
     /// The plan the submit stamped (its dense index and its slot, on which the job counts from
     /// the stamp until its run gives it back: SessionElement::PlanSlot::retain_chunk) and the
@@ -465,6 +478,13 @@ public:
     JobTable& operator=(JobTable&&) = delete;
 
     const JobForm& form() const noexcept { return m_form; }
+    /// The stream of the handler's continued jobs (JobStream): null for a form whose jobs cannot
+    /// continue one (no Streamed input anchor, an unbounded window).
+    JobStream* stream() noexcept { return m_stream.get(); }
+    const JobStream* stream() const noexcept { return m_stream.get(); }
+    /// Whether the job of `slot` and `generation` has ended (or its slot moved on): what the
+    /// stream's release asks (acquire: what its windows read of a ring happened before).
+    bool job_ended(uint32_t slot, uint32_t generation) const noexcept ANIRA_NONBLOCKING;
     uint32_t parallel() const noexcept { return m_parallel; }
     uint32_t max_tickets() const noexcept { return m_max_tickets; }
 
@@ -925,6 +945,8 @@ private:
     std::array<std::unique_ptr<anira::detail::NativeSemaphore>, k_wait_places> m_wait_storage;
 #endif
     std::unique_ptr<std::atomic<bool>[]> m_store_claims;  // NOLINT(modernize-avoid-c-arrays)
+    /// The stream of the continued jobs (stream()), made with the table.
+    std::unique_ptr<JobStream> m_stream;
     /// The reader slots of the session's plan table for submits (with_plans()).
     std::vector<std::unique_ptr<RcuReaderSlot<SessionElement::PlanTable>>> m_plan_readers;
 
