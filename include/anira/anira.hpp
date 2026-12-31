@@ -4683,7 +4683,8 @@ public:
             anira_handler* const native = handler();
             const auto job = find(ticket);
             const bool ours = job != m_jobs.end() && job->m_serial == serial;
-            if (native == nullptr || (serial != 0 && !ours) || (serial == 0 && job != m_jobs.end())) {
+            if (native == nullptr || (serial != 0 && !ours) ||
+                (serial == 0 && job != m_jobs.end())) {
                 return ANIRA_ERROR_TICKET_STALE;
             }
             status = gone_is_stale(anira_handler_ticket_close(native, ticket));
@@ -4749,8 +4750,9 @@ public:
                 auto job = m_jobs.begin();
                 for (; job != m_jobs.end(); ++job) {
                     void* user_data = nullptr;
-                    if (native == nullptr || anira_handler_ticket_user_data(
-                                                 native, job->m_ticket, &user_data) != ANIRA_OK) {
+                    if (native == nullptr ||
+                        anira_handler_ticket_user_data(native, job->m_ticket, &user_data) !=
+                            ANIRA_OK) {
                         break;
                     }
                 }
@@ -4785,7 +4787,7 @@ public:
 private:
     struct Job {
         anira_ticket m_ticket = ANIRA_TICKET_INVALID;
-        uint64_t m_serial = 0;  ///< the submit's, from 1; no two records share one
+        uint64_t m_serial = 0;        ///< the submit's, from 1; no two records share one
         std::vector<Tensor> m_owned;  ///< the job's tensors that carry a release
         bool m_detached = false;      ///< its Ticket closed it while it was pending
     };
@@ -4946,9 +4948,9 @@ public:
     /// boundary; a running inference finishes; an ended job is untouched. Never closes.
     anira_status cancel() noexcept ANIRA_NONBLOCKING {
         anira_handler* const native = handler();
-        return native == nullptr
-                   ? ANIRA_ERROR_TICKET_STALE
-                   : detail::JobKeeper::gone_is_stale(anira_handler_ticket_cancel(native, m_ticket));
+        return native == nullptr ? ANIRA_ERROR_TICKET_STALE
+                                 : detail::JobKeeper::gone_is_stale(
+                                       anira_handler_ticket_cancel(native, m_ticket));
     }
     /**
      * @brief Closes the ticket (the destructor's call): never cancels, never waits
@@ -5457,8 +5459,8 @@ public:
     /// out.size() are written; an empty out asks for the count). A ticket stays listed until it is
     /// closed, so two threads see the same tickets; a detached job's is listed too until the
     /// handler closes it. The raw values: a Ticket of them is for_each_ended's.
-    anira_status ended(std::span<anira_ticket> out, uint32_t& count) const noexcept
-        ANIRA_NONBLOCKING {
+    anira_status ended(std::span<anira_ticket> out,
+                       uint32_t& count) const noexcept ANIRA_NONBLOCKING {
         count = static_cast<uint32_t>(out.size());
         return anira_handler_ended(m_handler, out.empty() ? nullptr : out.data(), &count);
     }
