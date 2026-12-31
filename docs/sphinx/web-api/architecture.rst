@@ -39,7 +39,8 @@ The context's inference Workers
    only once the main thread yields to its event loop: :js:meth:`Context.ready` waits for every
    Worker of the thread groups to be inside its loop (``anira_em_group_threads_in_loop``) and for
    one thread that takes REALTIME work (``anira_em_realtime_work_threads_in_loop``; under
-   ``realtimeThreads: 0`` one of the page's own), with no time limit of its own, since the wait includes the engines' ``init`` and the model downloads in it. A Worker whose
+   ``realtimeThreads: 0`` one of the page's own), with no time limit of its own, since the wait
+   includes the engines' ``init`` and the model downloads in it. A Worker whose
    import of the worker module or whose engine's ``init`` fails records the failure in the shared
    memory (the first one wins: the module's URL, the engine's id and the error) and enters its
    loop all the same, so the thread groups' accounting stays as it is. :js:meth:`Context.ready`

@@ -157,6 +157,8 @@ const pageUrl = (): string | undefined =>
 export class Context {
   readonly abi: AniraBindings
   private readonly context: number
+  /** Set by `destroy()`: a `ready()` waiting then stops. */
+  private destroyed = false
 
   private constructor(abi: AniraBindings, context: number) {
     this.abi = abi
@@ -246,9 +248,11 @@ export class Context {
    * the context (a normal group of its own too), but a Wasm Worker enters its loop only after
    * this thread yields and imports its module first. Under `realtimeThreads: 0` the REALTIME work
    * runs on the page's own threads: it resolves once one of them of `ANIRA_THREAD_REALTIME` is in
-   * its loop too, so a page there that runs NORMAL work alone (no Hard handler) does not await it. Await it before a prepare whose contract warms up (the default: its pass runs
-   * on the Workers, else `ANIRA_ERROR_INVALID_STATE`) and before a render that waits for its
-   * inferences (an `OfflineAudioContext`).
+   * its loop too, so a page there that runs NORMAL work alone (no Hard handler) does not await
+   * it. Await it before a prepare whose contract warms up (the default: its pass runs on the
+   * Workers, else `ANIRA_ERROR_INVALID_STATE`) and before a render that waits for its inferences
+   * (an `OfflineAudioContext`). The groups' sizes are read at each look, so Workers a later
+   * context adds are waited for too; `destroy()` meanwhile ends the wait with an `Error`.
    *
    * The wait includes the boot of every Worker: the import of the worker module and the `init`
    * of each JavaScript engine it defines, a model the engine downloads there included (the ONNX
@@ -263,8 +267,13 @@ export class Context {
    */
   async ready(timeoutMs?: number): Promise<void> {
     const deadline = timeoutMs === undefined ? Infinity : performance.now() + timeoutMs
-    const wanted = this.numRealtimeThreads() + this.numNormalThreads()
     while (true) {
+      if (this.destroyed) {
+        throw new Error(
+          'anira: the context was destroyed while ready() waited for its Workers'
+        )
+      }
+      const wanted = this.numRealtimeThreads() + this.numNormalThreads()
       // The counts first: a Worker records its failure before it enters its loop, so the
       // failure of every Worker counted is read below.
       const inLoop = this.abi.anira_em_group_threads_in_loop()
@@ -277,9 +286,9 @@ export class Context {
       if (performance.now() > deadline) {
         throw new Error(
           `anira: the inference threads did not start in time: ${inLoop} of the thread ` +
-            `groups' ${wanted} Workers in their loops, ${realtimeWork} threads that take ` +
-            `REALTIME work (one needed: under realtimeThreads 0 one of the page's own, of ` +
-            `ANIRA_THREAD_REALTIME), after ${timeoutMs} ms`
+            `groups' ${wanted} Workers in their loops, and threads in their loops that take ` +
+            `REALTIME work: ${realtimeWork} (one needed: under realtimeThreads 0 one of the ` +
+            `page's own, of ANIRA_THREAD_REALTIME), after ${timeoutMs} ms`
         )
       }
       await new Promise((resolve) => setTimeout(resolve, 5))
@@ -293,6 +302,7 @@ export class Context {
 
   /** Destroy the context; the last one stops the thread groups. */
   destroy(): void {
+    this.destroyed = true
     this.abi.anira_context_destroy(this.context)
   }
 }

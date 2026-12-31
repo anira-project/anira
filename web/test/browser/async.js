@@ -477,9 +477,17 @@ const run = async () => {
       workerModule: WORKER_MODULE,
     })
     const { abi } = pageAnira
+    // The normal Worker in its loop first, so that without a thread of the page's every count
+    // is known: the groups' 1, every thread 1, those that take REALTIME work 0.
+    await until(() => abi.anira_em_group_threads_in_loop() === 1, 'the normal Worker')
+    const before = [
+      abi.anira_em_group_threads_in_loop(),
+      abi.anira_em_inference_threads_in_loop(),
+      abi.anira_em_realtime_work_threads_in_loop(),
+    ]
     let withoutPageThread = null
     try {
-      await pageContext.ready(300)
+      await pageContext.ready(100)
     } catch (error) {
       withoutPageThread = error
     }
@@ -498,14 +506,19 @@ const run = async () => {
     const all = abi.anira_em_inference_threads_in_loop()
     const realtimeWork = abi.anira_em_realtime_work_threads_in_loop()
     check(
-      withoutPageThread instanceof Error &&
-        /threads that take REALTIME work/.test(withoutPageThread.message) &&
+      before.join() === '1,1,0' &&
+        withoutPageThread instanceof Error &&
+        withoutPageThread.message.includes(
+          "1 of the thread groups' 1 Workers in their loops, and threads in their loops that " +
+            'take REALTIME work: 0'
+        ) &&
         readyError === null &&
         groups === 1 &&
         all === 2 &&
         realtimeWork === 1,
       `the loop counts under realtimeThreads 0 and normalThreads 1: without a thread of the ` +
-        `page's, ready() refuses (${withoutPageThread?.message}); with one of ` +
+        `page's the counts read ${before.join(', ')} and ready() refuses ` +
+        `(${withoutPageThread?.message}); with one of ` +
         `ANIRA_THREAD_REALTIME it resolves (${readyError === null ? 'it did' : readyError}), ` +
         `the groups' threads in their loops ${groups} (the normal Worker), every thread ${all}, ` +
         `those that take REALTIME work ${realtimeWork} (the page's)`
