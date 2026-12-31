@@ -48,8 +48,13 @@
  * and a ticket of it answers stale from then on (the next prepare's table starts past every
  * generation the dropped one handed out): a host reaps what it wants of its jobs before it
  * prepares the handler again, and one that waits for a wake per job stops waiting for the jobs
- * still queued, which get none. The jobs run on the inference threads, from the run list of
- * their class: a REALTIME Async handler's jobs on the threads that serve REALTIME work, by its
+ * still queued, which get none. A removal of a variant (anira_handler_remove_variant) ends that
+ * variant's queued jobs ANIRA_TICKET_CANCELLED (ANIRA_ERROR_NOT_FOUND, without their on_end; a
+ * job's first cause stands, so one the host had cancelled keeps its cancel and one already
+ * failed its failure), waits for its running ones alone, one inference each, and leaves every
+ * other job queued in its order; the tickets it ended stay open, listed by anira_handler_ended,
+ * until the host closes them. The jobs run on the inference threads, from the run list of their
+ * class: a REALTIME Async handler's jobs on the threads that serve REALTIME work, by its
  * priority, then by their deadlines (earliest first, a job without one last); a NORMAL one's on
  * the normal threads, in a weighted fair share among the NORMAL handlers by their nice values
  * (nice 0 against nice 5 about three to one of the threads' time; a deadline orders nothing). A
@@ -186,21 +191,24 @@ typedef struct anira_job_counts {
  * handler's class (the thread inside anira_inference_thread_execute for a host's
  * thread); a job cancelled before it started, and one whose extension nothing consumes,
  * end on one too, never inside anira_handler_submit. A job a prepare or a destroy of the
- * handler cancels while it is queued is not woken: its ticket goes stale with that call.
- * The ticket may be closed already (by a thread that read its end first, or by the wake
- * itself), and its slot taken by a later job: the function reads the job through the
- * ticket and the status it is handed, and the host's own state; it touches no memory of
- * the job's. It is real-time code: no allocation, no lock, no wait, of anira the
- * [callback-safe] entries alone (anira_handler_ended and anira_handler_ticket_close
- * among them; anira_handler_ended reads the whole ticket table per ticket it lists). A
- * control entry of the handler from inside it is refused (anira_handler_prepare,
- * anira_handler_add_variant, anira_handler_remove_variant: ANIRA_ERROR_INVALID_STATE;
- * anira_handler_destroy does nothing), and so are the waits (anira_handler_ticket_wait
- * answers ANIRA_TICKET_FAILED, anira_handler_wait_ended ANIRA_ERROR_INVALID_STATE): the
- * thread holds what the handler's next job may need until the wake returns. What it is
- * for is to wake someone: a CLAP plugin's host->request_callback(), a condition the
- * host's own thread waits on. Under clang a function converted to this type must itself
- * be declared ANIRA_NONBLOCKING. Not on WebAssembly.
+ * handler cancels while it is queued is not woken: its ticket goes stale with that call;
+ * nor is a job a removal of its variant cancels while it is queued
+ * (anira_handler_remove_variant), whose ticket stays open, ended: the host learns of
+ * those ends from the removal's return. The ticket may be closed already (by a thread
+ * that read its end first, or by the wake itself), and its slot taken by a later job:
+ * the function reads the job through the ticket and the status it is handed, and the
+ * host's own state; it touches no memory of the job's. It is real-time code: no
+ * allocation, no lock, no wait, of anira the [callback-safe] entries alone
+ * (anira_handler_ended and anira_handler_ticket_close among them; anira_handler_ended
+ * reads the whole ticket table per ticket it lists). A control entry of the handler from
+ * inside it is refused (anira_handler_prepare, anira_handler_add_variant,
+ * anira_handler_remove_variant: ANIRA_ERROR_INVALID_STATE; anira_handler_destroy does
+ * nothing), and so are the waits (anira_handler_ticket_wait answers ANIRA_TICKET_FAILED,
+ * anira_handler_wait_ended ANIRA_ERROR_INVALID_STATE): the thread holds what the
+ * handler's next job may need until the wake returns. What it is for is to wake someone:
+ * a CLAP plugin's host->request_callback(), a condition the host's own thread waits on.
+ * Under clang a function converted to this type must itself be declared
+ * ANIRA_NONBLOCKING. Not on WebAssembly.
  * @param handler The handler of the job.
  * @param ticket The job's ticket.
  * @param status The status the job ended with: DONE, LATE, CANCELLED or FAILED.
@@ -222,9 +230,12 @@ typedef void (ANIRA_CALL* anira_job_end_fn)(anira_handler* handler,
  * job a prepare or a destroy of the handler cancels while it is queued gets no wake, and
  * its ticket answers ANIRA_ERROR_TICKET_STALE behind that call: a host that waits for a
  * wake per job it submitted stops waiting for the jobs still queued before it prepares
- * the handler again or destroys it. Natively only: on WebAssembly no thread of the page
- * may run it (a parked Worker's realm is not the host's), and a host there looks with
- * anira_handler_ended or waits on its own schedule.
+ * the handler again or destroys it. Nor does a job that anira_handler_remove_variant
+ * cancels while it is queued, a job of the removed variant: its ticket stays open, ended
+ * ANIRA_TICKET_CANCELLED, so such a host reaps the variant's jobs with
+ * anira_handler_ended behind the removal's return. Natively only: on WebAssembly no
+ * thread of the page may run it (a parked Worker's realm is not the host's), and a host
+ * there looks with anira_handler_ended or waits on its own schedule.
  * @param options The options.
  * @param fn The wake, or NULL for none (default).
  * @param user_data Handed to fn as it is; never read by anira.
@@ -489,15 +500,18 @@ ANIRA_API anira_status ANIRA_CALL anira_handler_ticket_info(const anira_handler*
 
 /**
  * @brief Why a ticket's job ended CANCELLED or FAILED. CANCELLED: ANIRA_OK with "cancelled" for
- * the host's anira_handler_ticket_cancel (a job a prepare or a destroy of the handler
- * cancelled goes with the handler's ticket table in this pre-release: its ticket answers
- * ANIRA_ERROR_TICKET_STALE). FAILED: the status of what failed with a message naming it:
- * an engine's status (ANIRA_ERROR_ENGINE and the like, naming the plan), a processor's
- * inference hook's, ANIRA_ERROR_CAPACITY for a data-dependent output the model made past
- * its destination's capacity (the message names the slot, the axis, the capacity and the
- * extent it needs), ANIRA_ERROR_EXTENSION_UNCONSUMED for an extension of the job's
- * options that nothing consumes. The message is composed on the call, into the caller's
- * record: no allocation, no lock.
+ * the host's anira_handler_ticket_cancel; ANIRA_ERROR_NOT_FOUND for a job whose variant
+ * anira_handler_remove_variant removed while the job was queued (the message names the
+ * job's plan; a job the host cancelled before keeps ANIRA_OK, "cancelled"); a job a
+ * prepare or a destroy of the handler cancelled goes with the handler's ticket table in
+ * this pre-release: its ticket answers ANIRA_ERROR_TICKET_STALE. FAILED: the status of
+ * what failed with a message naming it: an engine's status (ANIRA_ERROR_ENGINE and the
+ * like, naming the plan), a processor's inference hook's, ANIRA_ERROR_CAPACITY for a
+ * data-dependent output the model made past its destination's capacity (the message
+ * names the slot, the axis, the capacity and the extent it needs),
+ * ANIRA_ERROR_EXTENSION_UNCONSUMED for an extension of the job's options that nothing
+ * consumes. The message is composed on the call, into the caller's record: no
+ * allocation, no lock.
  * @param handler A handler prepared under an Async contract.
  * @param ticket A ticket anira_handler_submit handed out.
  * @param out Receives why the job ended CANCELLED or FAILED: the status and the message;
@@ -734,9 +748,10 @@ ANIRA_API anira_status ANIRA_CALL anira_handler_job_counts(const anira_handler* 
  * @param shape The extents, or NULL for the spec's own; a slot whose Time axis the job sets
  *        needs one (its Time extent at most the slot's effective maximum, unbounded
  *        taking any).
- * @param out Receives the tensor: host memory of anira's, zeroed, packed, on the largest buffer
- *        alignment of the handler's plans, the spec's dtype, the shape; its release,
- *        manager_ctx and acquire empty.
+ * @param out Receives the tensor: host memory of anira's, zeroed, packed, on the boundary the
+ *        handler's chunks start on (the largest buffer alignment of its plans at the
+ *        prepare; a plan anira_handler_add_variant adds needs none coarser), the spec's
+ *        dtype, the shape; its release, manager_ctx and acquire empty.
  * @param err Nullable.
  * @return ANIRA_OK; ANIRA_ERROR_INVALID_ARGUMENT for a NULL handler or out, a slot out of
  *         range, a NULL shape with ndim above 0; ANIRA_ERROR_NOT_PREPARED;

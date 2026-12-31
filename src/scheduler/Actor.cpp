@@ -5,9 +5,12 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cassert>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <thread>
 
 namespace anira::scheduler {
 
@@ -121,6 +124,61 @@ bool Actor::pop(uint64_t head) noexcept ANIRA_NONBLOCKING {
         m_slots[head % m_capacity].m_sequence.store(head + m_capacity, std::memory_order::release);
     }
     return true;
+}
+
+uint32_t Actor::withdraw(Withdrawn withdrawn, void* context) noexcept {
+    // A single-producer ring (a Hard session's) has no sequences to wait on and no jobs: nothing
+    // to withdraw.
+    if (!m_multi_producer) { return 0; }
+    // The one consumer: the head moves only here until the session is back on its list.
+    const uint64_t head = m_head.load(std::memory_order::seq_cst);
+    const uint64_t end = m_tail.load(std::memory_order::seq_cst);
+    // Every position up to the tail is claimed; a producer publishes the one it claimed right
+    // behind its claim. Acquire: its entry is this thread's to read and to move. Natively the
+    // control thread sleeps between two looks, so a producer that a control thread of a higher
+    // priority preempted on its CPU gets to publish; on WebAssembly it spins, as
+    // Core::wait_until_unused does and for its reasons.
+    for (uint64_t position = head; position < end; ++position) {
+        const Slot& slot = m_slots[position % m_capacity];
+        while (slot.m_sequence.load(std::memory_order::acquire) != position + 1) {
+#ifndef __EMSCRIPTEN__
+            std::this_thread::sleep_for(std::chrono::microseconds(1));
+#endif
+        }
+    }
+    // The first pass, in ring order: which entries leave (marked in place; no producer writes a
+    // published position before a pop gave it back).
+    uint32_t taken = 0;
+    for (uint64_t position = head; position < end; ++position) {
+        Slot& slot = m_slots[position % m_capacity];
+        ChunkRef ref;
+        read(slot, ref);
+        if (withdrawn(context, ref)) {
+            slot.m_ref.store(k_withdrawn, std::memory_order::relaxed);
+            ++taken;
+        }
+    }
+    if (taken == 0) { return 0; }
+    // The second pass, from the tail back: every kept entry moves up behind the ones kept after
+    // it, so they keep their order and end at the tail; the positions left at the head are the
+    // ones taken off. A moved entry keeps its position's sequence (published).
+    uint64_t kept_from = end;
+    for (uint64_t position = end; position-- > head;) {
+        const Slot& from = m_slots[position % m_capacity];
+        if (from.m_ref.load(std::memory_order::relaxed) == k_withdrawn) { continue; }
+        --kept_from;
+        if (kept_from == position) { continue; }
+        ChunkRef ref;
+        read(from, ref);
+        write(m_slots[kept_from % m_capacity], ref);
+    }
+    // The positions at the head go back to the producers, as a consumer's pops give them back.
+    // Behind the moves: a pick that reads the new head (sequentially consistent) reads them.
+    for (uint64_t position = head; position < kept_from; ++position) {
+        [[maybe_unused]] const bool popped = pop(position);
+        assert(popped && "a pick popped a ring its session's control thread holds");
+    }
+    return taken;
 }
 
 }  // namespace anira::scheduler

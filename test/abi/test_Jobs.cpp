@@ -46,7 +46,8 @@
 #include <vector>
 
 #if defined(__linux__)
-#include <pthread.h>
+#include <linux/prctl.h>  // PR_GET_NAME
+#include <sys/prctl.h>
 #include <sys/resource.h>
 #include <unistd.h>
 #endif
@@ -579,14 +580,15 @@ TEST(AbiJobs, TheEntriesOfTheOtherContractAreRefused) {
         anira_handler_submit(unprepared.m_handler, &io, 1, &io, 1, nullptr, -1.0, nullptr, &ticket),
         ANIRA_ERROR_NOT_PREPARED);
     EXPECT_EQ(anira_handler_ticket_close(unprepared.m_handler, 0x10000U), ANIRA_ERROR_NOT_PREPARED);
-    // The variants of a prepared Async handler change while it is unprepared alone.
+    // A prepared Async handler's variants are added and removed with its jobs in flight (#359,
+    // test_JobVariantChange.cpp), but never its last one removed.
     anira_error err = ANIRA_ERROR_INIT;
-    EXPECT_EQ(anira_handler_remove_variant(handler.get(), 0, &err), ANIRA_ERROR_NOT_SUPPORTED);
+    EXPECT_EQ(anira_handler_remove_variant(handler.get(), 0, &err), ANIRA_ERROR_INVALID_STATE);
     const ModelConfig other = identity_model();
     uint32_t variant = 0;
-    EXPECT_EQ(anira_handler_add_variant(handler.get(), other.native(), &variant, &err),
-              ANIRA_ERROR_NOT_SUPPORTED);
-    EXPECT_NE(std::string(err.message).find("Async"), std::string::npos) << err.message;
+    EXPECT_EQ(anira_handler_add_variant(handler.get(), other.native(), &variant, &err), ANIRA_OK)
+        << err.message;
+    EXPECT_EQ(variant, 1U);
     // An Async handler has no stream: its latencies read 0.
     EXPECT_EQ(anira_handler_get_latency(handler.get(), 0), 0U);
     std::array<uint32_t, 1> latencies{7};
@@ -1401,7 +1403,7 @@ TEST(AbiJobs, ADestroyEndsTheQueuedJobsAndWaitsForTheRunningOne) {
     std::atomic<bool> opened_before_destroyed{false};
     {
         // Declared ahead of the handler, so it joins after the handler's destroy returned.
-        std::jthread opener;
+        anira_test::JoiningThread opener;
         Handler handler(context, identity_model(), candidates, {}, rig.m_engine.engine());
         ASSERT_EQ(handler.prepare(async_contract(1, 8)), ANIRA_OK) << handler.m_err.message;
         rig.m_engine.m_open.store(false);
@@ -1413,7 +1415,7 @@ TEST(AbiJobs, ADestroyEndsTheQueuedJobsAndWaitsForTheRunningOne) {
         }
         ASSERT_TRUE(rig.m_engine.wait_entered(1));
         // The gate opens a while into the destroy: the destroy waits for the running job.
-        opener = std::jthread([&] {
+        opener = anira_test::JoiningThread([&] {
             std::this_thread::sleep_for(std::chrono::milliseconds(50));
             opened_before_destroyed.store(!destroyed.load());
             rig.m_engine.m_open.store(true);
@@ -2045,7 +2047,7 @@ TEST(AbiJobs, APrepareAndADestroyEndTheQueuedJobsWithoutAWake) {
         AlignedFloats in(16);
         std::vector<std::unique_ptr<AlignedFloats>> outs;
         outs.reserve(3);
-        std::jthread opener;
+        anira_test::JoiningThread opener;
         Handler handler(context, identity_model(), candidates, {}, rig.m_engine.engine());
         ASSERT_EQ(handler.prepare(contract), ANIRA_OK) << handler.m_err.message;
         anira_job_options* options = options_waking(wakes);
@@ -2062,7 +2064,7 @@ TEST(AbiJobs, APrepareAndADestroyEndTheQueuedJobsWithoutAWake) {
         }
         anira_job_options_destroy(options);
         ASSERT_TRUE(rig.m_engine.wait_entered(1));
-        opener = std::jthread([&] {
+        opener = anira_test::JoiningThread([&] {
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
             rig.m_engine.m_open.store(true);
         });
@@ -4483,7 +4485,8 @@ TEST(AbiAsyncBesideHard, GroupsOutOfOrderLogTheWarningOncePerPair) {
 #endif
 
 /// The pass-through that counts where it ran: on a thread named "anira-normal" or elsewhere (on
-/// Linux, by the thread's name; elsewhere it counts every call elsewhere).
+/// Linux and Android, by the thread's name, read with prctl(PR_GET_NAME): Bionic declares
+/// pthread_getname_np from API 26 only; elsewhere it counts every call elsewhere).
 class WhereEngine : public GateEngine {
 public:
     WhereEngine() { m_flags = ANIRA_ENGINE_FLAG_DYNAMIC_TIME; }
@@ -4491,9 +4494,9 @@ public:
     anira_status run(const anira_engine_ctx& ctx) noexcept override {
         bool on_normal = false;
 #if defined(__linux__)
-        std::array<char, 16> name{};
-        on_normal = pthread_getname_np(pthread_self(), name.data(), name.size()) == 0 &&
-                    std::string_view(name.data()) == "anira-normal";
+        std::array<char, 16> name{};  // PR_GET_NAME writes at most 16 bytes, the NUL included
+        on_normal =
+            prctl(PR_GET_NAME, name.data()) == 0 && std::string_view(name.data()) == "anira-normal";
 #endif
         (on_normal ? m_on_normal : m_elsewhere).fetch_add(1);
         return anira_test::passthrough(ctx);

@@ -39,6 +39,8 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <type_traits>
+#include <utility>
 #include <vector>
 
 #include "../../extras/models/model_files.h"
@@ -178,6 +180,35 @@ struct Context {
     anira_context_config* m_config = nullptr;
     anira_context* m_context = nullptr;
     anira_error m_err = ANIRA_ERROR_INIT;
+};
+
+/// A std::thread joined at the end of its scope, as a std::jthread is without its stop token: the
+/// tests build for iOS deployment targets below 14.0, where std::jthread is unavailable.
+class JoiningThread {
+public:
+    JoiningThread() noexcept = default;
+    template <class Body>
+        requires(!std::is_same_v<std::remove_cvref_t<Body>, JoiningThread>)
+    explicit JoiningThread(Body&& body) : m_thread(std::forward<Body>(body)) {}
+    ~JoiningThread() { join(); }
+    JoiningThread(const JoiningThread&) = delete;
+    JoiningThread& operator=(const JoiningThread&) = delete;
+    JoiningThread(JoiningThread&&) noexcept = default;
+    /// Joins the thread this one ran, then takes the other's.
+    JoiningThread& operator=(JoiningThread&& other) noexcept {
+        if (this != &other) {
+            join();
+            m_thread = std::move(other.m_thread);
+        }
+        return *this;
+    }
+
+    void join() {
+        if (m_thread.joinable()) { m_thread.join(); }
+    }
+
+private:
+    std::thread m_thread;
 };
 
 /// A realtime thread of the host's own on `context` (one without threads of its own, typically)

@@ -1155,10 +1155,11 @@ struct JobOptions {
     /// its end, on the inference thread that ended it, with the handler, the ticket, the status
     /// and on_end_user_data. Real-time code (declare the function ANIRA_NONBLOCKING): the
     /// callback-safe entries alone, a control entry of the handler and the waits are refused from
-    /// inside it. A job a prepare or a destroy of the handler cancels while it is queued gets no
-    /// wake. nullptr, the default, is none; a function on WebAssembly makes the JobOptionsHandle
-    /// throw Error{ANIRA_ERROR_NOT_SUPPORTED}. The function and what on_end_user_data points to
-    /// stay valid until the handler's next prepare or its destroy returns.
+    /// inside it. A job a prepare, a destroy or a removal of its variant (remove_variant) cancels
+    /// while it is queued gets no wake. nullptr, the default, is none; a function on WebAssembly
+    /// makes the JobOptionsHandle throw Error{ANIRA_ERROR_NOT_SUPPORTED}. The function and what
+    /// on_end_user_data points to stay valid until the handler's next prepare or its destroy
+    /// returns.
     anira_job_end_fn on_end = nullptr;
     void* on_end_user_data = nullptr;
 };
@@ -4682,7 +4683,8 @@ public:
             anira_handler* const native = handler();
             const auto job = find(ticket);
             const bool ours = job != m_jobs.end() && job->m_serial == serial;
-            if (native == nullptr || (serial != 0 && !ours) || (serial == 0 && job != m_jobs.end())) {
+            if (native == nullptr || (serial != 0 && !ours) ||
+                (serial == 0 && job != m_jobs.end())) {
                 return ANIRA_ERROR_TICKET_STALE;
             }
             status = gone_is_stale(anira_handler_ticket_close(native, ticket));
@@ -4748,8 +4750,9 @@ public:
                 auto job = m_jobs.begin();
                 for (; job != m_jobs.end(); ++job) {
                     void* user_data = nullptr;
-                    if (native == nullptr || anira_handler_ticket_user_data(
-                                                 native, job->m_ticket, &user_data) != ANIRA_OK) {
+                    if (native == nullptr ||
+                        anira_handler_ticket_user_data(native, job->m_ticket, &user_data) !=
+                            ANIRA_OK) {
                         break;
                     }
                 }
@@ -4784,7 +4787,7 @@ public:
 private:
     struct Job {
         anira_ticket m_ticket = ANIRA_TICKET_INVALID;
-        uint64_t m_serial = 0;  ///< the submit's, from 1; no two records share one
+        uint64_t m_serial = 0;        ///< the submit's, from 1; no two records share one
         std::vector<Tensor> m_owned;  ///< the job's tensors that carry a release
         bool m_detached = false;      ///< its Ticket closed it while it was pending
     };
@@ -4945,9 +4948,9 @@ public:
     /// boundary; a running inference finishes; an ended job is untouched. Never closes.
     anira_status cancel() noexcept ANIRA_NONBLOCKING {
         anira_handler* const native = handler();
-        return native == nullptr
-                   ? ANIRA_ERROR_TICKET_STALE
-                   : detail::JobKeeper::gone_is_stale(anira_handler_ticket_cancel(native, m_ticket));
+        return native == nullptr ? ANIRA_ERROR_TICKET_STALE
+                                 : detail::JobKeeper::gone_is_stale(
+                                       anira_handler_ticket_cancel(native, m_ticket));
     }
     /**
      * @brief Closes the ticket (the destructor's call): never cancels, never waits
@@ -5349,6 +5352,14 @@ public:
      * A model with a flexible window is the exception under either inline: its added plans need
      * ANIRA_ENGINE_FLAG_DYNAMIC_TIME and ANIRA_ENGINE_FLAG_REALTIME_SAFE, and a plan whose calls
      * cannot fit their period is refused.
+     *
+     * Beside an Async handler's jobs (prepared under an Async contract) the call builds the new
+     * plans as that prepare builds the handler's: the models load as the handler's own loads,
+     * each plan's binding of the jobs' slots is decided and checked, the engines' prepares see
+     * ANIRA_PREPARE_LIVE, and the jobs in flight run on, none waited for. No warm-up pass runs in
+     * this pre-release, as at an Async prepare: the new rows say ANIRA_RT_UNMEASURED. A job whose
+     * options choose the new variant (ext::JobVariant, ext::JobBackend) may be submitted from the
+     * call's return.
      * @throws Error with the status and the reason, and the handler as it was (nothing is
      * published, everything the call built is released): ANIRA_ERROR_CONFIG for a rule the
      * model breaks, a form other than the handler's (the message names the variant, the slot
@@ -5394,6 +5405,15 @@ public:
      * not change before the next prepare, also when the removed variant had the largest
      * internal latency. Read get_plan() again: a selection of one of the variant's plans that
      * raced the call was moved to the first ready plan.
+     *
+     * On an Async handler (prepared under an Async contract) every queued job of the variant
+     * ends ANIRA_TICKET_CANCELLED with ANIRA_ERROR_NOT_FOUND (Ticket::error: the variant was
+     * removed; a job's first cause stands: one the host had cancelled keeps its cancel, one whose
+     * extension nothing consumes ends FAILED) and leaves the run list without its on_end wake; its
+     * ticket stays open, listed by ended() and for_each_ended(), until it is closed. The call waits
+     * for the variant's running jobs alone, one inference each, never for its queued ones; the
+     * other variants' jobs keep their order and run, while the call waits too. A later job whose
+     * options choose the variant is refused at submit (ANIRA_ERROR_NOT_FOUND).
      * @throws Error with the handler as it was: ANIRA_ERROR_NOT_FOUND for an index that names
      * no variant of the handler, or one that was removed; ANIRA_ERROR_INVALID_STATE for the
      * last variant the handler has, for the variant of the selected plan (select a plan of
@@ -5456,8 +5476,8 @@ public:
     /// out.size() are written; an empty out asks for the count). A ticket stays listed until it is
     /// closed, so two threads see the same tickets; a detached job's is listed too until the
     /// handler closes it. The raw values: a Ticket of them is for_each_ended's.
-    anira_status ended(std::span<anira_ticket> out, uint32_t& count) const noexcept
-        ANIRA_NONBLOCKING {
+    anira_status ended(std::span<anira_ticket> out,
+                       uint32_t& count) const noexcept ANIRA_NONBLOCKING {
         count = static_cast<uint32_t>(out.size());
         return anira_handler_ended(m_handler, out.empty() ? nullptr : out.data(), &count);
     }

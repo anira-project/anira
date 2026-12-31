@@ -44,7 +44,12 @@
 //               empty its work is pushed and a third thread may pick: the pick lets it go with work
 //               on its ring; a race or a single step armed at FoundEmpty reaches it only so, and
 //               runs behind the pick otherwise); a job's or a chunk's end; a Hard session's places
-//               added or taken back (RunLists::add_hard), at most two;
+//               added or taken back (RunLists::add_hard), at most two; a removal of a variant
+//               with jobs in flight (#359) on an Async session (RunLists::withdraw_jobs): the
+//               session set aside, inside the aside one other thread's step (a job of the session
+//               ends and its look reads the session away, a job of it is submitted, an idle thread
+//               takes a unit and picks without seeing it) or none, the first job on its ring
+//               withdrawn or none, the session back on its list with the removal's unit;
 //   the units   on each semaphore after every event, three at most (three wake every thread):
 //               an inference thread's post never raises the count above the threads that take
 //               units there (InferenceThread::owe_unit), a driver's or a submit's may;
@@ -183,6 +188,10 @@ struct Event {
         End,               ///< a job or chunk of m_session on an m_kind thread ends
         HardUp,            ///< a Hard place added
         HardDown,          ///< a Hard place taken back
+        Withdraw,          ///< a removal on Async m_session: set aside, the step m_inner (End
+                           ///< of its job on an m_second thread, Submit of it, Picks of an idle
+                           ///< m_second thread; Withdraw for none) inside the aside, with
+                           ///< m_three its ring's first job withdrawn, back with its unit
     };
     Type m_type = Type::Join;
     Kind m_kind = Kind::Realtime;
@@ -256,6 +265,18 @@ std::string text_of(const Event& event) {
             break;
         case Event::Type::HardUp: text << "hard +1"; break;
         case Event::Type::HardDown: text << "hard -1"; break;
+        case Event::Type::Withdraw:
+            text << "remove a variant of " << name_of(event.m_session) << " (withdraws "
+                 << (event.m_three ? "its first job" : "no job") << "); while it is aside: ";
+            switch (event.m_inner) {
+                case Event::Type::End:
+                    text << "end " << name_of(event.m_session) << " on " << name_of(event.m_second);
+                    break;
+                case Event::Type::Submit: text << "submit " << name_of(event.m_session); break;
+                case Event::Type::Picks: text << name_of(event.m_second) << " picks"; break;
+                default: text << "nothing"; break;
+            }
+            break;
     }
     return text.str();
 }
@@ -377,6 +398,29 @@ std::vector<Event> every_event() {
     }
     events.push_back({.m_type = Event::Type::HardUp});
     events.push_back({.m_type = Event::Type::HardDown});
+    // A removal of a variant on each Async session, with one other thread's step inside the
+    // aside or none, withdrawing the ring's first job or none.
+    for (const Session session : {Session::R, Session::R2, Session::N}) {
+        for (const bool one : {false, true}) {
+            events.push_back({.m_type = Event::Type::Withdraw,
+                              .m_three = one,
+                              .m_session = session,
+                              .m_inner = Event::Type::Withdraw});
+            events.push_back({.m_type = Event::Type::Withdraw,
+                              .m_three = one,
+                              .m_session = session,
+                              .m_inner = Event::Type::Submit});
+            for (const Kind kind : k_kinds) {
+                for (const Event::Type inner : {Event::Type::End, Event::Type::Picks}) {
+                    events.push_back({.m_type = Event::Type::Withdraw,
+                                      .m_second = kind,
+                                      .m_three = one,
+                                      .m_session = session,
+                                      .m_inner = inner});
+                }
+            }
+        }
+    }
     return events;
 }
 
@@ -424,6 +468,10 @@ uint64_t g_push_look_spent = 0;
 /// How often the look of a LateLook event ran inside the pick, at its point, and posted nothing,
 /// the pick taking H's chunk: the look that read the pick's claim.
 uint64_t g_late_look_spent = 0;
+/// How often a removal's withdrawal ran another thread's step while its session was aside, and
+/// how many jobs the withdrawals took off (#359).
+uint64_t g_aside_steps = 0;
+uint64_t g_withdrawn_jobs = 0;
 
 bool held_queued_without_unit(World& world);
 
@@ -553,6 +601,7 @@ public:
                        may_submit(event.m_session) &&
                        find(event.m_second, /*idle=*/true, picker->m_object.get()) != nullptr;
             }
+            case Event::Type::Withdraw: return withdraw_applies(event);
             case Event::Type::Picks:
             case Event::Type::Look: return false;  // a step inside a pick only
         }
@@ -703,10 +752,79 @@ private:
             case Event::Type::End: return end(event.m_kind, event.m_session);
             case Event::Type::HardUp: return hard(1);
             case Event::Type::HardDown: return hard(-1);
+            case Event::Type::Withdraw: return withdraw(event);
             case Event::Type::Picks:
             case Event::Type::Look: return false;  // a step inside a pick only
         }
         return false;
+    }
+
+    /// Whether a removal on an Async session applies: the session is the world's, a job is on its
+    /// ring when it withdraws one, and its step applies before the aside (the aside changes
+    /// nothing it reads: an end, a submit, an idle thread with a unit).
+    bool withdraw_applies(const Event& event) {
+        if (!holds(event.m_session) || event.m_session == Session::H) { return false; }
+        if (event.m_three && pending(event.m_session) == 0 &&
+            event.m_inner != Event::Type::Submit) {
+            return false;
+        }
+        switch (event.m_inner) {
+            case Event::Type::End:
+                return std::ranges::any_of(m_threads, [&](const Thread& thread) {
+                    return thread.m_kind == event.m_second && thread.m_job.has_value() &&
+                           session_of(*thread.m_job) == event.m_session;
+                });
+            case Event::Type::Submit: return may_submit(event.m_session);
+            case Event::Type::Picks: {
+                const Thread* const other = find(event.m_second, /*idle=*/true);
+                return other != nullptr && units(other->m_object->sleep_list()) > 0;
+            }
+            default: return true;
+        }
+    }
+
+    /// What a removal's withdrawal runs while its session is aside, and which job it takes off.
+    struct Withdrawal {
+        World* m_world = nullptr;
+        Event m_event;
+        bool m_take = false;
+        bool m_taken = false;
+
+        static bool withdrawn(void* context, const ChunkRef& ref) noexcept {
+            static_cast<void>(ref);
+            auto& self = *static_cast<Withdrawal*>(context);
+            if (!self.m_take || self.m_taken) { return false; }
+            self.m_taken = true;
+            return true;
+        }
+
+        static void aside(void* context, const anira::SessionElement& session) {
+            static_cast<void>(session);
+            auto& self = *static_cast<Withdrawal*>(context);
+            World& world = *self.m_world;
+            const Event& event = self.m_event;
+            bool applied = false;
+            switch (event.m_inner) {
+                case Event::Type::End: applied = world.end(event.m_second, event.m_session); break;
+                case Event::Type::Submit: applied = world.submit(event.m_session, nullptr); break;
+                case Event::Type::Picks: applied = world.picks(event.m_second, nullptr); break;
+                default: return;
+            }
+            if (applied) { ++g_aside_steps; }
+        }
+    };
+
+    /// A removal of a variant on an Async session (RunLists::withdraw_jobs): its step inside the
+    /// aside, the ring's first job withdrawn or none.
+    bool withdraw(const Event& event) {
+        Withdrawal withdrawal{.m_world = this, .m_event = event, .m_take = event.m_three};
+        RunLists::set_withdraw_seam(&Withdrawal::aside, &withdrawal);
+        const uint32_t taken =
+            m_lists.withdraw_jobs(element(event.m_session), &Withdrawal::withdrawn, &withdrawal);
+        RunLists::set_withdraw_seam(nullptr, nullptr);
+        pending(event.m_session) -= taken;
+        g_withdrawn_jobs += taken;
+        return true;
     }
 
     /// A Hard place added (+1) or taken back (-1).
@@ -1186,6 +1304,8 @@ void search(World& world, size_t& states) {
     g_let_go_refilled = 0;
     g_push_look_spent = 0;
     g_late_look_spent = 0;
+    g_aside_steps = 0;
+    g_withdrawn_jobs = 0;
     const std::vector<Event> events = every_event();
     world.reset();
     std::unordered_map<uint64_t, size_t> seen{{world.key(), 0}};
@@ -1246,6 +1366,8 @@ TEST(UnitProtocol, EverySmallStateKeepsAUnitForWorkAThreadMayStart) {
     // ForTheChunkBehindIt pass without it (the stateful Hard world reaches the same window).
     EXPECT_GT(g_let_go_refilled, 0U)
         << "no pick let R2 go with a job pushed on its ring and no unit for it";
+    EXPECT_GT(g_aside_steps, 0U) << "no step ran while a removal held its session aside";
+    EXPECT_GT(g_withdrawn_jobs, 0U) << "no removal withdrew a job";
     RecordProperty("states", static_cast<int>(states));
     std::printf(
         "[ UnitProtocol ] %zu states; something ran inside a pick at Chosen %llu, Held %llu, "

@@ -20,6 +20,10 @@
  *   QUEUED / RUNNING --close of a job that borrows nothing--> the same state, CLOSED set; its end
  *   frees the slot (a detached ticket)
  *   QUEUED / RUNNING --cancel--> the same state, CANCEL set (read when a thread starts the job)
+ *   QUEUED --the control thread ends it, its reference off the ring (a prepare, a destroy, a
+ *   removal of its variant: end_unstarted())--> ENDED (CANCELLED, or FAILED for a job its submit
+ *   found failed, at a removal), or FREE, generation + 1, for a ticket the host closed while it
+ *   was pending
  *
  * The free slots are a stack (a tagged head: a slot's index and a count that every change bumps,
  * so a slot popped and pushed back between a reader's two looks fails its compare-and-swap).
@@ -45,8 +49,9 @@
  * is unchanged; an end bumps the count, then posts the semaphore of every place marked asleep: one
  * of the two sees the other, all sequentially consistent, and no waiter takes another's post).
  * Behind the signal the job's on_end runs on the ending thread, an inference thread, with the
- * handler, the ticket and the status, from the pair its submit copied; a job a prepare or a destroy
- * cancels while queued is not woken (end_unstarted()).
+ * handler, the ticket and the status, from the pair its submit copied; a job a prepare, a destroy
+ * or a removal of its variant cancels while queued is not woken (end_unstarted()): the control
+ * thread that ends it runs no function of the host's.
  *
  * The stream. A job takes its stream stamp when it starts (run(), stream_for()): a NEW job a new
  * stamp, which becomes the table's current one; a CONTINUE job the current one (a new one when
@@ -215,6 +220,7 @@ enum class JobError : uint32_t {
     None = 0,
     Cancelled,            ///< the host's cancel (ANIRA_OK, "cancelled")
     Quiesced,             ///< a prepare or a destroy of the handler (ANIRA_ERROR_INVALID_STATE)
+    Removed,              ///< a removal of the job's variant (ANIRA_ERROR_NOT_FOUND)
     Phase,                ///< a processor hook or the engine failed: the phase and its status
     Capacity,             ///< a data-dependent output past its destination's capacity
     ExtensionUnconsumed,  ///< an extension of the job's options that nothing consumes
@@ -421,12 +427,29 @@ public:
                                                 uint32_t executor,
                                                 engine::StopSignal stop) noexcept;
 
-    /// Ends a queued job nobody started (its reference popped off the session's ring by a
-    /// quiesce: a prepare or a destroy of the handler): CANCELLED with ANIRA_ERROR_INVALID_STATE,
-    /// its count on its plan slot given back, without its on_end (its ticket goes stale with the
-    /// call that cancelled it, on whose thread no wake of the host's runs). Nothing for a job of
-    /// another generation.
-    void end_unstarted(uint32_t slot, uint32_t generation) noexcept ANIRA_NONBLOCKING;
+    /**
+     * @brief Ends a queued job nobody started, on the control thread that took its reference off
+     * the session's ring
+     *
+     * By a quiesce (a prepare or a destroy of the handler, `why` Quiesced:
+     * ANIRA_ERROR_INVALID_STATE; its ticket goes stale with that call) or by a removal of its
+     * variant (`why` Removed: ANIRA_ERROR_NOT_FOUND; its ticket stays open, ended, until the host
+     * closes it, so the job's first cause stands: a job the host cancelled keeps the host's
+     * ANIRA_OK, and one its submit found failed, an extension nothing consumes, ends FAILED with
+     * its own error, as the job's start would have ended each). CANCELLED with the cause's reason
+     * otherwise. Its count on its plan slot given back, the end signalled to the
+     * waiters (end_record()), without its on_end: the control thread runs no function of the
+     * host's, and the call that cancels the job is the host's own. Nothing for a job of another
+     * generation, or one not queued.
+     */
+    void end_unstarted(uint32_t slot, uint32_t generation, JobError why) noexcept ANIRA_NONBLOCKING;
+
+    /// The plan slot a queued job counts on (its submit's stamp), read by the control thread that
+    /// holds the session's ring (a withdrawal of the jobs of removed plans: the session is off its
+    /// run list, so no thread starts the job meanwhile); null when `slot` holds no queued job of
+    /// `generation`.
+    SessionElement::PlanSlot* queued_plan(uint32_t slot,
+                                          uint32_t generation) const noexcept ANIRA_NONBLOCKING;
 
     // ---- the host's entries -------------------------------------------------------------------
 

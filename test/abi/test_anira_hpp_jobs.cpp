@@ -288,7 +288,7 @@ TEST(AbiCxxJobs, TheHandlerCallsATensorsReleaseOnceItsJobEndedAndItsTicketClosed
         ASSERT_EQ(
             submit(rig.m_handler, releasing(in, releases), releasing(outs.at(2), releases), ticket),
             ANIRA_OK);
-        std::jthread opener([&] {
+        anira_test::JoiningThread opener([&] {
             std::this_thread::sleep_for(std::chrono::milliseconds(30));
             rig.m_engine.m_open.store(true);
         });
@@ -505,7 +505,7 @@ TEST(AbiCxxJobs, JobOptionsCarryTheStreamAndTheWake) {
     ASSERT_EQ(submit(rig.m_handler, in.tensor(), outs.at(1).tensor(), running, &options), ANIRA_OK);
     ASSERT_TRUE(wait_until([&] { return rig.m_engine.m_in_process.load() == 1; }));
     ASSERT_EQ(submit(rig.m_handler, in.tensor(), outs.at(2).tensor(), queued, &options), ANIRA_OK);
-    const std::jthread opener([&] {
+    const anira_test::JoiningThread opener([&] {
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
         rig.m_engine.m_open.store(true);
     });
@@ -688,6 +688,63 @@ TEST(AbiCxxJobs, AJobRunsOnTheVariantAndTheBackendItsOptionsName) {
     EXPECT_EQ(job.m_factor, 64.0F) << "variant 1 on k_npu";
     EXPECT_EQ(job.m_plan, rig.plan_of(1, k_engine, k_npu));
     EXPECT_EQ(factor_job(rig.m_handler, nullptr).m_factor, 2.0F) << "the selection, as before";
+}
+
+// A variant removed from a C++ Async handler with jobs of it queued (#359): remove_variant ends
+// the queued ones CANCELLED with ANIRA_ERROR_NOT_FOUND and waits for the running ones alone (at
+// most the handler's parallel); the host reaps them with for_each_ended, no wake having come.
+TEST(AbiCxxJobs, ARemovalEndsTheVariantsQueuedJobsForTheHostToReap) {
+    anira::Context context = realtime_context();
+    FactorRig rig(context);
+    rig.m_engine.m_gate_open.store(false);
+    rig.m_engine.m_gated_factor.store(4);
+    anira::JobOptionsHandle second;
+    second.ext(anira::ext::JobVariant{.variant = 1});
+    constexpr size_t k_jobs = 6;
+    std::array<Row, k_jobs> ins{};
+    std::array<Row, k_jobs> outs{};
+    std::array<Ticket, k_jobs> tickets;
+    for (size_t i = 0; i < k_jobs; ++i) {
+        ins.at(i).m_data.fill(1.0F);
+        outs.at(i).m_data.fill(-1.0F);
+        ASSERT_EQ(
+            submit(rig.m_handler, ins.at(i).tensor(), outs.at(i).tensor(), tickets.at(i), &second),
+            ANIRA_OK);
+    }
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (rig.m_engine.m_at_gate.load() == 0 && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::microseconds(200));
+    }
+    ASSERT_GE(rig.m_engine.m_at_gate.load(), 1);
+    std::thread remover([&rig] {
+        try {
+            rig.m_handler.remove_variant(1);
+        } catch (const anira::Error& error) {
+            ADD_FAILURE() << "remove_variant threw: " << error.what();
+        }
+    });
+    // The queued ones end while the removal waits for the running ones.
+    while (rig.m_handler.job_counts().cancelled + 2 < k_jobs &&
+           std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::microseconds(200));
+    }
+    rig.m_engine.m_gate_open.store(true);
+    remover.join();
+    uint32_t not_found = 0;
+    uint32_t done = 0;
+    rig.m_handler.for_each_ended([&](Ticket& ticket) {
+        anira_error error{};
+        if (ticket.status() == ANIRA_TICKET_DONE) { ++done; }
+        if (ticket.error(error) == ANIRA_OK && error.status == ANIRA_ERROR_NOT_FOUND) {
+            ++not_found;
+        }
+    });
+    EXPECT_EQ(done + not_found, k_jobs);
+    EXPECT_GE(not_found, k_jobs - 2) << "at most the handler's parallel ran";
+    EXPECT_EQ(static_cast<int>(done), rig.m_engine.calls_of(4)) << "a cancelled job never ran";
+    anira::JobOptionsHandle again;
+    again.ext(anira::ext::JobVariant{.variant = 1});
+    EXPECT_EQ(factor_job(rig.m_handler, &again).m_status, ANIRA_ERROR_NOT_FOUND);
 }
 
 // A pair without a plan refuses the submit with ANIRA_ERROR_NOT_FOUND, and the Ticket names no job:
