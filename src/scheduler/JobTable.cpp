@@ -284,7 +284,7 @@ JobTable::JobTable(JobForm form,
         record.m_output_binding = std::make_unique<JobBinding[]>(num_outputs);
         record.m_input_run = std::make_unique<int64_t[]>(num_inputs);
         record.m_output_run = std::make_unique<int64_t[]>(num_outputs);
-        record.m_trim = std::make_unique<int64_t[]>(num_outputs);
+        record.m_destination_start = std::make_unique<int64_t[]>(num_outputs);
         record.m_input_released = std::make_unique<std::atomic<uint8_t>[]>(num_inputs);
         record.m_output_extent = std::make_unique<std::atomic<int64_t>[]>(num_outputs);
         record.m_word.store(word_of(generation, JobState::Free), std::memory_order::relaxed);
@@ -304,9 +304,9 @@ JobTable::JobTable(JobForm form,
 bool JobTable::job_ended(uint32_t slot, uint32_t generation) const noexcept ANIRA_NONBLOCKING {
     const uint32_t word = m_records[slot].m_word.load(std::memory_order::acquire);
     const uint32_t state = state_of(word);
+    // A slot comes free (Free) behind its job's end and close, which move its generation on.
     return generation_of_word(word) != generation ||
-           state == static_cast<uint32_t>(JobState::Ended) ||
-           state == static_cast<uint32_t>(JobState::Free);
+           state == static_cast<uint32_t>(JobState::Ended);
 }
 
 std::optional<uint32_t> JobTable::claim() noexcept ANIRA_NONBLOCKING {
@@ -758,16 +758,16 @@ bool fails(JobError error) noexcept {
 }
 
 /// The part of a Streamed output's destination of `extent` elements its job writes: up to the
-/// stream's end (the job's extent and its tail flush, JobRecord::m_stream_extent) by the slot's
+/// stream's end (the job's extent and its tail flush, JobRecord::m_stream_end) by the slot's
 /// ratio, rounded up, less the head trim; the rest is zeros (end_job). The windows cover the
 /// stream, so they write all of it.
 int64_t written_extent(const JobSlot& form,
                        const JobRecord& record,
                        size_t o,
                        int64_t extent) noexcept {
-    const int64_t stream_end = form.at_anchor_rounded_up(record.m_stream_extent);
+    const int64_t stream_end = form.at_anchor_rounded_up(record.m_stream_end);
     assert(stream_end >= 0 && "submit counts the stream's end (window_plan)");
-    return std::clamp<int64_t>(stream_end - record.m_trim[o], 0, extent);
+    return std::clamp<int64_t>(stream_end - record.m_destination_start[o], 0, extent);
 }
 
 /// The anchor's stretch of window `window` of a job of a Streamed anchor (JobRecord): where it
@@ -1092,7 +1092,7 @@ bool JobTable::run_window(SessionElement& session,
         const anira_tensor& host = record.m_inputs[i];
         const std::span<std::byte> storage = chunk.input_storage(i);
         const size_t element_size = tensor_run::dtype_size(form.m_dtype);
-        if (form.streamed() && record.m_continued && m_stream != nullptr) {
+        if (form.streamed() && record.m_ring_inputs && m_stream != nullptr) {
             // A continued job's window reads its slot's ring (#350): the stream's elements from the
             // window's overlap ahead of its hop on, zeros ahead of the stream's first element and
             // past its last (a flush). Staged: the ring is anira's, its view a run of it.
@@ -1246,12 +1246,11 @@ bool JobTable::run_window(SessionElement& session,
                 bound = storage_end(model_end, storage, form, window_extent) && bound;
                 continue;
             }
-            const int64_t trim = record.m_trim[o];
             const int64_t extent = host.shape[time];
-            // The window's place in the destination (the trim within the stream: submit), up to
-            // the destination's end or the stream's, whichever comes first (the destination past
-            // the stream is zeros, end_job).
-            const int64_t at = position - trim;
+            // The window's place in the destination (which starts at its stream position
+            // m_destination_start: submit), up to the destination's end or the stream's,
+            // whichever comes first (the destination past the stream is zeros, end_job).
+            const int64_t at = position - record.m_destination_start[o];
             const int64_t written = written_extent(form, record, o, extent);
             const int64_t low = std::clamp<int64_t>(at, 0, written);
             const int64_t high = std::clamp<int64_t>(at + hop, low, written);
@@ -1451,7 +1450,7 @@ void JobTable::end_job(uint32_t slot, bool wake) noexcept {
                     extent = host.shape[time];
                     const int64_t written = written_extent(form, record, o, extent);
                     // A continued job's destination holds what its windows completed (#350).
-                    if (record.m_continued) { extent = std::max<int64_t>(written, 0); }
+                    if (record.m_ring_inputs) { extent = std::max<int64_t>(written, 0); }
                     if (written < extent) {
                         const size_t element_size = tensor_run::dtype_size(host.dtype);
                         const anira_tensor tail =

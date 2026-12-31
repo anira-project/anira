@@ -32,17 +32,11 @@ JobStream::JobStream(const JobForm& form, uint32_t parallel, uint32_t max_ticket
         const JobSlot& slot = form.m_inputs[i];
         if (!slot.streamed() || !slot.m_time_axis.has_value()) { continue; }
         Ring& ring = m_rings[i];
-        ring.m_dtype = slot.m_dtype;
+        ring.m_slot = &slot;
         ring.m_element_size = tensor_run::dtype_size(slot.m_dtype);
-        ring.m_ndim = static_cast<uint32_t>(slot.m_dims.size());
-        ring.m_time_axis = *slot.m_time_axis;
-        ring.m_dims = slot.m_dims;
-        ring.m_overlap = slot.m_overlap;
-        ring.m_ratio_num = slot.m_ratio_num;
-        ring.m_ratio_den = slot.m_ratio_den;
         ring.m_frame_elements = 1;
         for (size_t axis = 0; axis < slot.m_dims.size(); ++axis) {
-            if (axis != ring.m_time_axis) { ring.m_frame_elements *= slot.m_dims[axis]; }
+            if (axis != *slot.m_time_axis) { ring.m_frame_elements *= slot.m_dims[axis]; }
         }
         ring.m_frames = at(ring, kept) + slot.m_overlap;
         // A window of the slot: its largest hop and its overlap.
@@ -112,8 +106,8 @@ JobStream::Fit JobStream::plan(int64_t extent,
     // slot's overlap (the job's own first window's for an empty list): the job's elements behind.
     const int64_t kept = m_head != m_tail ? m_jobs[m_head % m_jobs.size()].m_first : first;
     for (const Ring& ring : m_rings) {
-        if (ring.m_frames == 0) { continue; }
-        if (at(ring, out.m_data_end) - (at(ring, kept) - ring.m_overlap) > ring.m_frames) {
+        if (ring.m_slot == nullptr) { continue; }
+        if (at(ring, out.m_data_end) - (at(ring, kept) - ring.m_slot->m_overlap) > ring.m_frames) {
             return Fit::Full;
         }
     }
@@ -125,26 +119,33 @@ int64_t JobStream::restart() const noexcept ANIRA_NONBLOCKING {
     return capi::ceil_div(m_end, grid) * grid;
 }
 
-anira_tensor JobStream::region(const Ring& ring,
-                               int64_t frame,
-                               int64_t count) noexcept ANIRA_NONBLOCKING {
+int64_t JobStream::at(const Ring& ring, int64_t anchor) noexcept ANIRA_NONBLOCKING {
+    return ring.m_slot->at_anchor(anchor);
+}
+
+anira_tensor JobStream::frame_run(const Ring& ring,
+                                  int64_t frame,
+                                  int64_t count) noexcept ANIRA_NONBLOCKING {
+    const JobSlot& slot = *ring.m_slot;
+    const size_t time = *slot.m_time_axis;
+    const auto ndim = static_cast<uint32_t>(slot.m_dims.size());
     std::array<int64_t, ANIRA_MAX_RANK> shape{};
-    for (uint32_t axis = 0; axis < ring.m_ndim; ++axis) {
-        shape.at(axis) = axis == ring.m_time_axis ? count : ring.m_dims[axis];
+    for (uint32_t axis = 0; axis < ndim; ++axis) {
+        shape.at(axis) = axis == time ? count : slot.m_dims[axis];
     }
     anira_tensor tensor{};
     std::byte* const first =
         ring.m_bytes.get() +
         (static_cast<size_t>(frame * ring.m_frame_elements) * ring.m_element_size);
-    anira_tensor_init_host(&tensor, first, ring.m_dtype, ring.m_ndim, shape.data());
+    anira_tensor_init_host(&tensor, first, slot.m_dtype, ndim, shape.data());
     // Time-major: a frame per Time position, the other axes packed inside it in their order.
     int64_t stride = 1;
-    for (uint32_t axis = ring.m_ndim; axis-- > 0;) {
-        if (axis == ring.m_time_axis) { continue; }
+    for (uint32_t axis = ndim; axis-- > 0;) {
+        if (axis == time) { continue; }
         tensor.strides[axis] = stride;
-        stride *= ring.m_dims[axis];
+        stride *= slot.m_dims[axis];
     }
-    tensor.strides[ring.m_time_axis] = ring.m_frame_elements;
+    tensor.strides[time] = ring.m_frame_elements;
     return tensor;
 }
 
@@ -152,14 +153,14 @@ void JobStream::write(size_t i,
                       const anira_tensor& tensor,
                       int64_t begin) noexcept ANIRA_NONBLOCKING {
     const Ring& ring = m_rings[i];
-    const size_t time = ring.m_time_axis;
+    const size_t time = *ring.m_slot->m_time_axis;
     const int64_t count = tensor.shape[time];
     const int64_t frame = at(ring, begin) % ring.m_frames;
     // The job's elements [from, to) into the ring's frames from `to_frame` on (no wrap).
     const auto copy = [&](int64_t from, int64_t to, int64_t to_frame) noexcept {
         if (to <= from) { return; }
         const anira_tensor part = job_tensor::slice(tensor, time, from, to, ring.m_element_size);
-        const anira_tensor target = region(ring, to_frame, to - from);
+        const anira_tensor target = frame_run(ring, to_frame, to - from);
         job_tensor::copy_box(part, target, part.shape, ring.m_element_size);
     };
     // Up to the ring's end, the rest from its start (plan() found room for all of it).
@@ -195,7 +196,7 @@ anira_tensor JobStream::view(size_t i,
                              int64_t begin,
                              int64_t end) const noexcept ANIRA_NONBLOCKING {
     const Ring& ring = m_rings[i];
-    return region(ring, begin % ring.m_frames, end - begin);
+    return frame_run(ring, begin % ring.m_frames, end - begin);
 }
 
 }  // namespace anira::scheduler

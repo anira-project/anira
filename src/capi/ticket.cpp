@@ -817,7 +817,7 @@ anira_status bind_side(anira_handler& handler,
             record.m_input_released[i].store(0, std::memory_order::relaxed);
         } else {
             record.m_output_extent[i].store(-1, std::memory_order::relaxed);
-            record.m_trim[i] = trim_of(options, slot, i);
+            record.m_destination_start[i] = trim_of(options, slot, i);
         }
         if (slot.streamed() && input && continued) {
             // Copied into the stream's ring at submit (continue_stream): the windows read the
@@ -850,7 +850,7 @@ anira_status bind_side(anira_handler& handler,
                                         tensor,
                                         input,
                                         *windows,
-                                        input ? 0 : record.m_trim[i],
+                                        input ? 0 : record.m_destination_start[i],
                                         plan.m_buffer_alignment))) {
                 return refuse(
                     handler,
@@ -970,7 +970,7 @@ class StreamClaim {
 public:
     explicit StreamClaim(JobStream* stream) noexcept ANIRA_NONBLOCKING
         : m_stream(stream != nullptr && stream->claim_submit() ? stream : nullptr) {}
-    ~StreamClaim() {
+    ~StreamClaim() noexcept ANIRA_NONBLOCKING {
         if (m_stream != nullptr) { m_stream->release_submit(); }
     }
     StreamClaim(const StreamClaim&) = delete;
@@ -1144,7 +1144,7 @@ void continue_stream(const JobForm& form,
     record.m_stream_start = plan.m_first;
     record.m_stream_origin = plan.m_origin;
     record.m_data_end = plan.m_data_end;
-    record.m_stream_extent = plan.m_stream_end;
+    record.m_stream_end = plan.m_stream_end;
     const int64_t begin = plan.m_data_end - record.m_anchor_extent;
     uint32_t copies = 0;
     for (size_t i = 0; i < form.m_inputs.size(); ++i) {
@@ -1159,7 +1159,7 @@ void continue_stream(const JobForm& form,
     for (size_t o = 0; o < form.m_outputs.size(); ++o) {
         const JobSlot& slot = form.m_outputs[o];
         if (!slot.streamed()) { continue; }
-        record.m_trim[o] =
+        record.m_destination_start[o] =
             destination_origin(slot, stream_trim(slot, o, stream, options, plan.m_first_job), plan);
     }
 }
@@ -1416,10 +1416,10 @@ anira_status ANIRA_CALL anira_handler_submit(anira_handler* handler,
         record.m_plan_slot = plan;
         // The job's windows: one for a job without a Streamed anchor.
         record.m_anchor_extent = windows.m_extent;
-        record.m_stream_extent = windows.m_stream;
+        record.m_stream_end = windows.m_stream;
         record.m_full_hop = windows.m_full_hop;
         record.m_last_hop = windows.m_last_hop;
-        record.m_continued = continued;
+        record.m_ring_inputs = continued;
         record.m_no_window.store(continued && stream_plan.m_windows == 0,
                                  std::memory_order::relaxed);
         record.m_stream_start = 0;
@@ -1449,13 +1449,16 @@ anira_status ANIRA_CALL anira_handler_submit(anira_handler* handler,
         // destination's capacity fails too, nothing written (D4's rule; its windows are known
         // here). Either ends FAILED at its start (JobTable::run), on the thread that ends jobs,
         // never inside this call.
-        const JobError failed = unconsumed                  ? JobError::ExtensionUnconsumed
-                                : short_destination.m_short ? JobError::Capacity
-                                                            : JobError::None;
-        record.m_error_status.store(unconsumed                  ? ANIRA_ERROR_EXTENSION_UNCONSUMED
-                                    : short_destination.m_short ? ANIRA_ERROR_CAPACITY
-                                                                : ANIRA_OK,
-                                    std::memory_order::relaxed);
+        JobError failed = JobError::None;
+        anira_status failed_status = ANIRA_OK;
+        if (unconsumed) {
+            failed = JobError::ExtensionUnconsumed;
+            failed_status = ANIRA_ERROR_EXTENSION_UNCONSUMED;
+        } else if (short_destination.m_short) {
+            failed = JobError::Capacity;
+            failed_status = ANIRA_ERROR_CAPACITY;
+        }
+        record.m_error_status.store(failed_status, std::memory_order::relaxed);
         if (failed == JobError::Capacity) {
             record.m_error_slot.store(short_destination.m_slot, std::memory_order::relaxed);
             record.m_error_axis.store(short_destination.m_axis, std::memory_order::relaxed);

@@ -46,6 +46,7 @@
 namespace anira::scheduler {
 
 struct JobForm;
+struct JobSlot;
 
 /**
  * @brief The stream of an Async handler's continued jobs: its rings and its cursors (see the
@@ -170,20 +171,15 @@ public:
     anira_tensor view(size_t i, int64_t begin, int64_t end) const noexcept ANIRA_NONBLOCKING;
 
 private:
-    /// One Streamed input slot's ring.
+    /// One Streamed input slot's ring: its slot (the form's: dtype, extents, Time axis, overlap,
+    /// ratio) and its memory.
     struct Ring {
+        const JobSlot* m_slot = nullptr;       ///< null: no ring
         std::unique_ptr<std::byte[]> m_bytes;  // NOLINT(modernize-avoid-c-arrays) sized once
-        int64_t m_frames = 0;                  ///< its frames (Time positions); 0: no ring
+        int64_t m_frames = 0;                  ///< its frames (Time positions)
         int64_t m_mirror = 0;                  ///< the frames mirrored behind them
         int64_t m_frame_elements = 0;          ///< the elements of one frame
         size_t m_element_size = 0;
-        anira_dtype m_dtype = 0;
-        uint32_t m_ndim = 0;
-        size_t m_time_axis = 0;
-        std::vector<int64_t> m_dims;  ///< the spec's extents (the Time axis's unused)
-        int64_t m_overlap = 0;
-        int64_t m_ratio_num = 1;
-        int64_t m_ratio_den = 1;
     };
     /// A continued job with windows, which may read a ring: its ticket's slot and generation,
     /// its first window's start.
@@ -193,19 +189,18 @@ private:
         int64_t m_first = 0;
     };
 
-    /// `count` frames of a ring from frame `frame` on (no wrap) as a tensor of the slot.
-    static anira_tensor region(const Ring& ring,
-                               int64_t frame,
-                               int64_t count) noexcept ANIRA_NONBLOCKING;
+    /// A run of `count` frames of a ring from frame `frame` on (no wrap), as a tensor of its
+    /// slot.
+    static anira_tensor frame_run(const Ring& ring,
+                                  int64_t frame,
+                                  int64_t count) noexcept ANIRA_NONBLOCKING;
     /// Where a stream that starts begins: the end of the stream before it, its data's, on the
     /// anchor's smallest hop's grid (every Streamed slot's ratio denominator divides each legal
     /// hop). No window of a stream before it reads there: its reads end at its data's end, the
     /// zero windows of its flush aside.
     int64_t restart() const noexcept ANIRA_NONBLOCKING;
-    /// A slot's positions at the anchor's stream position `anchor`.
-    static int64_t at(const Ring& ring, int64_t anchor) noexcept ANIRA_NONBLOCKING {
-        return (anchor / ring.m_ratio_den) * ring.m_ratio_num;
-    }
+    /// A ring's positions at the anchor's stream position `anchor` (JobSlot::at_anchor).
+    static int64_t at(const Ring& ring, int64_t anchor) noexcept ANIRA_NONBLOCKING;
 
     const JobForm& m_form;
     std::vector<Ring> m_rings;
