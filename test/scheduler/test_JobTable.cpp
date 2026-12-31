@@ -785,6 +785,62 @@ TEST(JobTable, ADroppedJobsWindowsLeftAreClaimedAtOnce) {
     }
 }
 
+// Under ANIRA_LATE_DROP the claim of a job's window 0 is its admission (#355): a job whose plan's
+// figure says it would end past its deadline (now + figure * ceil(windows / parallel)) has every
+// window claimed at once, each skipped by its run; one that would end within it, one without a
+// figure, and every job under ANIRA_LATE_FINISH claim one window, and the claim of a later window
+// never estimates again.
+TEST(JobTable, AJobAdmissionRefusesAtWindow0IsClaimedWhole) {
+    for (const anira_late_policy on_late : {ANIRA_LATE_DROP, ANIRA_LATE_FINISH}) {
+        for (const uint32_t parallel : {1U, 2U}) {
+            SCOPED_TRACE(testing::Message() << on_late << " parallel " << parallel);
+            JobTable table(JobForm{.m_on_late = on_late}, parallel, 8, 1);
+            const auto chunk = chunk_of_nothing();
+            // 4 windows of a 1000 ms figure: 4 s at parallel 1, 2 s at parallel 2.
+            struct Case {
+                double m_figure_ms;
+                double m_ahead_ms;  ///< the deadline, from now
+                bool m_refused_alone;
+                bool m_refused_two;
+            };
+            for (const Case job : {Case{.m_figure_ms = -1.0,
+                                        .m_ahead_ms = 1000.0,
+                                        .m_refused_alone = false,
+                                        .m_refused_two = false},
+                                   Case{.m_figure_ms = 1000.0,
+                                        .m_ahead_ms = 3000.0,
+                                        .m_refused_alone = true,
+                                        .m_refused_two = false},
+                                   Case{.m_figure_ms = 1000.0,
+                                        .m_ahead_ms = 1000.0,
+                                        .m_refused_alone = true,
+                                        .m_refused_two = true},
+                                   Case{.m_figure_ms = 1000.0,
+                                        .m_ahead_ms = 60000.0,
+                                        .m_refused_alone = false,
+                                        .m_refused_two = false}}) {
+                SCOPED_TRACE(testing::Message() << job.m_figure_ms << " ms, " << job.m_ahead_ms);
+                const anira_ticket ticket = submit_windows(table, 4);
+                const uint32_t slot = JobTable::slot_of(ticket);
+                const uint32_t generation = JobTable::generation_of(ticket);
+                table.record(slot).m_figure_ms.store(job.m_figure_ms);
+                table.record(slot).m_deadline_ms.store(anira_now_ms() + job.m_ahead_ms);
+                const bool refused = on_late == ANIRA_LATE_DROP &&
+                                     (parallel == 1 ? job.m_refused_alone : job.m_refused_two);
+                const anira::scheduler::WindowClaim first =
+                    table.claim_windows(slot, generation, *chunk);
+                EXPECT_EQ(first.m_first, 0U);
+                EXPECT_EQ(first.m_count, refused ? 4U : 1U);
+                EXPECT_EQ(first.m_last, refused);
+                if (refused) { continue; }
+                // Admitted: a later claim does not estimate again, whatever the figure says now.
+                table.record(slot).m_figure_ms.store(1.0e9);
+                EXPECT_EQ(table.claim_windows(slot, generation, *chunk).m_count, 1U);
+            }
+        }
+    }
+}
+
 // The done prefix of a running job: the windows claimed, at most the smallest window a chunk
 // still runs, at most the smallest that did not complete; a job none of whose windows a pick
 // claimed has none, and a quiesce that finds none claimed ends it CANCELLED at once, without a
