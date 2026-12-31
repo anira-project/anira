@@ -5383,10 +5383,13 @@ public:
      * Beside an Async handler's jobs (prepared under an Async contract) the call builds the new
      * plans as that prepare builds the handler's: the models load as the handler's own loads,
      * each plan's binding of the jobs' slots is decided and checked, the engines' prepares see
-     * ANIRA_PREPARE_LIVE, and the jobs in flight run on, none waited for. No warm-up pass runs in
-     * this pre-release, as at an Async prepare: the new rows say ANIRA_RT_UNMEASURED. A job whose
-     * options choose the new variant (ext::JobVariant, ext::JobBackend) may be submitted from the
-     * call's return.
+     * ANIRA_PREPARE_LIVE, and the jobs in flight run on, none waited for. Under a contract
+     * deadline a fixed-shape form's new plans are warmed up as that prepare warms the handler's
+     * up, by a pass on a session of the call's own (its inferences ahead of the playing jobs
+     * queued, one at a time, no processor's inference hook: the figure takes on the hooks'
+     * times at the prepare), and admission reads their figure; without one, or for a dynamic
+     * form, the new rows say ANIRA_RT_UNMEASURED. A job whose options choose the new variant
+     * (ext::JobVariant, ext::JobBackend) may be submitted from the call's return.
      * @throws Error with the status and the reason, and the handler as it was (nothing is
      * published, everything the call built is released): ANIRA_ERROR_CONFIG for a rule the
      * model breaks, a form other than the handler's (the message names the variant, the slot
@@ -5398,8 +5401,10 @@ public:
      * the block), what a load or an engine's prepare failed with
      * (ANIRA_ERROR_NO_SUCH_FILE, ANIRA_ERROR_MODEL_LOAD, ANIRA_ERROR_ENGINE),
      * ANIRA_ERROR_EDGE_UNREACHABLE when no plan of the variant is within the contract's edge
-     * cost, and ANIRA_ERROR_INVALID_STATE when the warm-up finds no inference thread inside its
-     * loop (beside a worker stream). ANIRA_ERROR_INVALID_STATE too when called from inside a
+     * cost, ANIRA_ERROR_ENGINE when an inference of the warm-up fails, and
+     * ANIRA_ERROR_INVALID_STATE when the warm-up finds no inference thread inside its loop
+     * (beside a worker stream, or under an Async contract with a deadline no thread that takes
+     * the handler's class of work). ANIRA_ERROR_INVALID_STATE too when called from inside a
      * callback of a control entry of this handler, from inside one of its driver-thread
      * entries (a processor's phase or hook, the miss callback), or on an inference thread inside
      * a chunk of its session (a processor's inference hook, an engine's process).

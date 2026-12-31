@@ -1621,8 +1621,10 @@ ANIRA_API anira_status ANIRA_CALL anira_handler_set_backend(anira_handler* handl
  *         registered engine's prepare returned, ANIRA_ERROR_EDGE_UNREACHABLE when no plan of
  *         the variant is within the contract's edge cost, ANIRA_ERROR_ENGINE when an inference
  *         of the warm-up fails, and ANIRA_ERROR_INVALID_STATE when the warm-up finds no
- *         inference thread inside its loop (beside a worker stream) or an inference of it does
- *         not complete within 10 s.
+ *         inference thread inside its loop (beside a worker stream, or under an Async contract
+ *         with a deadline no thread that takes the handler's class of work, the error naming
+ *         the new plan by its index and by the call's own session's) or an inference of it does
+ *         not complete within 10 s (an Async handler's pass has no time limit).
  * @par Thread contract
  * [main-thread]
  * @since ABI 0.4

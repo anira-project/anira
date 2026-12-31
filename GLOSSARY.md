@@ -106,12 +106,6 @@ inference over its Buffer, Static and State tensors; a job with one is a whole s
 into windows. anira binds a tensor (a window of it) in place or stages it.
 _Avoid_: request, task, offline chunk
 
-**Chunk**:
-The work of one inference, the unit an inference thread takes off the run list and runs: a Hard
-stream's window of samples, or a job's inference (a window of a Streamed job), on one of the
-session's pool of chunk structs (its storage, its descriptors and its completion word).
-_Avoid_: block (the host's unit of a stream), job (a host's unit of Async work), task
-
 **Window (of a job)**:
 One inference of a job with a Streamed tensor: the anchor's hop at its stream position, each
 Streamed tensor's hop plus its overlap by its time ratio, at the largest legal hop under the
