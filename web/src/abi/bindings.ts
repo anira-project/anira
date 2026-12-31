@@ -308,6 +308,7 @@ export interface AbiModule {
   _anira_em_context_config_set_worker_module(_0: number, _1: number, _2: number): number
   _anira_em_inference_threads_in_loop(): number
   _anira_em_inference_thread_boot_failure(): number
+  _anira_em_handler_end_word(_0: number): number
   _anira_em_audio_node_create(_0: number, _1: number, _2: number, _3: number, _4: number, _5: number, _6: number, _7: number, _8: number, _9: number, _10: number, _11: number, _12: number, _13: number, _14: number): number
   _anira_em_audio_node_set_static_input(_0: number, _1: number, _2: number, _3: number, _4: number): number
   _anira_em_audio_node_prepare(_0: number, _1: number, _2: number): number
@@ -9391,6 +9392,32 @@ export class AniraBindings {
   anira_em_inference_thread_boot_failure(): string | null {
     const m = this.module
     return readCString(m, m._anira_em_inference_thread_boot_failure())
+  }
+
+  /**
+   * The handler's end word: a 32-bit counter in the module's shared memory that the
+   * thread which ends one of the handler's jobs (an inference Worker, or a thread that
+   * pumps the inference with anira_inference_thread_execute; anira_handler_ticket_cancel
+   * never ends one itself) increments, wrapping, behind the job's end, and then notifies
+   * every waiter on (memory.atomic.notify: wait-free, no message, legal on a Worker and
+   * in the worklet). A page waits on it with Atomics.waitAsync on the main thread, which
+   * may not block, and then reads anira_handler_ended: the word says that an end
+   * happened, never which, and an end that comes between a read of the word and the wait
+   * changes it, so a waiter that compares against the value it read before its look at
+   * anira_handler_ended loses none. The word belongs to the handler for its life, across
+   * its prepares; it starts at 0. The jobs a prepare or a destroy of the handler ends
+   * without a wake (the queued ones, anira_handler_prepare) do not move it. The web
+   * package's end pump waits on it (InferenceHandler.submit, Ticket.done); natively
+   * anira_handler_wait_ended is the wait, and this entry does not exist.
+   *
+   * @param handler The handler.
+   * @returns The word's address, 4-byte aligned, valid until the handler's destroy; NULL
+   *   for a NULL handler.
+   * Thread: [thread-safe] [callback-safe] ANIRA_NONBLOCKING
+   */
+  anira_em_handler_end_word(handler: number): number {
+    const m = this.module
+    return m._anira_em_handler_end_word(handler) >>> 0
   }
 
   /**

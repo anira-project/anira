@@ -12951,6 +12951,25 @@
         },
         {
           "kind": "function",
+          "name": "anira_em_handler_end_word",
+          "returns": "const uint32_t*",
+          "params": [
+            {
+              "type": "const anira_handler*",
+              "name": "handler",
+              "doc": "The handler."
+            }
+          ],
+          "thread": "thread-safe",
+          "callback_safe": true,
+          "nonblocking": true,
+          "status": "promised",
+          "since": "0.5",
+          "doc": "The handler's end word: a 32-bit counter in the module's shared memory that the thread which ends one of the handler's jobs (an inference Worker, or a thread that pumps the inference with anira_inference_thread_execute; anira_handler_ticket_cancel never ends one itself) increments, wrapping, behind the job's end, and then notifies every waiter on (memory.atomic.notify: wait-free, no message, legal on a Worker and in the worklet). A page waits on it with Atomics.waitAsync on the main thread, which may not block, and then reads anira_handler_ended: the word says that an end happened, never which, and an end that comes between a read of the word and the wait changes it, so a waiter that compares against the value it read before its look at anira_handler_ended loses none. The word belongs to the handler for its life, across its prepares; it starts at 0. The jobs a prepare or a destroy of the handler ends without a wake (the queued ones, anira_handler_prepare) do not move it. The web package's end pump waits on it (InferenceHandler.submit, Ticket.done); natively anira_handler_wait_ended is the wait, and this entry does not exist.",
+          "return_doc": "The word's address, 4-byte aligned, valid until the handler's destroy; NULL for a NULL handler."
+        },
+        {
+          "kind": "function",
           "name": "anira_em_audio_node_create",
           "returns": "anira_status",
           "params": [

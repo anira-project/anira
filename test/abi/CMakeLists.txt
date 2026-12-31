@@ -72,6 +72,9 @@
 #                         module that promises real-time safety, its warm-up pass on the calling
 #                         thread, its stream against the same engine's worker stream, and auto's
 #                         choice with and without the promise
+#   anira_em_jobs         Async jobs on a pool of two Wasm Workers: the handler's end word that
+#                         every end moves and notifies (a waiter of the test's woken by it),
+#                         anira_handler_ended behind it, a cancel's end, and on_end refused
 # and the further node gates described where they are defined below. Each gate that runs
 # threads links em_gate.pre.js: an abort, or an error no code of a Worker catches, on any of
 # its threads ends the process with a failure.
@@ -454,6 +457,26 @@ if(_abi_on_wasm)
         -sEXIT_RUNTIME=1
         -sASSERTIONS=1
         -sNO_DISABLE_EXCEPTION_CATCHING)
+    # Async jobs on WebAssembly (#361): a C engine of the module on a pool of two Wasm Workers;
+    # the handler's end word (anira_em_handler_end_word) that every end moves and notifies, a
+    # waiter of the test's own woken by it, anira_handler_ended behind it, and the refusal of an
+    # on_end function there.
+    add_executable(anira_em_jobs em_jobs.c)
+    anira_abi_consumer_target(anira_em_jobs C)
+    target_link_libraries(anira_em_jobs PRIVATE anira::anira)
+    set_target_properties(anira_em_jobs PROPERTIES LINKER_LANGUAGE CXX JOB_POOL_LINK anira_wasm_link)
+    target_link_options(anira_em_jobs PRIVATE
+        -pthread
+        -sWASM_WORKERS
+        -sAUDIO_WORKLET
+        -sENVIRONMENT=node
+        -sINITIAL_MEMORY=268435456
+        -sALLOW_MEMORY_GROWTH=0
+        -sMALLOC=emmalloc
+        -sSTACK_SIZE=8388608
+        -sEXIT_RUNTIME=1
+        -sASSERTIONS=1
+        -sNO_DISABLE_EXCEPTION_CATCHING)
     # The last phase of the library's Backoff (src/utils/Backoff.h) on a Wasm Worker, which is
     # no pthread, and on the main thread: the private header compiled alone, no library, with
     # Emscripten's assertions, which abort a Wasm Worker inside the libc's sleep. C++ that this
@@ -476,7 +499,7 @@ if(_abi_on_wasm)
     set(_gate_pre_js "${CMAKE_CURRENT_SOURCE_DIR}/em_gate.pre.js")
     foreach(_gate IN ITEMS anira_em_smoke anira_em_smoke_thread anira_em_mutex anira_em_pool
             anira_em_console anira_em_runtime anira_em_oom anira_em_driver_wait anira_em_backoff
-            anira_em_inline)
+            anira_em_inline anira_em_jobs)
         target_link_options(${_gate} PRIVATE "--pre-js=${_gate_pre_js}")
         set_property(TARGET ${_gate} APPEND PROPERTY LINK_DEPENDS "${_gate_pre_js}")
     endforeach()
@@ -500,9 +523,10 @@ if(_abi_on_wasm)
         COMMAND "${CMAKE_CROSSCOMPILING_EMULATOR}" $<TARGET_FILE:anira_em_driver_wait>
         COMMAND "${CMAKE_CROSSCOMPILING_EMULATOR}" $<TARGET_FILE:anira_em_backoff>
         COMMAND "${CMAKE_CROSSCOMPILING_EMULATOR}" $<TARGET_FILE:anira_em_inline>
+        COMMAND "${CMAKE_CROSSCOMPILING_EMULATOR}" $<TARGET_FILE:anira_em_jobs>
         DEPENDS anira_abi_layout anira_em_smoke anira_em_smoke_thread anira_em_mutex anira_em_pool
             anira_em_console anira_em_runtime anira_em_oom anira_em_driver_wait anira_em_backoff
-            anira_em_inline
+            anira_em_inline anira_em_jobs
         COMMENT "Running the WebAssembly ABI gates under node: the layout table and the anira_em.h smoke"
         VERBATIM)
     return()

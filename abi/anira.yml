@@ -6184,6 +6184,18 @@ headers:
         doc: "Why an inference thread's boot failed: the first Wasm Worker anira started (a thread group's or a user-driven one) whose worker module failed to import, or whose scope registry's boot rejected (a JavaScript engine's init threw), since the module started or the thread groups last stopped. The Worker still enters its loop, without what the module defines; it records the failure before it does, so a host that sees the count of anira_em_inference_threads_in_loop reach anira_num_realtime_threads plus anira_num_normal_threads sees the failure of every Worker counted there. Kept until the thread groups stop (the last context destroyed, its sessions gone), when it is forgotten and the next groups' Workers boot afresh; a Worker whose boot a stop cancelled records nothing. While one is recorded, anira_handler_prepare refuses a handler whose session runs on the inference threads (worker execution, the only one of a JavaScript engine) with ANIRA_ERROR_INVALID_STATE and this text, before its warm-up and before any inference; Context.ready() of the web package rejects with it."
         return_doc: "NULL while no boot failed; else the message, UTF-8 in static storage, at most 1023 bytes (a longer one cut at a character): \"the inference Worker module <url> failed to load: <error>\" or \"the inference Worker module <url> failed its boot: the JavaScript engine '<id>' failed its init: <error>\" (<url> \"(none)\" for a context without a worker module). Valid until the thread groups stop: copy it."
       - kind: function
+        name: anira_em_handler_end_word
+        returns: const uint32_t*
+        params:
+          - {type: const anira_handler*, name: handler, doc: "The handler."}
+        thread: thread-safe
+        callback_safe: true
+        nonblocking: true
+        status: promised
+        since: "0.5"
+        doc: "The handler's end word: a 32-bit counter in the module's shared memory that the thread which ends one of the handler's jobs (an inference Worker, or a thread that pumps the inference with anira_inference_thread_execute; anira_handler_ticket_cancel never ends one itself) increments, wrapping, behind the job's end, and then notifies every waiter on (memory.atomic.notify: wait-free, no message, legal on a Worker and in the worklet). A page waits on it with Atomics.waitAsync on the main thread, which may not block, and then reads anira_handler_ended: the word says that an end happened, never which, and an end that comes between a read of the word and the wait changes it, so a waiter that compares against the value it read before its look at anira_handler_ended loses none. The word belongs to the handler for its life, across its prepares; it starts at 0. The jobs a prepare or a destroy of the handler ends without a wake (the queued ones, anira_handler_prepare) do not move it. The web package's end pump waits on it (InferenceHandler.submit, Ticket.done); natively anira_handler_wait_ended is the wait, and this entry does not exist."
+        return_doc: "The word's address, 4-byte aligned, valid until the handler's destroy; NULL for a NULL handler."
+      - kind: function
         name: anira_em_audio_node_create
         returns: anira_status
         params:
