@@ -1617,7 +1617,13 @@ TEST(AbiHybrid, TheLatencyOfACallOfSeveralBatchesIsTheCalculators) {
         << "one batch would fit the ratio's half";
     const std::vector<size_t> blocks(16, k_eight);
     stream(handler.m_handler, blocks);
-    EXPECT_EQ(engine.m_calls.load(), static_cast<int>(8 * blocks.size()));
+    // The last call's second batch is collected one call later (d = 1) and no call follows the
+    // last block, so its inferences may still run when stream() returns (TSan's leg read 127 once,
+    // #340): every call ran its eight once they are done, and none ran more.
+    const auto all = static_cast<int>(8 * blocks.size());
+    EXPECT_TRUE(wait_until([&engine, all] { return engine.m_calls.load() >= all; }))
+        << engine.m_calls.load() << " calls of " << all;
+    EXPECT_EQ(engine.m_calls.load(), all);
 }
 
 // ---- an offer's paths of instance-aware dispatch (#197) ---------------------------------------
