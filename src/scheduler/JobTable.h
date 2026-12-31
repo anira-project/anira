@@ -710,6 +710,11 @@ public:
     bool warm_up_ended() const noexcept {
         return m_warm_up.m_ended.load(std::memory_order::acquire);
     }
+    /// Whether a thread took the armed inference (it runs to its end there, whatever the threads
+    /// of the class do meanwhile).
+    bool warm_up_taken() const noexcept {
+        return m_warm_up.m_taken.load(std::memory_order::acquire);
+    }
     /// The times of the inference that ended (warm_up_ended()): its whole and its two hooks'.
     const InferenceTimes& warm_up_times() const noexcept { return m_warm_up.m_times; }
     /// Whether that inference failed (a hook or the engine; the inference logged why).
@@ -1007,6 +1012,8 @@ private:
         size_t m_alignment = 0;
         InferenceTimes m_times;
         bool m_failed = false;
+        /// The reference was taken: its inference runs to its end on the thread that took it.
+        std::atomic<bool> m_taken{false};
         std::atomic<bool> m_ended{false};
     };
 

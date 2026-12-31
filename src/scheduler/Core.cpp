@@ -2967,8 +2967,10 @@ InferenceTimes Core::warm_up_job(const std::shared_ptr<SessionElement>& session,
     // for slowness. Only threads lost while it waits end the wait.
     detail::Backoff backoff;
     while (!jobs.warm_up_ended()) {
-        // The reference stays the session's: its quiesce pops it unrun.
-        if (!loop_serves(existing_state().m_lists, session->m_work_class)) {
+        // Until a thread takes it, a thread that serves the class must be in its loop (else the
+        // reference stays the session's: its quiesce pops it unrun); a taken one runs to its end.
+        if (!jobs.warm_up_taken() &&
+            !loop_serves(existing_state().m_lists, session->m_work_class)) {
             throw StatusError(ANIRA_ERROR_INVALID_STATE,
                               "the warm-up inference of plan " + std::to_string(plan) +
                                   " lost its inference threads: none that serves the handler's "

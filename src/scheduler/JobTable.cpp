@@ -1196,6 +1196,7 @@ void JobTable::arm_warm_up(uint32_t plan, SessionElement::PlanSlot* slot) noexce
     m_warm_up.m_times = InferenceTimes{};
     m_warm_up.m_failed = false;
     // Relaxed: the push of the reference behind it publishes the seat to its taker.
+    m_warm_up.m_taken.store(false, std::memory_order::relaxed);
     m_warm_up.m_ended.store(false, std::memory_order::relaxed);
 }
 
@@ -1204,6 +1205,8 @@ SessionElement::PlanSlot* JobTable::run_warm_up(SessionElement& session,
                                                 uint32_t executor,
                                                 engine::StopSignal stop) noexcept {
     WarmUpSeat& seat = m_warm_up;
+    // Taken: the control thread waits for its end from here on, whatever the class's threads do.
+    seat.m_taken.store(true, std::memory_order::release);
     // The run's own count on the plan's slot, which the caller gives back behind the model's
     // instance, as for a job's window; the chunk takes the plan and that count.
     SessionElement::PlanSlot* const plan = seat.m_slot;

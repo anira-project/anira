@@ -56,6 +56,16 @@ std::atomic<unsigned int> s_num_loops{0};
 // NORMAL list's semaphore): what a NORMAL Async handler's warm-up pass counts on while NORMAL
 // units go to that semaphore (RunLists::route).
 std::atomic<unsigned int> s_num_normal_only_loops{0};
+
+/// The counts of a thread that leaves its loop: the loops, the REALTIME takers' (`realtime`), the
+/// threads that take NORMAL work alone (`normal_only`). Once per entry: the loop guard's
+/// destructor, or the termination of a Worker that did not leave (InferenceThread::stop).
+void leave_loop_counts(bool realtime, bool normal_only) noexcept {
+    if (normal_only) { s_num_normal_only_loops.fetch_sub(1, std::memory_order::acq_rel); }
+    if (realtime) { s_num_loop_active.fetch_sub(1, std::memory_order::acq_rel); }
+    s_num_loops.fetch_sub(1, std::memory_order::acq_rel);
+}
+
 // Process-wide count of inferences in flight: a thread holds one from its pick of a chunk to
 // the chunk's end (InferenceThread::run_taken), idle threads none. The unload hook waits on it.
 std::atomic<unsigned int> s_num_in_flight{0};
@@ -279,7 +289,14 @@ void InferenceThread::stop() {
                 break;
             }
         }
-        em::terminate_worker(worker, em::has_left(worker));
+        const bool left = em::has_left(worker);
+        em::terminate_worker(worker, left);
+        // Terminated inside its loop, the Worker never runs its loop guard's destructor: its
+        // counts drop here, once (the guard's destructor and this exchange the one in-loop mark),
+        // so that no wait and no warm-up counts on a thread that is gone.
+        if (!left && m_in_loop.exchange(false, std::memory_order::acq_rel)) {
+            leave_loop_counts(takes_realtime_work(), takes_normal_work() && !takes_realtime_work());
+        }
     }
     if (m_is_running.exchange(false, std::memory_order::acq_rel) && takes_realtime_work()) {
         s_num_active_threads.fetch_sub(1, std::memory_order::relaxed);
@@ -449,10 +466,11 @@ void InferenceThread::run_loop() {
             m_in_loop.store(true, std::memory_order::release);
         }
         ~LoopGuard() {
-            if (m_normal_only) { s_num_normal_only_loops.fetch_sub(1, std::memory_order::acq_rel); }
-            if (m_counted) { s_num_loop_active.fetch_sub(1, std::memory_order::acq_rel); }
-            s_num_loops.fetch_sub(1, std::memory_order::acq_rel);
-            m_in_loop.store(false, std::memory_order::release);
+            // The counts drop once: here, or (WebAssembly) at the termination of a Worker that
+            // did not leave its loop, whichever clears the in-loop mark first (stop()).
+            if (m_in_loop.exchange(false, std::memory_order::acq_rel)) {
+                leave_loop_counts(m_counted, m_normal_only);
+            }
             m_has_exited.store(true, std::memory_order::release);
         }
         LoopGuard(const LoopGuard&) = delete;
