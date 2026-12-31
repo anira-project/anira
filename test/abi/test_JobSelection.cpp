@@ -33,6 +33,7 @@
 #include "../support/rtsan_disabled.h"
 #include "capi/backend_id.h"
 #include "capi/handler.h"
+#include "capi/selection.h"
 #include "handler_support.h"
 #include "scheduler/JobTable.h"
 #include "scheduler/SessionElement.h"
@@ -376,6 +377,39 @@ TEST(AbiJobSelection, APlanOnACustomProviderKeepsItsNameUnderAnEdgeCost) {
     ASSERT_GE(variant1_npu, 0);
     ASSERT_EQ(anira_handler_set_plan(rig.h(), static_cast<uint32_t>(variant1_npu)), ANIRA_OK);
     EXPECT_EQ(run_job(rig.h(), nullptr).m_factor, 64.0F);
+}
+
+// A session's plan table read as rows (white-box): a slot as a ready row of its variant and
+// backend, an entry a removal emptied (NULL) as a removed row, which no query matches, so the
+// resolver passes it over. A prepared Async handler meets no such entry in this pre-release (its
+// variants change while it is unprepared alone); a live removal (#359) leaves one.
+TEST(AbiJobSelection, AnEmptiedEntryOfThePlanTableReadsAsARemovedRow) {
+    const anira_plan_info removed = anira::capi::plan_row(nullptr);
+    EXPECT_EQ(removed.state, static_cast<uint32_t>(ANIRA_PLAN_REMOVED));
+    const anira_plan_query every = ANIRA_PLAN_QUERY_INIT;
+    EXPECT_FALSE(anira::capi::matches(removed, every));
+    anira::SessionElement::PlanSlot slot;
+    slot.m_variant = 3;
+    slot.m_engine = ANIRA_ENGINE_CUSTOM;
+    slot.m_engine_id = k_engine;
+    slot.m_provider = ANIRA_PROVIDER_CUSTOM;
+    slot.m_provider_id = k_npu;
+    const anira_plan_info row = anira::capi::plan_row(&slot);
+    EXPECT_EQ(row.state, static_cast<uint32_t>(ANIRA_PLAN_READY));
+    EXPECT_EQ(row.variant, 3U);
+    EXPECT_EQ(row.engine, static_cast<uint32_t>(ANIRA_ENGINE_CUSTOM));
+    EXPECT_STREQ(row.engine_id, k_engine);
+    EXPECT_EQ(row.provider, static_cast<uint32_t>(ANIRA_PROVIDER_CUSTOM));
+    EXPECT_STREQ(row.provider_id, k_npu);
+    const std::vector<anira::SessionElement::PlanSlot*> table{nullptr, &slot};
+    anira_plan_query query = ANIRA_PLAN_QUERY_INIT;
+    query.variant = 3;
+    query.backend = candidate(k_engine, k_npu);
+    uint32_t plan = 0;
+    ASSERT_TRUE(anira::capi::resolve_plan(table, query, plan));
+    EXPECT_EQ(plan, 1U) << "the emptied entry is passed over";
+    query.variant = 2;
+    EXPECT_FALSE(anira::capi::resolve_plan(table, query, plan));
 }
 
 // ============================================================================================

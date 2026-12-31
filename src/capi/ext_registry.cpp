@@ -329,7 +329,7 @@ bool parse_set_backend(const nlohmann::json& node,
 }
 
 // ---- the "job_variant" row (version 1) ---------------------------------------------------
-// A job's own variant, consumed by anira_handler_submit (selection.h).
+// A job's own variant, consumed by anira_handler_submit (ticket.cpp, job_choice).
 
 void job_variant_fix_header(JobVariantPayload& payload) {
     payload.m_hdr.header.struct_size = sizeof(anira_ext_job_variant);
@@ -390,7 +390,7 @@ std::string job_variant_to_json(const void* payload) {
 }
 
 // ---- the "job_backend" row (version 1) ---------------------------------------------------
-// A job's own backend, consumed by anira_handler_submit (selection.h).
+// A job's own backend, consumed by anira_handler_submit (ticket.cpp, job_choice).
 
 void* job_backend_clone(const anira_ext_header* header) {
     auto* payload = new JobBackendPayload();
