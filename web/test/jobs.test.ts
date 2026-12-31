@@ -1,0 +1,744 @@
+// Async jobs from a page (src/InferenceHandler.ts, src/Ticket.ts, src/Tensor.ts,
+// src/JobOptions.ts), the web twins of anira::InferenceHandler::submit, anira::Ticket,
+// anira::JobOptionsHandle and the tensors: submit hands the job to the C entry and returns a
+// Ticket whose done settles once a Worker has ended the job; the handler's end pump waits on its
+// end word with Atomics.waitAsync (one wait armed per handler), lists the ended tickets, reads
+// each job's record, closes its ticket and resolves done; the job borrows its tensors until then.
+// A stand-in module whose job table lies in shared memory, and a node worker_threads Worker that
+// runs the jobs as an inference Worker does: it doubles each job's input into its output, ends the
+// job, then increments the end word and notifies it. The C side of the word (that an inference
+// Worker's end moves and notifies it, ended behind it, on_end refused) is the node gate
+// test/abi/em_jobs.c's.
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import { Worker } from 'node:worker_threads'
+import { AniraBindings, type AbiModule } from '../src/abi/bindings'
+import {
+  ANIRA_DTYPE_F32,
+  anira_job_stream,
+  anira_pad_policy,
+  anira_status,
+  anira_ticket_status,
+} from '../src/abi/enums'
+import { AniraError } from '../src/AniraError'
+import type { Context } from '../src/Context'
+import type { ContractHandle } from '../src/ContractHandle'
+import { InferenceHandler } from '../src/InferenceHandler'
+import { JobOptionsHandle } from '../src/JobOptions'
+import type { Pipeline } from '../src/Pipeline'
+import { Tensor } from '../src/Tensor'
+
+const HANDLER = 55
+const ELEMENTS = 4
+// The shared layout of the stand-in: the end word, the word that wakes the Worker (a submit, a
+// gate change, the quit), the Worker's gate, the quit flag, the count of ends, then the slots.
+const L = {
+  WORD: 64,
+  SUBMIT: 68,
+  GATE: 72,
+  QUIT: 76,
+  ORDER: 80,
+  SLOTS: 256,
+  SLOT: 32,
+  MAX: 8,
+  HEAP: 4096,
+}
+// A slot: state (0 free, 1 pending, 2 ended), status, input, output, elements, cancel, end
+// order, generation.
+const STATE = 0
+const STATUS = 4
+const INPUT = 8
+const OUTPUT = 12
+const COUNT = 16
+const CANCEL = 20
+const ORDER = 24
+const GENERATION = 28
+
+// The Worker: asleep on the submit word; while its gate is open it runs every pending slot
+// (doubles the input, or skips a cancelled one), ends it, then moves the end word and notifies.
+const WORKER = `
+const { workerData } = require('node:worker_threads')
+const { buffer, L } = workerData
+const i32 = new Int32Array(buffer)
+const f32 = new Float32Array(buffer)
+const at = (byte) => byte >>> 2
+for (;;) {
+  const seen = Atomics.load(i32, at(L.SUBMIT))
+  if (Atomics.load(i32, at(L.QUIT)) !== 0) break
+  if (Atomics.load(i32, at(L.GATE)) !== 0) {
+    for (let slot = 0; slot < L.MAX; ++slot) {
+      const s = L.SLOTS + slot * L.SLOT
+      if (Atomics.load(i32, at(s)) !== 1) continue
+      const cancelled = Atomics.load(i32, at(s + 20)) !== 0
+      if (!cancelled) {
+        const input = i32[at(s + 8)]
+        const output = i32[at(s + 12)]
+        for (let k = 0; k < i32[at(s + 16)]; ++k) f32[at(output) + k] = 2 * f32[at(input) + k]
+      }
+      i32[at(s + 4)] = cancelled ? 3 : 1
+      i32[at(s + 24)] = Atomics.add(i32, at(L.ORDER), 1) + 1
+      Atomics.store(i32, at(s), 2)
+      Atomics.add(i32, at(L.WORD), 1)
+      Atomics.notify(i32, at(L.WORD))
+    }
+  }
+  Atomics.wait(i32, at(L.SUBMIT), seen)
+}
+`
+
+const stand = () => {
+  const buffer = new SharedArrayBuffer(1 << 20)
+  const u8 = new Uint8Array(buffer)
+  const i32 = new Int32Array(buffer)
+  const u32 = new Uint32Array(buffer)
+  let sp = buffer.byteLength
+  let brk = L.HEAP
+  const freed = new Set<number>()
+  const calls: string[] = []
+  let generation = 1
+  let full = false
+  const text = (ptr: number) => {
+    let end = ptr
+    while (u8[end] !== 0) end++
+    return new TextDecoder().decode(u8.slice(ptr, end))
+  }
+  const slotOf = (ticket: number) => ticket & 0xffff
+  const slotAt = (slot: number) => L.SLOTS + slot * L.SLOT
+  const field = (slot: number, offset: number) =>
+    Atomics.load(i32, (slotAt(slot) + offset) >>> 2)
+  // A ticket names its slot's job while the slot holds that generation and is not free.
+  const live = (ticket: number) =>
+    ticket !== 0 &&
+    slotOf(ticket) < L.MAX &&
+    field(slotOf(ticket), STATE) !== 0 &&
+    field(slotOf(ticket), GENERATION) === ticket >>> 16
+  const wake = () => {
+    Atomics.add(i32, L.SUBMIT >>> 2, 1)
+    Atomics.notify(i32, L.SUBMIT >>> 2)
+  }
+  // The table a prepare or a destroy drops: every job ended without a wake, every slot free.
+  const drop = () => {
+    for (let slot = 0; slot < L.MAX; ++slot)
+      Atomics.store(i32, (slotAt(slot) + STATE) >>> 2, 0)
+    ++generation
+  }
+  const module = {
+    HEAPU8: u8,
+    HEAP32: i32,
+    HEAPU32: u32,
+    HEAPF32: new Float32Array(buffer),
+    HEAPF64: new Float64Array(buffer),
+    HEAP64: new BigInt64Array(buffer),
+    HEAPU64: new BigUint64Array(buffer),
+    stackSave: () => sp,
+    stackRestore: (to: number) => {
+      sp = to
+    },
+    stackAlloc: (bytes: number) => (sp = (sp - bytes) & ~15),
+    stringToUTF8OnStack: (value: string) => {
+      const bytes = new TextEncoder().encode(`${value}\0`)
+      sp = (sp - bytes.length) & ~15
+      u8.set(bytes, sp)
+      return sp
+    },
+    lengthBytesUTF8: (value: string) => new TextEncoder().encode(value).length,
+    UTF8ToString: (ptr: number) => (ptr === 0 ? 'the status text' : text(ptr)),
+    _malloc: (bytes: number) => {
+      const at = (brk + 63) & ~63
+      brk = at + bytes
+      return at
+    },
+    _free: (ptr: number) => {
+      freed.add(ptr)
+    },
+    _anira_status_string: () => 0,
+    _anira_tensor_init_host: (
+      record: number,
+      data: number,
+      dtype: number,
+      ndim: number,
+      shape: number
+    ) => {
+      u8.fill(0, record, record + 216)
+      u32[(record + 4) >>> 2] = dtype
+      u32[(record + 8) >>> 2] = ndim
+      for (let axis = 0; axis < ndim; ++axis) {
+        module.HEAP64[((record + 16) >>> 3) + axis] = module.HEAP64[(shape >>> 3) + axis]
+      }
+      u32[(record + 152) >>> 2] = data
+    },
+    _anira_handler_create: (_context: number, _pipeline: number, out: number) => {
+      u32[out >>> 2] = HANDLER
+      return anira_status.ANIRA_OK
+    },
+    _anira_handler_prepare: () => {
+      calls.push('prepare')
+      drop()
+      return anira_status.ANIRA_OK
+    },
+    _anira_handler_plan_report: () => 0,
+    _anira_handler_destroy: () => {
+      calls.push('destroy')
+      drop()
+    },
+    _anira_em_handler_end_word: () => L.WORD,
+    _anira_handler_submit: (
+      _handler: number,
+      inputs: number,
+      numInputs: number,
+      outputs: number,
+      numOutputs: number,
+      options: number,
+      _deadline: number,
+      _userData: number,
+      out: number
+    ) => {
+      calls.push(`submit ${numInputs} ${numOutputs} options ${options}`)
+      let slot = 0
+      while (slot < L.MAX && field(slot, STATE) !== 0) ++slot
+      if (full || slot === L.MAX) return anira_status.ANIRA_ERROR_CAPACITY
+      const s = slotAt(slot)
+      i32[(s + INPUT) >>> 2] = u32[(inputs + 152) >>> 2]
+      i32[(s + OUTPUT) >>> 2] = u32[(outputs + 152) >>> 2]
+      i32[(s + COUNT) >>> 2] = Number(module.HEAP64[(inputs + 16) >>> 3])
+      i32[(s + STATUS) >>> 2] = anira_ticket_status.ANIRA_TICKET_PENDING
+      i32[(s + CANCEL) >>> 2] = 0
+      i32[(s + GENERATION) >>> 2] = generation
+      Atomics.store(i32, (s + STATE) >>> 2, 1)
+      u32[out >>> 2] = (generation << 16) | slot
+      wake()
+      return anira_status.ANIRA_OK
+    },
+    _anira_handler_ticket_status: (_handler: number, ticket: number) =>
+      live(ticket)
+        ? field(slotOf(ticket), STATUS)
+        : anira_ticket_status.ANIRA_TICKET_FAILED,
+    _anira_handler_ticket_info: (_handler: number, ticket: number, out: number) => {
+      if (!live(ticket)) return anira_status.ANIRA_ERROR_TICKET_STALE
+      u32[(out + 4) >>> 2] = field(slotOf(ticket), STATUS)
+      u32[(out + 12) >>> 2] = 1
+      u32[(out + 16) >>> 2] = field(slotOf(ticket), STATE) === 2 ? 1 : 0
+      module.HEAPF64[(out + 48) >>> 3] = field(slotOf(ticket), STATE) === 2 ? 12.5 : -1
+      return anira_status.ANIRA_OK
+    },
+    _anira_handler_ticket_error: (_handler: number, ticket: number, out: number) => {
+      if (!live(ticket)) return anira_status.ANIRA_ERROR_TICKET_STALE
+      const cancelled =
+        field(slotOf(ticket), STATUS) === anira_ticket_status.ANIRA_TICKET_CANCELLED
+      i32[out >>> 2] = anira_status.ANIRA_OK
+      u8.set(new TextEncoder().encode(cancelled ? 'cancelled\0' : '\0'), out + 8)
+      return anira_status.ANIRA_OK
+    },
+    _anira_handler_ticket_output_extent: (
+      _handler: number,
+      ticket: number,
+      _slot: number,
+      out: number
+    ) => {
+      if (!live(ticket)) return anira_status.ANIRA_ERROR_TICKET_STALE
+      if (field(slotOf(ticket), STATUS) !== anira_ticket_status.ANIRA_TICKET_DONE) {
+        return anira_status.ANIRA_ERROR_INVALID_STATE
+      }
+      u32[out >>> 2] = ELEMENTS
+      return anira_status.ANIRA_OK
+    },
+    _anira_handler_ticket_output_ready: (_handler: number, ticket: number) =>
+      !live(ticket)
+        ? anira_status.ANIRA_ERROR_TICKET_STALE
+        : field(slotOf(ticket), STATUS) === anira_ticket_status.ANIRA_TICKET_DONE
+          ? anira_status.ANIRA_OK
+          : anira_status.ANIRA_PENDING,
+    _anira_handler_ticket_input_released: (_handler: number, ticket: number) =>
+      !live(ticket)
+        ? anira_status.ANIRA_ERROR_TICKET_STALE
+        : field(slotOf(ticket), STATE) === 2
+          ? anira_status.ANIRA_OK
+          : anira_status.ANIRA_PENDING,
+    _anira_handler_ticket_user_data: (_handler: number, ticket: number) =>
+      live(ticket) ? anira_status.ANIRA_OK : anira_status.ANIRA_ERROR_TICKET_STALE,
+    _anira_handler_ticket_cancel: (_handler: number, ticket: number) => {
+      if (!live(ticket)) return anira_status.ANIRA_ERROR_TICKET_STALE
+      Atomics.store(i32, (slotAt(slotOf(ticket)) + CANCEL) >>> 2, 1)
+      return anira_status.ANIRA_OK
+    },
+    _anira_handler_ticket_close: (_handler: number, ticket: number) => {
+      calls.push(`close ${ticket}`)
+      if (!live(ticket)) return anira_status.ANIRA_ERROR_TICKET_STALE
+      Atomics.store(i32, (slotAt(slotOf(ticket)) + STATE) >>> 2, 0)
+      return anira_status.ANIRA_OK
+    },
+    _anira_handler_ended: (_handler: number, out: number, count: number) => {
+      const ended: number[] = []
+      for (let slot = 0; slot < L.MAX; ++slot) {
+        if (field(slot, STATE) === 2) ended.push(slot)
+      }
+      ended.sort((a, b) => field(a, ORDER) - field(b, ORDER))
+      const tickets = ended.map((slot) => (field(slot, GENERATION) << 16) | slot)
+      const capacity = u32[count >>> 2]
+      u32[count >>> 2] = tickets.length
+      if (out !== 0)
+        tickets.slice(0, capacity).forEach((t, i) => (u32[(out >>> 2) + i] = t))
+      return out !== 0 && capacity < tickets.length
+        ? anira_status.ANIRA_INCOMPLETE
+        : anira_status.ANIRA_OK
+    },
+    _anira_handler_job_counts: (_handler: number, out: number) => {
+      let pending = 0
+      for (let slot = 0; slot < L.MAX; ++slot) pending += field(slot, STATE) === 1 ? 1 : 0
+      u32[(out + 16) >>> 2] = pending
+      return anira_status.ANIRA_OK
+    },
+    _anira_handler_allocate_input: (
+      _handler: number,
+      _slot: number,
+      _domain: number,
+      ndim: number,
+      shape: number,
+      out: number
+    ) => {
+      const data = module._malloc(ELEMENTS * 4)
+      const extent = ndim === 0 ? BigInt(ELEMENTS) : module.HEAP64[shape >>> 3]
+      const at = module._malloc(8)
+      module.HEAP64[at >>> 3] = extent
+      module._anira_tensor_init_host(out, data, ANIRA_DTYPE_F32, 1, at)
+      return anira_status.ANIRA_OK
+    },
+    _anira_handler_allocate_output: (...args: number[]) =>
+      module._anira_handler_allocate_input(
+        args[0],
+        args[1],
+        args[2],
+        args[3],
+        args[4],
+        args[5]
+      ),
+    _anira_handler_free_tensor: (_handler: number, record: number) => {
+      calls.push(`free_tensor ${u32[(record + 152) >>> 2]}`)
+      u8.fill(0, record, record + 216)
+      return anira_status.ANIRA_OK
+    },
+    _anira_job_options_create: (out: number) => {
+      u32[out >>> 2] = 900
+      return anira_status.ANIRA_OK
+    },
+    _anira_job_options_set_head_trim: (
+      _options: number,
+      count: number,
+      trims: number
+    ) => {
+      const values = Array.from(
+        module.HEAP64.subarray(trims >>> 3, (trims >>> 3) + count)
+      )
+      calls.push(`head_trim ${values.join(',')}`)
+      return anira_status.ANIRA_OK
+    },
+    _anira_job_options_set_tail_flush: (_options: number, flag: number) => {
+      calls.push(`tail_flush ${flag}`)
+      return anira_status.ANIRA_OK
+    },
+    _anira_job_options_set_pad: (_options: number, pad: number) => {
+      calls.push(`pad ${pad}`)
+      return anira_status.ANIRA_OK
+    },
+    _anira_job_options_set_stream: (_options: number, stream: number) => {
+      calls.push(`stream ${stream}`)
+      return anira_status.ANIRA_OK
+    },
+    _anira_job_options_set_ext_json: (_options: number, kind: number, json: number) => {
+      calls.push(`ext_json ${text(kind)} ${text(json)}`)
+      return anira_status.ANIRA_OK
+    },
+    _anira_job_options_set_on_end: () => {
+      calls.push('on_end')
+      return anira_status.ANIRA_ERROR_NOT_SUPPORTED
+    },
+    _anira_job_options_destroy: () => {
+      calls.push('options destroy')
+    },
+  }
+  const abi = new AniraBindings(module as unknown as AbiModule)
+  const anira = { abi }
+  const handler = InferenceHandler.create(
+    { abi, native: () => 1 } as unknown as Context,
+    { native: () => 2, inputSpecs: () => [] } as unknown as Pipeline
+  )
+  const worker = new Worker(WORKER, { eval: true, workerData: { buffer, L } })
+  const gate = (open: boolean) => {
+    Atomics.store(i32, L.GATE >>> 2, open ? 1 : 0)
+    wake()
+  }
+  const quit = async () => {
+    Atomics.store(i32, L.QUIT >>> 2, 1)
+    wake()
+    await worker.terminate()
+  }
+  const contract = { native: () => 3 } as unknown as ContractHandle
+  return {
+    anira,
+    abi,
+    handler,
+    contract,
+    gate,
+    quit,
+    freed,
+    calls,
+    endWord: () => Atomics.load(i32, L.WORD >>> 2),
+    setFull: (value: boolean) => {
+      full = value
+    },
+    stack: () => sp,
+  }
+}
+
+/** A tensor of ELEMENTS floats, value, value + 1, ... */
+const tensorOf = (anira: { abi: AniraBindings }, value: number) => {
+  const tensor = Tensor.allocate(anira, ANIRA_DTYPE_F32, [ELEMENTS])
+  const data = tensor.data() as Float32Array
+  for (let i = 0; i < ELEMENTS; ++i) data[i] = value + i
+  return tensor
+}
+
+/** Whether `promise` is still pending after the event loop ran a while. */
+const pending = async (promise: Promise<unknown>) => {
+  const marker = Symbol('pending')
+  const raced = await Promise.race([
+    promise.then(
+      () => 'settled',
+      () => 'settled'
+    ),
+    new Promise((resolve) => setTimeout(() => resolve(marker), 50)),
+  ])
+  return raced === marker
+}
+
+test("a job's done settles with its status once a Worker ended it, its outputs written", async () => {
+  const s = stand()
+  try {
+    const input = tensorOf(s.anira, 1)
+    const output = Tensor.allocate(s.anira, ANIRA_DTYPE_F32, [ELEMENTS])
+    const before = s.stack()
+    const ticket = s.handler.submit([input], [output], undefined, -1, { id: 'first' })
+    assert.equal(s.stack(), before, 'the stack is restored')
+    assert.deepEqual(ticket.userData, { id: 'first' })
+    assert.equal(ticket.status(), anira_ticket_status.ANIRA_TICKET_PENDING)
+    assert.ok(
+      await pending(ticket.done),
+      'nothing settles while the Worker holds the job'
+    )
+    assert.equal(s.endWord(), 0)
+
+    s.gate(true)
+    assert.equal(await ticket.done, anira_ticket_status.ANIRA_TICKET_DONE)
+    assert.equal(s.endWord(), 1, 'the Worker moved the end word once')
+    assert.deepEqual(Array.from(output.data()), [2, 4, 6, 8])
+    // The pump read the record and closed the ticket: the Ticket answers from the record.
+    assert.ok(s.calls.includes(`close ${ticket.native()}`))
+    assert.deepEqual(s.handler.ended(), [], 'nothing ended is left open')
+    assert.equal(ticket.status(), anira_ticket_status.ANIRA_TICKET_DONE)
+    assert.equal(ticket.info().status, anira_ticket_status.ANIRA_TICKET_DONE)
+    assert.equal(ticket.info().endMs, 12.5)
+    assert.deepEqual(ticket.error(), { status: anira_status.ANIRA_OK, message: '' })
+    assert.equal(ticket.outputExtent(0), ELEMENTS)
+    assert.equal(ticket.outputReady(0), true)
+    assert.equal(ticket.inputReleased(0), true)
+    assert.equal(ticket.cancel(), anira_status.ANIRA_OK, 'an ended job is untouched')
+    assert.equal(ticket.close(), anira_status.ANIRA_OK)
+    assert.equal(ticket.close(), anira_status.ANIRA_ERROR_TICKET_STALE)
+    assert.equal(ticket.status(), anira_ticket_status.ANIRA_TICKET_FAILED)
+    assert.throws(
+      () => ticket.info(),
+      (error: unknown) =>
+        error instanceof AniraError &&
+        error.status === anira_status.ANIRA_ERROR_TICKET_STALE
+    )
+  } finally {
+    await s.quit()
+  }
+})
+
+test('many jobs settle behind one Atomics.waitAsync armed at a time, each its own output', async () => {
+  const s = stand()
+  const waitAsync = (Atomics as unknown as { waitAsync: typeof Atomics.waitAsync })
+    .waitAsync
+  let armed = 0
+  let most = 0
+  ;(Atomics as unknown as { waitAsync: unknown }).waitAsync = (
+    ...args: Parameters<typeof Atomics.waitAsync>
+  ) => {
+    const result = waitAsync(...args)
+    if (result.async) {
+      most = Math.max(most, ++armed)
+      void result.value.then(() => --armed)
+    }
+    return result
+  }
+  try {
+    const jobs = Array.from({ length: 6 }, (_, job) => {
+      const input = tensorOf(s.anira, 10 * (job + 1))
+      const output = Tensor.allocate(s.anira, ANIRA_DTYPE_F32, [ELEMENTS])
+      return {
+        output,
+        ticket: s.handler.submit([input], [output]),
+        value: 10 * (job + 1),
+      }
+    })
+    s.gate(true)
+    const statuses = await Promise.all(jobs.map((job) => job.ticket.done))
+    assert.deepEqual(
+      statuses,
+      jobs.map(() => anira_ticket_status.ANIRA_TICKET_DONE)
+    )
+    for (const job of jobs) {
+      assert.deepEqual(
+        Array.from(job.output.data()),
+        [0, 1, 2, 3].map((i) => 2 * (job.value + i))
+      )
+    }
+    assert.equal(s.endWord(), jobs.length)
+    assert.equal(most, 1, 'one wait armed per handler')
+  } finally {
+    ;(Atomics as unknown as { waitAsync: unknown }).waitAsync = waitAsync
+    await s.quit()
+  }
+})
+
+test("a tensor's destroy waits for the end of the job that borrows it", async () => {
+  const s = stand()
+  try {
+    const input = tensorOf(s.anira, 1)
+    const output = Tensor.allocate(s.anira, ANIRA_DTYPE_F32, [ELEMENTS])
+    const record = output.native()
+    const ticket = s.handler.submit([input], [output])
+    output.destroy()
+    input.destroy()
+    assert.throws(
+      () => output.data(),
+      (error: unknown) =>
+        error instanceof AniraError &&
+        error.status === anira_status.ANIRA_ERROR_INVALID_STATE
+    )
+    assert.throws(
+      () => s.handler.submit([input], [output]),
+      AniraError,
+      'nor submitted again'
+    )
+    assert.ok(!s.freed.has(record), 'not freed while the job may write it')
+    s.gate(true)
+    await ticket.done
+    assert.ok(s.freed.has(record), 'freed once the end was read')
+  } finally {
+    await s.quit()
+  }
+})
+
+test('a cancelled job settles CANCELLED, why in its error', async () => {
+  const s = stand()
+  try {
+    const ticket = s.handler.submit(
+      [tensorOf(s.anira, 1)],
+      [Tensor.allocate(s.anira, ANIRA_DTYPE_F32, [ELEMENTS])]
+    )
+    assert.equal(ticket.cancel(), anira_status.ANIRA_OK)
+    s.gate(true)
+    assert.equal(await ticket.done, anira_ticket_status.ANIRA_TICKET_CANCELLED)
+    assert.deepEqual(ticket.error(), {
+      status: anira_status.ANIRA_OK,
+      message: 'cancelled',
+    })
+    assert.equal(ticket.outputReady(0), false)
+    assert.throws(
+      () => ticket.outputExtent(0),
+      AniraError,
+      'no extent of an output not written'
+    )
+  } finally {
+    await s.quit()
+  }
+})
+
+test('a Ticket closed while its job is pending still has its end read, its tensors given back', async () => {
+  const s = stand()
+  try {
+    const output = Tensor.allocate(s.anira, ANIRA_DTYPE_F32, [ELEMENTS])
+    const record = output.native()
+    const ticket = s.handler.submit([tensorOf(s.anira, 1)], [output])
+    assert.equal(ticket.close(), anira_status.ANIRA_OK)
+    output.destroy()
+    s.gate(true)
+    assert.equal(await ticket.done, anira_ticket_status.ANIRA_TICKET_DONE)
+    assert.ok(
+      s.calls.includes(`close ${ticket.native()}`),
+      'the pump closed the C ticket'
+    )
+    assert.ok(s.freed.has(record))
+  } finally {
+    await s.quit()
+  }
+})
+
+test('a prepare drops the open tickets: their done rejects stale, their tensors go back', async () => {
+  const s = stand()
+  try {
+    const output = Tensor.allocate(s.anira, ANIRA_DTYPE_F32, [ELEMENTS])
+    const record = output.native()
+    const ticket = s.handler.submit([tensorOf(s.anira, 1)], [output])
+    output.destroy()
+    s.handler.prepare(s.contract)
+    await assert.rejects(
+      ticket.done,
+      (error: unknown) =>
+        error instanceof AniraError &&
+        error.status === anira_status.ANIRA_ERROR_TICKET_STALE
+    )
+    assert.ok(s.freed.has(record), 'the job ended with the table: its tensors are free')
+    assert.equal(ticket.status(), anira_ticket_status.ANIRA_TICKET_FAILED)
+    assert.equal(ticket.cancel(), anira_status.ANIRA_ERROR_TICKET_STALE)
+    // A Ticket of a dropped table nobody awaits reports nothing.
+    s.handler.submit(
+      [tensorOf(s.anira, 1)],
+      [Tensor.allocate(s.anira, ANIRA_DTYPE_F32, [4])]
+    )
+    s.handler.prepare(s.contract)
+  } finally {
+    await s.quit()
+  }
+})
+
+test("a handler's destroy ends its pump's wait and rejects what is open", async () => {
+  const s = stand()
+  try {
+    const ticket = s.handler.submit(
+      [tensorOf(s.anira, 1)],
+      [Tensor.allocate(s.anira, ANIRA_DTYPE_F32, [ELEMENTS])]
+    )
+    s.handler.destroy()
+    await assert.rejects(ticket.done, AniraError)
+    assert.deepEqual(s.calls.slice(-1), ['destroy'])
+  } finally {
+    await s.quit()
+  }
+})
+
+test('a full ticket table throws ANIRA_ERROR_CAPACITY and borrows nothing', async () => {
+  const s = stand()
+  try {
+    s.setFull(true)
+    const output = Tensor.allocate(s.anira, ANIRA_DTYPE_F32, [ELEMENTS])
+    const record = output.native()
+    assert.throws(
+      () => s.handler.submit([tensorOf(s.anira, 1)], [output]),
+      (error: unknown) =>
+        error instanceof AniraError && error.status === anira_status.ANIRA_ERROR_CAPACITY
+    )
+    output.destroy()
+    assert.ok(s.freed.has(record), 'a refused submit left the tensor free at once')
+  } finally {
+    await s.quit()
+  }
+})
+
+test('null is the empty tensor of a slot', async () => {
+  const s = stand()
+  try {
+    const records: number[] = []
+    const init = s.abi.module._anira_tensor_init_host.bind(s.abi.module)
+    ;(
+      s.abi.module as unknown as { _anira_tensor_init_host: unknown }
+    )._anira_tensor_init_host = (...args: Parameters<typeof init>) => {
+      records.push(args[3], Number(s.abi.module.HEAP64[args[4] >>> 3]))
+      return init(...args)
+    }
+    const ticket = s.handler.submit(
+      [tensorOf(s.anira, 1), null],
+      [Tensor.allocate(s.anira, ANIRA_DTYPE_F32, [ELEMENTS])]
+    )
+    // tensorOf's and the output's allocate, then the empty one: rank 1, extent 0.
+    assert.deepEqual(records.slice(-2), [1, 0])
+    assert.ok(s.calls.includes('submit 2 1 options 0'))
+    s.gate(true)
+    await ticket.done
+  } finally {
+    await s.quit()
+  }
+})
+
+test("JobOptionsHandle mints the options with the library's defaults and has no onEnd", () => {
+  const s = stand()
+  void s.quit()
+  const defaults = JobOptionsHandle.create(s.anira)
+  assert.deepEqual(s.calls, [
+    'tail_flush 1',
+    `pad ${anira_pad_policy.ANIRA_PAD_REJECT}`,
+    `stream ${anira_job_stream.ANIRA_JOB_STREAM_NEW}`,
+  ])
+  defaults.destroy()
+  defaults.destroy()
+  s.calls.length = 0
+  const options = JobOptionsHandle.create(s.anira, {
+    headTrim: [-1, 3],
+    tailFlush: false,
+    pad: anira_pad_policy.ANIRA_PAD_ZEROS,
+    stream: anira_job_stream.ANIRA_JOB_STREAM_CONTINUE,
+  }).extJson('org.example.thing', '{"a": 1}')
+  assert.deepEqual(s.calls, [
+    'head_trim -1,3',
+    'tail_flush 0',
+    `pad ${anira_pad_policy.ANIRA_PAD_ZEROS}`,
+    `stream ${anira_job_stream.ANIRA_JOB_STREAM_CONTINUE}`,
+    'ext_json org.example.thing {"a": 1}',
+  ])
+  assert.ok(!s.calls.includes('on_end'), 'no wake in a Worker realm')
+  assert.equal(options.native(), 900)
+  options.destroy()
+  assert.equal(s.calls.at(-1), 'options destroy')
+})
+
+test("the handler's own tensors: allocate, free, and gone with a prepare", async () => {
+  const s = stand()
+  try {
+    const input = s.handler.allocateInput(0)
+    assert.equal(input.dtype, ANIRA_DTYPE_F32)
+    assert.deepEqual(input.shape, [ELEMENTS])
+    ;(input.data() as Float32Array).set([1, 2, 3, 4])
+    const output = s.handler.allocateOutput(0, undefined, [ELEMENTS])
+    const elementsOf = (tensor: Tensor) =>
+      s.abi.module.HEAPU32[(tensor.native() + 152) >>> 2]
+    const inputElements = elementsOf(input)
+    const outputElements = elementsOf(output)
+    const ticket = s.handler.submit([input], [output])
+    s.gate(true)
+    await ticket.done
+    assert.deepEqual(Array.from(output.data()), [2, 4, 6, 8])
+    assert.equal(s.handler.freeTensor(output), anira_status.ANIRA_OK)
+    assert.ok(
+      s.calls.includes(`free_tensor ${outputElements}`),
+      'handed back to the handler'
+    )
+    assert.equal(s.handler.freeTensor(output), anira_status.ANIRA_ERROR_INVALID_ARGUMENT)
+    const foreign = Tensor.allocate(s.anira, ANIRA_DTYPE_F32, [1])
+    assert.equal(s.handler.freeTensor(foreign), anira_status.ANIRA_ERROR_INVALID_ARGUMENT)
+    s.handler.prepare(s.contract)
+    assert.throws(() => input.data(), AniraError, 'gone with the prepare')
+    input.destroy()
+    assert.ok(
+      !s.calls.includes(`free_tensor ${inputElements}`),
+      'a tensor the prepare took is not handed back to the handler'
+    )
+  } finally {
+    await s.quit()
+  }
+})
+
+test('jobCounts reads the C record', async () => {
+  const s = stand()
+  try {
+    s.handler.submit(
+      [tensorOf(s.anira, 1)],
+      [Tensor.allocate(s.anira, ANIRA_DTYPE_F32, [4])]
+    )
+    assert.equal(s.handler.jobCounts().pending, 1)
+    assert.equal(s.handler.jobCounts().done, 0)
+  } finally {
+    await s.quit()
+  }
+})

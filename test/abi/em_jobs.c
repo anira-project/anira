@@ -34,6 +34,36 @@
 #include <stdio.h>
 #include <string.h>
 
+/* The wasm32 layout of the two records the package reads by offset (web/src/Ticket.ts TICKET_INFO,
+   web/src/InferenceHandler.ts JOB_COUNTS_FIELDS): a Tier-2 record has no layout that holds on
+   every target, so abi/layout-0.txt does not list it, and a field that moves fails this build
+   instead of the package's reads. */
+#define JOBS_FIELD(record, field, offset) \
+    _Static_assert(offsetof(record, field) == (offset), "the package reads " #record "." #field)
+_Static_assert(sizeof(anira_ticket_info) == 72u, "Ticket.ts reads 72 bytes of anira_ticket_info");
+JOBS_FIELD(anira_ticket_info, status, 4u);
+JOBS_FIELD(anira_ticket_info, plan, 8u);
+JOBS_FIELD(anira_ticket_info, chunks, 12u);
+JOBS_FIELD(anira_ticket_info, chunks_done, 16u);
+JOBS_FIELD(anira_ticket_info, chunks_in_order, 20u);
+JOBS_FIELD(anira_ticket_info, input_copies, 24u);
+JOBS_FIELD(anira_ticket_info, output_copies, 28u);
+JOBS_FIELD(anira_ticket_info, submit_ms, 32u);
+JOBS_FIELD(anira_ticket_info, start_ms, 40u);
+JOBS_FIELD(anira_ticket_info, end_ms, 48u);
+JOBS_FIELD(anira_ticket_info, deadline_ms, 56u);
+JOBS_FIELD(anira_ticket_info, sequence, 64u);
+JOBS_FIELD(anira_ticket_info, discontinuity, 68u);
+_Static_assert(sizeof(anira_job_counts) == 36u, "InferenceHandler.ts reads 36 bytes");
+JOBS_FIELD(anira_job_counts, submitted, 4u);
+JOBS_FIELD(anira_job_counts, refused, 8u);
+JOBS_FIELD(anira_job_counts, open, 12u);
+JOBS_FIELD(anira_job_counts, pending, 16u);
+JOBS_FIELD(anira_job_counts, done, 20u);
+JOBS_FIELD(anira_job_counts, late, 24u);
+JOBS_FIELD(anira_job_counts, cancelled, 28u);
+JOBS_FIELD(anira_job_counts, failed, 32u);
+
 #define JOBS_THREADS 2u
 #define JOBS_ELEMENTS 4u
 #define JOBS_MANY 16u
