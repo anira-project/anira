@@ -21,7 +21,10 @@
 //               counted out (its destruction); a job submitted (pushed, then its unit,
 //               RunLists::post_for_job) or a chunk of H pushed by its driver (pushed, then its
 //               look and its unit when the chunk may start, RunLists::post_for_chunk), at most two
-//               pending per session, and either with an idle thread's pick between its push and
+//               pending per session (in the Async world also a job of two windows of R, R2 or N,
+//               #346: one reference that stays at its ring's head until a pick claims its last
+//               window, its windows counted pending and the key telling it from two jobs), and
+//               either with an idle thread's pick between its push and
 //               its look (the driver's push racing a pick: the pick may take the chunk and the
 //               instance or the hold the look reads, #337's follow-up); a chunk of H pushed and an
 //               idle thread's pick with that push's look inside it, where its scan chose a session,
@@ -514,7 +517,10 @@ public:
             case Event::Type::Join: return may_join(event.m_kind);
             case Event::Type::Leave: return find(event.m_kind, /*idle=*/true) != nullptr;
             case Event::Type::Submit: return may_submit(event.m_session);
-            case Event::Type::SubmitWindows: return may_submit(event.m_session, 2);
+            case Event::Type::SubmitWindows:
+                // The Async world's alone: the Hard worlds keep their size (a window's pick takes
+                // no Hard chunk; the Async world runs every leg of RunList::take for jobs).
+                return m_shape == Shape::Async && may_submit(event.m_session, 2);
             case Event::Type::SplitSubmit:
                 return may_submit(event.m_session) && wakes(event.m_kind);
             case Event::Type::Wake: return wakes(event.m_kind);
