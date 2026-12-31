@@ -1558,11 +1558,11 @@ TEST(AbiJobAdmission, AnAddWithoutAThreadOfTheClassFailsAndLeavesTheHandler) {
     anira_inference_thread_destroy(host);
 }
 
-// An add whose model the handler's own pass measured with its processor's inference hooks reuses
-// that figure, hooks and all (ANIRA_WARMUP_OUTCOME_REUSED, ANIRA_HOOK_SOURCE_REUSED), as the Hard
-// add asks the handler's own key first: another handler of the same processor measured the model
-// at its prepare, and the add runs no inference of it.
-TEST(AbiJobAdmission, AnAddReusesTheHandlersOwnFigureWithTheHooks) {
+// An add whose model a prepare measured with the same processor's inference hooks reuses that
+// figure, hooks and all (ANIRA_WARMUP_OUTCOME_REUSED, ANIRA_HOOK_SOURCE_REUSED), as the Hard add
+// asks the key with the hooks first: another handler of the same processor measured the model at
+// its prepare, and the add runs no inference of it.
+TEST(AbiJobAdmission, AnAddReusesAFigureMeasuredWithTheSameHooks) {
     ASSERT_TRUE(anira_test::fresh_core());
     const anira_processor_desc processor =
         anira_test::spinning_processor("org.example.job_admission_reused_hooks");
@@ -1596,6 +1596,8 @@ TEST(AbiJobAdmission, AnAddReusesTheHandlersOwnFigureWithTheHooks) {
 // leaves the handler as it was: the report's one row, the core's sessions as before, a job of the
 // playing variant runs; the same add goes through once the engine runs.
 TEST(AbiJobAdmission, AnAddWhoseWarmUpInferenceFailsLeavesTheHandler) {
+    // No figure of the model left in the core's index by an earlier test: the add measures.
+    ASSERT_TRUE(anira_test::fresh_core());
     const Context context(k_one_each);
     AddRig rig(context, contract_of(ANIRA_LATE_DROP, std::chrono::seconds(60)));
     ASSERT_EQ(rig.m_status, ANIRA_OK) << rig.m_message;
@@ -1630,6 +1632,7 @@ TEST(AbiJobAdmission, AnAddWhoseWarmUpInferenceFailsLeavesTheHandler) {
 // The add says at Warning what its rows say, as the prepare does: a new plan one window of which
 // takes the deadline or more (the figure stood in), and a dynamic form whose plans get no figure.
 TEST(AbiJobAdmission, TheAddWarnsOfAnInfeasibleDeadlineAndOfADynamicForm) {
+    ASSERT_TRUE(anira_test::fresh_core());
     anira_test::RecordCollector collector;
     const FigureSeam seam(10000.0);
     const Context context(k_one_each, ANIRA_LOG_WARNING);
@@ -1648,5 +1651,34 @@ TEST(AbiJobAdmission, TheAddWarnsOfAnInfeasibleDeadlineAndOfADynamicForm) {
     EXPECT_TRUE(collector.wait_for(
         "anira_handler_add_variant: Async: no warm-up, no figure: the plans are dynamic",
         "native"));
+}
+#endif
+
+#ifdef ENABLE_LOGGING
+// The add's closing Info record says whether it measured: against the contract's deadline, not
+// for a dynamic form, not without a contract deadline.
+TEST(AbiJobAdmission, TheAddSaysWhetherItMeasured) {
+    ASSERT_TRUE(anira_test::fresh_core());
+    anira_test::RecordCollector collector;
+    const Context context(k_one_each, ANIRA_LOG_INFO);
+    AddRig measured(context, contract_of(ANIRA_LATE_DROP, std::chrono::seconds(60)));
+    AddRig dynamic(context,
+                   contract_of(ANIRA_LATE_DROP, std::chrono::seconds(60)),
+                   /*streamed=*/false);
+    AddRig without(context, contract_of(ANIRA_LATE_DROP, std::nullopt));
+    for (AddRig* rig : {&measured, &dynamic, &without}) {
+        ASSERT_EQ(rig->m_status, ANIRA_OK) << rig->m_message;
+        uint32_t variant = 0;
+        ASSERT_EQ(rig->add("5", variant), ANIRA_OK) << rig->m_message;
+    }
+    anira_drain_log();
+    EXPECT_TRUE(
+        collector.wait_for("beside the jobs in flight; measured against the contract's "
+                           "deadline",
+                           "native"));
+    EXPECT_TRUE(
+        collector.wait_for("beside the jobs in flight; unmeasured (dynamic plans)", "native"));
+    EXPECT_TRUE(collector.wait_for("beside the jobs in flight; unmeasured (no contract deadline)",
+                                   "native"));
 }
 #endif

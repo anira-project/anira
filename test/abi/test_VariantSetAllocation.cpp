@@ -1020,6 +1020,11 @@ Run async_add_with_failing_request(uint64_t fail_in, double deadline_ms = -1.0) 
     EXPECT_EQ(t_commit.m_requests, 0U) << "the commit of an Async add asked for memory";
     EXPECT_EQ(states_of(anira_handler_plan_report(rig.h())),
               (std::vector<uint32_t>{k_ready, k_ready}));
+    if (deadline_ms >= 0.0) {
+        EXPECT_NE(rows_of(anira_handler_plan_report(rig.h())).at(1).rt_verdict,
+                  static_cast<uint32_t>(ANIRA_RT_UNMEASURED))
+            << "the add's pass measured the new plan";
+    }
     EXPECT_EQ(job_factor(rig, 1U), 3.0F);
     EXPECT_EQ(job_factor(rig), 2.0F);
     return run;
