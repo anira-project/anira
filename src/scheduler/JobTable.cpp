@@ -935,8 +935,19 @@ void JobTable::mark_gap(JobRecord& record, uint32_t first) noexcept ANIRA_NONBLO
 
 void JobTable::end_unclaimed(uint32_t slot,
                              uint32_t generation,
-                             JobError why) noexcept ANIRA_NONBLOCKING {
+                             JobError why,
+                             bool several_windows) noexcept ANIRA_NONBLOCKING {
     JobRecord& record = m_records[slot];
+    // A job of one window claims nothing in its record, so a running one would read as unclaimed
+    // and end twice: its pick pops its reference before it runs, so none is ever on the ring.
+    if (!several_windows) {
+        const uint32_t word = record.m_word.load(std::memory_order::acquire);
+        if (generation_of_word(word) == generation &&
+            state_of(word) == static_cast<uint32_t>(JobState::Running)) {
+            assert(false && "a running job of one window on its session's ring");
+            return;
+        }
+    }
     uint64_t windows = record.m_window_claims.load(std::memory_order::acquire);
     uint32_t first = 0;
     uint32_t left = 0;

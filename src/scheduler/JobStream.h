@@ -35,8 +35,10 @@
  * flag the next continued submit takes). A continued job with windows that ends cancelled or
  * failed notes its loss (note_loss(), its ender's: the stream's epoch and the window behind the
  * job's, one atomic word), and the first window of a job of that stream at or behind it takes
- * the loss (take_loss(), its runner's: one compare-and-swap clears the word), so one job reports
- * each loss and the stream goes on. Nothing here allocates after the constructor, nothing locks.
+ * the loss (take_loss(), its runner's: one compare-and-swap turns the word into the report's
+ * marker), so one job reports each loss and the stream goes on; a loss that a job ahead of the
+ * reporter notes behind the report finds it covered. Nothing here allocates after the constructor,
+ * nothing locks.
  */
 #include <anira/abi/export.h>
 #include <anira/abi/tensor.h>
@@ -120,13 +122,17 @@ public:
     /// A continued job of stream `epoch` with windows ended CANCELLED or FAILED: the output of its
     /// windows, up to the stream's window `end` (the index behind its last), is missing, and the
     /// stream goes on (D9). The ender's (JobTable::end_job). One loss waits for its report at a
-    /// time: an unreported one of the same stream at or past `end` covers this one, and this one
-    /// replaces any other (an unreported loss of another stream is then not reported, and a job
-    /// between two losses of one stream reports neither).
+    /// time. The word of the same stream at or past `end`, within the report horizon, covers this
+    /// one: an unreported loss (the job that reports it is behind both), or the last report (the
+    /// reporter is behind this loss too: the loss of a job ahead of it that ended behind its
+    /// report, in a session whose windows run in parallel). This one replaces any other word (an
+    /// unreported loss of another stream is then not reported, and a job between two losses of one
+    /// stream reports neither).
     void note_loss(uint32_t epoch, uint32_t end) noexcept ANIRA_NONBLOCKING;
     /// Whether the first window of a job of stream `epoch` that starts at the stream's window
     /// `sequence` reports the loss waiting (one taker per loss): a job at or behind the lost one's
-    /// windows, never one ahead of them. The job's runner's (JobTable::run_window).
+    /// windows, never one ahead of them; the report's marker takes the loss's place. The job's
+    /// runner's (JobTable::run_window).
     bool take_loss(uint32_t epoch, uint32_t sequence) noexcept ANIRA_NONBLOCKING;
 
     /**
@@ -142,6 +148,7 @@ public:
             if (!ended(entry.m_slot, entry.m_generation)) { break; }
             ++m_head;
         }
+        drop_stale_report();
     }
 
     /// The longest continued job, in the anchor's elements: (2 * parallel + 1) of its largest
@@ -244,9 +251,24 @@ private:
     bool m_open = false;
     std::atomic<bool> m_submitting{false};
     std::atomic<bool> m_ended_by_new{false};
-    /// The loss no job reported yet (note_loss, take_loss): its stream's epoch in the high 32 bits,
-    /// the stream's window behind the lost job's in the low; 0 for none (no stream's epoch is 0).
+    /// Whether the word `word` covers a loss of stream `epoch` whose windows end at `end`: the
+    /// same stream's, at or past `end` within the report horizon (note_loss).
+    bool covers(uint64_t word, uint32_t epoch, uint32_t end) const noexcept ANIRA_NONBLOCKING;
+    /// The claimed submit's (release()): the open stream's report marker goes once the stream
+    /// planned the horizon's windows past it, when no job ahead of the reporter can end any more
+    /// (the ring bounds how far the stream runs ahead of a job still reading it), so no marker
+    /// lives until the windows' indices wrap around it.
+    void drop_stale_report() noexcept ANIRA_NONBLOCKING;
+
+    /// The loss no job reported yet, or the last report (note_loss, take_loss): bit 63 set for a
+    /// report, the stream's epoch in bits 32 to 62, a stream window in the low 32 (behind the lost
+    /// job's windows; for a report, the reporter's first); 0 for none (no stream's epoch is 0).
     std::atomic<uint64_t> m_loss{0};
+    /// The most windows a job that still reads the ring can lie ahead of a later job's first: the
+    /// windows the ring holds (its hops, the host's block maximum, the anchor's overlap). A loss
+    /// lies at most this far behind a word it is covered by, and the open stream's marker goes
+    /// once the stream planned this many windows past it (drop_stale_report()). Capped at 2^30.
+    uint32_t m_report_horizon = 0;
     /// The open stream's epoch and the windows it planned (the next job's sequence). The claimed
     /// submit's.
     uint32_t m_epoch = 0;

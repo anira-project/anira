@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cassert>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -24,10 +25,31 @@ namespace anira::scheduler {
 
 namespace {
 
+/// The last stream epoch: the loss word holds 31 bits of it (JobStream::m_loss).
+constexpr uint32_t k_last_epoch = 0x7FFF'FFFFU;
+/// The loss word's mark of a report (JobStream::m_loss).
+constexpr uint64_t k_reported = uint64_t{1} << 63U;
+/// The cap of the report horizon (JobStream::m_report_horizon): a quarter of the windows' indices.
+constexpr uint32_t k_horizon_cap = uint32_t{1} << 30U;
+
 /// The epoch of the stream after `epoch`'s: 0 is no stream's (a NEW job's), so the count skips it
-/// where it wraps.
+/// where it wraps, at the loss word's 31 bits.
 uint32_t next_epoch(uint32_t epoch) noexcept ANIRA_NONBLOCKING {
-    return epoch == UINT32_MAX ? 1U : epoch + 1U;
+    return epoch >= k_last_epoch ? 1U : epoch + 1U;
+}
+
+/// The loss word of stream `epoch` at the stream window `window`, a report's or a loss's.
+uint64_t loss_word(uint32_t epoch, uint32_t window, bool reported) noexcept ANIRA_NONBLOCKING {
+    return (reported ? k_reported : uint64_t{0}) |
+           (static_cast<uint64_t>(epoch & k_last_epoch) << 32U) | window;
+}
+
+uint32_t epoch_of(uint64_t word) noexcept ANIRA_NONBLOCKING {
+    return static_cast<uint32_t>(word >> 32U) & k_last_epoch;
+}
+
+uint32_t window_of(uint64_t word) noexcept ANIRA_NONBLOCKING {
+    return static_cast<uint32_t>(word);
 }
 
 /// Whether the stream window `at` is at or behind the stream window `from`, modulo 2^32: by their
@@ -42,7 +64,8 @@ JobStream::JobStream(const JobForm& form, uint32_t parallel, uint32_t max_ticket
     : m_form(form)
     , m_rings(form.m_inputs.size())
     , m_jobs(2 * static_cast<size_t>(std::max<uint32_t>(max_tickets, 1)))
-    , m_trims(form.m_outputs.size(), 0) {
+    , m_trims(form.m_outputs.size(), 0)
+    , m_report_horizon(k_horizon_cap) {
     if (!streams(form)) { return; }
     constexpr const char* k_too_large =
         "contract: the stream's ring of a Streamed input (2 * parallel + 2 of the anchor's largest "
@@ -59,6 +82,14 @@ JobStream::JobStream(const JobForm& form, uint32_t parallel, uint32_t max_ticket
     }
     const int64_t kept = *hops + form.m_host_block_max;
     m_max_extent = kept - hop;
+    // The windows the ring holds ahead of the oldest job still reading it (its frames, the anchor's
+    // overlap with them, in the smallest hops) and a margin: a late loss lies no further behind
+    // the report that covers it.
+    const int64_t smallest = form.m_hops.m_first;
+    const int64_t ahead =
+        std::min<int64_t>(kept / smallest, k_horizon_cap) +
+        std::min<int64_t>(form.anchor_slot().m_overlap / smallest, k_horizon_cap) + 3;
+    m_report_horizon = static_cast<uint32_t>(std::min<int64_t>(ahead, k_horizon_cap));
     // Every slot's positions stay within int64: the anchor's are bounded by the largest ratio.
     for (const std::vector<JobSlot>* side : {&form.m_inputs, &form.m_outputs}) {
         for (const JobSlot& slot : *side) {
@@ -108,7 +139,8 @@ JobStream::JobStream(const JobForm& form, uint32_t parallel, uint32_t max_ticket
 
 bool JobStream::streams(const JobForm& form) noexcept {
     return form.m_streamed && form.m_anchor_is_input && !form.m_hops.unbounded() &&
-           form.m_hops.m_last > 0 && form.m_edge_cost != ANIRA_EDGE_ZERO_COPY;
+           form.m_hops.m_first > 0 && form.m_hops.m_last > 0 &&
+           form.m_edge_cost != ANIRA_EDGE_ZERO_COPY;
 }
 
 JobStream::Fit JobStream::plan(int64_t extent,
@@ -173,29 +205,52 @@ JobStream::Fit JobStream::plan(int64_t extent,
     return Fit::Planned;
 }
 
+bool JobStream::covers(uint64_t word,
+                       uint32_t epoch,
+                       uint32_t end) const noexcept ANIRA_NONBLOCKING {
+    return word != 0 && epoch_of(word) == epoch && window_of(word) - end < m_report_horizon;
+}
+
+void JobStream::drop_stale_report() noexcept ANIRA_NONBLOCKING {
+    const uint64_t word = m_loss.load(std::memory_order::relaxed);
+    if ((word & k_reported) == 0U || !m_open || epoch_of(word) != m_epoch ||
+        m_windows_planned - window_of(word) < m_report_horizon) {
+        return;
+    }
+    // That exact marker alone: a word a note or a take wrote meanwhile stays.
+    uint64_t expected = word;
+    static_cast<void>(m_loss.compare_exchange_strong(expected, 0, std::memory_order::relaxed));
+}
+
 void JobStream::note_loss(uint32_t epoch, uint32_t end) noexcept ANIRA_NONBLOCKING {
-    const uint64_t loss = (static_cast<uint64_t>(epoch) << 32U) | end;
+    assert(epoch != 0 && epoch <= k_last_epoch && "a stream's epoch");
+    const uint64_t loss = loss_word(epoch, end, false);
     uint64_t waiting = m_loss.load(std::memory_order::relaxed);
     for (;;) {
-        // An unreported loss of the same stream at or past this one's end covers it: the job that
-        // reports it is behind both.
-        if (waiting != 0 && static_cast<uint32_t>(waiting >> 32U) == epoch &&
-            at_or_behind(static_cast<uint32_t>(waiting), end)) {
-            return;
-        }
+        // The same stream's word at or past this loss's end covers it: an unreported loss (the job
+        // that reports it is behind both), or the last report (this loss lies ahead of the
+        // reporter, whose break it is part of: a job ahead of it that ended behind its report).
+        if (covers(waiting, epoch, end)) { return; }
         if (m_loss.compare_exchange_weak(waiting, loss, std::memory_order::relaxed)) { return; }
     }
 }
 
 bool JobStream::take_loss(uint32_t epoch, uint32_t sequence) noexcept ANIRA_NONBLOCKING {
+    assert(epoch != 0 && epoch <= k_last_epoch && "a stream's epoch");
     // Relaxed throughout: the word publishes itself alone. A stateful session's job reads it
-    // behind the lost job's end (the run list's hold orders the two, and a removal's end its
-    // session's return to its run list); in a stateless one the first window behind the lost
-    // job's that runs after the end takes it.
+    // behind the lost job's end: the run list's hold orders the two, whether the job ended behind
+    // a window of its own (that window's let-go of the hold) or at a removal with no window in
+    // flight (its session's return to its run list). In a stateless one the first window behind
+    // the lost job's that runs after the end takes it, and a job ahead of the reporter that ends
+    // behind the report finds the report's marker (note_loss).
     uint64_t waiting = m_loss.load(std::memory_order::relaxed);
-    while (waiting != 0 && static_cast<uint32_t>(waiting >> 32U) == epoch &&
-           at_or_behind(sequence, static_cast<uint32_t>(waiting))) {
-        if (m_loss.compare_exchange_weak(waiting, 0, std::memory_order::relaxed)) { return true; }
+    while (waiting != 0 && (waiting & k_reported) == 0U && epoch_of(waiting) == epoch &&
+           at_or_behind(sequence, window_of(waiting))) {
+        if (m_loss.compare_exchange_weak(waiting,
+                                         loss_word(epoch, sequence, true),
+                                         std::memory_order::relaxed)) {
+            return true;
+        }
     }
     return false;
 }

@@ -645,16 +645,22 @@ public:
      * destination short of its windows) or a window's, FAILED with its own error). A continued job
      * with windows that a removal ends notes its stream's loss (end_job()); a quiesce takes the
      * stream with the table. A job none of whose windows is in flight (none taken, or every
-     * one taken already ended: a job of several windows between two) ends here, CANCELLED, its
-     * count on its plan slot given back, the end signalled to the waiters, without its on_end: the
-     * control thread runs no function of the host's, and the call that cancels the job is the
-     * host's own. A job with a window in flight ends with the last of them, on its inference
-     * thread, its on_end there. Nothing for a job of another generation, or one whose every window
-     * a pick claimed. Only for a job whose reference the caller took off the ring: a job of one
-     * window claims nothing in its record (its pick pops its reference at once), so it reads as
-     * unclaimed while it runs, and a running one must never come here.
+     * one taken already ended: a job of several windows between two) ends here, CANCELLED, or
+     * FAILED where the job's own failure stands, its count on its plan slot given back, the end
+     * signalled to the waiters, without its on_end: the control thread runs no function of the
+     * host's, and the call that cancels the job is the host's own. A job with a window in flight
+     * ends with the last of them, on its inference thread, its on_end there. Nothing for a job of
+     * another generation, or one whose every window a pick claimed. Only for a job whose
+     * reference the caller took off the ring: a job of one window claims nothing in its record
+     * (its pick pops its reference at once), so it reads as unclaimed while it runs, and a running
+     * one must never come here. `several_windows` is the reference's (ChunkRef::several_windows):
+     * a running job of one window is refused (an assertion; nothing ends), so a broken ring
+     * invariant cannot end a job twice.
      */
-    void end_unclaimed(uint32_t slot, uint32_t generation, JobError why) noexcept ANIRA_NONBLOCKING;
+    void end_unclaimed(uint32_t slot,
+                       uint32_t generation,
+                       JobError why,
+                       bool several_windows) noexcept ANIRA_NONBLOCKING;
 
     /// The plan slot a pending job counts on (its submit's stamp), queued or running (a job of
     /// several windows partly claimed), read by the control thread that holds the session's ring (a

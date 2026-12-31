@@ -202,24 +202,26 @@ typedef struct anira_ticket_info {
     uint32_t sequence;
     /**
      * 1 where the job reports a break of its stream (D9): a continued job of the stream with
-     * windows ended ANIRA_TICKET_CANCELLED (anira_handler_ticket_cancel, ANIRA_LATE_DROP) or
-     * ANIRA_TICKET_FAILED, so the output of its windows is missing. The stream goes on: the
-     * lost job's input is in the stream's ring, so the windows behind it read it as their
-     * history (the stream makes what it makes with the lost windows skipped), and the declared
-     * state carries on as the windows that ran left it. One job reports each loss, at its first
-     * window's run: the first job of the stream behind the lost one whose first window runs
-     * after the loss, a job already on the run list or one submitted later; in a stateful
-     * session, whose jobs start one at a time in submit order, the stream's next job with
-     * windows. Its first window carries ANIRA_ENGINE_CALL_DISCONTINUITY, and its sequence
-     * counts the lost windows. In a stateless session, whose windows run in parallel, a later
-     * job may report it. Losses close together are reported once, by a job behind the last: two
-     * lost jobs of a stream with none reported between (in a row, or two a removal of a variant
-     * ended with a job of another variant between, which then reports nothing), and of two
-     * streams' losses the last one noted alone. A continued job that completes no window loses
-     * nothing (its input is the next window's). A loss whose stream ended before a job behind
-     * it is not reported: the lost job flushed its tail, or a NEW job came between it and the
-     * next continued job (a job that flushes the stream behind a loss is behind it, and reports
-     * it). Read while the job is pending, it may still turn 1 at its first window; 0 otherwise.
+     * windows ended ANIRA_TICKET_CANCELLED (anira_handler_ticket_cancel, ANIRA_LATE_DROP,
+     * anira_handler_remove_variant of its variant) or ANIRA_TICKET_FAILED, so the output of its
+     * windows is missing. The stream goes on: the lost job's input is in the stream's ring, so
+     * the windows behind it read it as their history (the stream makes what it makes with the
+     * lost windows skipped), and the declared state carries on as the windows that ran left it.
+     * One job reports each loss, at its first window's run: the first job of the stream behind
+     * the lost one whose first window runs after the loss, a job already on the run list or one
+     * submitted later; in a stateful session, whose jobs start one at a time in submit order,
+     * the stream's next job with windows. Its first window carries
+     * ANIRA_ENGINE_CALL_DISCONTINUITY, and its sequence counts the lost windows. In a stateless
+     * session, whose windows run in parallel, a later job may report it. Losses close together
+     * are reported once, by a job behind the last: two lost jobs of a stream with none reported
+     * between (in a row, or two a removal of a variant ended with a job of another variant
+     * between, which then reports nothing), a job ahead of the reporter that ends behind its
+     * report (its loss is part of the break reported), and of two streams' losses the last one
+     * noted alone. A continued job that completes no window loses nothing (its input is the
+     * next window's). A loss whose stream ended before a job behind it is not reported: the
+     * lost job flushed its tail, or a NEW job came between it and the next continued job (a job
+     * that flushes the stream behind a loss is behind it, and reports it). Read while the job
+     * is pending, it may still turn 1 at its first window; 0 otherwise.
      */
     uint32_t discontinuity;
 } anira_ticket_info;
