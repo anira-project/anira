@@ -20,6 +20,7 @@
 #include <anira/anira.hpp>
 #include <array>
 #include <atomic>
+#include <cfenv>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
@@ -151,14 +152,10 @@ public:
     }
 
     /// Waits until `count` calls are held inside the engine (10 s at most).
-    bool wait_held(int count = 1) const {
-        const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(10);
-        while (m_held.load() < count) {
-            if (std::chrono::steady_clock::now() >= until) { return false; }
-            std::this_thread::sleep_for(std::chrono::microseconds(100));
-        }
-        return true;
-    }
+    bool wait_held(int count = 1) const { return wait_until(m_held, count); }
+
+    /// Waits until `count` calls have run to their end (10 s at most).
+    bool wait_calls(int count) const { return wait_until(m_calls, count); }
 
     /// Holds the call of index `index`, and with `later` every call after it, from now on (a new
     /// hold: the earlier one released).
@@ -181,6 +178,17 @@ public:
     std::atomic<int> m_entered{0};
     std::array<std::atomic<uint32_t>, 16> m_stamps{};
     inline static std::atomic<uint32_t> s_clock{1};
+
+private:
+    /// Waits until `counter` reaches `count` (10 s at most); whether it did.
+    static bool wait_until(const std::atomic<int>& counter, int count) {
+        const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (counter.load() < count) {
+            if (std::chrono::steady_clock::now() >= until) { return false; }
+            std::this_thread::sleep_for(std::chrono::microseconds(100));
+        }
+        return true;
+    }
 };
 
 /// HoldingGate over stateful_model(): element j of output 0 is input 0's plus the state, which
@@ -767,7 +775,7 @@ TEST(AbiJobDeadlines, AFailureBeforeABoundaryPastTheDeadlineIsTheReason) {
 
 // A host's cancel of a job whose one inference (a job without a Streamed tensor) has begun comes
 // at no boundary: the job completes, and past its deadline it ends LATE, its outputs written.
-TEST(AbiJobDeadlines, ACancelledJobWhoseInferenceRanIsLatePastItsDeadline) {
+TEST(AbiJobDeadlines, ACancelledJobWhoseInferenceBeganIsLatePastItsDeadline) {
     const Context context(1);
     Rig rig(context, buffer_model(), contract_of(ANIRA_LATE_FINISH));
     ASSERT_EQ(rig.m_status, ANIRA_OK) << rig.m_handler.m_err.message;
@@ -820,11 +828,11 @@ TEST(AbiJobDeadlines, UnderDropTheRunningWindowsOfAParallelJobFinish) {
     // One window goes on; its thread's next claim, past the deadline, cuts the windows left. The
     // job waits for the window still held.
     rig.m_engine.release_one();
-    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(10);
-    while (rig.m_engine.m_calls.load() < 2 && std::chrono::steady_clock::now() < until) {
-        std::this_thread::sleep_for(std::chrono::microseconds(100));
-    }
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));  // the cut behind it
+    ASSERT_TRUE(rig.m_engine.wait_calls(2)) << "window 0 and the window let go ran";
+    // Best effort: the API shows no sign of the cut, so the test gives the let-go window's thread
+    // time to make it while the sibling still runs. Should the sibling's thread make it instead (a
+    // loaded machine), every check below holds all the same.
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
     EXPECT_EQ(anira_handler_ticket_status(rig.get(), ticket), ANIRA_TICKET_PENDING)
         << "a window still runs";
     EXPECT_EQ(wake.m_calls.load(), 0);
@@ -893,5 +901,31 @@ TEST(AbiJobDeadlines, UnderDropAStatefulJobIsCancelledAfterKOfNWindows) {
         ASSERT_EQ(out[n], n < static_cast<size_t>(k_hop) * 2 ? in[n] + window : -1.0F)
             << "sample " << n;
     }
+    anira_handler_ticket_close(rig.get(), ticket);
+}
+
+// ============================================================================================
+// The error's numbers
+// ============================================================================================
+
+// A job whose deadline a host gave as a far-future sentinel (1e300 ms: finite, so submit takes it)
+// ends DONE, and reading its error converts no time out of range: anira_handler_ticket_error, a
+// callback-safe entry a real-time thread may call, raises no floating-point exception (a host that
+// traps them would get a signal inside it). The drop message's times are converted in its own
+// case, clamped ahead of the scaling.
+TEST(AbiJobDeadlines, TheErrorOfAJobWithAFarDeadlineRaisesNoFloatingPointException) {
+    const Context context(1);
+    const Rig rig(context, buffer_model(), contract_of(ANIRA_LATE_DROP));
+    ASSERT_EQ(rig.m_status, ANIRA_OK) << rig.m_handler.m_err.message;
+    AlignedFloats in(16);
+    fill_input(in);
+    AlignedFloats out(16);
+    const anira_ticket ticket = submit(rig.get(), in.row(), out.row(), 1.0e300);
+    ASSERT_EQ(wait_ended(rig.get(), ticket), ANIRA_TICKET_DONE);
+    std::feclearexcept(FE_ALL_EXCEPT);
+    const anira_error error = error_of(rig.get(), ticket);
+    EXPECT_EQ(std::fetestexcept(FE_INVALID | FE_OVERFLOW), 0)
+        << "a floating-point exception inside anira_handler_ticket_error";
+    EXPECT_EQ(error.status, ANIRA_OK);
     anira_handler_ticket_close(rig.get(), ticket);
 }
