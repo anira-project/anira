@@ -111,6 +111,8 @@ One inference of a job with a Streamed tensor: the anchor's hop at its stream po
 Streamed tensor's hop plus its overlap by its time ratio, at the largest legal hop under the
 effective maximum (the last window at the next legal one at or above what is left). The windows of
 a job are one reference on its session's ring, each one pick of the run list (`JobTable::claim_windows`).
+The ABI counts them under an older name: `anira_ticket_info`'s `chunks`, `chunks_done` and
+`chunks_in_order` count a job's windows; inside anira they are windows (`JobRecord::m_window_count`).
 _Avoid_: chunk (a window runs on one chunk of the pool), block, frame
 
 **View**:

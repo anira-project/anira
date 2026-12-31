@@ -2187,8 +2187,9 @@ ANIRA_API anira_status ANIRA_CALL anira_job_options_create(anira_job_options** o
  * destination's first element), for each output in its own elements; a trim on an output
  * of another role changes nothing. Without a tail flush
  * (anira_job_options_set_tail_flush) the destination's tail past what the job's windows
- * wrote is zeros. Default: no trim, the raw stream (the model's own latency as leading
- * elements).
+ * wrote is zeros, and anira_handler_submit refuses a trim past the job's stream
+ * (ANIRA_ERROR_CONFIG: it would drop every element the job makes). Default: no trim, the
+ * raw stream (the model's own latency as leading elements).
  * @param options The options.
  * @param count Number of trims: 0 for none, else one per output of the handler's model
  *        (anira_handler_submit refuses another count for a job with a Streamed tensor).
@@ -2230,11 +2231,13 @@ ANIRA_API anira_status ANIRA_CALL anira_job_options_set_tail_flush(anira_job_opt
  * submit, ANIRA_PAD_ZEROS pads it with zeros up to the next legal window (staged), its
  * outputs trimmed back by their ratios (anira_handler_submit refuses it,
  * ANIRA_ERROR_CONFIG, over a data-dependent output with a Time axis the job sets, which
- * the engine writes at the padded window). A job of a model with a Streamed tensor whose
- * stream (its extent, with its tail flush) fits the largest window runs in one shot at
- * its own extent where that is a legal anchor hop, and this option decides one that is
- * not; a fixed window, and the last window of a longer job, always run the stream's
- * zeros past its end.
+ * the engine writes at the padded window). For a job of a model with a Streamed tensor
+ * this option decides on the job's extent alone: a job whose extent fits the largest
+ * legal anchor hop and is no legal hop itself is refused under ANIRA_PAD_REJECT and runs
+ * under ANIRA_PAD_ZEROS; the tail flush's zeros never make a job of a legal extent
+ * illegal (a stream that fits the largest window runs in one shot at the next legal hop
+ * at or above it), and a fixed window, and the last window of a longer job, always run
+ * the stream's zeros past its end.
  * @param options The options.
  * @param policy REJECT (default) or ZEROS.
  * @return ANIRA_OK, or ANIRA_ERROR_INVALID_ARGUMENT for an unknown policy.

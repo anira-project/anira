@@ -870,23 +870,27 @@ Streamed jobs: windows
 
 A job of a model with a Streamed tensor is a complete stretch of its stream: zero history before
 its first element, zeros past its last. Every Streamed input is the stretch (never empty), every
-Streamed output its destination or the empty tensor, each the anchor's extent by its time ratio;
-a generator's anchor is its Streamed output, whose destination sets the job's extent, and an
-analyser's Static output holds its last window's value. anira cuts the stretch into windows:
+Streamed output its destination or the empty tensor, each the anchor's extent by its time ratio,
+rounded up (an analyser's output of one element per hop holds one per hop the job starts, the last
+over the stream's tail and the zeros past it); a generator's anchor is its Streamed output, whose
+destination sets the job's extent, and an analyser's Static output holds its last window's value. A
+Buffer tensor beside a Streamed anchor is anira's, as a Static one: fed whole to every window, an
+output taken from the last. anira cuts the stretch into windows:
 
 - Every window but the last advances the anchor by the **largest legal hop** whose window (the hop
   plus the anchor's overlap) fits the effective maximum: the spec's window on its quantum's grid,
   capped by the contract's ``window_max``. The last window takes the next legal hop at or above what
   is left, the stream's zeros behind it. A fixed window cuts every job at its hop.
-- A job whose stream fits one such window runs **in one shot**, at its own extent where that is a
-  legal hop; the job option ``pad`` decides one that is not (``ANIRA_PAD_REJECT`` refuses it,
-  ``ANIRA_PAD_ZEROS`` pads it up to the next legal one).
+- A job whose stream fits one such window runs **in one shot**, at the next legal hop at or above
+  it. The job option ``pad`` decides on the job's extent: one that is no legal hop is refused under
+  ``ANIRA_PAD_REJECT`` (the default) and padded with zeros under ``ANIRA_PAD_ZEROS``. The tail
+  flush's zeros never make a job of a legal extent illegal.
 - **Head trim** (``anira_job_options_set_head_trim``): a Streamed output's destination holds its
   stream from the trim on; -1 drops the output's own latency (its spec's), so the output is aligned
   with the input. **Tail flush** (``anira_job_options_set_tail_flush``, on by default) runs the
   stream past the job's end until every trimmed destination is complete; without it a trimmed
-  destination's tail is zeros. No trim and no flush give the raw stream, which a Hard handler of the
-  same model delivers after its buffering latency.
+  destination's tail is zeros, and a trim past the job's stream is refused. No trim and no flush
+  give the raw stream, which a Hard handler of the same model delivers after its buffering latency.
 - The windows of a job run in order: up to ``parallel`` at once for a stateless model, one at a time
   for a stateful one. ``anira_ticket_info`` counts them (``chunks``), those that ran
   (``chunks_done``) and the done prefix (``chunks_in_order``: the destination is final up to it). A
@@ -898,8 +902,9 @@ trim, without an output overlap) and starts on the plan's boundary, and the wind
 memory (``[1, T]``, an interleaved ``[T, C]``); otherwise staged, and counted per window. The first
 window of an input with an overlap is staged (its history is zeros), and so is every window of a
 planar or a channel-major ``[C, T]`` tensor. Under an unbounded ``window_max`` every job is one window
-bound in place (pass-through: no overlap, no latency, no flush, no padding), and under the edge cost
-``ANIRA_EDGE_ZERO_COPY`` a job with a window that would be staged is refused at submit. A processor's
+bound in place (pass-through: no overlap, no latency, no flush, no padding, no trim), and under the
+edge cost ``ANIRA_EDGE_ZERO_COPY`` a job with a window that would be staged is refused at submit (and
+a model whose every job would stage one at prepare: an input with an overlap). A processor's
 ``pre_process`` and ``post_process`` run under an Async contract too, on the inference thread, and
 read the views (:ref:`usage-processing-async`).
 
