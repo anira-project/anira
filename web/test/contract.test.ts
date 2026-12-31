@@ -184,7 +184,10 @@ const fakes = () => {
       return anira_status.ANIRA_OK
     },
     // The library's rule: a count up to 2^53 - 1, 0 for none.
-    _anira_contract_async_set_host_block_max: (contract: number, hostBlockMax: bigint) => {
+    _anira_contract_async_set_host_block_max: (
+      contract: number,
+      hostBlockMax: bigint
+    ) => {
       calls.push(`host_block_max ${contract} ${hostBlockMax}`)
       if (contract !== ASYNC) return anira_status.ANIRA_ERROR_WRONG_CONTRACT
       if (hostBlockMax < 0n || hostBlockMax > 9007199254740991n)
@@ -465,7 +468,8 @@ test("an Async contract's fields reach the setters; left out, the library's defa
     assert.throws(
       () => contract.asyncHostBlockMax(refused),
       (error: unknown) =>
-        error instanceof AniraError && error.status === anira_status.ANIRA_ERROR_INVALID_ARGUMENT,
+        error instanceof AniraError &&
+        error.status === anira_status.ANIRA_ERROR_INVALID_ARGUMENT,
       `host_block_max ${refused}`
     )
   }

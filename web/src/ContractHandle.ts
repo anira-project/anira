@@ -344,7 +344,8 @@ export class ContractHandle {
         options.maxTickets ?? 0
       )
       if (options.windowMax !== undefined) contract.asyncWindowMax(options.windowMax)
-      if (options.hostBlockMax !== undefined) contract.asyncHostBlockMax(options.hostBlockMax)
+      if (options.hostBlockMax !== undefined)
+        contract.asyncHostBlockMax(options.hostBlockMax)
       if (options.edgeCost !== undefined) contract.edgeCost(options.edgeCost)
       if (options.scheduling !== undefined) contract.scheduling(options.scheduling)
     } catch (error) {
