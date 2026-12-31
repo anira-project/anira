@@ -146,3 +146,49 @@ answered. That move cannot be avoided while a chunk lives in host memory: a cont
 bus traffic says ``edge_cost(ANIRA_EDGE_UNIFIED_TRANSFER)`` (the host plans and those on
 unified-memory devices), one that admits no crossing ``edge_cost(ANIRA_EDGE_COPY)`` (the host plans
 alone). Device chunks, which the runtime binds where it computes, come with a later pre-release.
+
+.. _usage-edges-jobs:
+
+A job's tensors
+---------------
+
+Under an Async contract a job brings its own tensors (:doc:`jobs`), and the chunk's descriptor
+points at the host's memory instead of anira's wherever it can. The slot's row says what the plan
+can do; whether one job's tensor is **bound in place** depends on the tensor too. It is where the
+row is ``ANIRA_EDGE_ZERO_COPY`` and the tensor conforms: host memory, packed, its data on the
+plan's buffer alignment (64 bytes for every built-in engine), not planar; a window of a Streamed
+tensor where it lies inside the job as one run of the memory (:ref:`usage-async-windows`). Every
+other tensor, every tensor of a slot whose row is not ``ZERO_COPY`` among them, is **staged**:
+anira copies it into the chunk's own storage ahead of the inference (an output back behind it) and
+counts it, per inference and slot, in the ticket's info (``anira_ticket_info.input_copies``,
+``output_copies``). The counts are anira's staging alone: a copy the plan's engine makes itself (a
+``COPY`` row, LibTorch's outputs) comes on top of it and is the row's to say. A contract whose edge
+cost is ``ANIRA_EDGE_ZERO_COPY`` refuses a job with a tensor that would be staged at submit, instead
+of counting it.
+
+``allocate_input`` and ``allocate_output`` hand out tensors of anira's that conform by construction,
+in the spec's shape. The image job example (``examples/minimal-inference/async-image/``) runs one
+image through TinyImageNetwork on ONNX Runtime, whose rows are ``ZERO_COPY`` on both sides, over two
+of them, and reads the plan's rows and the ticket's counts:
+
+.. code-block:: cpp
+
+    const anira::PlanReport report = handler.prepare(contract);   // an Async contract
+    for (const anira_plan_slot& slot : report.slots(0, /*inputs=*/true)) { /* ZERO_COPY */ }
+
+    anira::Tensor image = handler.allocate_input(0);    // [1, 3, 32, 32]
+    anira::Tensor luma = handler.allocate_output(0);    // [1, 1, 16, 16]: the output's shape
+    // ... fill image.data_f32(), then submit {image} and {luma}, and wait for the ticket
+    anira_ticket_info info{};
+    ticket.info(info);   // info.chunks == 1, info.input_copies == 0, info.output_copies == 0
+
+.. code-block:: text
+
+    input 0: zero copy
+    output 0: zero copy
+    image [1, 3, 32, 32] -> luma [1, 1, 16, 16]
+    done: 1 inference, 0 input copies, 0 output copies
+
+A host's own memory conforms where it starts on that boundary (``alignas(64)``, an aligned
+allocation); a ``std::vector``'s data does not promise it, so the same job over two vectors may be
+staged, and counts 1 each way.

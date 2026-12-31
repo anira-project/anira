@@ -459,3 +459,46 @@ At the first chunk of the new stream, keyed on its generation:
 engine included, after it returns. ``prepare`` drains them, for code that needs that guarantee. Until
 they finish (at most one inference duration) their structures stay captive; fresh data that exhausts the rest (likely on a stateful
 handler, whose pool is small) drops hops under the miss policy, and the stream recovers by itself.
+
+.. _usage-processing-jobs:
+
+Whole buffers: jobs
+-------------------
+
+A host that holds its data whole, an audio file to render or an image, does not stream it in
+blocks: under an Async contract it hands anira the whole buffer as one **job** and collects it by
+its ticket (:doc:`jobs`). Two examples show the two kinds of job in full, each the plain API in the
+order a reader follows (:ref:`examples-benchmarks`).
+
+**An offline render** (``examples/minimal-inference/async-offline/``): a whole buffer through a
+streaming model, RAVE funk drum, as one job. Its tensors have the spec's rank, ``[1, 1, samples]``,
+the destination as long as the input. anira cuts the job into the model's 2048-sample windows and
+writes each window's output into the destination. The job holds the whole stream, so no buffering
+latency is added; the head trim ``-1`` drops the model's own (the 2048 samples by which RAVE's
+output lags its input), so output sample n answers input sample n, and the tail flush renders the
+last 2048 samples past the input's end (:ref:`usage-async-windows`). The host reads the progress
+from the ticket while it waits:
+
+.. code-block:: cpp
+
+    handler.prepare(anira::Async{});
+    const std::array<int64_t, 3> shape{1, 1, num_samples};
+    const std::array<anira::Tensor, 1> inputs{
+        anira::Tensor::from_host(input.data(), ANIRA_DTYPE_F32, shape)};
+    const std::array<anira::Tensor, 1> outputs{
+        anira::Tensor::from_host(output.data(), ANIRA_DTYPE_F32, shape)};
+    const anira::JobOptionsHandle options(anira::JobOptions{.head_trim = {-1}, .tail_flush = true});
+
+    anira::Ticket ticket;
+    handler.submit(inputs, outputs, ticket, &options);
+    anira_ticket_info info{};
+    while (ticket.wait(50.0) == ANIRA_TICKET_PENDING) {
+        ticket.info(info);   // the windows: chunks, chunks_done, chunks_in_order (final up to it)
+        std::cout << "rendered " << info.chunks_in_order << " of " << info.chunks << " windows\n";
+    }
+
+**An image job** (``examples/minimal-inference/async-image/``): one image through an image model,
+TinyImageNetwork (an RGB image ``[1, 3, 32, 32]`` in, its luma ``[1, 1, 16, 16]`` out), as one Buffer
+job: one inference, its destination of the model's output shape. Its tensors come from
+``allocate_input`` and ``allocate_output``, in the spec's shapes and bound in place, so the ticket
+counts no copy (:ref:`usage-edges-jobs`).
