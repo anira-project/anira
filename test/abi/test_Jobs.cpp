@@ -17,6 +17,7 @@
 #include <anira/abi/thread.h>
 #include <anira/abi/ticket.h>
 #include <gtest/gtest.h>
+#include <tanh/core/threading/Thread.h>
 
 #include <algorithm>
 #include <anira/anira.hpp>
@@ -46,7 +47,8 @@
 #include <vector>
 
 #if defined(__linux__)
-#include <pthread.h>
+#include <linux/prctl.h>  // PR_GET_NAME
+#include <sys/prctl.h>
 #include <sys/resource.h>
 #include <unistd.h>
 #endif
@@ -56,6 +58,7 @@
 #include "../support/log_record_collector.h"
 #include "../support/rtsan_disabled.h"
 #include "capi/handler.h"
+#include "capi/thread_policy.h"
 #include "handler_support.h"
 #include "scheduler/Actor.h"
 #include "scheduler/Core.h"
@@ -63,6 +66,7 @@
 #include "scheduler/JobTable.h"
 #include "scheduler/Reserve.h"
 #include "scheduler/SessionElement.h"
+#include "scheduler/ThreadGroup.h"
 
 namespace {
 
@@ -1401,7 +1405,7 @@ TEST(AbiJobs, ADestroyEndsTheQueuedJobsAndWaitsForTheRunningOne) {
     std::atomic<bool> opened_before_destroyed{false};
     {
         // Declared ahead of the handler, so it joins after the handler's destroy returned.
-        std::jthread opener;
+        anira_test::JoiningThread opener;
         Handler handler(context, identity_model(), candidates, {}, rig.m_engine.engine());
         ASSERT_EQ(handler.prepare(async_contract(1, 8)), ANIRA_OK) << handler.m_err.message;
         rig.m_engine.m_open.store(false);
@@ -1413,7 +1417,7 @@ TEST(AbiJobs, ADestroyEndsTheQueuedJobsAndWaitsForTheRunningOne) {
         }
         ASSERT_TRUE(rig.m_engine.wait_entered(1));
         // The gate opens a while into the destroy: the destroy waits for the running job.
-        opener = std::jthread([&] {
+        opener = anira_test::JoiningThread([&] {
             std::this_thread::sleep_for(std::chrono::milliseconds(50));
             opened_before_destroyed.store(!destroyed.load());
             rig.m_engine.m_open.store(true);
@@ -2045,7 +2049,7 @@ TEST(AbiJobs, APrepareAndADestroyEndTheQueuedJobsWithoutAWake) {
         AlignedFloats in(16);
         std::vector<std::unique_ptr<AlignedFloats>> outs;
         outs.reserve(3);
-        std::jthread opener;
+        anira_test::JoiningThread opener;
         Handler handler(context, identity_model(), candidates, {}, rig.m_engine.engine());
         ASSERT_EQ(handler.prepare(contract), ANIRA_OK) << handler.m_err.message;
         anira_job_options* options = options_waking(wakes);
@@ -2062,7 +2066,7 @@ TEST(AbiJobs, APrepareAndADestroyEndTheQueuedJobsWithoutAWake) {
         }
         anira_job_options_destroy(options);
         ASSERT_TRUE(rig.m_engine.wait_entered(1));
-        opener = std::jthread([&] {
+        opener = anira_test::JoiningThread([&] {
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
             rig.m_engine.m_open.store(true);
         });
@@ -4061,8 +4065,48 @@ ContractHandle hard_worker_contract(size_t block = k_hard_block, double budget_m
     return ContractHandle(hard);
 }
 
-/// A Hard handler on the open pass-through (mono_stream_model of `block`, one instance: one
-/// parallel inference in the Hard reserve) under hard_worker_contract(block, budget_ms).
+/// The open pass-through that stamps when each of its runs began and ended (the first k_stamps,
+/// the steady clock's counts; 0 for none yet): when a Hard stream's chunks ran, a missed block's
+/// account.
+class StampingEngine : public GateEngine {
+public:
+    using Clock = std::chrono::steady_clock;
+    static constexpr size_t k_stamps = 1024;
+
+    /// A run's span; an end of the clock's epoch while it runs.
+    struct Span {
+        Clock::time_point m_began;
+        Clock::time_point m_ended;
+    };
+
+    anira_status run(const anira_engine_ctx& ctx) noexcept override {
+        const size_t index = m_runs.fetch_add(1);
+        if (index < k_stamps) { m_began.at(index).store(Clock::now().time_since_epoch().count()); }
+        const anira_status status = anira_test::passthrough(ctx);
+        if (index < k_stamps) { m_ended.at(index).store(Clock::now().time_since_epoch().count()); }
+        return status;
+    }
+
+    /// The first run that began at `from` or later; none such: nullopt.
+    std::optional<Span> first_run_from(Clock::time_point from) const {
+        const size_t runs = std::min(m_runs.load(), k_stamps);
+        for (size_t index = 0; index < runs; ++index) {
+            const Clock::rep began = m_began.at(index).load();
+            if (began == 0 || Clock::time_point(Clock::duration(began)) < from) { continue; }
+            return Span{.m_began = Clock::time_point(Clock::duration(began)),
+                        .m_ended = Clock::time_point(Clock::duration(m_ended.at(index).load()))};
+        }
+        return std::nullopt;
+    }
+
+    std::atomic<size_t> m_runs{0};
+    std::array<std::atomic<Clock::rep>, k_stamps> m_began{};
+    std::array<std::atomic<Clock::rep>, k_stamps> m_ended{};
+};
+
+/// A Hard handler on the open pass-through that stamps its runs (mono_stream_model of `block`,
+/// one instance: one parallel inference in the Hard reserve) under hard_worker_contract(block,
+/// budget_ms).
 struct HardHandler {
     explicit HardHandler(const Context& context,
                          size_t block = k_hard_block,
@@ -4077,44 +4121,107 @@ struct HardHandler {
 
     anira_handler* get() const noexcept { return m_handler.m_handler; }
 
-    GateEngine m_engine;
+    StampingEngine m_engine;
     std::vector<anira_backend_id> m_candidates = custom_candidates();
     Handler m_handler;
     anira_status m_status = ANIRA_OK;
 };
 
-/// What a paced Hard stream saw: its blocks, those that missed, and those during which `holds`
-/// said the flood beside it held its threads.
+/// What a paced Hard stream saw: its blocks, those that missed, those during which `holds` said
+/// the flood beside it held its threads, whether its driver ran under anira's realtime policy,
+/// and an account of each missed block.
 struct PacedStream {
     size_t m_blocks = 0;
     size_t m_missed = 0;
     size_t m_held = 0;
+    bool m_realtime = false;
+    std::string m_misses;
 };
 
 /// Streams `blocks` blocks of `samples` samples through `hard`, one at each block's period (an
-/// absolute sleep per block, as a device's callback comes), asking `holds` after each.
+/// absolute sleep per block, as a device's callback comes), asking `holds` after each. The driver
+/// is a thread of its own that first asks for the policy of anira's realtime threads, as a
+/// device's callback thread runs real-time: m_realtime, whether the system granted it (where it
+/// did, it granted anira's realtime threads the same: one process, one set of rights). A missed
+/// block's account: how long after the block before it came, how late that one came, and when the
+/// chunk that one pushed began (the engine's first run from that call on), after that call began,
+/// and how long it ran: a late start is a pick or a wake that came late, a long run a preemption.
 PacedStream paced_stream(
-    anira_handler* hard,
+    const HardHandler& hard,
     size_t blocks,
     size_t samples,
     const std::function<bool()>& holds = [] { return false; }) {
+    using Clock = std::chrono::steady_clock;
+    struct Call {
+        Clock::time_point m_due;
+        Clock::time_point m_start;
+        Clock::time_point m_end;
+        bool m_missed = false;
+    };
     PacedStream result;
-    AlignedFloats in(samples);
-    AlignedFloats out(samples);
-    const anira_tensor input = row(in.data(), static_cast<int64_t>(samples));
-    const anira_tensor output = row(out.data(), static_cast<int64_t>(samples));
-    const auto period = std::chrono::duration_cast<std::chrono::steady_clock::duration>(
-        std::chrono::duration<double>(static_cast<double>(samples) / k_hard_rate));
-    auto next = std::chrono::steady_clock::now();
-    for (size_t block = 0; block < blocks; ++block) {
-        next += period;
-        std::this_thread::sleep_until(next);
-        size_t delivered = 0;
-        const anira_status status = anira_handler_process(hard, &input, 0, &output, 0, &delivered);
-        EXPECT_TRUE(status == ANIRA_OK || status == ANIRA_MISSED) << "block " << block;
-        result.m_missed += status == ANIRA_MISSED ? 1U : 0U;
-        result.m_held += holds() ? 1U : 0U;
-        ++result.m_blocks;
+    std::vector<Call> calls;
+    calls.reserve(blocks);
+    std::thread driver([&] {
+        result.m_realtime = thl::core::Thread::set_current_policy(anira::capi::to_thread_policy(
+            anira::capi::resolved_policy(ANIRA_THREAD_POLICY_INIT,
+                                         anira::scheduler::ThreadGroup::Realtime)));
+        AlignedFloats in(samples);
+        AlignedFloats out(samples);
+        const anira_tensor input = row(in.data(), static_cast<int64_t>(samples));
+        const anira_tensor output = row(out.data(), static_cast<int64_t>(samples));
+        const auto period = std::chrono::duration_cast<Clock::duration>(
+            std::chrono::duration<double>(static_cast<double>(samples) / k_hard_rate));
+        auto next = Clock::now();
+        for (size_t block = 0; block < blocks; ++block) {
+            next += period;
+            std::this_thread::sleep_until(next);
+            size_t delivered = 0;
+            const Clock::time_point start = Clock::now();
+            const anira_status status =
+                anira_handler_process(hard.get(), &input, 0, &output, 0, &delivered);
+            calls.push_back({next, start, Clock::now(), status == ANIRA_MISSED});
+            EXPECT_TRUE(status == ANIRA_OK || status == ANIRA_MISSED) << "block " << block;
+            result.m_missed += status == ANIRA_MISSED ? 1U : 0U;
+            result.m_held += holds() ? 1U : 0U;
+            ++result.m_blocks;
+        }
+    });
+    driver.join();
+    const auto ms = [](Clock::duration span) {
+        return std::chrono::duration<double, std::milli>(span).count();
+    };
+    for (size_t block = 1; block < calls.size(); ++block) {
+        if (!calls[block].m_missed) { continue; }
+        const Call& before = calls[block - 1];
+        std::array<char, 256> line{};
+        std::snprintf(line.data(),
+                      line.size(),
+                      "; block %zu: %.2f ms after block %zu, which came %.2f ms late",
+                      block,
+                      ms(calls[block].m_start - before.m_end),
+                      block - 1,
+                      ms(before.m_start - before.m_due));
+        result.m_misses += line.data();
+        const std::optional<StampingEngine::Span> run =
+            hard.m_engine.first_run_from(before.m_start);
+        if (run.has_value()) {
+            std::snprintf(line.data(),
+                          line.size(),
+                          " and whose chunk began %.2f ms after that call began",
+                          ms(run->m_began - before.m_start));
+            result.m_misses += line.data();
+            if (run->m_ended >= run->m_began) {
+                std::snprintf(line.data(),
+                              line.size(),
+                              " and ran %.2f ms",
+                              ms(run->m_ended - run->m_began));
+                result.m_misses += line.data();
+            } else {
+                result.m_misses += " and still ran";
+            }
+        } else {
+            result.m_misses += " and whose chunk never began";
+        }
     }
     return result;
 }
@@ -4136,6 +4243,14 @@ PacedStream paced_stream(
 /// jobs sleep, so the case proves which threads the Async work holds, the scheduler's part; that
 /// NORMAL work at its OS class leaves the realtime threads their cores is the kernel's (the thread
 /// policy, #334's Warning when the system did not grant the order).
+///
+/// No block missed, only where the system grants the realtime policy (the stream's driver asks for
+/// it, paced_stream). Without it the driver and a woken inference thread wait for a core as long
+/// as the OS lets them, and a miss says nothing of the scheduler: under load on Linux, a block
+/// came 8 ms late, 2.7 ms ahead of the next, and the chunk it pushed, with both realtime threads
+/// asleep, began 4 ms after it; another came 13.7 ms late and the next 3 us after it, ahead of
+/// any chunk (#342, the iOS simulator's CI missed one of 150). Its misses and their accounts are
+/// printed then; the flood's bounds, the scheduler's part, are asserted either way.
 void expect_no_miss_beside_a_flood(anira_scheduling flood_class) {
     ASSERT_TRUE(anira_test::fresh_core()) << "the groups' shape is the first context's";
     const Context context(Context::Groups{.m_realtime = 2, .m_normal = 1});
@@ -4159,7 +4274,7 @@ void expect_no_miss_beside_a_flood(anira_scheduling flood_class) {
     EXPECT_EQ(reserve->limit(), 1U) << "two realtime threads, one held for the Hard session";
 
     constexpr size_t k_blocks = 150;
-    const PacedStream quiet = paced_stream(hard.get(), k_blocks, k_block);
+    const PacedStream quiet = paced_stream(hard, k_blocks, k_block);
     PacedStream loud;
     {
         Flood flood(async.m_handler, 8);
@@ -4168,15 +4283,13 @@ void expect_no_miss_beside_a_flood(anira_scheduling flood_class) {
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
         reserve->reset_high_water();
-        loud = paced_stream(hard.get(), k_blocks, k_block, [&slow] {
-            return slow.m_running.load() > 0;
-        });
+        loud = paced_stream(hard, k_blocks, k_block, [&slow] { return slow.m_running.load() > 0; });
         flood.stop();
         EXPECT_GT(flood.done(), 0U) << "the flood's jobs ran";
     }
     // A stream that missed beside the flood: the machine measured once more, quiet.
     const PacedStream after =
-        loud.m_missed > 0 ? paced_stream(hard.get(), k_blocks, k_block) : PacedStream{};
+        loud.m_missed > 0 ? paced_stream(hard, k_blocks, k_block) : PacedStream{};
     if (quiet.m_missed > 0) {
         GTEST_SKIP() << "the machine misses without the flood (" << quiet.m_missed << " of "
                      << quiet.m_blocks << " blocks): its regime tells nothing about the flood";
@@ -4189,7 +4302,17 @@ void expect_no_miss_beside_a_flood(anira_scheduling flood_class) {
         GTEST_SKIP() << "the flood held its threads during " << loud.m_held << " of "
                      << loud.m_blocks << " blocks only: the case tested nothing";
     }
-    EXPECT_EQ(loud.m_missed, 0U) << "blocks missed beside the flood, none without it";
+    if (loud.m_realtime) {
+        EXPECT_EQ(loud.m_missed, 0U)
+            << "blocks missed beside the flood, none without it" << loud.m_misses;
+    } else {
+        std::printf(
+            "[ AsyncBesideHard ] the system did not grant the realtime policy: no zero-miss "
+            "check, %zu of %zu blocks missed beside the flood%s\n",
+            loud.m_missed,
+            loud.m_blocks,
+            loud.m_misses.c_str());
+    }
     EXPECT_EQ(slow.m_most_at_once.load(), 1)
         << "the flood ran more chunks at once than its threads allow";
     if (flood_class == ANIRA_SCHEDULING_REALTIME) {
@@ -4483,7 +4606,8 @@ TEST(AbiAsyncBesideHard, GroupsOutOfOrderLogTheWarningOncePerPair) {
 #endif
 
 /// The pass-through that counts where it ran: on a thread named "anira-normal" or elsewhere (on
-/// Linux, by the thread's name; elsewhere it counts every call elsewhere).
+/// Linux and Android, by the thread's name, read with prctl(PR_GET_NAME): Bionic declares
+/// pthread_getname_np from API 26 only; elsewhere it counts every call elsewhere).
 class WhereEngine : public GateEngine {
 public:
     WhereEngine() { m_flags = ANIRA_ENGINE_FLAG_DYNAMIC_TIME; }
@@ -4491,9 +4615,9 @@ public:
     anira_status run(const anira_engine_ctx& ctx) noexcept override {
         bool on_normal = false;
 #if defined(__linux__)
-        std::array<char, 16> name{};
-        on_normal = pthread_getname_np(pthread_self(), name.data(), name.size()) == 0 &&
-                    std::string_view(name.data()) == "anira-normal";
+        std::array<char, 16> name{};  // PR_GET_NAME writes at most 16 bytes, the NUL included
+        on_normal =
+            prctl(PR_GET_NAME, name.data()) == 0 && std::string_view(name.data()) == "anira-normal";
 #endif
         (on_normal ? m_on_normal : m_elsewhere).fetch_add(1);
         return anira_test::passthrough(ctx);

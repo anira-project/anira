@@ -15,6 +15,7 @@
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -1199,7 +1200,7 @@ TEST(AbiJobOptions, ScalarsAndBorrowedExtensions) {
     anira_job_options* options = nullptr;
     anira_error err = ANIRA_ERROR_INIT;
     ASSERT_EQ(anira_job_options_create(&options, &err), ANIRA_OK);
-    EXPECT_TRUE(options->m_tail_flush);
+    EXPECT_FALSE(options->m_tail_flush.has_value()) << "unset: the job's stream decides";
     const std::array<int64_t, 2> trims{-1, 128};
     EXPECT_EQ(anira_job_options_set_head_trim(options, 2, trims.data()), ANIRA_OK);
     EXPECT_EQ(options->m_head_trim.size(), 2u);
@@ -1208,7 +1209,7 @@ TEST(AbiJobOptions, ScalarsAndBorrowedExtensions) {
               ANIRA_ERROR_INVALID_ARGUMENT);
     EXPECT_EQ(anira_job_options_set_head_trim(options, 1, nullptr), ANIRA_ERROR_INVALID_ARGUMENT);
     EXPECT_EQ(anira_job_options_set_tail_flush(options, 0), ANIRA_OK);
-    EXPECT_FALSE(options->m_tail_flush);
+    EXPECT_EQ(options->m_tail_flush, std::optional<bool>(false));
     EXPECT_EQ(options->m_pad, ANIRA_PAD_REJECT) << "the default";
     EXPECT_EQ(anira_job_options_set_pad(options, ANIRA_PAD_ZEROS), ANIRA_OK);
     EXPECT_EQ(anira_job_options_set_pad(options, bad_enum<anira_pad_policy>(2)),

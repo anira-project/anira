@@ -505,7 +505,8 @@ struct anira_context_config {
 
 struct anira_job_options {
     std::vector<int64_t> m_head_trim;
-    bool m_tail_flush = true;
+    /// set_tail_flush; unset, the job's stream decides: a NEW job flushes, a CONTINUE one not.
+    std::optional<bool> m_tail_flush;
     anira_pad_policy m_pad = ANIRA_PAD_REJECT;
     anira_job_stream m_stream = ANIRA_JOB_STREAM_NEW;
     /// The wake of the end of every job submitted with these options (set_on_end).

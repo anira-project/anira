@@ -1098,7 +1098,12 @@ ANIRA_API void ANIRA_CALL anira_handler_destroy(anira_handler* handler) ANIRA_NO
  * processor does not fill the phase that moves that ring (ANIRA_ERROR_CONFIG naming the
  * field), and a processor with a filled pre_process, post_process or reset whose bit is
  * missing from its realtime_phases, since under a Hard contract those three phases run
- * on the driver thread (ANIRA_ERROR_CONFIG naming the phase and realtime_phases).
+ * on the driver thread (ANIRA_ERROR_CONFIG naming the phase and realtime_phases). Under
+ * an Async contract with a Streamed input anchor and a bounded effective window, prepare
+ * allocates the stream's ring of each Streamed input, which continued jobs feed
+ * (anira_handler_submit): 2 * parallel + 3 of the anchor's largest hops and two
+ * overlaps, by the slot's ratio, times its frame; a ring past the address space is
+ * ANIRA_ERROR_CONFIG naming window_max and parallel.
  * @param handler The handler.
  * @param contract A Hard contract, copied; the handle may be destroyed when the call returns.
  * @param err Nullable.

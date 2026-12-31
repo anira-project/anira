@@ -736,14 +736,14 @@ TEST(AbiCxx, ContextConfigFromJsonRoundTripsByteStably) {
 TEST(AbiCxx, JobOptionsHandleLandsTheAggregate) {
     const JobOptionsHandle defaults;
     EXPECT_TRUE(defaults.native()->m_head_trim.empty());
-    EXPECT_TRUE(defaults.native()->m_tail_flush);
+    EXPECT_FALSE(defaults.native()->m_tail_flush.has_value()) << "left to the job's stream";
     EXPECT_EQ(defaults.native()->m_pad, ANIRA_PAD_REJECT);
 
     const JobOptionsHandle options(
         anira::JobOptions{.head_trim = {1, 2}, .tail_flush = false, .pad = ANIRA_PAD_ZEROS});
     const anira_job_options& fields = *options.native();
     EXPECT_EQ(fields.m_head_trim, (std::vector<int64_t>{1, 2}));
-    EXPECT_FALSE(fields.m_tail_flush);
+    EXPECT_EQ(fields.m_tail_flush, std::optional<bool>(false));
     EXPECT_EQ(fields.m_pad, ANIRA_PAD_ZEROS);
     EXPECT_TRUE(fields.m_borrowed_ext.empty());
 

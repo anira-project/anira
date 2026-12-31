@@ -3590,8 +3590,10 @@ export class AniraBindings {
    * output of another role changes nothing. Without a tail flush
    * (anira_job_options_set_tail_flush) the destination's tail past what the job's windows
    * wrote is zeros, and anira_handler_submit refuses a trim past the job's stream
-   * (ANIRA_ERROR_CONFIG: it would drop every element the job makes). Default: no trim,
-   * the raw stream (the model's own latency as leading elements).
+   * (ANIRA_ERROR_CONFIG: it would drop every element the job makes). A continued stream
+   * (ANIRA_JOB_STREAM_CONTINUE) takes the trims of its first job alone; its later jobs'
+   * trims change nothing. Default: no trim, the raw stream (the model's own latency as
+   * leading elements).
    *
    * @param options The options.
    * @param count Number of trims: 0 for none, else one per output of the handler's model
@@ -3620,10 +3622,13 @@ export class AniraBindings {
    * every trimmed destination is complete: with a trim of -1 the output input-aligned,
    * the model's latency flushed out. Off, the stream runs the job's own extent, and a
    * trimmed destination's tail past it is zeros. A trim of 0 (the default) flushes
-   * nothing either way.
+   * nothing either way. Unset (the options' default), a NEW job flushes and a CONTINUE
+   * job does not: a continued stream's last job asks for the flush, which runs the
+   * stream's rest and the flush to their end, as a NEW job's windows run its stretch, and
+   * ends the stream (anira_handler_submit).
    *
    * @param options The options.
-   * @param tail_flush Default true.
+   * @param tail_flush Unset by default: a NEW job flushes, a CONTINUE job does not.
    * @returns ANIRA_OK. A failed status throws an AniraError.
    * Thread: [main-thread]
    */
@@ -3679,10 +3684,12 @@ export class AniraBindings {
    * Without declared state (a stateless model) the choice changes nothing. A prepare
    * starts the stream over. A CONTINUE job whose plan differs from its stream's previous
    * job's (a selection changed between their submits) carries the declared state; the new
-   * plan's engine starts its own state over. In this pre-release a stream carries the
-   * declared state alone: a job's windows span its own stretch, with zero history before
-   * it, so no window spans two jobs (anira_ticket_info.sequence and discontinuity stay
-   * 0).
+   * plan's engine starts its own state over. A CONTINUE job of a model whose Streamed
+   * anchor is an input carries the Streamed history as well, its windows spanning jobs
+   * (anira_handler_submit: continued jobs); a NEW job, and a continued one that flushes
+   * its tail, ends that history, so the next continued job's windows start with zeros
+   * while its declared state carries on. In this pre-release anira_ticket_info.sequence
+   * and discontinuity stay 0.
    *
    * @param options The options.
    * @param stream ANIRA_JOB_STREAM_NEW (default) or ANIRA_JOB_STREAM_CONTINUE.
@@ -6102,19 +6109,22 @@ export class AniraBindings {
    * slot's stream (its overlap ahead of its hop) clipped to the job: a window that starts
    * ahead of the job's first element (the zero history of a job's first window) has a
    * view shorter than its model end, at offset above 0, and a window past the job's end
-   * (a tail flush) a view of a Time extent 0. A Buffer input's view, in a model without a
-   * Streamed tensor (one inference per job), is the job's whole tensor at offset 0
-   * (shorter than its model end where ANIRA_PAD_ZEROS padded the job). The model end
-   * (anira_processor_input_tensor) is zeros outside the part the view fills when
-   * pre_process starts; the processor writes that part, in the spec's dtype, converting
-   * from the view's (anira_handler_submit takes a tensor of another dtype than the spec's
-   * for a slot with a view when the processor fills pre_process; anira never converts),
-   * and anira_processor_default_pre_process copies a view of the spec's dtype. A filled
-   * pre_process owns every slot with a view: none is bound in place, every one staged
-   * (anira_ticket_info.input_copies). A Static input, a State input and a Buffer input
-   * beside a Streamed tensor have no view: anira materialises them into every window
-   * ahead of pre_process. The descriptor is built by this call over the job's memory and
-   * is the processor's to read until the callback returns, never to write.
+   * (a tail flush) a view of a Time extent 0; a continued job's
+   * (ANIRA_JOB_STREAM_CONTINUE) is the window's span of its stream's ring (anira's
+   * memory, time-major), clipped to the stream likewise, which the windows of other jobs
+   * read too: the processor reads an input's view and never writes it. A Buffer input's
+   * view, in a model without a Streamed tensor (one inference per job), is the job's
+   * whole tensor at offset 0 (shorter than its model end where ANIRA_PAD_ZEROS padded the
+   * job). The model end (anira_processor_input_tensor) is zeros outside the part the view
+   * fills when pre_process starts; the processor writes that part, in the spec's dtype,
+   * converting from the view's (anira_handler_submit takes a tensor of another dtype than
+   * the spec's for a slot with a view when the processor fills pre_process; anira never
+   * converts), and anira_processor_default_pre_process copies a view of the spec's dtype.
+   * A filled pre_process owns every slot with a view: none is bound in place, every one
+   * staged (anira_ticket_info.input_copies). A Static input, a State input and a Buffer
+   * input beside a Streamed tensor have no view: anira materialises them into every
+   * window ahead of pre_process. The descriptor is built by this call over the job's
+   * memory and is the processor's to read until the callback returns, never to write.
    *
    * @param ctx The context the phase callback received.
    * @param slot The tensor's position in the model config's input list, below num_inputs.
@@ -6928,7 +6938,12 @@ export class AniraBindings {
    * the phase that moves that ring (ANIRA_ERROR_CONFIG naming the field), and a processor
    * with a filled pre_process, post_process or reset whose bit is missing from its
    * realtime_phases, since under a Hard contract those three phases run on the driver
-   * thread (ANIRA_ERROR_CONFIG naming the phase and realtime_phases).
+   * thread (ANIRA_ERROR_CONFIG naming the phase and realtime_phases). Under an Async
+   * contract with a Streamed input anchor and a bounded effective window, prepare
+   * allocates the stream's ring of each Streamed input, which continued jobs feed
+   * (anira_handler_submit): 2 * parallel + 3 of the anchor's largest hops and two
+   * overlaps, by the slot's ratio, times its frame; a ring past the address space is
+   * ANIRA_ERROR_CONFIG naming window_max and parallel.
    *
    * @param handler The handler.
    * @param contract A Hard contract, copied; the handle may be destroyed when the call
@@ -8376,23 +8391,40 @@ export class AniraBindings {
    * job's whole stretch (see the header): the anchor's (a Streamed input, or a
    * generator's Streamed output) sets the job's extent, every other Streamed tensor runs
    * that extent by its time ratio, rounded up (one element of an analyser's output per
-   * hop the job starts), a Streamed input is never empty, and the job is cut into windows
-   * (anira_ticket_info.chunks); its pad option decides a job whose extent fits the
-   * largest legal anchor hop and is no legal hop (refused, or padded), and a job whose
-   * stream (its extent and its tail flush) fits one window runs in one shot at the next
-   * legal hop at or above it. Without a tail flush a head trim may not pass the job's
-   * stream, and a destination's elements past the stream are zeros. A tensor that
-   * conforms binds in place where the plan binds the slot in place, every other one is
-   * staged (see the header); under an unbounded effective maximum anira stages nothing of
-   * the job's size, and a tensor that would be staged, or a job off the grid, is refused.
-   * A job whose options carry an extension nothing consumes is no refusal: the submit
-   * hands out its ticket, and the job ends ANIRA_TICKET_FAILED at its start, without an
-   * inference, on the inference thread that would have run it
-   * (ANIRA_ERROR_EXTENSION_UNCONSUMED, anira_handler_ticket_error), its wake there too. A
-   * refusal returns at once and leaves no ticket; every one but ANIRA_ERROR_CAPACITY is
-   * recorded in anira_handler_rt_error and logged once through the real-time queue,
-   * naming the slot, while ANIRA_ERROR_CAPACITY is back-pressure, counted as refused
-   * (anira_handler_job_counts) and not recorded.
+   * hop the job starts), a Streamed input is never empty (a continued job's aside), and
+   * the job is cut into windows (anira_ticket_info.chunks); its pad option decides a job
+   * whose extent fits the largest legal anchor hop and is no legal hop (refused, or
+   * padded), and a job whose stream (its extent and its tail flush) fits one window runs
+   * in one shot at the next legal hop at or above it. Without a tail flush a head trim
+   * may not pass the job's stream, and a destination's elements past the stream are
+   * zeros. A continued job (ANIRA_JOB_STREAM_CONTINUE) of a model whose Streamed anchor
+   * is an input continues the handler's stream instead (see the header): its Streamed
+   * inputs are copied into the stream's ring here, nonblocking, and anira reads them no
+   * more (the host may reuse the buffers when submit returns; the job's other inputs are
+   * borrowed as a NEW job's), possibly empty together (a job that adds nothing, a flush);
+   * its extent is any up to 2 * parallel + 1 of the anchor's largest legal hops, on every
+   * Streamed input's time ratio grid, and needs no legal window or pad; its windows are
+   * those its stream completes, possibly none (the job then ends DONE without an
+   * inference); its Streamed destinations are capacities: a job whose windows write more
+   * than one holds is no refusal, it ends ANIRA_TICKET_FAILED (ANIRA_ERROR_CAPACITY, the
+   * needed extent in anira_handler_ticket_error) at its start, without an inference,
+   * nothing written, its stream going on behind it. One continued submit of a handler
+   * runs at a time, and a stream has one order: its continued jobs, and the NEW jobs that
+   * end it, come from one thread or from threads the host orders (a NEW job submitted at
+   * the same time as a continued one may end the stream before it or behind it). A
+   * generator's continued job (a Streamed output anchor) is a stretch of its own that
+   * carries the declared state; one of a model with a Streamed output anchor and a
+   * Streamed input is refused. A tensor that conforms binds in place where the plan binds
+   * the slot in place, every other one is staged (see the header); under an unbounded
+   * effective maximum anira stages nothing of the job's size, and a tensor that would be
+   * staged, or a job off the grid, is refused. A job whose options carry an extension
+   * nothing consumes is no refusal: the submit hands out its ticket, and the job ends
+   * ANIRA_TICKET_FAILED at its start, without an inference, on the inference thread that
+   * would have run it (ANIRA_ERROR_EXTENSION_UNCONSUMED, anira_handler_ticket_error), its
+   * wake there too. A refusal returns at once and leaves no ticket; every one but
+   * ANIRA_ERROR_CAPACITY is recorded in anira_handler_rt_error and logged once through
+   * the real-time queue, naming the slot, while ANIRA_ERROR_CAPACITY is back-pressure,
+   * counted as refused (anira_handler_job_counts) and not recorded.
    *
    * @param handler A handler prepared under an Async contract.
    * @param inputs One tensor per slot of the model config's input list (see the header):
@@ -8597,7 +8629,8 @@ export class AniraBindings {
   /**
    * Whether anira reads a job's input no more, before the job ends: a staged input once
    * anira copied it into the chunk's storage, one bound in place once the job's inference
-   * returned, an empty one at once, every input of an ended job. A host that reuses an
+   * returned, an empty one at once, a continued job's Streamed input at once (copied into
+   * its stream's ring at submit), every input of an ended job. A host that reuses an
    * input's buffer early asks here.
    *
    * @param handler A handler prepared under an Async contract.
@@ -8660,8 +8693,9 @@ export class AniraBindings {
   /**
    * How much a job's output holds, once it is written: what a data-dependent output's
    * destination got (the capacity is the destination's extent on that axis; a model that
-   * makes more fails the job with ANIRA_ERROR_CAPACITY, nothing truncated), the Time
-   * extent of every other output.
+   * makes more fails the job with ANIRA_ERROR_CAPACITY, nothing truncated), what the
+   * windows of a continued job wrote of a Streamed destination (its capacity likewise,
+   * from its front; possibly 0), the Time extent of every other output.
    *
    * @param handler A handler prepared under an Async contract.
    * @param ticket A ticket anira_handler_submit handed out.

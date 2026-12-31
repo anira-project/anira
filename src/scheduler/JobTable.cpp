@@ -29,6 +29,7 @@
 #include "../utils/RealtimeSanitizer.h"
 #include "Actor.h"
 #include "Core.h"
+#include "JobStream.h"
 #include "JobView.h"
 #include "SessionElement.h"
 #include "TensorRun.h"
@@ -283,7 +284,7 @@ JobTable::JobTable(JobForm form,
         record.m_output_binding = std::make_unique<JobBinding[]>(num_outputs);
         record.m_input_run = std::make_unique<int64_t[]>(num_inputs);
         record.m_output_run = std::make_unique<int64_t[]>(num_outputs);
-        record.m_trim = std::make_unique<int64_t[]>(num_outputs);
+        record.m_destination_start = std::make_unique<int64_t[]>(num_outputs);
         record.m_input_released = std::make_unique<std::atomic<uint8_t>[]>(num_inputs);
         record.m_output_extent = std::make_unique<std::atomic<int64_t>[]>(num_outputs);
         record.m_word.store(word_of(generation, JobState::Free), std::memory_order::relaxed);
@@ -293,7 +294,19 @@ JobTable::JobTable(JobForm form,
     }
     m_store_claims = std::make_unique<std::atomic<bool>[]>(num_inputs);
     // NOLINTEND(modernize-avoid-c-arrays)
+    // The rings of the continued jobs' stream (#350): every one allocated here, at prepare.
+    if (JobStream::streams(m_form)) {
+        m_stream = std::make_unique<JobStream>(m_form, m_parallel, m_max_tickets);
+    }
     m_free_head.store(m_max_tickets > 0 ? 0U : k_none, std::memory_order::release);
+}
+
+bool JobTable::job_ended(uint32_t slot, uint32_t generation) const noexcept ANIRA_NONBLOCKING {
+    const uint32_t word = m_records[slot].m_word.load(std::memory_order::acquire);
+    const uint32_t state = state_of(word);
+    // A slot comes free (Free) behind its job's end and close, which move its generation on.
+    return generation_of_word(word) != generation ||
+           state == static_cast<uint32_t>(JobState::Ended);
 }
 
 std::optional<uint32_t> JobTable::claim() noexcept ANIRA_NONBLOCKING {
@@ -313,7 +326,9 @@ std::optional<uint32_t> JobTable::claim() noexcept ANIRA_NONBLOCKING {
     }
     JobRecord& record = m_records[top];
     const uint32_t generation = generation_of_word(record.m_word.load(std::memory_order::relaxed));
-    record.m_word.store(word_of(generation, JobState::Claimed), std::memory_order::relaxed);
+    // Release: a look at the word that reads Claimed (JobTable::job_ended, the stream's) sees
+    // what the record's earlier job did before its slot came free (the free stack's acquire).
+    record.m_word.store(word_of(generation, JobState::Claimed), std::memory_order::release);
     // The writer's side of an accessor's two looks (a seqlock's): the claimer's writes of the
     // record's fields come behind this fence, so an accessor of the record's earlier ticket that
     // read one of them, and then its acquire fence, finds the word changed at its second look.
@@ -339,7 +354,8 @@ void JobTable::publish(uint32_t slot) noexcept ANIRA_NONBLOCKING {
 void JobTable::give_back(uint32_t slot) noexcept ANIRA_NONBLOCKING {
     JobRecord& record = m_records[slot];
     const uint32_t generation = generation_of_word(record.m_word.load(std::memory_order::relaxed));
-    record.m_word.store(word_of(generation, JobState::Free), std::memory_order::relaxed);
+    // Release, as claim()'s store: a look that reads Free sees what came before the claim.
+    record.m_word.store(word_of(generation, JobState::Free), std::memory_order::release);
     push_free(slot);
 }
 
@@ -742,16 +758,16 @@ bool fails(JobError error) noexcept {
 }
 
 /// The part of a Streamed output's destination of `extent` elements its job writes: up to the
-/// stream's end (the job's extent and its tail flush, JobRecord::m_stream_extent) by the slot's
+/// stream's end (the job's extent and its tail flush, JobRecord::m_stream_end) by the slot's
 /// ratio, rounded up, less the head trim; the rest is zeros (end_job). The windows cover the
 /// stream, so they write all of it.
 int64_t written_extent(const JobSlot& form,
                        const JobRecord& record,
                        size_t o,
                        int64_t extent) noexcept {
-    const int64_t stream_end = form.at_anchor_rounded_up(record.m_stream_extent);
+    const int64_t stream_end = form.at_anchor_rounded_up(record.m_stream_end);
     assert(stream_end >= 0 && "submit counts the stream's end (window_plan)");
-    return std::clamp<int64_t>(stream_end - record.m_trim[o], 0, extent);
+    return std::clamp<int64_t>(stream_end - record.m_destination_start[o], 0, extent);
 }
 
 /// The anchor's stretch of window `window` of a job of a Streamed anchor (JobRecord): where it
@@ -762,8 +778,10 @@ struct AnchorSpan {
 };
 
 AnchorSpan anchor_span(const JobRecord& record, uint32_t window, uint32_t windows) noexcept {
-    return AnchorSpan{.m_position = static_cast<int64_t>(window) * record.m_full_hop,
-                      .m_hop = window + 1 >= windows ? record.m_last_hop : record.m_full_hop};
+    // A continued job's windows start where the stream's next one did at its submit.
+    return AnchorSpan{
+        .m_position = record.m_stream_start + (static_cast<int64_t>(window) * record.m_full_hop),
+        .m_hop = window + 1 >= windows ? record.m_last_hop : record.m_full_hop};
 }
 
 /// A model end over the chunk's storage of a slot: the slot's extents, its Time axis, where it has
@@ -1002,7 +1020,9 @@ SessionElement::PlanSlot* JobTable::run(SessionElement& session,
     if (plan != nullptr) { plan->retain_chunk(); }
     bool completed = false;
     if (begin == Begin::Run && windows == 1) {
-        completed = run_window(session, slot, generation, window, chunk, executor, stop);
+        // A continued job that completes no window of the stream runs no inference (#350).
+        completed = record.m_no_window.load(std::memory_order::relaxed) ||
+                    run_window(session, slot, generation, window, chunk, executor, stop);
     } else if (record.m_error.load(std::memory_order::relaxed) ==
                static_cast<uint32_t>(JobError::None)) {
         // Skipped at a cancel: the job ends CANCELLED (a failure of another window, or a quiesce,
@@ -1072,6 +1092,33 @@ bool JobTable::run_window(SessionElement& session,
         const anira_tensor& host = record.m_inputs[i];
         const std::span<std::byte> storage = chunk.input_storage(i);
         const size_t element_size = tensor_run::dtype_size(form.m_dtype);
+        if (form.streamed() && record.m_feeds_stream && m_stream != nullptr) {
+            // A continued job's window reads its slot's ring (#350): the stream's elements from the
+            // window's overlap ahead of its hop on, zeros ahead of the stream's first element and
+            // past its last (a flush). Staged: the ring is anira's, its view a run of it.
+            const size_t time = form.m_time_axis.value_or(0);
+            const int64_t position = form.at_anchor(span.m_position);
+            const int64_t begin = position - form.m_overlap;
+            const int64_t end = position + form.at_anchor(span.m_hop);
+            const int64_t low =
+                std::clamp<int64_t>(form.at_anchor(record.m_stream_origin), begin, end);
+            const int64_t high = std::clamp<int64_t>(form.at_anchor(record.m_data_end), low, end);
+            view.m_tensor = m_stream->view(i, low, high);
+            view.m_offset = high > low ? low - begin : 0;
+            view.m_axis = time;
+            view.m_present = true;
+            if (!storage_end(model_end, storage, form, end - begin)) {
+                bound = false;
+                continue;
+            }
+            zero_outside(model_end,
+                         time,
+                         view.m_offset,
+                         view.m_offset + (high - low),
+                         element_size);
+            ++input_copies;
+            continue;
+        }
         if (form.streamed()) {
             // The window's span of the slot's stream: its overlap ahead of its hop, from its
             // position on; the part inside the job is its view, the rest zeros (D5).
@@ -1199,12 +1246,11 @@ bool JobTable::run_window(SessionElement& session,
                 bound = storage_end(model_end, storage, form, window_extent) && bound;
                 continue;
             }
-            const int64_t trim = record.m_trim[o];
             const int64_t extent = host.shape[time];
-            // The window's place in the destination (the trim within the stream: submit), up to
-            // the destination's end or the stream's, whichever comes first (the destination past
-            // the stream is zeros, end_job).
-            const int64_t at = position - trim;
+            // The window's place in the destination (which starts at its stream position
+            // m_destination_start: submit), up to the destination's end or the stream's,
+            // whichever comes first (the destination past the stream is zeros, end_job).
+            const int64_t at = position - record.m_destination_start[o];
             const int64_t written = written_extent(form, record, o, extent);
             const int64_t low = std::clamp<int64_t>(at, 0, written);
             const int64_t high = std::clamp<int64_t>(at + hop, low, written);
@@ -1403,6 +1449,8 @@ void JobTable::end_job(uint32_t slot, bool wake) noexcept {
                 } else {
                     extent = host.shape[time];
                     const int64_t written = written_extent(form, record, o, extent);
+                    // A continued job's destination holds what its windows completed (#350).
+                    if (record.m_feeds_stream) { extent = std::max<int64_t>(written, 0); }
                     if (written < extent) {
                         const size_t element_size = tensor_run::dtype_size(host.dtype);
                         const anira_tensor tail =

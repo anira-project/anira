@@ -565,9 +565,12 @@ ANIRA_API anira_status ANIRA_CALL anira_processor_output_tensor(const anira_proc
  * stream (its overlap ahead of its hop) clipped to the job: a window that starts ahead
  * of the job's first element (the zero history of a job's first window) has a view
  * shorter than its model end, at offset above 0, and a window past the job's end (a tail
- * flush) a view of a Time extent 0. A Buffer input's view, in a model without a Streamed
- * tensor (one inference per job), is the job's whole tensor at offset 0 (shorter than
- * its model end where ANIRA_PAD_ZEROS padded the job). The model end
+ * flush) a view of a Time extent 0; a continued job's (ANIRA_JOB_STREAM_CONTINUE) is the
+ * window's span of its stream's ring (anira's memory, time-major), clipped to the stream
+ * likewise, which the windows of other jobs read too: the processor reads an input's
+ * view and never writes it. A Buffer input's view, in a model without a Streamed tensor
+ * (one inference per job), is the job's whole tensor at offset 0 (shorter than its model
+ * end where ANIRA_PAD_ZEROS padded the job). The model end
  * (anira_processor_input_tensor) is zeros outside the part the view fills when
  * pre_process starts; the processor writes that part, in the spec's dtype, converting
  * from the view's (anira_handler_submit takes a tensor of another dtype than the spec's
