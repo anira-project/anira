@@ -2,10 +2,13 @@
 // Ticket (its look, its accessors, its close in the destructor, a pending job detached), ended,
 // wait_ended and for_each_ended, job_counts, anira's own tensors, the job records the handler
 // keeps (the release of a job's tensor once the job ended and its ticket closed; a prepare's and
-// a destroy's stale tickets) and JobOptions' stream and wake. The C cases are test_Jobs.cpp's.
+// a destroy's stale tickets), JobOptions' stream and wake, and a job's own variant or backend
+// (ext::JobVariant, ext::JobBackend, #358). The C cases are test_Jobs.cpp's and
+// test_JobSelection.cpp's.
 #include <anira/abi/context.h>
 #include <anira/abi/enums.h>
 #include <anira/abi/export.h>
+#include <anira/abi/handler.h>
 #include <anira/abi/status.h>
 #include <anira/abi/tensor.h>
 #include <anira/abi/ticket.h>
@@ -17,13 +20,16 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <span>
+#include <string>
 #include <thread>
 #include <utility>
 #include <vector>
 
 #include "capi/handles.h"  // IWYU pragma: keep (anira_job_options, read in a test)
 #include "handler_support.h"
+#include "job_factors.h"
 
 namespace {
 
@@ -552,4 +558,154 @@ TEST(AbiCxxJobs, ARefusedSubmitReturnsTheStatusAndNoTicket) {
     InferenceHandler unprepared = JobRig::handler_over(context, rig.m_engine);
     EXPECT_EQ(submit(unprepared, in.tensor(), outs.at(1).tensor(), ticket),
               ANIRA_ERROR_NOT_PREPARED);
+}
+
+// ============================================================================================
+// A job's own variant or backend (#358)
+// ============================================================================================
+
+namespace {
+
+using anira_test::job_factors::candidate;
+using anira_test::job_factors::factor_model;
+using anira_test::job_factors::FactorEngine;
+using anira_test::job_factors::k_engine;
+using anira_test::job_factors::k_npu;
+using anira_test::job_factors::k_other_engine;
+using anira_test::job_factors::k_served;
+using anira_test::job_factors::make_factor_engine;
+
+/// test_JobSelection.cpp's rig through anira.hpp: two variants of a Buffer job over the two factor
+/// engines of job_factors.h, five plans each writing a factor of its own (variant 0: 2 on the CPU
+/// path, 32 on k_npu; variant 1: 4, 64, and 8 on k_other_engine), the selection at plan 0. The
+/// engines are declared ahead of the handler, so the handler goes first.
+struct FactorRig {
+    explicit FactorRig(anira::Context& context)
+        : m_handler(handler_over(context, m_engine, m_other)) {
+        static_cast<void>(m_handler.prepare(async_contract(2, 16)));
+    }
+    ~FactorRig() = default;
+    FactorRig(const FactorRig&) = delete;
+    FactorRig& operator=(const FactorRig&) = delete;
+    FactorRig(FactorRig&&) = delete;
+    FactorRig& operator=(FactorRig&&) = delete;
+
+    static InferenceHandler handler_over(anira::Context& context,
+                                         FactorEngine& engine,
+                                         FactorEngine& other) {
+        anira::Pipeline pipe;
+        anira_custom_engine* const first = make_factor_engine(engine, k_engine, k_served);
+        anira_custom_engine* const second = make_factor_engine(other, k_other_engine);
+        anira_test::add_engine(pipe.native(), first);
+        anira_test::add_engine(pipe.native(), second);
+        anira_custom_engine_destroy(first);
+        anira_custom_engine_destroy(second);
+        const anira::ModelConfig variant0 = factor_model("2");
+        const anira::ModelConfig variant1 = factor_model("4", "8");
+        pipe.add_inference(
+            {variant0, variant1},
+            {candidate(k_engine), candidate(k_engine, k_npu), candidate(k_other_engine)});
+        return {context, pipe};
+    }
+
+    /// The plan of `variant` on `engine_id` and `provider_id` (NULL: the CPU path) as the report
+    /// finds it; -1 for none.
+    int plan_of(uint32_t variant, const char* engine_id, const char* provider_id = nullptr) const {
+        const anira::PlanQuery query{
+            .variant = variant,
+            .backend = {
+                .engine = ANIRA_ENGINE_CUSTOM,
+                .provider = provider_id != nullptr ? ANIRA_PROVIDER_CUSTOM : ANIRA_PROVIDER_CPU,
+                .engine_id = engine_id,
+                .provider_id = provider_id}};
+        const std::optional<uint32_t> plan = m_handler.plan_report().find(query);
+        return plan.has_value() ? static_cast<int>(*plan) : -1;
+    }
+
+    FactorEngine m_engine;
+    FactorEngine m_other;
+    InferenceHandler m_handler;
+};
+
+/// What one job of ones did: the submit's status, how it ended, the factor its output holds and
+/// its plan (-1 without a ticket).
+struct FactorJob {
+    anira_status m_status = ANIRA_OK;
+    anira_ticket_status m_ended = ANIRA_TICKET_PENDING;
+    float m_factor = -1.0F;
+    int m_plan = -1;
+};
+
+FactorJob factor_job(InferenceHandler& handler, const anira::JobOptionsHandle* options) {
+    Row in;
+    in.m_data.fill(1.0F);
+    Row out;
+    out.m_data.fill(-1.0F);
+    Ticket ticket;
+    FactorJob job;
+    job.m_status = submit(handler, in.tensor(), out.tensor(), ticket, options);
+    if (job.m_status != ANIRA_OK) {
+        EXPECT_EQ(ticket.native(), ANIRA_TICKET_INVALID) << "a refused submit names no job";
+        EXPECT_EQ(out.m_data.at(0), -1.0F) << "a refused job writes nothing";
+        return job;
+    }
+    job.m_ended = ticket.wait();
+    anira_ticket_info info{};
+    EXPECT_EQ(ticket.info(info), ANIRA_OK);
+    job.m_plan = static_cast<int>(info.plan);
+    job.m_factor = out.m_data.at(0);
+    return job;
+}
+
+}  // namespace
+
+// A job runs on the variant and the backend its options name (JobOptionsHandle::ext with
+// ext::JobVariant and ext::JobBackend) while the selection names another, which does not move. The
+// handle copies a backend's ids: the caller's strings may change behind ext().
+TEST(AbiCxxJobs, AJobRunsOnTheVariantAndTheBackendItsOptionsName) {
+    anira::Context context = realtime_context();
+    FactorRig rig(context);
+    ASSERT_EQ(rig.m_handler.get_plan(), 0U);
+    anira::JobOptionsHandle second;
+    second.ext(anira::ext::JobVariant{.variant = 1});
+    FactorJob job = factor_job(rig.m_handler, &second);
+    ASSERT_EQ(job.m_status, ANIRA_OK);
+    EXPECT_EQ(job.m_ended, ANIRA_TICKET_DONE);
+    EXPECT_EQ(job.m_factor, 4.0F) << "variant 1 on the selected backend, the CPU path";
+    EXPECT_EQ(job.m_plan, rig.plan_of(1, k_engine));
+    EXPECT_EQ(rig.m_handler.get_plan(), 0U) << "the job's choice moves no selection";
+
+    std::string provider = k_npu;
+    anira::JobOptionsHandle both;
+    both.ext(anira::ext::JobVariant{.variant = 1})
+        .ext(anira::ext::JobBackend{.backend = {.engine = ANIRA_ENGINE_CUSTOM,
+                                                .provider = ANIRA_PROVIDER_CUSTOM,
+                                                .engine_id = k_engine,
+                                                .provider_id = provider.c_str()}});
+    provider.assign("gone");
+    job = factor_job(rig.m_handler, &both);
+    ASSERT_EQ(job.m_status, ANIRA_OK);
+    EXPECT_EQ(job.m_factor, 64.0F) << "variant 1 on k_npu";
+    EXPECT_EQ(job.m_plan, rig.plan_of(1, k_engine, k_npu));
+    EXPECT_EQ(factor_job(rig.m_handler, nullptr).m_factor, 2.0F) << "the selection, as before";
+}
+
+// A pair without a plan refuses the submit with ANIRA_ERROR_NOT_FOUND, and the Ticket names no job:
+// nothing is submitted.
+TEST(AbiCxxJobs, APairWithoutAPlanIsRefusedAtSubmitWithNoTicket) {
+    anira::Context context = realtime_context();
+    FactorRig rig(context);
+    anira::JobOptionsHandle other;
+    other.ext(anira::ext::JobBackend{
+        .backend = {.engine = ANIRA_ENGINE_CUSTOM, .engine_id = k_other_engine}});
+    EXPECT_EQ(factor_job(rig.m_handler, &other).m_status, ANIRA_ERROR_NOT_FOUND)
+        << "the selected variant 0 runs on no plan of k_other_engine";
+    anira::JobOptionsHandle past;
+    past.ext(anira::ext::JobVariant{.variant = 2});
+    EXPECT_EQ(factor_job(rig.m_handler, &past).m_status, ANIRA_ERROR_NOT_FOUND);
+    EXPECT_EQ(rig.m_handler.job_counts().submitted, 0U);
+    other.ext(anira::ext::JobVariant{.variant = 1});
+    const FactorJob job = factor_job(rig.m_handler, &other);
+    ASSERT_EQ(job.m_status, ANIRA_OK) << "the same backend beside variant 1 has a plan";
+    EXPECT_EQ(job.m_factor, 8.0F);
 }
