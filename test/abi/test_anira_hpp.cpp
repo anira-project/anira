@@ -1460,6 +1460,10 @@ struct PreparedCounts {
     std::atomic<bool> m_deleted{false};
     /// One float per entry, this handler's own: the first sample pre_process saw there last.
     std::vector<float> m_scratch;
+    /// What ProcessorContext::continuity() answered: in the first pre_process calls, by their
+    /// order (the driver thread's), and in the latest reset.
+    std::array<anira::Continuity, 8> m_pre_continuity{};
+    anira::Continuity m_reset_continuity{.sequence = 7, .discontinuity = true};
 };
 
 /// The Prepared of one handler: every phase counts itself and notes whether the context answered
@@ -1478,7 +1482,10 @@ public:
     CountingPrepared& operator=(CountingPrepared&&) = delete;
 
     anira_status pre_process(anira::ProcessorContext& ctx) noexcept override {
-        m_counts->m_pre.fetch_add(1);
+        const auto call = static_cast<size_t>(m_counts->m_pre.fetch_add(1));
+        if (call < m_counts->m_pre_continuity.size()) {
+            m_counts->m_pre_continuity.at(call) = ctx.continuity();
+        }
         anira::Role in_role = ANIRA_ROLE_FORCE32;
         anira::Role out_role = ANIRA_ROLE_FORCE32;
         anira::RingView ring;
@@ -1539,6 +1546,7 @@ public:
     }
     void reset(anira::ProcessorContext& ctx) noexcept override {
         m_counts->m_resets.fetch_add(1);
+        m_counts->m_reset_continuity = ctx.continuity();
         // The role answers in RESET; a ring or a tensor would be refused, and recorded.
         anira::Role role = ANIRA_ROLE_FORCE32;
         const bool as_promised =
@@ -1756,6 +1764,14 @@ TEST(AbiCxx, AProcessorSubclassRunsItsPhasesThroughACHandler) {
     EXPECT_EQ(counts->m_post.load(), 3);
     EXPECT_EQ(counts->m_resets.load(), 1) << "the first chunk of the stream";
     EXPECT_EQ(counts->m_broken.load(), 0) << "a phase saw another context than its phase promises";
+    // ProcessorContext::continuity(): the chunks count from 0 without a break; the reset, on no
+    // chunk, reads 0 and none.
+    for (uint32_t k = 0; k < 3; ++k) {
+        EXPECT_EQ(counts->m_pre_continuity.at(k).sequence, k);
+        EXPECT_FALSE(counts->m_pre_continuity.at(k).discontinuity) << "chunk " << k;
+    }
+    EXPECT_EQ(counts->m_reset_continuity.sequence, 0U);
+    EXPECT_FALSE(counts->m_reset_continuity.discontinuity);
     expect_scaled_passthrough(handler.m_handler, in, out, 0.5F);
     EXPECT_FALSE(counts->m_deleted.load());
 
@@ -2391,6 +2407,8 @@ struct EnginePreparedCounts {
     std::atomic<const anira_engine_ctx*> m_pending_reset{nullptr};
     std::atomic<int> m_process_after_reset_same_ctx{0};
     std::atomic<int> m_process_after_reset_other_ctx{0};
+    /// What EngineContext::continuity() answered in the first calls, by the order they counted.
+    std::array<anira::Continuity, 8> m_continuity{};
 };
 
 /// Whether `tensor` is `expected` in dtype, rank and extents.
@@ -2422,7 +2440,10 @@ public:
     GainPrepared& operator=(GainPrepared&&) = delete;
 
     anira_status process(anira::EngineContext& ctx) noexcept override {
-        m_counts->m_processed.fetch_add(1);
+        const auto call = static_cast<size_t>(m_counts->m_processed.fetch_add(1));
+        if (call < m_counts->m_continuity.size()) {
+            m_counts->m_continuity.at(call) = ctx.continuity();
+        }
         if (const anira_engine_ctx* reset_ctx = m_counts->m_pending_reset.exchange(nullptr)) {
             if (reset_ctx == ctx.native()) {
                 m_counts->m_process_after_reset_same_ctx.fetch_add(1);
@@ -2821,6 +2842,12 @@ TEST(AbiCxx, AnEngineSubclassRunsThroughACHandler) {
     EXPECT_EQ(counts->m_resets.load(), 0) << "a shared handle is never reset";
     EXPECT_EQ(counts->m_broken.load(), 0) << "process saw another context than the records promise";
     EXPECT_EQ(counts->m_max_instance.load(), 0U);
+    // EngineContext::continuity(): the calls, one per block in lockstep, count from 0 without a
+    // break.
+    for (uint32_t k = 0; k < 3; ++k) {
+        EXPECT_EQ(counts->m_continuity.at(k).sequence, k);
+        EXPECT_FALSE(counts->m_continuity.at(k).discontinuity) << "call " << k;
+    }
     expect_scaled_passthrough(handler.m_handler, in, out, 0.5F);
     EXPECT_FALSE(counts->m_deleted.load());
     EXPECT_FALSE(loaded->m_unloaded.load());
