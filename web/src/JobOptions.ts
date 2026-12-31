@@ -1,6 +1,15 @@
 import { type AniraBindings, heap } from './abi/bindings'
 import { anira_job_stream, anira_pad_policy } from './abi/enums'
+import { JobBackend, JobVariant } from './ext'
 import type { WithAbi } from './ModelConfig'
+import { writeBackendId } from './PlanReport'
+
+// anira_ext_job_variant and anira_ext_job_backend on wasm32, which the package writes (Tier-2
+// records: test/abi/em_jobs.c pins them): the header (struct_size, version, kind), then the
+// variant and a reserved word, or the backend (an anira_backend_id, which writeBackendId writes).
+const EXT_HEADER = { structSize: 0, version: 4, kind: 8 }
+const EXT_JOB_VARIANT = { size: 20, variant: 12, reserved: 16 }
+const EXT_JOB_BACKEND = { size: 32, backend: 12 }
 
 /**
  * The frame-invariant half of an Async job's options, the web's `anira::JobOptions`: the same
@@ -42,13 +51,15 @@ export type JobOptions = {
 /**
  * An `anira_job_options` minted from a `JobOptions`, the web twin of `anira::JobOptionsHandle`,
  * for `InferenceHandler.submit`. Build it once and reuse it across submits; the submit reads it
- * during the call. Where the web differs: the handle is destroyed with `destroy()` (no RAII), and
- * a per-job extension is set as JSON alone (`extJson`; the typed `ext` of `anira.hpp` has no web
- * spelling yet).
+ * during the call. A per-job extension is set typed (`ext`: the two kinds the submit consumes,
+ * `ext.JobVariant` and `ext.JobBackend`) or as JSON (`extJson`, any kind). Where the web differs:
+ * the handle is destroyed with `destroy()` (no RAII), which frees the records `ext` minted.
  */
 export class JobOptionsHandle {
   readonly abi: AniraBindings
   private options: number
+  /** The records `ext` minted, which the C entry borrows: freed by `destroy()`. */
+  private readonly kept: number[] = []
 
   private constructor(abi: AniraBindings, options: number) {
     this.abi = abi
@@ -102,14 +113,83 @@ export class JobOptionsHandle {
     return this
   }
 
+  /**
+   * A per-job extension of a kind the submit consumes itself (`anira_job_options_set_ext`, as
+   * `anira::JobOptionsHandle::ext`): an `ext.JobVariant` or an `ext.JobBackend`, which choose the
+   * job's plan (`options.ext(new ext.JobVariant({ variant: 1 }))`). The C entry borrows the record
+   * until the submits that read the options have returned, so the handle keeps the record it
+   * mints (the value, the kind and the ids copied into the module's memory) until `destroy()`; a
+   * second value of a kind replaces the first for the submits after it. A refused one throws an
+   * `AniraError`; a value of neither class throws a `TypeError`.
+   */
+  ext(value: JobVariant | JobBackend): this {
+    if (!(value instanceof JobVariant) && !(value instanceof JobBackend)) {
+      throw new TypeError(
+        'anira: JobOptionsHandle.ext takes an ext.JobVariant or an ext.JobBackend (extJson ' +
+          'sets any other kind)'
+      )
+    }
+    const m = this.abi.module
+    const encoder = new TextEncoder()
+    const text = (value: string) => encoder.encode(`${value}\0`)
+    const variant = value instanceof JobVariant
+    const kind = text(variant ? 'job_variant' : 'job_backend')
+    const ids = variant ? [] : [value.backend.engineId, value.backend.providerId]
+    const idTexts = ids.map((id) => (id === undefined ? null : text(id)))
+    const size = variant ? EXT_JOB_VARIANT.size : EXT_JOB_BACKEND.size
+    const total = idTexts.reduce((sum, id) => sum + (id?.length ?? 0), size + kind.length)
+    const record = m._malloc(total)
+    if (record === 0) throw new RangeError('anira: out of memory for a job extension')
+    // The record first, the strings behind it: the kind, then the ids (0 for an id left out).
+    const bytes = heap(m).HEAPU8
+    bytes.fill(0, record, record + size)
+    let at = record + size
+    const place = (encoded: Uint8Array | null) => {
+      if (encoded === null) return 0
+      const where = at
+      bytes.set(encoded, where)
+      at += encoded.length
+      return where
+    }
+    const kindAt = place(kind)
+    const idsAt = idTexts.map(place)
+    const u32 = heap(m).HEAPU32
+    u32[(record + EXT_HEADER.structSize) >>> 2] = size
+    u32[(record + EXT_HEADER.version) >>> 2] = 1
+    u32[(record + EXT_HEADER.kind) >>> 2] = kindAt
+    if (value instanceof JobVariant) {
+      u32[(record + EXT_JOB_VARIANT.variant) >>> 2] = value.variant
+      u32[(record + EXT_JOB_VARIANT.reserved) >>> 2] = 0
+    } else {
+      writeBackendId(
+        u32,
+        record + EXT_JOB_BACKEND.backend,
+        value.backend,
+        idsAt[0],
+        idsAt[1]
+      )
+    }
+    try {
+      this.abi.anira_job_options_set_ext(this.options, record)
+    } catch (error) {
+      m._free(record)
+      throw error
+    }
+    this.kept.push(record)
+    return this
+  }
+
   /** The `anira_job_options*` the raw entries take. */
   native(): number {
     return this.options
   }
 
+  /** `anira_job_options_destroy`, then the records `ext` minted are freed. */
   destroy(): void {
     if (this.options === 0) return
     this.abi.anira_job_options_destroy(this.options)
     this.options = 0
+    for (const record of this.kept) this.abi.module._free(record)
+    this.kept.length = 0
   }
 }

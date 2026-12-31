@@ -38,10 +38,11 @@
 #include <stdio.h>
 #include <string.h>
 
-/* The wasm32 layout of the two records the package reads by offset (web/src/Ticket.ts TICKET_INFO,
-   web/src/InferenceHandler.ts JOB_COUNTS_FIELDS): a Tier-2 record has no layout that holds on
-   every target, so abi/layout-0.txt does not list it, and a field that moves fails this build
-   instead of the package's reads. */
+/* The wasm32 layout of the records the package reads or writes by offset (web/src/Ticket.ts
+   TICKET_INFO, web/src/InferenceHandler.ts JOB_COUNTS_FIELDS, web/src/JobOptions.ts EXT_JOB_*,
+   web/src/PlanReport.ts BACKEND_ID): a Tier-2 record has no layout that holds on every target, so
+   abi/layout-0.txt does not list it, and a field that moves fails this build instead of the
+   package's reads and writes. */
 #define JOBS_FIELD(record, field, offset) \
     _Static_assert(offsetof(record, field) == (offset), "the package reads " #record "." #field)
 _Static_assert(sizeof(anira_ticket_info) == 72u, "Ticket.ts reads 72 bytes of anira_ticket_info");
@@ -67,6 +68,19 @@ JOBS_FIELD(anira_job_counts, done, 20u);
 JOBS_FIELD(anira_job_counts, late, 24u);
 JOBS_FIELD(anira_job_counts, cancelled, 28u);
 JOBS_FIELD(anira_job_counts, failed, 32u);
+_Static_assert(sizeof(anira_backend_id) == 20u, "PlanReport.ts writes 20 bytes of anira_backend_id");
+JOBS_FIELD(anira_backend_id, engine, 4u);
+JOBS_FIELD(anira_backend_id, provider, 8u);
+JOBS_FIELD(anira_backend_id, engine_id, 12u);
+JOBS_FIELD(anira_backend_id, provider_id, 16u);
+JOBS_FIELD(anira_ext_header, struct_size, 0u);
+JOBS_FIELD(anira_ext_header, version, 4u);
+JOBS_FIELD(anira_ext_header, kind, 8u);
+_Static_assert(sizeof(anira_ext_job_variant) == 20u, "JobOptions.ts writes 20 bytes");
+JOBS_FIELD(anira_ext_job_variant, variant, 12u);
+JOBS_FIELD(anira_ext_job_variant, reserved, 16u);
+_Static_assert(sizeof(anira_ext_job_backend) == 32u, "JobOptions.ts writes 32 bytes");
+JOBS_FIELD(anira_ext_job_backend, backend, 12u);
 
 #define JOBS_THREADS 2u
 #define JOBS_ELEMENTS 4u

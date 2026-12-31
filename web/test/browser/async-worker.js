@@ -1,5 +1,5 @@
 // The worker module of async.html: every inference Worker of the page's contexts imports it before
-// its loop. One JavaScript engine, y = weight * x over the whole output (a Streamed window and a
+// its loop. One JavaScript engine (under two ids), y = weight * x over the whole output (a Streamed window and a
 // Buffer frame alike), whose model entry's bytes (async-block.js's ENTRY) say what else an
 // inference does, so that the page sees what its Workers run and holds a job where it needs to:
 // it sleeps first for the entry's milliseconds (Atomics.wait, which a Worker may call); and with
@@ -12,7 +12,7 @@ import { BLOCK, ENTRY, KIND_JOB, KIND_STREAM } from './async-block.js'
 const GATE_TIMEOUT_MS = 30000
 const sleeper = new Int32Array(new SharedArrayBuffer(4))
 
-defineEngine('org.anira-test.async-scale', (env) => ({
+const asyncScale = (env) => ({
   load(info) {
     const bytes = info.modelBytes
     if (bytes === null || bytes.length < ENTRY.BYTES)
@@ -61,4 +61,9 @@ defineEngine('org.anira-test.async-scale', (env) => ({
       },
     }
   },
-}))
+})
+
+defineEngine('org.anira-test.async-scale', asyncScale)
+// The same engine under a second id: a variant with a plan on each, which a job's own backend
+// (ext.JobBackend) tells apart.
+defineEngine('org.anira-test.async-scale-b', asyncScale)
