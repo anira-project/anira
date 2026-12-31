@@ -497,6 +497,10 @@ Three entries move the one selection ``get_plan()`` reads. All three are ``[thre
   ``ANIRA_ERROR_INVALID_ARGUMENT``. All three return ``ANIRA_ERROR_NOT_PREPARED`` before a
   successful prepare and ``ANIRA_ERROR_CONCURRENT_CALL`` while another of them is inside the
   handler (:ref:`usage-select-plan`).
+- **A job chooses for itself.** Under an Async contract a job's options may name its own variant or
+  backend (``anira::ext::JobVariant``, ``anira::ext::JobBackend``), which the submit resolves by
+  the rule of ``set_variant`` and ``set_backend`` against the plan selected at the submit, without
+  moving the selection (:ref:`usage-async`).
 
 .. _usage-variant-state:
 

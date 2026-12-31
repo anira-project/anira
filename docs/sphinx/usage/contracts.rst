@@ -847,11 +847,46 @@ do not outlive the session, and every one answers ``ANIRA_ERROR_TICKET_STALE`` a
 reaps what it wants before it prepares the handler again, and one that waits for a wake per job it
 submitted stops waiting for the jobs still queued, which get none.
 
-An extension on a job's options that nothing consumes (``anira_job_options_set_ext``) fails the job,
-never the submit: ``anira_handler_submit`` answers ``ANIRA_OK`` with the ticket, and the job ends
+An extension on a job's options that nothing consumes (``anira_job_options_set_ext``; every kind but
+the job's own variant and backend, below) fails the job, never the submit: ``anira_handler_submit`` answers ``ANIRA_OK`` with the ticket, and the job ends
 ``ANIRA_TICKET_FAILED`` at its start, without an inference, on the inference thread that would have
 run it (``anira_handler_ticket_error``: ``ANIRA_ERROR_EXTENSION_UNCONSUMED``), its wake there too;
 until then the ticket is pending.
+
+A job runs on the plan selected at its submit (``set_plan``, ``set_variant``, ``set_backend``,
+:ref:`usage-variant-switch`), unless its options choose their own: two extension kinds the submit
+consumes itself, ``"job_variant"`` (``anira_ext_job_variant``, C++ ``anira::ext::JobVariant``) and
+``"job_backend"`` (``anira_ext_job_backend``, C++ ``anira::ext::JobBackend``). They resolve as the
+selection entries do, by the same resolver: a variant on the selected plan's backend, a backend
+(an engine and a provider, each exact or left open) for the selected plan's variant, or the pair
+both name. The selection does not move, and ``anira_ticket_info.plan`` names the job's plan. A pair
+without a plan refuses the submit with ``ANIRA_ERROR_NOT_FOUND`` and makes no ticket (recorded in
+``rt_error()``, logged once): the one refusal at submit an extension of a job causes, since no job
+could run on a plan that does not exist. A record of the two kinds that cannot be read (one that
+ends before its field, a backend against the pair rule) is ``ANIRA_ERROR_INVALID_ARGUMENT``. The
+records are borrowed and read at every submit, so one record whose value the host changes between
+two submits serves both; the JSON forms are ``{"variant": 1}`` and ``{"engine": "onnxruntime",
+"provider": "cpu"}`` (each key of a backend optional), and a kind set in one form replaces the
+other.
+
+.. code-block:: c
+
+    anira_ext_job_variant variant = ANIRA_EXT_JOB_VARIANT_INIT;
+    variant.variant = 1;                                  /* this job on variant 1 */
+    anira_job_options_set_ext(options, &variant.header);  /* borrowed: keep it while submitting */
+    status = anira_handler_submit(handler, &in, 1, &out, 1, options, -1.0, NULL, &ticket);
+    /* ANIRA_ERROR_NOT_FOUND: variant 1 has no plan on the selected backend; no ticket */
+
+.. code-block:: cpp
+
+    anira::JobOptionsHandle options;
+    options.ext(anira::ext::JobBackend{.engine = ANIRA_ENGINE_ONNXRUNTIME,
+                                       .provider = ANIRA_PROVIDER_CPU});   // kept by the handle
+
+Concurrent submitters of one handler read its plan table through eight reader slots of their own,
+each claimed by one compare-and-swap for the call: no lock, no allocation, on any thread. A submit
+that finds all eight held answers ``ANIRA_ERROR_CAPACITY`` (counted as refused, not recorded), as
+rare as eight submits on one handler at one instant; it submits again.
 
 A stateful model's jobs run one at a time in submit order, and the job option
 ``anira_job_options_set_stream`` says where each one's declared state starts:
