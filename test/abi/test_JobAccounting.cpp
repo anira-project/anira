@@ -3,16 +3,17 @@
 // the M3 test plan (the deadline order of two handlers' jobs, ANIRA_LATE_FINISH, ANIRA_LATE_DROP
 // at a boundary, admission) and every other way a job ends in M3 (the host's cancel, a window's
 // failure, an extension nothing consumes, a job of several windows, a refused submit, a ticket
-// closed while its job runs, a prepare's and a destroy's quiesce, many threads at once). Each test
-// keeps a ledger of its own: every submit's answer, every close and every job's wake; it reads
-// each open ticket's status from the handler and compares the counts with the ledger field by
-// field.
+// closed while its job runs, a removal of its variant, a prepare's and a destroy's quiesce, many
+// threads at once). Each test keeps a ledger of its own: every submit's answer, every close and
+// every job's wake; it reads each open ticket's status from the handler and compares the counts
+// with the ledger field by field.
 #include <anira/abi/config.h>
 #include <anira/abi/context.h>
 #include <anira/abi/core.h>
 #include <anira/abi/engine.h>
 #include <anira/abi/enums.h>
 #include <anira/abi/export.h>
+#include <anira/abi/handler.h>
 #include <anira/abi/status.h>
 #include <anira/abi/tensor.h>
 #include <anira/abi/ticket.h>
@@ -36,6 +37,7 @@
 #include <vector>
 
 #include "handler_support.h"
+#include "job_factors.h"
 #include "scheduler/JobTable.h"
 
 namespace {
@@ -310,6 +312,7 @@ void ANIRA_CALL record_wake(anira_handler* /*handler*/,
 struct JobKind {
     bool m_streamed = false;    ///< no head trim and no tail flush: exactly its extent's windows
     bool m_unconsumed = false;  ///< an extension nothing consumes
+    std::optional<uint32_t> m_variant{};  ///< the variant the job chooses (job_variant), if any
 };
 
 /// Job options with the wake into `wake` and what `kind` asks.
@@ -331,6 +334,10 @@ public:
                                                      ext.size()),
                       ANIRA_OK);
         }
+        if (kind.m_variant.has_value()) {
+            m_variant.variant = *kind.m_variant;
+            EXPECT_EQ(anira_job_options_set_ext(m_options, &m_variant.header), ANIRA_OK);
+        }
     }
     ~Options() { anira_job_options_destroy(m_options); }
     Options(const Options&) = delete;
@@ -341,6 +348,7 @@ public:
     const anira_job_options* get() const noexcept { return m_options; }
 
 private:
+    anira_ext_job_variant m_variant = ANIRA_EXT_JOB_VARIANT_INIT;  ///< borrowed by the options
     anira_job_options* m_options = nullptr;
 };
 
@@ -379,9 +387,10 @@ void expect_counts_equal(const anira_job_counts& counts,
 /// The test's own account of one handler's jobs since its prepare: every submit's answer (a
 /// ticket, a refusal with ANIRA_ERROR_CAPACITY, or another refusal, which counts nowhere), every
 /// close, and every job's wake. expect_counts() reads each open ticket's status from the handler
-/// and checks it against its job's wake, and the counts against what the statuses add up to: a
-/// closed ticket's job by its wake (its ticket names it no more), open while it has not ended.
-/// Call it where no job is ending: each job held or queued behind a held one, or ended.
+/// and checks it against its job's wake (a job marked ends_without_wake() has none), and the
+/// counts against what the statuses add up to: a closed ticket's job by its status at the close,
+/// or, closed while pending, by its wake (its ticket names it no more), open until it ends. Call
+/// it where no job is ending: each job held or queued behind a held one, or ended.
 class Ledger {
 public:
     explicit Ledger(anira_handler* handler) : m_handler(handler) {}
@@ -429,15 +438,24 @@ public:
         const Entry& entry = m_entries.at(index);
         const anira_ticket_status status =
             anira_handler_ticket_wait(m_handler, entry.m_ticket, 10000.0);
+        if (!entry.m_wakes) {
+            EXPECT_EQ(entry.m_wake.m_calls.load(), 0) << "job " << index << " has no wake";
+            return status;
+        }
         EXPECT_TRUE(wait_until(entry.m_wake.m_calls, 1)) << "job " << index << " was woken";
         EXPECT_EQ(entry.m_wake.m_status.load(), status) << "job " << index << "'s wake";
         return status;
     }
 
+    /// Marks that job as one that ends without a wake (a removal ends its variant's queued jobs on
+    /// the control thread): its ticket's status is its end, and its wake never runs.
+    void ends_without_wake(size_t index) { m_entries.at(index).m_wakes = false; }
+
     /// Closes that job's ticket (ANIRA_OK: an ended job's, or a pending one that borrows no memory
     /// of the host's).
     void close(size_t index) {
         Entry& entry = m_entries.at(index);
+        entry.m_status_at_close = anira_handler_ticket_status(m_handler, entry.m_ticket);
         EXPECT_EQ(anira_handler_ticket_close(m_handler, entry.m_ticket), ANIRA_OK)
             << "job " << index;
         entry.m_closed = true;
@@ -462,21 +480,29 @@ public:
             const Entry& entry = m_entries[index];
             const int calls = entry.m_wake.m_calls.load();
             EXPECT_LE(calls, 1) << where << ": job " << index << "'s wake runs once";
+            if (!entry.m_wakes) { EXPECT_EQ(calls, 0) << where << ": job " << index; }
             const anira_ticket_status woken =
                 calls > 0 ? entry.m_wake.m_status.load() : ANIRA_TICKET_PENDING;
+            anira_ticket_status status = woken;
             if (!entry.m_closed) {
                 ++expected.open;
                 if (check_tickets) {
-                    const anira_ticket_status status =
-                        anira_handler_ticket_status(m_handler, entry.m_ticket);
-                    EXPECT_EQ(status, woken)
-                        << where << ": job " << index << "'s ticket says what its wake said";
+                    status = anira_handler_ticket_status(m_handler, entry.m_ticket);
+                    if (entry.m_wakes) {
+                        EXPECT_EQ(status, woken)
+                            << where << ": job " << index << "'s ticket says what its wake said";
+                    }
                     if (status != ANIRA_TICKET_PENDING) { ++ended_open; }
+                }
+            } else if (entry.m_status_at_close != ANIRA_TICKET_PENDING) {
+                status = entry.m_status_at_close;
+                if (entry.m_wakes) {
+                    EXPECT_EQ(woken, status) << where << ": job " << index << "'s wake";
                 }
             } else if (calls == 0) {
                 ++expected.open;  // closed while pending: its slot frees at its end
             }
-            tally(expected, woken);
+            tally(expected, status);
         }
         if (check_tickets) {
             uint32_t listed = 0;
@@ -491,7 +517,7 @@ public:
     void expect_counts(const std::string& where) const {
         for (size_t index = 0; index < m_entries.size(); ++index) {
             const Entry& entry = m_entries[index];
-            if (!entry.m_closed &&
+            if (!entry.m_closed && entry.m_wakes &&
                 anira_handler_ticket_status(m_handler, entry.m_ticket) != ANIRA_TICKET_PENDING) {
                 EXPECT_TRUE(wait_until(entry.m_wake.m_calls, 1))
                     << where << ": job " << index << " ended and was woken";
@@ -501,11 +527,14 @@ public:
     }
 
 private:
-    /// One job of the ledger: its ticket, its wake and whether the test closed its ticket.
+    /// One job of the ledger: its ticket, its wake, whether it has one, and whether the test
+    /// closed its ticket, with its status then (PENDING: its wake tells its end).
     struct Entry {
         anira_ticket m_ticket = ANIRA_TICKET_INVALID;
         Wake m_wake;
+        bool m_wakes = true;
         bool m_closed = false;
+        anira_ticket_status m_status_at_close = ANIRA_TICKET_PENDING;
     };
 
     anira_handler* m_handler;
@@ -916,6 +945,146 @@ TEST(AbiJobAccounting, ATicketClosedWhileItsJobRuns) {
     jobs.expect_counts("the closed one ended: its slot free");
     jobs.close_all();
     jobs.expect_counts("closed");
+}
+
+namespace {
+
+using anira_test::job_factors::FactorEngine;
+
+/// A handler over two variants of one form on the factor engine (job_factors.h): variant 0 a gain
+/// of 2 (the selection), variant 1 a gain of 3, Streamed jobs in windows of k_hop, prepared under
+/// `terms`.
+class VariantRig {
+public:
+    VariantRig(const Context& context, const Terms& terms) {
+        anira_error err = ANIRA_ERROR_INIT;
+        EXPECT_EQ(anira_pipeline_create(&m_pipeline, &err), ANIRA_OK) << err.message;
+        anira_custom_engine* const engine =
+            anira_test::job_factors::make_factor_engine(m_engine,
+                                                        anira_test::job_factors::k_engine);
+        anira_test::add_engine(m_pipeline, engine);
+        anira_custom_engine_destroy(engine);
+        const ModelConfig variant0 = anira_test::job_factors::streamed_factor_model("2", k_hop);
+        const ModelConfig variant1 = anira_test::job_factors::streamed_factor_model("3", k_hop);
+        const std::array<const anira_model_config*, 2> variants{variant0.native(),
+                                                                variant1.native()};
+        const std::array<anira_backend_id, 1> candidates{
+            anira_test::job_factors::candidate(anira_test::job_factors::k_engine)};
+        EXPECT_EQ(anira_pipeline_add_inference(m_pipeline,
+                                               variants.data(),
+                                               static_cast<uint32_t>(variants.size()),
+                                               candidates.data(),
+                                               static_cast<uint32_t>(candidates.size()),
+                                               &err),
+                  ANIRA_OK)
+            << err.message;
+        EXPECT_EQ(anira_handler_create(context.m_context, m_pipeline, &m_handler, &err), ANIRA_OK)
+            << err.message;
+        m_status = anira_handler_prepare(m_handler, contract_of(terms).native(), &err);
+        m_message = err.message;
+    }
+    ~VariantRig() {
+        m_engine.m_gate_open.store(true);  // a failed test leaves a call at the gate
+        anira_handler_destroy(m_handler);
+        anira_pipeline_destroy(m_pipeline);
+    }
+    VariantRig(const VariantRig&) = delete;
+    VariantRig& operator=(const VariantRig&) = delete;
+    VariantRig(VariantRig&&) = delete;
+    VariantRig& operator=(VariantRig&&) = delete;
+
+    anira_handler* get() const noexcept { return m_handler; }
+
+    FactorEngine m_engine;  ///< before the handler, which goes first
+    anira_status m_status = ANIRA_OK;
+    std::string m_message;
+
+private:
+    anira_pipeline* m_pipeline = nullptr;
+    anira_handler* m_handler = nullptr;
+};
+
+anira_error error_of(const anira_handler* handler, anira_ticket ticket) {
+    anira_error error = ANIRA_ERROR_INIT;
+    EXPECT_EQ(anira_handler_ticket_error(handler, ticket, &error), ANIRA_OK);
+    return error;
+}
+
+}  // namespace
+
+// A removal of a variant with jobs of it in flight (#359), both classes: the variant's queued
+// jobs end at the removal, without a wake, by their first cause: the removal's (CANCELLED,
+// ANIRA_ERROR_NOT_FOUND), the host's cancel before it (CANCELLED, ANIRA_OK) or an extension
+// nothing consumes (FAILED); its Streamed job with a window in flight ends CANCELLED
+// (ANIRA_ERROR_NOT_FOUND) behind that window, woken; the other variant's job behind them runs.
+// The counts are pending throughout the hold, then the ends by status.
+TEST(AbiJobAccounting, ARemovalEndsTheVariantsJobs) {
+    constexpr size_t k_windows = 4;
+    constexpr uint32_t k_removed = 1;
+    for (const anira_scheduling policy : k_classes) {
+        SCOPED_TRACE(policy);
+        const Context context(k_one_each);
+        VariantRig rig(context, Terms{.m_policy = policy, .m_max_tickets = 16});
+        ASSERT_EQ(rig.m_status, ANIRA_OK) << rig.m_message;
+        Ledger jobs(rig.get());
+        const JobKind removed{.m_streamed = true, .m_variant = k_removed};
+        AlignedFloats in(k_windows * k_hop, 0.5F);
+        AlignedFloats out(5 * k_windows * k_hop, -1.0F);
+
+        // The Streamed job of the variant runs its first window, held at the gate (parallel 1:
+        // its other windows wait at the head); three jobs of the variant and one of the other
+        // queue behind it.
+        rig.m_engine.m_gated_factor.store(3);
+        rig.m_engine.m_gate_open.store(false);
+        ASSERT_EQ(jobs.submit(in.row(), out.row_at(0, k_windows * k_hop), -1.0, removed), ANIRA_OK);
+        ASSERT_TRUE(wait_until(rig.m_engine.m_at_gate, 1)) << "the first window runs";
+        ASSERT_EQ(jobs.submit(in.row(k_hop), out.row_at(k_windows * k_hop, k_hop), -1.0, removed),
+                  ANIRA_OK);
+        ASSERT_EQ(
+            jobs.submit(in.row(k_hop), out.row_at(2 * k_windows * k_hop, k_hop), -1.0, removed),
+            ANIRA_OK);
+        EXPECT_EQ(anira_handler_ticket_cancel(rig.get(), jobs.ticket(2)), ANIRA_OK);
+        ASSERT_EQ(jobs.submit(in.row(k_hop),
+                              out.row_at(3 * k_windows * k_hop, k_hop),
+                              -1.0,
+                              JobKind{.m_streamed = true, .m_unconsumed = true, .m_variant = 1U}),
+                  ANIRA_OK);
+        ASSERT_EQ(jobs.submit(in.row(k_hop),
+                              out.row_at(4 * k_windows * k_hop, k_hop),
+                              -1.0,
+                              JobKind{.m_streamed = true}),
+                  ANIRA_OK);
+        for (const size_t queued : {1U, 2U, 3U}) { jobs.ends_without_wake(queued); }
+        jobs.expect_counts("a window held, four jobs queued");
+
+        std::future<anira_status> removal = std::async(std::launch::async, [&rig] {
+            anira_error err = ANIRA_ERROR_INIT;
+            return anira_handler_remove_variant(rig.get(), k_removed, &err);
+        });
+        // The queued jobs of the variant end while the removal waits for the window in flight.
+        const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (anira_handler_ticket_status(rig.get(), jobs.ticket(3)) == ANIRA_TICKET_PENDING &&
+               std::chrono::steady_clock::now() < until) {
+            std::this_thread::sleep_for(std::chrono::microseconds(200));
+        }
+        jobs.expect_counts("the removal ended the queued jobs, a window still held");
+        rig.m_engine.m_gate_open.store(true);
+        ASSERT_EQ(removal.get(), ANIRA_OK);
+
+        EXPECT_EQ(jobs.wait(0), ANIRA_TICKET_CANCELLED);
+        EXPECT_EQ(error_of(rig.get(), jobs.ticket(0)).status, ANIRA_ERROR_NOT_FOUND);
+        EXPECT_EQ(jobs.wait(1), ANIRA_TICKET_CANCELLED);
+        EXPECT_EQ(error_of(rig.get(), jobs.ticket(1)).status, ANIRA_ERROR_NOT_FOUND);
+        EXPECT_EQ(jobs.wait(2), ANIRA_TICKET_CANCELLED);
+        EXPECT_EQ(error_of(rig.get(), jobs.ticket(2)).status, ANIRA_OK) << "the host's cancel";
+        EXPECT_EQ(jobs.wait(3), ANIRA_TICKET_FAILED);
+        EXPECT_EQ(error_of(rig.get(), jobs.ticket(3)).status, ANIRA_ERROR_EXTENSION_UNCONSUMED);
+        EXPECT_EQ(jobs.wait(4), ANIRA_TICKET_DONE);
+        EXPECT_EQ(rig.m_engine.calls_of(3), 1) << "one inference of the removed variant";
+        jobs.expect_counts("the removal's ends and the other variant's job");
+        jobs.close_all();
+        jobs.expect_counts("closed");
+    }
 }
 
 // The quiesce of a prepare and of a destroy, both classes: the job with a window in flight is
