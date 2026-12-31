@@ -76,6 +76,7 @@
 #if !defined(__EMSCRIPTEN__)
 
 #include <anira/abi/enums.h>
+#include <anira/abi/status.h>
 #include <anira/abi/thread.h>
 #include <gtest/gtest.h>
 
@@ -95,6 +96,7 @@
 #include "run_list_support.h"
 #include "scheduler/Actor.h"
 #include "scheduler/InferenceThread.h"
+#include "scheduler/JobTable.h"
 #include "scheduler/Reserve.h"
 #include "scheduler/RunList.h"
 #include "scheduler/RunLists.h"
