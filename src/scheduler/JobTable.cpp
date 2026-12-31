@@ -264,9 +264,11 @@ JobTable::JobTable(JobForm form,
                    uint32_t parallel,
                    uint32_t max_tickets,
                    uint16_t first_generation,
-                   anira_handler* handler)
+                   anira_handler* handler,
+                   std::atomic<uint32_t>* end_word)
     : m_form(std::move(form))
     , m_handler(handler)
+    , m_end_word(end_word)
     , m_parallel(parallel)
     , m_max_tickets(max_tickets)
     , m_first_generation(first_generation == 0 ? 1U : first_generation) {
@@ -482,6 +484,13 @@ void JobTable::signal_end() noexcept ANIRA_NONBLOCKING {
             signal->release();
         }
     }
+#else
+    // The page's end pump (anira_em_handler_end_word): the count behind the job's end, then
+    // every waiter woken, the main thread's Atomics.waitAsync among them.
+    if (m_end_word == nullptr) { return; }
+    m_end_word->fetch_add(1, std::memory_order::seq_cst);
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast) the builtin takes an int*
+    __builtin_wasm_memory_atomic_notify(reinterpret_cast<int*>(m_end_word), UINT32_MAX);
 #endif
 }
 

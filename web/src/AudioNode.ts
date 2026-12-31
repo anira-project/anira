@@ -76,7 +76,8 @@ export type AniraAudioNode = {
    * The render callback is held off (silence) while the handler re-prepares, then resumes; read
    * the handler's latency again afterwards. Returns the plan report of this prepare, as
    * `InferenceHandler.prepare` does. `handler.prepare` refuses while a node streams through the
-   * handler (`anira_em_audio_node_prepare`).
+   * handler (`anira_em_audio_node_prepare`). On a node of `InferenceHandler.createAudioNode` it is
+   * one of the handler's control entries: `InferenceHandler.destroy()` inside its callbacks throws.
    */
   prepare(contract: ContractHandle): PlanReport
   /**

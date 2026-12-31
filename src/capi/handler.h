@@ -364,6 +364,11 @@ struct anira_handler {
     /// inside a process call, so anira_handler_prepare refuses; the node re-prepares the handler
     /// under its own hold (anira_em_audio_node_prepare). Always 0 on other targets.
     std::atomic<uint32_t> m_audio_nodes{0};
+    /// The end word (WebAssembly, anira_em_handler_end_word): every end of one of the handler's
+    /// jobs increments it and notifies its waiters (scheduler::JobTable::signal_end), which the
+    /// web package's end pump waits on with Atomics.waitAsync. The handler's for its life, so its
+    /// address outlasts the ticket tables of its prepares. Never moved on other targets.
+    std::atomic<uint32_t> m_end_word{0};
     /// What a slot number names on either side (SlotSignature): the canonical names, set by
     /// anira_handler_create, and the empty tensors, set by every prepare. With the ports it is
     /// everything an entry reads about a slot while the stream runs; none of them reads
