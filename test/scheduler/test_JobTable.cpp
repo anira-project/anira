@@ -718,6 +718,23 @@ TEST(JobTable, TheWindowsOfAJobAreClaimedInOrder) {
     EXPECT_EQ(table.claim_windows(slot, generation + 1, *chunk).m_count, 0U) << "a stale one";
 }
 
+// The run list's look at a head of several windows (windows_left): a job with a window no pick
+// claimed may start; one whose last window a pick claimed (and pops) may not, nor a stale
+// reference.
+TEST(JobTable, AJobWhoseLastWindowIsClaimedHasNoWindowLeft) {
+    JobTable table = table_of(2);
+    const auto chunk = chunk_of_nothing();
+    const anira_ticket ticket = submit_windows(table, 2);
+    const uint32_t slot = JobTable::slot_of(ticket);
+    const uint32_t generation = JobTable::generation_of(ticket);
+    EXPECT_TRUE(table.windows_left(slot, generation));
+    EXPECT_FALSE(table.windows_left(slot, generation + 1)) << "a stale reference";
+    EXPECT_EQ(table.claim_windows(slot, generation, *chunk).m_count, 1U);
+    EXPECT_TRUE(table.windows_left(slot, generation));
+    EXPECT_TRUE(table.claim_windows(slot, generation, *chunk).m_last);
+    EXPECT_FALSE(table.windows_left(slot, generation));
+}
+
 // A pick that finds the job cancelled claims every window left at once (each skipped by its run).
 TEST(JobTable, ACancelledJobsWindowsLeftAreClaimedAtOnce) {
     JobTable table = table_of(2);

@@ -160,19 +160,24 @@ static_assert(noexcept(std::declval<const anira::RingView&>().dtype()) &&
               noexcept(std::declval<anira::RingView&>().discard(0, 0)) &&
               noexcept(std::declval<anira::RingView&>().pop_block(0, std::span<float>{})) &&
               noexcept(std::declval<anira::RingView&>().push_fill(0, 0.0F, 0)));
-static_assert(noexcept(std::declval<const anira::ProcessorContext&>().phase()) &&
-              noexcept(std::declval<const anira::ProcessorContext&>().engine()) &&
-              noexcept(std::declval<const anira::ProcessorContext&>().provider()) &&
-              noexcept(std::declval<const anira::ProcessorContext&>()
-                           .input_role(0, std::declval<anira::Role&>())) &&
-              noexcept(std::declval<const anira::ProcessorContext&>()
-                           .input_ring(0, std::declval<anira::RingView&>())) &&
-              noexcept(std::declval<const anira::ProcessorContext&>()
-                           .output_ring(0, std::declval<anira::RingView&>())) &&
-              noexcept(std::declval<const anira::ProcessorContext&>()
-                           .input_tensor(0, std::declval<anira::Tensor&>())) &&
-              noexcept(std::declval<const anira::ProcessorContext&>()
-                           .output_tensor(0, std::declval<anira::Tensor&>())));
+static_assert(
+    noexcept(std::declval<const anira::ProcessorContext&>().phase()) &&
+    noexcept(std::declval<const anira::ProcessorContext&>().engine()) &&
+    noexcept(std::declval<const anira::ProcessorContext&>().provider()) &&
+    noexcept(std::declval<const anira::ProcessorContext&>()
+                 .input_role(0, std::declval<anira::Role&>())) &&
+    noexcept(std::declval<const anira::ProcessorContext&>()
+                 .input_ring(0, std::declval<anira::RingView&>())) &&
+    noexcept(std::declval<const anira::ProcessorContext&>()
+                 .output_ring(0, std::declval<anira::RingView&>())) &&
+    noexcept(std::declval<const anira::ProcessorContext&>()
+                 .input_tensor(0, std::declval<anira::Tensor&>())) &&
+    noexcept(std::declval<const anira::ProcessorContext&>()
+                 .output_tensor(0, std::declval<anira::Tensor&>())) &&
+    noexcept(std::declval<const anira::ProcessorContext&>()
+                 .input_view(0, std::declval<anira::Tensor&>(), std::declval<int64_t&>())) &&
+    noexcept(std::declval<const anira::ProcessorContext&>()
+                 .output_view(0, std::declval<anira::Tensor&>(), std::declval<int64_t&>())));
 // Every context accessor returns the C status and fills an out-parameter; the view is
 // copy-assignable, so a refused ring leaves a view of no ring.
 static_assert(std::is_same_v<decltype(std::declval<const anira::ProcessorContext&>()

@@ -665,7 +665,7 @@ public:
             // Whether the pending work is a job of several windows: one reference, not two.
             uint64_t head = 0;
             ChunkRef ref;
-            put(element(session).m_actor.peek(head, ref) && ref.windows() ? 1U : 0U, 1);
+            put(element(session).m_actor.peek(head, ref) && ref.several_windows() ? 1U : 0U, 1);
         }
         put(units(m_lists.m_realtime), 2);
         put(units(m_lists.m_normal), 2);
@@ -790,7 +790,7 @@ private:
         if (other == nullptr || !other->m_object->sleep_list().try_take_unit()) { return false; }
         Taken taken;
         if (other->m_object->pick(taken, /*looping=*/false)) {
-            pending(session_of(taken)) -= taken.m_windows;
+            pending(session_of(taken)) -= taken.m_window_claim.m_count;
             end_of(*other->m_object, taken);
         }
         return true;
@@ -965,11 +965,13 @@ private:
             slot = m_next_slot++ % k_window_slots;
             pushed.jobs().open_windows(slot, windows);
         }
-        const ChunkRef ref{
-            .m_entry = slot,
-            .m_offer = chunk ? 0U : ChunkRef::k_job | (windows > 1 ? ChunkRef::k_windows : 0U) | 1U,
-            .m_model = model_of(session),
-            .m_deadline_ns = chunk ? 1000 : INT64_MAX};
+        const ChunkRef ref{.m_entry = slot,
+                           .m_offer = chunk ? 0U
+                                            : ChunkRef::k_job |
+                                                  (windows > 1 ? ChunkRef::k_several_windows : 0U) |
+                                                  1U,
+                           .m_model = model_of(session),
+                           .m_deadline_ns = chunk ? 1000 : INT64_MAX};
         if (!(chunk ? pushed.m_actor.push(ref) : pushed.m_actor.push_shared(ref))) {
             ADD_FAILURE() << "the ring of " << name_of(session) << " is full";
             return false;
@@ -1006,12 +1008,12 @@ private:
             m_reserve_overrun = true;
         }
         const Session session = session_of(taken);
-        pending(session) -= taken.m_job ? taken.m_windows : 1U;
+        pending(session) -= taken.m_job ? taken.m_window_claim.m_count : 1U;
         thread->m_job = taken;
         // A window of a job of several that stayed at the head of its ring.
         uint64_t head = 0;
         ChunkRef ref;
-        if (taken.m_job && element(session).m_actor.peek(head, ref) && ref.windows() &&
+        if (taken.m_job && element(session).m_actor.peek(head, ref) && ref.several_windows() &&
             ref.m_entry == taken.m_ticket_slot) {
             ++g_window_stayed;
         }
