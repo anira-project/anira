@@ -3044,6 +3044,10 @@ TEST(AbiJobStream, AStreamBehindAFlushBeginsAtItsDataNotItsFlush) {
     ASSERT_EQ(status, ANIRA_OK) << "a stream behind a flush begins at its data's end";
     rig.m_engine.m_open.store(true);
     ASSERT_EQ(wait_ended(rig.get(), held), ANIRA_TICKET_DONE);
+    // The held job's destination from its trim on: the flush's zeros alone (its windows read its
+    // 12 elements, which the next stream left untouched, and zeros past them).
+    ASSERT_EQ(output_extent(rig.get(), held), 12U);
+    for (size_t t = 0; t < 12; ++t) { ASSERT_EQ(flushed_out[t], 0.0F) << "flushed, frame " << t; }
     ASSERT_EQ(wait_ended(rig.get(), next), ANIRA_TICKET_DONE);
     ASSERT_EQ(output_extent(rig.get(), next), 36U);
     for (size_t t = 0; t < 36; ++t) { ASSERT_EQ(out[t], fresh[t]) << "frame " << t; }
@@ -3123,6 +3127,167 @@ TEST(AbiJobStream, AContinuedJobOfAnOutputAnchorWithAStreamedInputIsNotSupported
     ASSERT_EQ(wait_ended(rig.get(), ticket), ANIRA_TICKET_DONE);
     for (size_t i = 0; i < 32; ++i) { ASSERT_EQ(output[i], input[i]) << "sample " << i; }
     anira_handler_ticket_close(rig.get(), ticket);
+}
+
+/// An Async contract of parallel 1, with the host's block maximum where one is given.
+ContractHandle block_contract(std::optional<int64_t> host_block_max) {
+    anira::Async async;
+    async.parallel = 1;
+    async.host_block_max = host_block_max;
+    async.scheduling = anira::Scheduling{.policy = ANIRA_SCHEDULING_REALTIME, .value = 50};
+    return ContractHandle(async);
+}
+
+// The analyser case (#349): a hop of 256 at parallel 1 takes continued jobs of up to 3 hops (768
+// elements), so a host's 1024-element block is refused at submit, ANIRA_ERROR_CONFIG; with the
+// host's block maximum of 1024 declared the stream's ring holds it, and blocks of 1024 make what
+// one NEW job over their concatenation makes.
+TEST(AbiJobStream, AHostBlockMaximumLetsLongerBlocksFeedTheStream) {
+    const Context context;
+    const Channels x = signal_of(1, size_t{1024} * 6);
+    Aligned<float> in(1024);
+    Aligned<float> out(1024 + 256);
+    pack(x, 0, 1024, false, in.data());
+    {
+        const Rig rig(context, filter_model(260, 4), block_contract(std::nullopt));
+        ASSERT_EQ(rig.m_status, ANIRA_OK) << rig.m_handler.m_err.message;
+        const Continued along;
+        anira_status status = ANIRA_OK;
+        EXPECT_EQ(submit(rig.get(),
+                         host(in.data(), {1, 1024}),
+                         host(out.data(), {1, 1280}),
+                         along.m_options,
+                         &status),
+                  ANIRA_TICKET_INVALID);
+        EXPECT_EQ(status, ANIRA_ERROR_CONFIG) << "longer than 3 hops, none declared";
+    }
+    const Rig rig(context, filter_model(260, 4), block_contract(1024));
+    ASSERT_EQ(rig.m_status, ANIRA_OK) << rig.m_handler.m_err.message;
+    {
+        // Up to 3 hops and the block maximum: 768 + 1024 = 1792 elements, one more refused (a
+        // stream of its own that flushes, so the next stream starts afresh).
+        Aligned<float> longest(1793);
+        Aligned<float> sink(1793 + 256);
+        const Continued flushed(true);
+        anira_status status = ANIRA_OK;
+        EXPECT_EQ(submit(rig.get(),
+                         host(longest.data(), {1, 1793}),
+                         host(sink.data(), {1, 1793 + 256}),
+                         flushed.m_options,
+                         &status),
+                  ANIRA_TICKET_INVALID);
+        EXPECT_EQ(status, ANIRA_ERROR_CONFIG) << "past 3 hops and the declared block";
+        const anira_ticket fits = submit(rig.get(),
+                                         host(longest.data(), {1, 1792}),
+                                         host(sink.data(), {1, 1792 + 256}),
+                                         flushed.m_options,
+                                         &status);
+        EXPECT_EQ(status, ANIRA_OK) << "3 hops and the declared block";
+        EXPECT_EQ(wait_ended(rig.get(), fits), ANIRA_TICKET_DONE);
+        anira_handler_ticket_close(rig.get(), fits);
+    }
+    const Channels oracle = run_new(rig.get(), x, false, 0);
+    const ContinuedRun run =
+        run_continued(rig.get(), x, false, std::vector<size_t>(6, 1024), 0, 256, false);
+    ASSERT_EQ(run.m_output.front().size(), x.front().size());
+    for (size_t t = 0; t < x.front().size(); ++t) {
+        ASSERT_EQ(run.m_output.front()[t], oracle.front()[t]) << "frame " << t;
+    }
+}
+
+// The host's block maximum sizes the stream's ring: prepare refuses one where the handler has
+// none (an unbounded effective window, a generator's output anchor, a model without a Streamed
+// tensor, the edge cost ANIRA_EDGE_ZERO_COPY) and one at which the ring
+// passes the address space, ANIRA_ERROR_CONFIG naming host_block_max.
+TEST(AbiJobStream, PrepareRefusesAHostBlockMaximumWithoutARingToSize) {
+    const Context context;
+    const auto refused = [&](const ModelConfig& model, int64_t host_block_max, const char* what) {
+        const Rig rig(context, model, block_contract(host_block_max));
+        EXPECT_EQ(rig.m_status, ANIRA_ERROR_CONFIG) << what;
+        EXPECT_NE(std::string(rig.m_handler.m_err.message).find("host_block_max"),
+                  std::string::npos)
+            << what << ": " << rig.m_handler.m_err.message;
+    };
+    refused(unbounded_model(0, 0), 1024, "an unbounded effective window");
+    ModelConfig generator = custom_model(1);
+    generator.input(anira_test::static_tensor("value", {1}));
+    generator.output(stream("out", 1, 32, 32, 0));
+    refused(generator, 1024, "a generator's output anchor");
+    // 8192 channels and a block of 2^53 - 1 elements: the ring's bytes pass int64.
+    refused(filter_model(16, 4, 8192), (int64_t{1} << 53) - 1, "a ring past the address space");
+    // A model of Buffer tensors alone: its jobs are one inference each, no stream.
+    ModelConfig buffers = custom_model(1);
+    TensorSpec in("in", ANIRA_DTYPE_F32, ANIRA_ROLE_BUFFER);
+    in.axis(0, ANIRA_AXIS_CHANNEL, 1).axis(1, ANIRA_AXIS_TIME, 16);
+    buffers.input(in);
+    TensorSpec out("out", ANIRA_DTYPE_F32, ANIRA_ROLE_BUFFER);
+    out.axis(0, ANIRA_AXIS_CHANNEL, 1).axis(1, ANIRA_AXIS_TIME, 16);
+    buffers.output(out);
+    refused(buffers, 1024, "a model without a Streamed tensor");
+    // Under the edge cost ANIRA_EDGE_ZERO_COPY no continued job runs: its inputs are copied.
+    anira::Async zero_copy;
+    zero_copy.parallel = 1;
+    zero_copy.host_block_max = 1024;
+    zero_copy.edge_cost = ANIRA_EDGE_ZERO_COPY;
+    const Rig copied(context, filter_model(16, 0), ContractHandle(zero_copy));
+    EXPECT_EQ(copied.m_status, ANIRA_ERROR_CONFIG) << "the edge cost ANIRA_EDGE_ZERO_COPY";
+    EXPECT_NE(std::string(copied.m_handler.m_err.message).find("host_block_max"), std::string::npos)
+        << copied.m_handler.m_err.message;
+}
+
+// The list of the jobs that may read a ring holds 2 * max_tickets of them, and a job with windows
+// joins it: with its head held and the jobs behind it ended (failed at their start, a destination
+// past its capacity) yet not let go, a continued job with windows is ANIRA_ERROR_CAPACITY, while
+// one that completes no window joins no list and is taken.
+TEST(AbiJobStream, AFullListRefusesAJobWithWindowsAlone) {
+    const Context context;
+    anira::Async async;
+    async.parallel = 2;
+    async.max_tickets = 2;
+    async.scheduling = anira::Scheduling{.policy = ANIRA_SCHEDULING_REALTIME, .value = 50};
+    Rig rig(context, filter_model(16, 4), ContractHandle(async));
+    ASSERT_EQ(rig.m_status, ANIRA_OK) << rig.m_handler.m_err.message;
+    Aligned<float> in(12);
+    Aligned<float> out(12);
+    const Continued along;
+    rig.m_engine.m_open.store(false);
+    anira_status status = ANIRA_OK;
+    const anira_ticket head = submit(rig.get(),
+                                     host(in.data(), {1, 12}),
+                                     host(out.data(), {1, 12}),
+                                     along.m_options,
+                                     &status);
+    ASSERT_EQ(status, ANIRA_OK);
+    // Three jobs whose one window writes 12 into a destination of 4: each fails at its start on
+    // the second thread, ends and is closed, its entry behind the held head.
+    for (int j = 0; j < 3; ++j) {
+        const anira_ticket failed = submit(rig.get(),
+                                           host(in.data(), {1, 12}),
+                                           host(out.data(), {1, 4}),
+                                           along.m_options,
+                                           &status);
+        ASSERT_EQ(status, ANIRA_OK) << "job " << j;
+        ASSERT_EQ(wait_ended(rig.get(), failed), ANIRA_TICKET_FAILED) << "job " << j;
+        anira_handler_ticket_close(rig.get(), failed);
+    }
+    EXPECT_EQ(submit(rig.get(),
+                     host(in.data(), {1, 12}),
+                     host(out.data(), {1, 12}),
+                     along.m_options,
+                     &status),
+              ANIRA_TICKET_INVALID);
+    EXPECT_EQ(status, ANIRA_ERROR_CAPACITY) << "a job with a window: the list is full";
+    const anira_ticket windowless = submit(rig.get(),
+                                           host(in.data(), {1, 4}),
+                                           host(out.data(), {1, 12}),
+                                           along.m_options,
+                                           &status);
+    EXPECT_EQ(status, ANIRA_OK) << "a job that completes no window";
+    rig.m_engine.m_open.store(true);
+    EXPECT_EQ(wait_ended(rig.get(), head), ANIRA_TICKET_DONE);
+    EXPECT_EQ(wait_ended(rig.get(), windowless), ANIRA_TICKET_DONE);
+    anira_handler_ticket_close(rig.get(), head);
+    anira_handler_ticket_close(rig.get(), windowless);
 }
 
 // Continued submits from two threads at once, NEW ones on a third: one feeds the stream at a

@@ -74,7 +74,8 @@ public:
      * @param form The jobs' form (the table's, which outlives the stream): each Streamed input
      * slot gets a ring
      * @param parallel The handler's parallel inferences: a ring holds (2 * parallel + 2) of the
-     * anchor's largest legal hops, and the slot's overlap
+     * anchor's largest legal hops, the host's block maximum (JobForm::m_host_block_max) and the
+     * slot's overlap
      * @param max_tickets The handler's open tickets: the list of jobs that may read a ring holds
      * twice as many
      * @throws StatusError ANIRA_ERROR_CONFIG when a ring's size passes the address space
@@ -87,7 +88,8 @@ public:
     JobStream& operator=(JobStream&&) = delete;
 
     /// Whether a form's jobs can continue a stream: a Streamed anchor that is an input, every
-    /// window bounded (the rings' size).
+    /// window bounded (the rings' size), and an edge cost other than ANIRA_EDGE_ZERO_COPY (a
+    /// continued job's inputs are copied).
     static bool streams(const JobForm& form) noexcept;
 
     /// Claims the stream for one continued submit; false while another holds it.
@@ -124,7 +126,8 @@ public:
     }
 
     /// The longest continued job, in the anchor's elements: (2 * parallel + 1) of its largest
-    /// hops, what the rings take behind the rest a stream carries (a longer one never fits).
+    /// hops and the host's block maximum, what the rings take behind the rest a stream carries (a
+    /// longer one never fits).
     int64_t max_extent() const noexcept ANIRA_NONBLOCKING { return m_max_extent; }
 
     /// Whether the next continued job starts a stream. The claimed submit's, behind release().

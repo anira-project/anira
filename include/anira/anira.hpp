@@ -1127,6 +1127,16 @@ struct Async {
     /// value is refused like 0 and like a value past the bound:
     /// Error{ANIRA_ERROR_INVALID_ARGUMENT}).
     std::optional<int64_t> window_max{};
+    /// The host's block maximum (anira_contract_async_set_host_block_max, the contract file's
+    /// "host_block_max"): the longest continued job (ANIRA_JOB_STREAM_CONTINUE) the host feeds
+    /// its stream with, in Time-axis elements of the model's anchor tensor, from 1 to 2^53 - 1.
+    /// The stream's ring holds it beside 2 * parallel + 2 of the anchor's largest hops; a
+    /// continued job holds up to 2 * parallel + 1 hops and this. std::nullopt, the default,
+    /// declares none (the C value 0; a value not above 0 is refused:
+    /// Error{ANIRA_ERROR_INVALID_ARGUMENT}). Prepare refuses one where the handler has no ring
+    /// (no Streamed input anchor, an unbounded effective window, the edge cost
+    /// ANIRA_EDGE_ZERO_COPY).
+    std::optional<int64_t> host_block_max{};
     /// The worst edge class a plan may take for any slot, as Hard::edge_cost (std::nullopt: no
     /// limit).
     std::optional<anira_edge_class> edge_cost{};
@@ -1197,6 +1207,14 @@ inline std::optional<anira_edge_class> edge_cost_of(const anira_contract* contra
 inline int64_t window_max_of(std::optional<int64_t> window_max) noexcept {
     if (!window_max.has_value()) { return ANIRA_UNBOUNDED; }
     return *window_max > 0 ? *window_max : 0;
+}
+
+/// An Async host_block_max as anira_contract_async_set_host_block_max takes it: 0 for
+/// std::nullopt, the maximum otherwise, and -1, which the setter refuses, for one not above 0: no
+/// maximum has one spelling, std::nullopt.
+inline int64_t host_block_max_of(std::optional<int64_t> host_block_max) noexcept {
+    if (!host_block_max.has_value()) { return 0; }
+    return *host_block_max > 0 ? *host_block_max : -1;
 }
 
 /// A Hard aggregate as a handle; the handle is destroyed before a throw.
@@ -1270,6 +1288,9 @@ inline anira_contract* mint(const Async& async) {
               "anira_contract_async_set_policy");
         check(anira_contract_async_set_window_max(contract, window_max_of(async.window_max)),
               "anira_contract_async_set_window_max");
+        check(anira_contract_async_set_host_block_max(contract,
+                                                      host_block_max_of(async.host_block_max)),
+              "anira_contract_async_set_host_block_max");
         check(anira_contract_set_edge_cost(contract, async.edge_cost.value_or(ANIRA_EDGE_UNKNOWN)),
               "anira_contract_set_edge_cost");
         check(anira_contract_set_scheduling(contract,
@@ -1510,6 +1531,17 @@ public:
             "anira_contract_async_set_window_max");
         return *this;
     }
+    /// The host's block maximum, the longest continued job, in anchor elements
+    /// (anira_contract_async_set_host_block_max; see Async::host_block_max); std::nullopt = none.
+    /// @throws Error{ANIRA_ERROR_INVALID_ARGUMENT} for a maximum not above 0 or above 2^53 - 1,
+    /// Error{ANIRA_ERROR_WRONG_CONTRACT} on a Hard handle.
+    ContractHandle& async_host_block_max(std::optional<int64_t> host_block_max) {
+        detail::check(
+            anira_contract_async_set_host_block_max(m_contract,
+                                                    detail::host_block_max_of(host_block_max)),
+            "anira_contract_async_set_host_block_max");
+        return *this;
+    }
     /// The worst edge class a plan may take for any slot, on either contract kind
     /// (anira_contract_set_edge_cost, Hard::edge_cost): prepare drops a plan above it, and any
     /// limit drops a plan with an ANIRA_EDGE_UNKNOWN edge; std::nullopt restores no limit.
@@ -1651,6 +1683,10 @@ public:
         detail::check(anira_contract_async_window_max(m_contract, &window_max),
                       "anira_contract_async_window_max");
         if (window_max != ANIRA_UNBOUNDED) { out.window_max = window_max; }
+        int64_t host_block_max = 0;
+        detail::check(anira_contract_async_host_block_max(m_contract, &host_block_max),
+                      "anira_contract_async_host_block_max");
+        if (host_block_max > 0) { out.host_block_max = host_block_max; }
         out.edge_cost = detail::edge_cost_of(m_contract);
         detail::check(
             anira_contract_scheduling(m_contract, &out.scheduling.policy, &out.scheduling.value),

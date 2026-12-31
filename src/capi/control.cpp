@@ -56,6 +56,7 @@
 #include "../scheduler/HardStream.h"
 #include "../scheduler/InferenceManager.h"
 #include "../scheduler/InferenceThread.h"
+#include "../scheduler/JobStream.h"
 #include "../scheduler/JobTable.h"
 #include "../scheduler/LatencyCalculator.h"
 #include "../scheduler/SessionElement.h"
@@ -4059,12 +4060,31 @@ anira::scheduler::JobForm job_form(const anira_model_config& model,
                     job_slot_text(true, i, model.m_inputs[i]));
         }
     }
+    // The host's block maximum sizes the stream's rings of continued jobs (JobStream): a handler
+    // without them has nothing it sizes.
+    form.m_host_block_max = contract.m_host_block_max;
+    const auto refuse_block_max_without_ring = [&](const char* why) {
+        if (contract.m_host_block_max == 0) { return; }
+        throw StatusError(ANIRA_ERROR_CONFIG,
+                          std::string("contract: host_block_max sizes the stream's ring of "
+                                      "continued jobs, and this handler has none (") +
+                              why + "): leave host_block_max out");
+    };
     // A Streamed anchor (#346): every job a stretch of the stream, cut into windows.
     if (streamed) {
         streamed_job_form(model, derived, snapshot, form);
+        if (!anira::scheduler::JobStream::streams(form)) {
+            refuse_block_max_without_ring(
+                !form.m_anchor_is_input ? "its model's Streamed anchor is an output"
+                : form.m_edge_cost == ANIRA_EDGE_ZERO_COPY
+                    ? "the edge cost is ANIRA_EDGE_ZERO_COPY, and a continued job's inputs are "
+                      "copied"
+                    : "its effective window is unbounded");
+        }
         check_job_chunk(model, form);
         return form;
     }
+    refuse_block_max_without_ring("its model has no Streamed tensor");
 
     // The anchor's legal windows under the contract's cap.
     LegalWindows anchor;

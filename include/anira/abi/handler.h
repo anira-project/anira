@@ -1101,9 +1101,11 @@ ANIRA_API void ANIRA_CALL anira_handler_destroy(anira_handler* handler) ANIRA_NO
  * on the driver thread (ANIRA_ERROR_CONFIG naming the phase and realtime_phases). Under
  * an Async contract with a Streamed input anchor and a bounded effective window, prepare
  * allocates the stream's ring of each Streamed input, which continued jobs feed
- * (anira_handler_submit): 2 * parallel + 3 of the anchor's largest hops and two
- * overlaps, by the slot's ratio, times its frame; a ring past the address space is
- * ANIRA_ERROR_CONFIG naming window_max and parallel.
+ * (anira_handler_submit): 2 * parallel + 3 of the anchor's largest hops, the host's
+ * block maximum (anira_contract_async_set_host_block_max) and two overlaps, by the
+ * slot's ratio, times its frame; a ring past the address space is ANIRA_ERROR_CONFIG
+ * naming window_max, parallel and host_block_max, and so is a block maximum where the
+ * handler has no ring.
  * @param handler The handler.
  * @param contract A Hard contract, copied; the handle may be destroyed when the call returns.
  * @param err Nullable.

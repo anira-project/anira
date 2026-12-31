@@ -29,14 +29,19 @@ JobStream::JobStream(const JobForm& form, uint32_t parallel, uint32_t max_ticket
     if (!streams(form)) { return; }
     constexpr const char* k_too_large =
         "contract: the stream's ring of a Streamed input (2 * parallel + 2 of the anchor's largest "
-        "hops) passes the address space: lower window_max or parallel";
+        "hops and host_block_max) passes the address space: lower window_max, parallel or "
+        "host_block_max";
     // The anchor's largest legal hop, 2 * parallel + 2 of them: the windows that run, as many
-    // queued behind them, the stream's carried rest and the job a submit copies in.
+    // queued behind them, the stream's carried rest and a job a submit copies in; and the host's
+    // block maximum beside them, for a longer job.
     const int64_t hop = form.m_hops.m_last;
-    const std::optional<int64_t> kept =
+    const std::optional<int64_t> hops =
         capi::checked_product(hop, (2 * static_cast<int64_t>(std::max<uint32_t>(parallel, 1))) + 2);
-    if (!kept.has_value()) { throw StatusError(ANIRA_ERROR_CONFIG, k_too_large); }
-    m_max_extent = *kept - hop;
+    if (!hops.has_value() || *hops > INT64_MAX - form.m_host_block_max) {
+        throw StatusError(ANIRA_ERROR_CONFIG, k_too_large);
+    }
+    const int64_t kept = *hops + form.m_host_block_max;
+    m_max_extent = kept - hop;
     // Every slot's positions stay within int64: the anchor's are bounded by the largest ratio.
     for (const std::vector<JobSlot>* side : {&form.m_inputs, &form.m_outputs}) {
         for (const JobSlot& slot : *side) {
@@ -58,11 +63,13 @@ JobStream::JobStream(const JobForm& form, uint32_t parallel, uint32_t max_ticket
         // The kept hops and one window of the slot (its largest hop and its overlap), in its
         // elements, checked for every ratio (a follower's numerator may pass its denominator).
         const std::optional<int64_t> kept_frames =
-            capi::checked_product(*kept / slot.m_ratio_den, slot.m_ratio_num);
+            capi::checked_product(kept / slot.m_ratio_den, slot.m_ratio_num);
         const std::optional<int64_t> hop_frames =
             capi::checked_product(hop / slot.m_ratio_den, slot.m_ratio_num);
+        // The ring's frames and its mirror (a window: never more than the frames) sum within
+        // int64 when the frames are within half of it.
         if (!kept_frames.has_value() || !hop_frames.has_value() ||
-            *kept_frames > INT64_MAX / 4 - slot.m_overlap) {
+            *kept_frames > (INT64_MAX / 2) - slot.m_overlap) {
             throw StatusError(ANIRA_ERROR_CONFIG, k_too_large);
         }
         ring.m_frames = *kept_frames + slot.m_overlap;
@@ -84,7 +91,7 @@ JobStream::JobStream(const JobForm& form, uint32_t parallel, uint32_t max_ticket
 
 bool JobStream::streams(const JobForm& form) noexcept {
     return form.m_streamed && form.m_anchor_is_input && !form.m_hops.unbounded() &&
-           form.m_hops.m_last > 0;
+           form.m_hops.m_last > 0 && form.m_edge_cost != ANIRA_EDGE_ZERO_COPY;
 }
 
 JobStream::Fit JobStream::plan(int64_t extent,

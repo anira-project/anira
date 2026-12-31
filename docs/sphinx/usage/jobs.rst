@@ -261,10 +261,12 @@ no window has used yet) carries across the boundary, so windows span jobs. An an
 audio thread submits each callback's block so, and reads its results as the windows complete.
 
 - **The copy at submit.** Each Streamed input slot has a ring, allocated at prepare from the
-  effective maximum window, the overlap and ``parallel`` (``2 * parallel + 2`` of the anchor's
-  largest hops, the overlap, and one window more behind them: a handler of a bounded window with
-  a Streamed input anchor allocates it whether it continues a stream or not). A continued job's Streamed inputs are copied into it at ``submit``, nonblocking
-  and real-time safe: the host may reuse its buffer when ``submit`` returns
+  effective maximum window, the overlap, ``parallel`` and the host's block maximum: ``2 *
+  parallel + 2`` of the anchor's largest hops, the block maximum and the overlap, and one window
+  more behind them, by the slot's time ratio, times its frame (its other extents) and its element
+  size. A handler of a bounded window with a Streamed input anchor allocates it whether it
+  continues a stream or not. A continued job's Streamed inputs are copied into it at ``submit``,
+  nonblocking and real-time safe: the host may reuse its buffer when ``submit`` returns
   (``anira_handler_ticket_input_released`` answers at once). A job's other inputs are borrowed as
   a ``NEW`` job's are, and a ``NEW`` job never touches the ring: it binds in place.
 - **The windows.** The stream accumulates until the anchor's smallest legal hop, then runs windows
@@ -290,7 +292,8 @@ audio thread submits each callback's block so, and reads its results as the wind
 - **Refused at submit,** no ticket: ``ANIRA_ERROR_CAPACITY`` while the ring holds what the jobs
   ahead still read (back-pressure: submit again once a job ended); ``ANIRA_ERROR_CONFIG`` under an
   unbounded effective window (there is no ring), under the edge cost ``ANIRA_EDGE_ZERO_COPY``, for
-  a job longer than ``2 * parallel + 1`` of the anchor's largest hops, for an extent off a
+  a job longer than ``2 * parallel + 1`` of the anchor's largest hops and the host's block
+  maximum (below), for an extent off a
   Streamed input's time ratio, for a Streamed input of another dtype than its spec's (the ring's),
   and for a head trim or a tail flush that runs the stream past int64 (or past 2^32 - 1 windows);
   ``ANIRA_ERROR_CONCURRENT_CALL`` for a continued submit while another of the handler's runs.
@@ -301,6 +304,20 @@ audio thread submits each callback's block so, and reads its results as the wind
   job is a stretch of its own that carries the declared state, its tail flush unset by default as
   every continued job's. A continued job of a model whose Streamed anchor is an output and which
   has a Streamed input is ``ANIRA_ERROR_NOT_SUPPORTED`` in this pre-release (submit it ``NEW``).
+
+**The host's block maximum.** Without one, a continued job holds up to ``2 * parallel + 1`` of
+the anchor's largest hops: 3 for a stateful model, so an analyser at a hop of 256 takes blocks of
+up to 768 elements. A host whose blocks are longer declares the longest, in anchor elements
+(``anira::Async::host_block_max``; C ``anira_contract_async_set_host_block_max``;
+``"host_block_max"`` in a contract file's ``"async"``), and the ring holds it beside the hops.
+Prepare refuses one where the handler has no ring (no Streamed input anchor, an unbounded
+effective window, the edge cost ``ANIRA_EDGE_ZERO_COPY``, under which no continued job runs) and
+one at which the ring passes the address space.
+
+.. code-block:: cpp
+
+    // An analyser at a hop of 256, fed the audio callback's 1024 frames as continued jobs.
+    handler.prepare(anira::Async{.host_block_max = 1024});
 
 In this pre-release ``anira_ticket_info.sequence`` and ``discontinuity`` stay 0, and a cancelled
 or failed continued job does not break the stream yet: the windows behind it read its elements as

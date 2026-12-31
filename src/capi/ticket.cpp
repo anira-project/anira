@@ -991,31 +991,33 @@ private:
     JobStream* m_stream;
 };
 
-// What a continued job of a Streamed input anchor needs beside a NEW one's checks (D5, D30): a
-// stream (a bounded window: the rings), an edge cost other than ANIRA_EDGE_ZERO_COPY (its inputs
-// are copied), an extent on every Streamed input's ratio grid (each one's own extent whole) and
-// its Streamed inputs in their specs' dtypes (the rings'). `why` names what fails.
+// What a continued job of a Streamed input anchor needs beside a NEW one's checks (D5, D30): an
+// edge cost other than ANIRA_EDGE_ZERO_COPY (its inputs are copied), a stream (a bounded window:
+// the rings), an extent the rings take, on every Streamed input's ratio grid (each one's own
+// extent whole), and its Streamed inputs in their specs' dtypes (the rings'). `why` names what
+// fails.
 anira_status continued_status(const JobForm& form,
                               const JobStream* stream,
                               const anira_tensor* inputs,
                               int64_t extent,
                               const char*& why) noexcept ANIRA_NONBLOCKING {
-    if (stream == nullptr) {
-        why =
-            "a continued job's Streamed inputs go into the stream's ring, and under an unbounded "
-            "effective window (contract window_max) anira holds none";
-        return ANIRA_ERROR_CONFIG;
-    }
     if (form.m_edge_cost == ANIRA_EDGE_ZERO_COPY) {
         why =
             "a continued job's Streamed inputs are copied into the stream's ring at submit, and "
             "the contract's edge cost is ANIRA_EDGE_ZERO_COPY";
         return ANIRA_ERROR_CONFIG;
     }
+    if (stream == nullptr) {
+        why =
+            "a continued job's Streamed inputs go into the stream's ring, and under an unbounded "
+            "effective window (contract window_max) anira holds none";
+        return ANIRA_ERROR_CONFIG;
+    }
     if (extent > stream->max_extent()) {
         why =
             "a continued job is longer than the stream's ring takes ((2 * parallel + 1) of the "
-            "anchor's largest hops, the effective window less its overlap): it would never fit";
+            "anchor's largest hops, the effective window less its overlap, and the contract's "
+            "host_block_max): it would never fit";
         return ANIRA_ERROR_CONFIG;
     }
     for (size_t i = 0; i < form.m_inputs.size(); ++i) {

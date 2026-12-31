@@ -569,8 +569,8 @@ ANIRA_API anira_status ANIRA_CALL anira_contract_create_hard(double host_block_m
 
 /**
  * @brief Creates an Async contract: no deadline (the offline posture), FINISH on late, parallel
- * and max_tickets auto (0), no window_max (ANIRA_UNBOUNDED), no edge-cost limit
- * (ANIRA_EDGE_UNKNOWN).
+ * and max_tickets auto (0), no window_max (ANIRA_UNBOUNDED), no host_block_max (0), no
+ * edge-cost limit (ANIRA_EDGE_UNKNOWN).
  * @param out Receives the handle on success.
  * @param err Nullable.
  * @return ANIRA_OK, or ANIRA_ERROR_INVALID_ARGUMENT for a NULL out.
@@ -1074,6 +1074,37 @@ ANIRA_API anira_status ANIRA_CALL anira_contract_async_set_policy(anira_contract
  */
 ANIRA_API anira_status ANIRA_CALL anira_contract_async_set_window_max(anira_contract* contract,
                                                                       int64_t window_max) ANIRA_NOEXCEPT;
+
+/**
+ * @brief The host's block maximum under an Async contract (the contract file's "host_block_max"
+ * of the async object): the longest continued job (ANIRA_JOB_STREAM_CONTINUE) the host
+ * feeds its stream with, which the stream's ring holds beside what the windows in flight
+ * read. A handler whose model has a Streamed input anchor and a bounded effective window
+ * allocates the ring at prepare: 2 * parallel + 2 of the anchor's largest legal hops
+ * plus this maximum, the overlap, and one window more behind them (a mirror), by each
+ * Streamed input's time ratio, times its frame (the slot's other extents) and its
+ * element size. A continued job holds up to 2 * parallel + 1 of those hops plus this
+ * maximum; a longer one is refused at submit (ANIRA_ERROR_CONFIG). Without one (0) the
+ * ring holds the 2 * parallel + 2 hops alone, so a stateful model (parallel 1) takes
+ * continued jobs of up to 3 hops: declare the host's block when it is longer, an
+ * analyser fed audio callbacks of 1024 frames at a hop of 256 for one. Read at
+ * anira_handler_prepare, which refuses a block maximum where the handler has no ring to
+ * size (a model without a Streamed input anchor, an unbounded effective window, the edge
+ * cost ANIRA_EDGE_ZERO_COPY, under which no continued job runs) and one at which the
+ * ring would not fit the address space (ANIRA_ERROR_CONFIG, naming host_block_max). A
+ * refusal leaves the maximum as it was.
+ * @param contract An Async contract.
+ * @param host_block_max The longest continued job the host submits, in Time-axis elements of
+ *        the model's anchor tensor, from 1 to 9007199254740991 (2^53 - 1); 0
+ *        (the default) declares none.
+ * @return ANIRA_OK; ANIRA_ERROR_WRONG_CONTRACT on a Hard contract; ANIRA_ERROR_INVALID_ARGUMENT
+ *         for a NULL contract, or a host_block_max that is negative or above 9007199254740991.
+ * @par Thread contract
+ * [main-thread]
+ * @since ABI 0.5
+ */
+ANIRA_API anira_status ANIRA_CALL anira_contract_async_set_host_block_max(anira_contract* contract,
+                                                                          int64_t host_block_max) ANIRA_NOEXCEPT;
 
 /**
  * @brief The edge cost of the plans (section 7), plan validation, not scheduling: at
@@ -3049,6 +3080,19 @@ ANIRA_API anira_status ANIRA_CALL anira_contract_async_policy(const anira_contra
  */
 ANIRA_API anira_status ANIRA_CALL anira_contract_async_window_max(const anira_contract* contract,
                                                                   int64_t* window_max) ANIRA_NOEXCEPT;
+
+/**
+ * @brief The host's block maximum as anira_contract_async_set_host_block_max or the contract
+ * file's "host_block_max" stored it: 0 (none) when never set.
+ * @param contract An Async contract.
+ * @param host_block_max Receives the block maximum in anchor elements as stored; 0 for none.
+ * @return As anira_contract_async_deadline.
+ * @par Thread contract
+ * [main-thread]
+ * @since ABI 0.5
+ */
+ANIRA_API anira_status ANIRA_CALL anira_contract_async_host_block_max(const anira_contract* contract,
+                                                                      int64_t* host_block_max) ANIRA_NOEXCEPT;
 
 /**
  * @brief The edge cost anira_contract_set_edge_cost stored: the worst edge class a plan may
