@@ -525,15 +525,18 @@ TEST(JobTable, AControlThreadEndsAQueuedJobWithItsCause) {
     const anira_ticket quiesced = submit_windows(table, 1);
     const anira_ticket removed = submit_windows(table, 1);
     const anira_ticket detached = submit_windows(table, 1);
-    const anira_ticket running = submit_windows(table, 1);
+    const anira_ticket running = submit_windows(table, 2);
     const auto slot_of = [](anira_ticket ticket) { return JobTable::slot_of(ticket); };
     const auto generation_of = [](anira_ticket ticket) { return JobTable::generation_of(ticket); };
     EXPECT_EQ(table.pending_plan(slot_of(removed), generation_of(removed)), nullptr)
         << "a job without a plan slot (a white-box submit)";
     EXPECT_EQ(table.pending_plan(slot_of(removed), generation_of(removed) + 1), nullptr);
-    // The running job: a pick claimed its window, then the job started.
+    // The running job: a job of two windows whose both windows picks claimed (the claim of the last
+    // one pops its reference), then the job started. A job of one window never claims in its
+    // record: its pick pops its reference at once, so no removal or quiesce finds it on the ring.
     const auto chunk = chunk_of_nothing();
     ASSERT_EQ(table.claim_windows(slot_of(running), generation_of(running), *chunk).m_count, 1U);
+    ASSERT_TRUE(table.claim_windows(slot_of(running), generation_of(running), *chunk).m_last);
     ASSERT_EQ(table.start(slot_of(running), generation_of(running)), JobTable::Start::Run);
 
     table.end_unclaimed(slot_of(quiesced), generation_of(quiesced), JobError::Quiesced);
@@ -942,4 +945,84 @@ TEST(JobTable, ARemovalCutsTheWindowsOfAPartlyClaimedJob) {
     for (const anira_ticket ticket : {removed, cancelled, failed}) {
         table.end(slot_of(ticket), ANIRA_TICKET_CANCELLED);
     }
+}
+
+namespace {
+
+/// A withdrawal that takes the reference of one ticket slot off the ring and cuts its job as Core's
+/// withdrawal of a removed plan's jobs does (end_unclaimed, Removed); every other one it keeps.
+struct WithdrawSlot {
+    JobTable* m_table = nullptr;
+    uint32_t m_slot = 0;
+
+    static bool withdrawn(void* context, const anira::scheduler::ChunkRef& ref) noexcept {
+        auto& self = *static_cast<WithdrawSlot*>(context);
+        if (ref.m_entry != self.m_slot) { return false; }
+        self.m_table->end_unclaimed(ref.m_entry,
+                                    ref.generation(),
+                                    anira::scheduler::JobError::Removed);
+        return true;
+    }
+};
+
+}  // namespace
+
+// A withdrawal that keeps a job of several windows partly claimed at the ring's head and takes the
+// reference behind it moves the kept head up into the position it took (in-place compaction,
+// #359): the next pick reads the moved head whole (its job, its generation, its flag), proves it
+// the head's (Actor::still_head) and claims the job's next window from its record, whose claims
+// the move left as they were; the claim of the last window pops it (#346 beside #359).
+TEST(JobTable, AWithdrawalMovesAPartlyClaimedHeadItKeeps) {
+    using anira::scheduler::ChunkRef;
+    JobTable table = table_of(4);
+    anira::scheduler::Actor actor;
+    actor.prepare(8, 50, false, /*multi_producer=*/true);
+    const auto chunk = chunk_of_nothing();
+    const anira_ticket kept = submit_windows(table, 2);
+    const anira_ticket removed = submit_windows(table, 1);
+    const uint32_t kept_slot = JobTable::slot_of(kept);
+    const uint32_t kept_generation = JobTable::generation_of(kept);
+    ASSERT_TRUE(actor.push_shared(
+        ChunkRef{.m_entry = kept_slot,
+                 .m_offer = ChunkRef::k_job | ChunkRef::k_several_windows | kept_generation}));
+    ASSERT_TRUE(
+        actor.push_shared(ChunkRef{.m_entry = JobTable::slot_of(removed),
+                                   .m_offer = ChunkRef::k_job | JobTable::generation_of(removed)}));
+
+    // A pick's claim of the kept job's window 0: its reference stays at the head.
+    uint64_t head = 0;
+    ChunkRef ref;
+    ASSERT_TRUE(actor.peek(head, ref));
+    ASSERT_EQ(ref.m_entry, kept_slot);
+    ASSERT_TRUE(actor.still_head(head));
+    const anira::scheduler::WindowClaim first =
+        table.claim_windows(kept_slot, kept_generation, *chunk);
+    ASSERT_EQ(first.m_count, 1U);
+    ASSERT_FALSE(first.m_last);
+
+    // The withdrawal takes the removed job behind it: the kept head moves up one position.
+    WithdrawSlot withdrawal{.m_table = &table, .m_slot = JobTable::slot_of(removed)};
+    EXPECT_EQ(actor.withdraw(&WithdrawSlot::withdrawn, &withdrawal), 1U);
+    EXPECT_EQ(actor.size(), 1U);
+    EXPECT_EQ(state_of(table, removed), static_cast<uint32_t>(JobState::Ended));
+    EXPECT_EQ(table.record(JobTable::slot_of(removed)).m_status.load(),
+              static_cast<uint32_t>(ANIRA_TICKET_CANCELLED));
+
+    // The next pick: the moved head, read whole, its next window claimed there, which pops it.
+    uint64_t moved = 0;
+    ChunkRef next;
+    ASSERT_TRUE(actor.peek(moved, next));
+    EXPECT_EQ(moved, head + 1) << "the kept head moved into the position the withdrawal took";
+    EXPECT_EQ(next.m_entry, kept_slot);
+    EXPECT_TRUE(next.several_windows());
+    EXPECT_EQ(next.generation(), kept_generation);
+    ASSERT_TRUE(actor.still_head(moved));
+    const anira::scheduler::WindowClaim last =
+        table.claim_windows(kept_slot, kept_generation, *chunk);
+    EXPECT_EQ(last.m_first, 1U) << "the claims the move left as they were";
+    EXPECT_EQ(last.m_count, 1U);
+    EXPECT_TRUE(last.m_last);
+    EXPECT_TRUE(actor.pop(moved));
+    EXPECT_FALSE(actor.peek(moved, next)) << "the ring is empty";
+    table.end(kept_slot, ANIRA_TICKET_DONE);
 }

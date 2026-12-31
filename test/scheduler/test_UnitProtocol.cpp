@@ -732,10 +732,11 @@ public:
         return key;
     }
 
-    /// Whether a thread runs work of `session` now.
-    bool runs(Session session) {
+    /// Whether a thread runs a window of the job of `session` that names ticket slot `slot` now.
+    bool runs_window_of(Session session, uint32_t slot) {
         return std::ranges::any_of(m_threads, [&](const Thread& thread) {
-            return thread.m_job.has_value() && session_of(*thread.m_job) == session;
+            return thread.m_job.has_value() && thread.m_job->m_job &&
+                   session_of(*thread.m_job) == session && thread.m_job->m_ticket_slot == slot;
         });
     }
 
@@ -850,7 +851,9 @@ private:
                 self.m_windows = record.m_window_count.load() - claimed;
                 if (claimed > 0) {
                     ++g_withdrawn_partly;
-                    if (self.m_world->runs(self.m_session)) { ++g_withdrawn_running; }
+                    if (self.m_world->runs_window_of(self.m_session, ref.m_entry)) {
+                        ++g_withdrawn_running;
+                    }
                 }
                 jobs.end_unclaimed(ref.m_entry,
                                    ref.generation(),

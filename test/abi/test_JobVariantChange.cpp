@@ -226,6 +226,74 @@ anira_job_counts counts_of(const anira_handler* handler) {
     return counts;
 }
 
+/// The hop and the windows of the Streamed jobs of the removal tests (Rig's streamed_hop).
+constexpr int64_t k_hop = 16;
+constexpr uint32_t k_windows = 4;
+constexpr int64_t k_samples = k_hop * k_windows;
+
+/// One Streamed stretch's host memory and ticket: ones in, -1 out.
+struct Stretch {
+    std::array<float, k_samples> m_in{};
+    std::array<float, k_samples> m_out{};
+    anira_ticket m_ticket = ANIRA_TICKET_INVALID;
+};
+
+/// Submits `samples` elements of `stretch` (a job of samples / k_hop windows) through `options`;
+/// the submit's status.
+anira_status submit_stretch(anira_handler* handler,
+                            Stretch& stretch,
+                            int64_t samples,
+                            const Options& options) {
+    stretch.m_in.fill(1.0F);
+    stretch.m_out.fill(-1.0F);
+    const anira_tensor input = row(stretch.m_in.data(), samples);
+    const anira_tensor output = row(stretch.m_out.data(), samples);
+    return anira_handler_submit(handler,
+                                &input,
+                                1,
+                                &output,
+                                1,
+                                options.get(),
+                                -1.0,
+                                nullptr,
+                                &stretch.m_ticket);
+}
+
+anira_ticket_info info_of(const anira_handler* handler, anira_ticket ticket) {
+    anira_ticket_info info = ANIRA_TICKET_INFO_INIT;
+    EXPECT_EQ(anira_handler_ticket_info(handler, ticket, &info), ANIRA_OK);
+    return info;
+}
+
+/// A removal of variant 1 on its own thread: whether it returned, and its status once joined.
+class Remover {
+public:
+    explicit Remover(anira_handler* handler)
+        : m_thread([this, handler] {
+            anira_error err = ANIRA_ERROR_INIT;
+            m_status = anira_handler_remove_variant(handler, 1, &err);
+            m_returned.store(true);
+        }) {}
+    ~Remover() {
+        if (m_thread.joinable()) { m_thread.join(); }
+    }
+    Remover(const Remover&) = delete;
+    Remover& operator=(const Remover&) = delete;
+    Remover(Remover&&) = delete;
+    Remover& operator=(Remover&&) = delete;
+
+    bool returned() const { return m_returned.load(); }
+    anira_status join() {
+        m_thread.join();
+        return m_status;
+    }
+
+private:
+    std::atomic<bool> m_returned{false};
+    anira_status m_status = ANIRA_ERROR_INTERNAL;
+    std::thread m_thread;
+};
+
 }  // namespace
 
 // The acceptance of #359: a removal with a backlog of 50 jobs of the variant returns after the one
@@ -337,40 +405,11 @@ TEST(AbiJobVariantChange, ARemovalWithABacklogOfFiftyReturnsAfterOneInference) {
 // once, without a wake; the other variant's job behind them runs. The removal waits for the one
 // window alone.
 TEST(AbiJobVariantChange, ARemovalCutsAStreamedJobBehindItsWindowInFlight) {
-    constexpr int64_t k_hop = 16;
-    constexpr uint32_t k_windows = 4;
-    constexpr int64_t k_samples = k_hop * k_windows;
     Rig rig(/*parallel=*/1, /*max_tickets=*/8, ANIRA_SCHEDULING_REALTIME, k_hop);
     ASSERT_EQ(rig.m_status, ANIRA_OK) << rig.m_message;
     Wakes wakes;
     const Options removed_variant(1U, &wakes);
     const Options selected(std::nullopt, &wakes);
-    // One Streamed stretch's host memory and ticket: ones in, -1 out.
-    struct Stretch {
-        std::array<float, k_samples> m_in{};
-        std::array<float, k_samples> m_out{};
-        anira_ticket m_ticket = ANIRA_TICKET_INVALID;
-    };
-    const auto submit_stretch = [&rig](Stretch& stretch, int64_t samples, const Options& options) {
-        stretch.m_in.fill(1.0F);
-        stretch.m_out.fill(-1.0F);
-        const anira_tensor input = row(stretch.m_in.data(), samples);
-        const anira_tensor output = row(stretch.m_out.data(), samples);
-        return anira_handler_submit(rig.h(),
-                                    &input,
-                                    1,
-                                    &output,
-                                    1,
-                                    options.get(),
-                                    -1.0,
-                                    nullptr,
-                                    &stretch.m_ticket);
-    };
-    const auto info_of = [&rig](anira_ticket ticket) {
-        anira_ticket_info info = ANIRA_TICKET_INFO_INIT;
-        EXPECT_EQ(anira_handler_ticket_info(rig.h(), ticket, &info), ANIRA_OK);
-        return info;
-    };
 
     // The Streamed job of the variant: its first window runs, held at the gate (parallel 1, so its
     // other windows wait at the head); a job of one window of the variant and one of the other
@@ -378,31 +417,24 @@ TEST(AbiJobVariantChange, ARemovalCutsAStreamedJobBehindItsWindowInFlight) {
     rig.m_engine.m_gate_open.store(false);
     rig.m_engine.m_gated_factor.store(k_removed_factor);
     Stretch streamed;
-    ASSERT_EQ(submit_stretch(streamed, k_samples, removed_variant), ANIRA_OK);
+    ASSERT_EQ(submit_stretch(rig.h(), streamed, k_samples, removed_variant), ANIRA_OK);
     ASSERT_TRUE(eventually([&] { return rig.m_engine.m_at_gate.load() == 1; }));
-    EXPECT_EQ(info_of(streamed.m_ticket).chunks, k_windows);
+    EXPECT_EQ(info_of(rig.h(), streamed.m_ticket).chunks, k_windows);
     Stretch queued;
-    ASSERT_EQ(submit_stretch(queued, k_hop, removed_variant), ANIRA_OK);
+    ASSERT_EQ(submit_stretch(rig.h(), queued, k_hop, removed_variant), ANIRA_OK);
     Stretch other;
-    ASSERT_EQ(submit_stretch(other, k_hop, selected), ANIRA_OK);
+    ASSERT_EQ(submit_stretch(rig.h(), other, k_hop, selected), ANIRA_OK);
 
-    std::atomic<bool> returned{false};
-    anira_status removal = ANIRA_ERROR_INTERNAL;
-    std::thread remover([&] {
-        anira_error err = ANIRA_ERROR_INIT;
-        removal = anira_handler_remove_variant(rig.h(), 1, &err);
-        returned.store(true);
-    });
+    Remover remover(rig.h());
     // The queued job ends while the removal waits for the window in flight.
     EXPECT_TRUE(eventually([&] {
         return anira_handler_ticket_status(rig.h(), queued.m_ticket) != ANIRA_TICKET_PENDING;
     })) << "the removal did not end the queued job";
-    EXPECT_FALSE(returned.load()) << "the removal returned before the window in flight ended";
+    EXPECT_FALSE(remover.returned()) << "the removal returned before the window in flight ended";
     EXPECT_EQ(anira_handler_ticket_status(rig.h(), streamed.m_ticket), ANIRA_TICKET_PENDING)
         << "a job with a window in flight ends behind it";
     rig.m_engine.m_gate_open.store(true);
-    remover.join();
-    EXPECT_EQ(removal, ANIRA_OK);
+    EXPECT_EQ(remover.join(), ANIRA_OK);
 
     // Woken behind its window, before the removal returned.
     EXPECT_EQ(wakes.m_of_slot.at(streamed.m_ticket & 0xffffU).load(), 1)
@@ -411,7 +443,7 @@ TEST(AbiJobVariantChange, ARemovalCutsAStreamedJobBehindItsWindowInFlight) {
     const anira_error error = error_of(rig.h(), streamed.m_ticket);
     EXPECT_EQ(error.status, ANIRA_ERROR_NOT_FOUND);
     EXPECT_NE(std::string(error.message).find("was removed"), std::string::npos) << error.message;
-    const anira_ticket_info info = info_of(streamed.m_ticket);
+    const anira_ticket_info info = info_of(rig.h(), streamed.m_ticket);
     EXPECT_EQ(info.chunks, k_windows);
     EXPECT_EQ(info.chunks_done, 1U) << "the window in flight, and none after the cut";
     EXPECT_EQ(info.chunks_in_order, 1U);
@@ -435,6 +467,52 @@ TEST(AbiJobVariantChange, ARemovalCutsAStreamedJobBehindItsWindowInFlight) {
     EXPECT_EQ(counts.done, 1U);
     EXPECT_EQ(counts.pending, 0U);
     for (const anira_ticket ticket : {streamed.m_ticket, queued.m_ticket, other.m_ticket}) {
+        EXPECT_EQ(anira_handler_ticket_close(rig.h(), ticket), ANIRA_OK);
+    }
+}
+
+// The host's cancel of a Streamed job in flight ahead of a removal of its variant stands, as a
+// job's first cause stands everywhere: the removal cuts the job's windows left all the same and
+// waits for its window in flight, behind which the job ends CANCELLED with the host's ANIRA_OK
+// ("cancelled"), not the removal's NOT_FOUND, woken there, its first window written and none after.
+TEST(AbiJobVariantChange, ARemovalKeepsTheHostsCancelOfAStreamedJobInFlight) {
+    Rig rig(/*parallel=*/1, /*max_tickets=*/8, ANIRA_SCHEDULING_REALTIME, k_hop);
+    ASSERT_EQ(rig.m_status, ANIRA_OK) << rig.m_message;
+    Wakes wakes;
+    const Options removed_variant(1U, &wakes);
+    rig.m_engine.m_gate_open.store(false);
+    rig.m_engine.m_gated_factor.store(k_removed_factor);
+    Stretch streamed;
+    ASSERT_EQ(submit_stretch(rig.h(), streamed, k_samples, removed_variant), ANIRA_OK);
+    ASSERT_TRUE(eventually([&] { return rig.m_engine.m_at_gate.load() == 1; }));
+    ASSERT_EQ(anira_handler_ticket_cancel(rig.h(), streamed.m_ticket), ANIRA_OK);
+    // A job of the variant behind it: the withdrawal reaches it after the Streamed job (ring
+    // order), so its end says the removal cut the Streamed job before the gate opens.
+    Stretch queued;
+    ASSERT_EQ(submit_stretch(rig.h(), queued, k_hop, removed_variant), ANIRA_OK);
+
+    Remover remover(rig.h());
+    EXPECT_TRUE(eventually([&] {
+        return anira_handler_ticket_status(rig.h(), queued.m_ticket) != ANIRA_TICKET_PENDING;
+    })) << "the removal did not reach the jobs of the variant";
+    EXPECT_FALSE(remover.returned());
+    EXPECT_EQ(anira_handler_ticket_status(rig.h(), streamed.m_ticket), ANIRA_TICKET_PENDING);
+    rig.m_engine.m_gate_open.store(true);
+    EXPECT_EQ(remover.join(), ANIRA_OK);
+
+    EXPECT_EQ(wakes.m_of_slot.at(streamed.m_ticket & 0xffffU).load(), 1)
+        << "woken behind its window in flight, before the removal returned";
+    EXPECT_EQ(anira_handler_ticket_status(rig.h(), streamed.m_ticket), ANIRA_TICKET_CANCELLED);
+    const anira_error error = error_of(rig.h(), streamed.m_ticket);
+    EXPECT_EQ(error.status, ANIRA_OK) << "the host's cancel came first";
+    EXPECT_NE(std::string(error.message).find("cancelled"), std::string::npos) << error.message;
+    EXPECT_EQ(std::string(error.message).find("was removed"), std::string::npos) << error.message;
+    EXPECT_EQ(info_of(rig.h(), streamed.m_ticket).chunks_done, 1U);
+    EXPECT_EQ(streamed.m_out.at(0), static_cast<float>(k_removed_factor));
+    EXPECT_EQ(streamed.m_out.at(k_hop), -1.0F) << "no window after the cut";
+    EXPECT_EQ(rig.m_engine.calls_of(k_removed_factor), 1);
+    EXPECT_EQ(error_of(rig.h(), queued.m_ticket).status, ANIRA_ERROR_NOT_FOUND);
+    for (const anira_ticket ticket : {streamed.m_ticket, queued.m_ticket}) {
         EXPECT_EQ(anira_handler_ticket_close(rig.h(), ticket), ANIRA_OK);
     }
 }
