@@ -57,6 +57,7 @@ Each is the C++ face of a C handle of ``anira/abi/`` (:doc:`usage/c_api`). The w
 
    usage/models
    usage/contracts
+   usage/jobs
    usage/files
    usage/context
    usage/handler

@@ -89,7 +89,8 @@ which drains the in-flight work first. It takes a ``ContractHandle``, an ``anira
    (:ref:`usage-budget-warmup`).
 
 A status other than ``ANIRA_OK`` from any step fails the prepare with it and leaves the handler
-unprepared. A second prepare replaces the session whole. ``anira_handler_num_entries(h)`` then says
+unprepared. A second prepare replaces the session whole; under an Async contract it ends the jobs
+outstanding first, and their tickets go stale (:ref:`usage-jobs`). ``anira_handler_num_entries(h)`` then says
 how many chunks may be in flight at once, the size of a processor's per-entry scratch. What this
 pre-release refuses at prepare: :ref:`usage-pre-release`.
 
@@ -500,7 +501,7 @@ Three entries move the one selection ``get_plan()`` reads. All three are ``[thre
 - **A job chooses for itself.** Under an Async contract a job's options may name its own variant or
   backend (``anira::ext::JobVariant``, ``anira::ext::JobBackend``), which the submit resolves by
   the rule of ``set_variant`` and ``set_backend`` against the plan selected at the submit, without
-  moving the selection (:ref:`usage-async`).
+  moving the selection (:ref:`usage-job-plan`).
 
 .. _usage-variant-state:
 
