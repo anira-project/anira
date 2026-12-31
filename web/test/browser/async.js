@@ -1,5 +1,5 @@
 // Async jobs from a page (#362): the web package's submit, its Tickets and its end pump against
-// the inference Workers of a context. The pool is two Wasm Workers importing async-worker.js,
+// the inference Workers of a context. A context of two Wasm Workers importing async-worker.js,
 // whose engine scales its input by its model's weight (y = weight * x) and counts what it runs in
 // a block of the page's in the module's memory (async-block.js), whose gate holds a job's
 // inferences until the page opens it. Checked:
@@ -7,22 +7,24 @@
 //   windows of 128, awaited; its output the input times the weight, exactly, and its ticket
 //   closed by the end pump;
 // - a frame-sized Buffer job, as a renderer submits one: the handler's own tensors of an RGBA
-//   frame of 160 x 90, submitted in one animation frame and looked at (never awaited) in the next
-//   ones until it ended: one inference, exact;
+//   frame of 160 x 90, submitted in one animation frame and looked at in the next ones until it
+//   ended (its done awaited only behind the check, to let go of the tensors): one inference,
+//   exact;
 // - cancel: under one inference at a time, a job held at its first window and a job queued
-//   behind it, both cancelled: both end CANCELLED, the held one behind the window in flight, the
-//   queued one without an inference;
+//   behind it, both cancelled: both end CANCELLED ("cancelled", ANIRA_OK), the held one behind
+//   the window in flight, the queued one without an inference;
 // - back-pressure: under two tickets a third submit throws ANIRA_ERROR_CAPACITY and takes no job;
 //   once a job has ended it goes through;
-// - the wake: a job of 50 ms while the main thread does nothing but await its done: the end pump's
-//   Atomics.waitAsync, armed before the job ended, is what the Worker's end wakes (where the
-//   browser has Atomics.waitAsync; else the pump's timer settles it);
-// - NORMAL beside Hard: an Async handler's NORMAL jobs on the Workers that run a Hard stream,
-//   rendered offline through an audio node: the context runs no normal thread (the web's default
-//   shares the realtime Workers), the jobs wait until the stream's 16th inference opens their
-//   gate and then run between the stream's first and last inferences, and both are exact. (The
-//   scheduler warns that the Async work takes one of the Workers the Hard stream's reserve
-//   covers, where a live stream could miss; the offline node waits for each inference.)
+// - the wake: a job whose gate the page opens once submit has returned (the end pump's wait is
+//   armed inside submit), then the main thread does nothing but await its done: the pump's
+//   Atomics.waitAsync is woken by the Worker's end ("ok"), no timer is set;
+// - NORMAL beside Hard, on a second module whose context has one Worker: an Async handler's
+//   NORMAL jobs and a Hard stream rendered offline through an audio node share it. The context
+//   runs no normal thread (the web's default shares the realtime Workers), the one Worker runs
+//   the stream's and the jobs' inferences, jobs' inferences end between the stream's first and
+//   last, and both are exact. (The scheduler warns that the Async work takes the Worker the Hard
+//   stream's reserve covers, where a live stream could miss; the offline node waits for each
+//   inference.)
 // The verdict is window.anira_test_result.
 import {
   ANIRA_DTYPE_F32,
@@ -40,13 +42,14 @@ import {
   anira_warmup_mode,
   heap,
 } from '../../dist/index.js'
-import { BLOCK, KIND_JOB, KIND_STREAM } from './async-block.js'
+import { BLOCK, KIND_JOB, KIND_STREAM, entryBytes } from './async-block.js'
 
 const RATE = 48000
 const QUANTUM = 128
 const ENGINE_ID = 'org.anira-test.async-scale'
 const WORKER_MODULE = new URL('./async-worker.js', import.meta.url)
-const { ANIRA_TICKET_DONE, ANIRA_TICKET_CANCELLED } = anira_ticket_status
+const { ANIRA_TICKET_DONE, ANIRA_TICKET_CANCELLED, ANIRA_TICKET_PENDING } =
+  anira_ticket_status
 const statusName = (status) =>
   Object.keys(anira_ticket_status).find((name) => anira_ticket_status[name] === status) ??
   `${status}`
@@ -98,7 +101,84 @@ const kindNames = (bits) =>
     bits & (1 << KIND_JOB) ? 'jobs' : null,
   ]
     .filter(Boolean)
-    .join(' and ')
+    .join(' and ') || 'none'
+// Resolves once `done()` holds, polled every millisecond; throws after `timeoutMs`.
+const until = async (done, what, timeoutMs = 10000) => {
+  const deadline = performance.now() + timeoutMs
+  while (!done()) {
+    if (performance.now() > deadline)
+      throw new Error(`${what}: not within ${timeoutMs} ms`)
+    await delay(1)
+  }
+}
+
+// What the page builds on one module's context: the engine's blocks and models, handlers, and
+// stream tensors.
+const kitFor = (anira, context) => {
+  const blocks = []
+  return {
+    /** A block of the module's memory the engine counts in (async-block.js), its gate open or shut. */
+    block(open) {
+      const address = anira.module._malloc(BLOCK.WORDS * 4)
+      const words = () => heap(anira.module).HEAP32
+      words().fill(0, address >>> 2, (address >>> 2) + BLOCK.WORDS)
+      Atomics.store(words(), (address >>> 2) + BLOCK.GATE, open ? 1 : 0)
+      blocks.push(address)
+      return {
+        address,
+        read: (index) => Atomics.load(words(), (address >>> 2) + index),
+        open: () => {
+          Atomics.store(words(), (address >>> 2) + BLOCK.GATE, 1)
+          Atomics.notify(words(), (address >>> 2) + BLOCK.GATE)
+        },
+      }
+    },
+    /** A model of the engine over `spec`'s tensors, its entry as async-block.js's entryBytes. */
+    async model(spec, weight, { at = null, kind = KIND_JOB, sleepMs = 0 } = {}) {
+      const config = await ModelConfig.fromJson(
+        anira,
+        JSON.stringify({
+          models: [{ engine: ENGINE_ID }],
+          inputs: [spec('in')],
+          outputs: [spec('out')],
+        })
+      )
+      const block = at === null ? 0 : at.address
+      return config.setModelBytes(0, entryBytes({ weight, sleepMs, block, kind }))
+    },
+    handler(config, contract) {
+      const pipeline = Pipeline.create(anira).addInference(config).addEngine(ENGINE_ID)
+      try {
+        const handler = InferenceHandler.create(context, pipeline)
+        handler.prepare(contract)
+        return handler
+      } finally {
+        pipeline.destroy()
+      }
+    },
+    asyncHandler(config, options = {}) {
+      const contract = ContractHandle.async(anira, options)
+      try {
+        return this.handler(config, contract)
+      } finally {
+        contract.destroy()
+      }
+    },
+    /** A stream tensor [1, 1, samples.length] holding the samples. */
+    input(samples) {
+      const tensor = Tensor.allocate(anira, ANIRA_DTYPE_F32, [1, 1, samples.length])
+      tensor.data().set(samples)
+      return tensor
+    },
+    /** A zeroed stream tensor [1, 1, length], a job's output destination. */
+    destination(length) {
+      return Tensor.allocate(anira, ANIRA_DTYPE_F32, [1, 1, length])
+    },
+    release() {
+      blocks.forEach((address) => anira.module._free(address))
+    },
+  }
+}
 
 const run = async () => {
   const checks = []
@@ -109,89 +189,15 @@ const run = async () => {
     workerModule: WORKER_MODULE,
   })
   await context.ready()
-
-  // A block of the module's memory the engine counts in (async-block.js), its gate open or shut.
-  const blocks = []
-  const block = (open) => {
-    const address = anira.module._malloc(BLOCK.WORDS * 4)
-    const words = () => heap(anira.module).HEAP32
-    words().fill(0, address >>> 2, (address >>> 2) + BLOCK.WORDS)
-    Atomics.store(words(), (address >>> 2) + BLOCK.GATE, open ? 1 : 0)
-    blocks.push(address)
-    return {
-      address,
-      read: (index) => Atomics.load(words(), (address >>> 2) + index),
-      open: () => {
-        Atomics.store(words(), (address >>> 2) + BLOCK.GATE, 1)
-        Atomics.notify(words(), (address >>> 2) + BLOCK.GATE)
-      },
-    }
-  }
-  // Resolves once `done()` holds, polled every millisecond; throws after `timeoutMs`.
-  const until = async (done, what, timeoutMs = 10000) => {
-    const deadline = performance.now() + timeoutMs
-    while (!done()) {
-      if (performance.now() > deadline)
-        throw new Error(`${what}: not within ${timeoutMs} ms`)
-      await delay(1)
-    }
-  }
-  // A model of the engine: its entry's bytes are the weight, the sleep, the block and the kind
-  // (async-worker.js).
-  const model = async (
-    spec,
-    weight,
-    { at = null, kind = KIND_JOB, sleepMs = 0, opensAt = 0 } = {}
-  ) => {
-    const config = await ModelConfig.fromJson(
-      anira,
-      JSON.stringify({
-        models: [{ engine: ENGINE_ID }],
-        inputs: [spec('in')],
-        outputs: [spec('out')],
-      })
-    )
-    const bytes = new ArrayBuffer(20)
-    const view = new DataView(bytes)
-    view.setFloat32(0, weight, true)
-    view.setFloat32(4, sleepMs, true)
-    view.setUint32(8, at === null ? 0 : at.address, true)
-    view.setUint32(12, kind, true)
-    view.setUint32(16, opensAt, true)
-    return config.setModelBytes(0, new Uint8Array(bytes))
-  }
-  const handlerOf = (config, contract) => {
-    const pipeline = Pipeline.create(anira).addInference(config).addEngine(ENGINE_ID)
-    try {
-      const handler = InferenceHandler.create(context, pipeline)
-      handler.prepare(contract)
-      return handler
-    } finally {
-      pipeline.destroy()
-    }
-  }
-  const asyncHandler = (config, options = {}) => {
-    const contract = ContractHandle.async(anira, options)
-    try {
-      return handlerOf(config, contract)
-    } finally {
-      contract.destroy()
-    }
-  }
-  const streamTensor = (samples) => {
-    const tensor = Tensor.allocate(anira, ANIRA_DTYPE_F32, [1, 1, samples.length])
-    tensor.data().set(samples)
-    return tensor
-  }
-  const emptyLike = (length) => Tensor.allocate(anira, ANIRA_DTYPE_F32, [1, 1, length])
+  const kit = kitFor(anira, context)
 
   // An offline render: submit, await done, read.
   {
-    const config = await model(streamed, 2)
-    const handler = asyncHandler(config)
+    const config = await kit.model(streamed, 2)
+    const handler = kit.asyncHandler(config)
     const samples = signal(RATE)
-    const input = streamTensor(samples)
-    const output = emptyLike(samples.length)
+    const input = kit.input(samples)
+    const output = kit.destination(samples.length)
     const file = { name: 'one second' }
     const ticket = handler.submit([input], [output], undefined, -1, file)
     const status = await ticket.done
@@ -220,15 +226,15 @@ const run = async () => {
   }
 
   // A frame-sized Buffer job, as a renderer submits one: in one animation frame, looked at in
-  // the next ones, never awaited.
+  // the next ones.
   {
-    const config = await model(frame, 3)
-    const handler = asyncHandler(config)
+    const config = await kit.model(frame, 3)
+    const handler = kit.asyncHandler(config)
     const input = handler.allocateInput(0)
     const output = handler.allocateOutput(0)
     const pixels = signal(input.data().length, 7)
     const shapes = `${input.shape.join('x')} -> ${output.shape.join('x')}`
-    const ended = await new Promise((resolve, reject) => {
+    const looked = await new Promise((resolve, reject) => {
       let ticket = null
       let frames = 0
       const timer = setTimeout(
@@ -240,7 +246,7 @@ const run = async () => {
         if (ticket === null) {
           input.data().set(pixels)
           ticket = handler.submit([input], [output])
-        } else if (ticket.status() !== anira_ticket_status.ANIRA_TICKET_PENDING) {
+        } else if (ticket.status() !== ANIRA_TICKET_PENDING) {
           clearTimeout(timer)
           resolve({ ticket, frames })
           return
@@ -249,18 +255,18 @@ const run = async () => {
       }
       requestAnimationFrame(onFrame)
     })
-    const status = ended.ticket.status()
-    const info = ended.ticket.info()
+    const status = looked.ticket.status()
+    const info = looked.ticket.info()
     const worst = worstError(output.data(), scaled(pixels, 3))
     check(
       status === ANIRA_TICKET_DONE && worst === 0 && info.chunks === 1,
       `a frame-sized Buffer job (${shapes}, the handler's own tensors): submitted in an ` +
-        `animation frame, seen ${statusName(status)} by a look ${ended.frames - 1} frames later, ` +
-        `one inference (${info.chunks}), its output the frame times 3 (worst error ${worst}); ` +
-        `${info.inputCopies} input and ${info.outputCopies} output copies`
+        `animation frame, seen ${statusName(status)} by a look ${looked.frames - 1} frames ` +
+        `later, one inference (${info.chunks}), its output the frame times 3 (worst error ` +
+        `${worst}); ${info.inputCopies} input and ${info.outputCopies} output copies`
     )
-    await ended.ticket.done
-    ended.ticket.close()
+    await looked.ticket.done
+    looked.ticket.close()
     handler.freeTensor(input)
     handler.freeTensor(output)
     handler.destroy()
@@ -269,35 +275,36 @@ const run = async () => {
 
   // Cancel: a job held at its first window and a job queued behind it.
   {
-    const gate = block(false)
-    const config = await model(streamed, 2, { at: gate })
-    const handler = asyncHandler(config, { parallel: 1 })
+    const gate = kit.block(false)
+    const config = await kit.model(streamed, 2, { at: gate })
+    const handler = kit.asyncHandler(config, { parallel: 1 })
     const length = 10 * QUANTUM
-    const inputs = [streamTensor(signal(length, 1)), streamTensor(signal(length, 2))]
-    const outputs = [emptyLike(length), emptyLike(length)]
+    const inputs = [kit.input(signal(length, 1)), kit.input(signal(length, 2))]
+    const outputs = [kit.destination(length), kit.destination(length)]
     const held = handler.submit([inputs[0]], [outputs[0]])
     const queued = handler.submit([inputs[1]], [outputs[1]])
     await until(() => gate.read(BLOCK.AT_GATE) === 1, 'the first job at the gate')
     const cancels = [held.cancel(), queued.cancel()]
     gate.open()
     const statuses = await Promise.all([held.done, queued.done])
-    const heldInfo = held.info()
-    const queuedInfo = queued.info()
-    const why = queued.error()
+    const infos = [held.info(), queued.info()]
+    const whys = [held.error(), queued.error()]
     check(
       cancels.every((s) => s === anira_status.ANIRA_OK) &&
         statuses.every((s) => s === ANIRA_TICKET_CANCELLED) &&
-        heldInfo.chunksDone === 1 &&
-        queuedInfo.chunksDone === 0 &&
+        infos[0].chunksDone === 1 &&
+        infos[1].chunksDone === 0 &&
         gate.read(BLOCK.JOB_CALLS) === 1 &&
         // The host's cancel: ANIRA_OK with "cancelled" (anira_handler_ticket_error).
-        why.status === anira_status.ANIRA_OK &&
-        why.message === 'cancelled',
+        whys.every(
+          (why) => why.status === anira_status.ANIRA_OK && why.message === 'cancelled'
+        ),
       `cancel: a job held at its first window and one queued behind it (one inference at a ` +
-        `time) end ${statuses.map(statusName).join(' and ')}, the held one behind its window ` +
-        `in flight (${heldInfo.chunksDone} of ${heldInfo.chunks} windows), the queued one ` +
-        `without an inference (${queuedInfo.chunksDone}; ${gate.read(BLOCK.JOB_CALLS)} ` +
-        `inference in all); why: ${why.message}`
+        `time), cancel answering ${cancels.join(' and ')}, end ` +
+        `${statuses.map(statusName).join(' and ')}, the held one behind its window in flight ` +
+        `(${infos[0].chunksDone} of ${infos[0].chunks} windows), the queued one without an ` +
+        `inference (${infos[1].chunksDone}; ${gate.read(BLOCK.JOB_CALLS)} inference in all); ` +
+        `why: ${whys.map((why) => `${why.status} "${why.message}"`).join(' and ')}`
     )
     held.close()
     queued.close()
@@ -308,13 +315,13 @@ const run = async () => {
 
   // Back-pressure: two tickets at most.
   {
-    const gate = block(false)
-    const config = await model(streamed, 2, { at: gate })
-    const handler = asyncHandler(config, { maxTickets: 2, parallel: 1 })
+    const gate = kit.block(false)
+    const config = await kit.model(streamed, 2, { at: gate })
+    const handler = kit.asyncHandler(config, { maxTickets: 2, parallel: 1 })
     const length = 2 * QUANTUM
     const samples = [signal(length, 3), signal(length, 4), signal(length, 5)]
-    const inputs = samples.map(streamTensor)
-    const outputs = samples.map(() => emptyLike(length))
+    const inputs = samples.map((s) => kit.input(s))
+    const outputs = samples.map(() => kit.destination(length))
     const tickets = [0, 1].map((i) => handler.submit([inputs[i]], [outputs[i]]))
     let refusal = null
     try {
@@ -348,15 +355,15 @@ const run = async () => {
     config.destroy()
   }
 
-  // The wake: the main thread awaits a job of 50 ms and does nothing else.
+  // The wake: the gate opened once submit has returned, then nothing but the await.
   {
-    const SLEEP_MS = 50
-    const config = await model(streamed, 2, { sleepMs: SLEEP_MS })
-    const handler = asyncHandler(config)
+    const gate = kit.block(false)
+    const config = await kit.model(streamed, 2, { at: gate })
+    const handler = kit.asyncHandler(config)
     const samples = signal(QUANTUM, 6)
-    const input = streamTensor(samples)
-    const output = emptyLike(QUANTUM)
-    // What the end pump's waits answered, and the timers the page set, while it awaited.
+    const input = kit.input(samples)
+    const output = kit.destination(QUANTUM)
+    // What the end pump's waits answered, and the timers set, while the page awaited.
     const hasWaitAsync = typeof Atomics.waitAsync === 'function'
     const waitAsync = Atomics.waitAsync
     const setTimer = window.setTimeout
@@ -375,26 +382,28 @@ const run = async () => {
       return setTimer(...args)
     }
     let status
-    const startedAt = performance.now()
     try {
-      status = await handler.submit([input], [output]).done
+      const ticket = handler.submit([input], [output])
+      gate.open()
+      status = await ticket.done
     } finally {
       window.setTimeout = setTimer
       if (hasWaitAsync) Atomics.waitAsync = waitAsync
     }
-    const elapsed = performance.now() - startedAt
     const worst = worstError(output.data(), scaled(samples, 2))
-    const woken = hasWaitAsync
-      ? answers.length === 1 && answers[0] === 'ok' && timers === 0
-      : timers > 0
     check(
-      status === ANIRA_TICKET_DONE && worst === 0 && elapsed >= SLEEP_MS && woken,
-      `the wake: a job of ${SLEEP_MS} ms settles ${statusName(status)} after ` +
-        `${elapsed.toFixed(1)} ms while the page awaits its done and does nothing else ` +
+      hasWaitAsync &&
+        answers.length === 1 &&
+        answers[0] === 'ok' &&
+        timers === 0 &&
+        status === ANIRA_TICKET_DONE &&
+        worst === 0,
+      `the wake: a job settles ${statusName(status)} (worst error ${worst}) while the page ` +
+        `awaits its done and does nothing else: ` +
         (hasWaitAsync
-          ? `(the end pump's Atomics.waitAsync answered ${JSON.stringify(answers)}, ` +
-            `${timers} timers set)`
-          : `(no Atomics.waitAsync in this browser: the end pump looked on ${timers} timers)`)
+          ? `the end pump's Atomics.waitAsync, armed inside submit, answered ` +
+            `${JSON.stringify(answers)}; ${timers} timers set`
+          : `this browser has no Atomics.waitAsync (the end pump looked on ${timers} timers)`)
     )
     input.destroy()
     output.destroy()
@@ -402,29 +411,36 @@ const run = async () => {
     config.destroy()
   }
 
-  // NORMAL beside Hard: the jobs on the Workers of a Hard stream rendered offline.
+  // NORMAL beside Hard: a module whose context has one Worker, which the stream and the jobs
+  // share.
   {
     const QUANTA = 375
     const JOBS = 4
     const STREAM_WEIGHT = 0.5
-    const OPENS_AT = 16
-    const shared = block(false)
-    const streamConfig = await model(streamed, STREAM_WEIGHT, {
+    const single = await Anira.create()
+    const oneWorker = Context.create(single, {
+      realtimeThreads: 1,
+      workerModule: WORKER_MODULE,
+    })
+    await oneWorker.ready()
+    const one = kitFor(single, oneWorker)
+    const shared = one.block(true)
+    const streamConfig = await one.model(streamed, STREAM_WEIGHT, {
       at: shared,
       kind: KIND_STREAM,
-      opensAt: OPENS_AT,
     })
-    const jobConfig = await model(streamed, 2, { at: shared })
-    const hard = ContractHandle.hard(anira, {
+    // Each job inference takes a tenth of a millisecond: the jobs outlast the render.
+    const jobConfig = await one.model(streamed, 2, { at: shared, sleepMs: 0.1 })
+    const hard = ContractHandle.hard(single, {
       hostBlockMin: QUANTUM,
       hostBlockMax: QUANTUM,
       hostRate: RATE,
       budgetMs: 2,
       warmup: anira_warmup_mode.ANIRA_WARMUP_NONE,
     })
-    const stream = handlerOf(streamConfig, hard)
+    const stream = one.handler(streamConfig, hard)
     hard.destroy()
-    const jobs = asyncHandler(jobConfig)
+    const jobs = one.asyncHandler(jobConfig)
     const frames = QUANTA * QUANTUM
     const audio = new OfflineAudioContext(1, frames, RATE)
     const audioNode = await stream.createAudioNode(audio, { waitMs: 500 })
@@ -434,11 +450,10 @@ const run = async () => {
     const source = new AudioBufferSourceNode(audio, { buffer })
     source.connect(audioNode.node).connect(audio.destination)
     source.start(0)
-    // The jobs wait at the gate until the stream's 16th inference opens it.
-    const length = 50 * QUANTUM
+    const length = QUANTA * QUANTUM
     const jobSamples = Array.from({ length: JOBS }, (_, i) => signal(length, 10 + i))
-    const jobInputs = jobSamples.map(streamTensor)
-    const jobOutputs = jobSamples.map(() => emptyLike(length))
+    const jobInputs = jobSamples.map((s) => one.input(s))
+    const jobOutputs = jobSamples.map(() => one.destination(length))
     const tickets = jobInputs.map((input, i) => jobs.submit([input], [jobOutputs[i]]))
     const rendered = (await audio.startRendering()).getChannelData(0)
     const statuses = await Promise.all(tickets.map((t) => t.done))
@@ -456,26 +471,24 @@ const run = async () => {
     const atFirst = shared.read(BLOCK.JOBS_AT_FIRST_STREAM_CALL)
     const atLast = shared.read(BLOCK.JOBS_AT_LAST_STREAM_CALL)
     const workers = shared.read(BLOCK.WORKERS)
-    const kinds = Array.from({ length: workers }, (_, i) =>
-      shared.read(BLOCK.WORKER_KINDS + i)
-    )
+    const kinds = shared.read(BLOCK.WORKER_KINDS)
     const scheduling = jobs.getScheduling()
     check(
       scheduling.policy === anira_scheduling.ANIRA_SCHEDULING_NORMAL &&
-        context.numNormalThreads() === 0 &&
-        workers <= context.numRealtimeThreads() &&
-        atFirst === 0 &&
-        atLast > 0 &&
+        oneWorker.numNormalThreads() === 0 &&
+        workers === 1 &&
+        kinds === ((1 << KIND_STREAM) | (1 << KIND_JOB)) &&
+        atLast > atFirst &&
         statuses.every((s) => s === ANIRA_TICKET_DONE) &&
         jobWorst === 0 &&
         streamWorst === 0 &&
         stream.rtError() === anira_status.ANIRA_OK,
-      `NORMAL beside Hard: ${JOBS} NORMAL jobs (scheduling ${scheduling.policy}, ` +
-        `${context.numNormalThreads()} normal threads) on the ${workers} of ` +
-        `${context.numRealtimeThreads()} Workers that ran the Hard stream's ` +
-        `${shared.read(BLOCK.STREAM_CALLS)} inferences (per Worker, the kinds it ran: ` +
-        `${kinds.map(kindNames).join('; ')}), ${atLast - atFirst} of their ${shared.read(BLOCK.JOB_CALLS)} ` +
-        `inferences between the stream's first and last; the jobs end ` +
+      `NORMAL beside Hard: ${JOBS} NORMAL jobs (scheduling policy ${scheduling.policy}; ` +
+        `${oneWorker.numNormalThreads()} normal threads) and a Hard stream on a context of ` +
+        `${oneWorker.numRealtimeThreads()} Worker: ${workers} Worker ran ${kindNames(kinds)}, ` +
+        `the stream's ${shared.read(BLOCK.STREAM_CALLS)} inferences and the jobs' ` +
+        `${shared.read(BLOCK.JOB_CALLS)}, of which ${atLast - atFirst} ended between the ` +
+        `stream's first and last (${atFirst} before its first); the jobs end ` +
         `${statuses.map(statusName).join(', ')} (worst error ${jobWorst}), the stream renders ` +
         `exact (worst error ${streamWorst}, rtError ${stream.rtError()})`
     )
@@ -486,9 +499,11 @@ const run = async () => {
     stream.destroy()
     jobConfig.destroy()
     streamConfig.destroy()
+    one.release()
+    oneWorker.destroy()
   }
 
-  blocks.forEach((address) => anira.module._free(address))
+  kit.release()
   context.destroy()
   return { checks }
 }

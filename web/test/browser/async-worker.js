@@ -1,17 +1,13 @@
-// The worker module of async.html: every inference Worker of the page's context imports it before
+// The worker module of async.html: every inference Worker of the page's contexts imports it before
 // its loop. One JavaScript engine, y = weight * x over the whole output (a Streamed window and a
-// Buffer frame alike), whose model entry's bytes say what else an inference does, so that the
-// page sees what its Workers run and holds a job where it needs to:
-// - [0] float32: the weight;
-// - [4] float32: the milliseconds an inference sleeps first (Atomics.wait, which a Worker may
-//   call), 0 for none;
-// - [8] uint32: the address of the page's block of int32 in the module's memory (0 for none),
-//   whose words are async-block.js's BLOCK;
-// - [12] uint32: the model's kind, KIND_JOB (an inference waits while the block's gate is shut)
-//   or KIND_STREAM (a Hard stream's: never waits, and opens the gate at its [16]th inference);
-// - [16] uint32: for KIND_STREAM, the inference that opens the gate (0 for none).
+// Buffer frame alike), whose model entry's bytes (async-block.js's ENTRY) say what else an
+// inference does, so that the page sees what its Workers run and holds a job where it needs to:
+// it sleeps first for the entry's milliseconds (Atomics.wait, which a Worker may call); and with
+// the address of a block of the page's, it counts in the block what kind of model's inference
+// ran on which Worker (async-block.js's BLOCK), and a job's inference waits while the block's
+// gate is shut.
 import { anira_status, defineEngine, engineTensors, heap } from '../../dist/scope.js'
-import { BLOCK, KIND_STREAM, KIND_JOB } from './async-block.js'
+import { BLOCK, ENTRY, KIND_JOB, KIND_STREAM } from './async-block.js'
 
 // A job's inference held longer than this fails instead of hanging the page.
 const GATE_TIMEOUT_MS = 30000
@@ -23,14 +19,15 @@ defineEngine('org.anira-test.async-scale', (env) => {
   return {
     load(info) {
       const bytes = info.modelBytes
-      if (bytes === null || bytes.length < 20)
-        throw new Error('the async-scale engine: an entry without its 20 bytes')
-      const view = new DataView(bytes.buffer, bytes.byteOffset, 20)
-      const weight = view.getFloat32(0, true)
-      const sleepMs = view.getFloat32(4, true)
-      const block = view.getUint32(8, true) >>> 2
-      const kind = view.getUint32(12, true)
-      const opensAt = view.getUint32(16, true)
+      if (bytes === null || bytes.length < ENTRY.BYTES)
+        throw new Error(
+          `the async-scale engine: an entry without its ${ENTRY.BYTES} bytes`
+        )
+      const view = new DataView(bytes.buffer, bytes.byteOffset, ENTRY.BYTES)
+      const weight = view.getFloat32(ENTRY.WEIGHT, true)
+      const sleepMs = view.getFloat32(ENTRY.SLEEP_MS, true)
+      const block = view.getUint32(ENTRY.BLOCK, true) >>> 2
+      const kind = view.getUint32(ENTRY.KIND, true)
       const word = (index) => block + index
       // Counts the inference on this Worker's place: its first of the block claims one.
       const mark = (words) => {
@@ -59,10 +56,6 @@ defineEngine('org.anira-test.async-scale', (env) => {
               if (calls === 1)
                 Atomics.store(words, word(BLOCK.JOBS_AT_FIRST_STREAM_CALL), jobs)
               Atomics.store(words, word(BLOCK.JOBS_AT_LAST_STREAM_CALL), jobs)
-              if (calls === opensAt) {
-                Atomics.store(words, word(BLOCK.GATE), 1)
-                Atomics.notify(words, word(BLOCK.GATE))
-              }
             } else if (!waitAtGate(words)) {
               return anira_status.ANIRA_ERROR_INVALID_STATE
             }
