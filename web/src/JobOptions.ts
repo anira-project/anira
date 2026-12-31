@@ -93,8 +93,9 @@ export class JobOptionsHandle {
 
   /**
    * A per-job extension as JSON (`anira_job_options_set_ext_json`), copied: `kind` names the
-   * extension kind, `json` is the extension object as JSON text. One that nothing consumes fails the job, never the
-   * submit (its `Ticket` ends `ANIRA_TICKET_FAILED`, `ANIRA_ERROR_EXTENSION_UNCONSUMED`).
+   * extension kind, `json` is the extension object as JSON text. One that nothing consumes fails
+   * the job, never the submit (its `Ticket` ends `ANIRA_TICKET_FAILED`,
+   * `ANIRA_ERROR_EXTENSION_UNCONSUMED`).
    */
   extJson(kind: string, json: string): this {
     this.abi.anira_job_options_set_ext_json(this.options, kind, json)

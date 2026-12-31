@@ -39,7 +39,9 @@ type Owner =
  * (no RAII). A job borrows the tensors its submit took until the end pump has read its end
  * (`Ticket.done` settled): a `destroy()` meanwhile is deferred until then, so the page never
  * frees memory a job still reads or writes. A handler's tensor goes with the handler's next
- * prepare or its destroy, as the C entry says: `data()` throws from then on.
+ * prepare (one refused before it touched the session keeps it) or its destroy, as the C entry
+ * says: `data()` throws from then on. Only that handler's jobs carry it: its prepare and destroy
+ * free it without waiting for another handler's jobs, so another handler's submit refuses it.
  */
 export class Tensor {
   readonly abi: AniraBindings
@@ -84,12 +86,7 @@ export class Tensor {
     const extents = checkedShape(shape)
     const bytes =
       extents.reduce((product, extent) => product * extent, 1) * dtypeBytes(dtype)
-    if (!Number.isFinite(bytes) || bytes < 0) {
-      throw new AniraError(
-        anira_status.ANIRA_ERROR_INVALID_ARGUMENT,
-        `anira: Tensor.allocate: dtype ${dtype} names no element type`
-      )
-    }
+    if (!Number.isFinite(bytes) || bytes < 0) throw noElementType(dtype)
     const m = abi.module
     // The record first (malloc's alignment covers its 8), the elements behind it on the
     // 64-byte boundary.
@@ -110,10 +107,7 @@ export class Tensor {
     }
     if (heap(m).HEAPU32[(block + anira_tensor.fields.dtype.offset) >>> 2] === 0) {
       m._free(block)
-      throw new AniraError(
-        anira_status.ANIRA_ERROR_INVALID_ARGUMENT,
-        `anira: Tensor.allocate: dtype ${dtype} names no element type`
-      )
+      throw noElementType(dtype)
     }
     return new Tensor(abi, block, elementsAt, dtype, extents, { kind: 'heap' })
   }
@@ -192,18 +186,30 @@ export class Tensor {
   }
 
   /**
-   * Whether `handler` made this tensor for its live session (`InferenceHandler.freeTensor`).
-   * @internal
+   * Whether `handler` made this tensor for its live session and it is not destroyed
+   * (`InferenceHandler.freeTensor`). @internal
    */
   ownedBy(handler: number): boolean {
     return (
       this.owner.kind === 'handler' &&
       this.owner.handler === handler &&
-      this.owner.session.live
+      this.owner.session.live &&
+      !this.destroyRequested
     )
   }
 
-  /** A job took the tensor (its submit checked it live): a destroy waits for `giveBack`. @internal */
+  /**
+   * The handler whose `allocateInput` or `allocateOutput` made the tensor, or null for one of
+   * `Tensor.allocate` (`InferenceHandler.submit`). @internal
+   */
+  handlerOf(): number | null {
+    return this.owner.kind === 'handler' ? this.owner.handler : null
+  }
+
+  /**
+   * A job took the tensor (its submit checked it live): a destroy waits for `giveBack`.
+   * @internal
+   */
   borrow(): void {
     ++this.borrows
   }
@@ -240,6 +246,13 @@ export class Tensor {
     }
   }
 }
+
+/** `Tensor.allocate`'s refusal of a dtype that names no element type. */
+const noElementType = (dtype: number) =>
+  new AniraError(
+    anira_status.ANIRA_ERROR_INVALID_ARGUMENT,
+    `anira: Tensor.allocate: dtype ${dtype} names no element type`
+  )
 
 /** The extents of a shape, checked: integers of 0 or more, at most ANIRA_MAX_RANK of them. */
 const checkedShape = (shape: readonly number[]): number[] => {
