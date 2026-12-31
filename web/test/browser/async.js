@@ -10,6 +10,8 @@
 //   frame of 160 x 90, submitted in one animation frame and looked at in the next ones until it
 //   ended (its done awaited only behind the check, to let go of the tensors): one inference,
 //   exact;
+// - a job's own variant and backend (ext.JobVariant, ext.JobBackend on the job's options): each
+//   runs on the plan its options name, the handler's selection unmoved;
 // - cancel: under one inference at a time, a job held at its first window and a job queued
 //   behind it, both cancelled: both end CANCELLED ("cancelled", ANIRA_OK), the held one behind
 //   the window in flight, the queued one without an inference;
@@ -39,9 +41,12 @@ import {
   Context,
   ContractHandle,
   InferenceHandler,
+  JobOptionsHandle,
   ModelConfig,
   Pipeline,
   Tensor,
+  anira_engine,
+  ext,
   anira_scheduling,
   anira_status,
   anira_ticket_status,
@@ -273,6 +278,101 @@ const run = async () => {
     handler.freeTensor(output)
     handler.destroy()
     config.destroy()
+  }
+
+  // A job's own variant and backend (ext.JobVariant, ext.JobBackend): variant 0 has a plan on
+  // each of two engines (the same code under two ids, weights 2 and 5), variant 1 one on the
+  // first (weight 3). The handler's selection is plan 0, variant 0 on the first engine; a job
+  // whose options name variant 1, and one whose options name the second engine, run there
+  // instead, and the selection does not move.
+  {
+    const ENGINE_B = 'org.anira-test.async-scale-b'
+    const bothEngines = await ModelConfig.fromJson(
+      anira,
+      JSON.stringify({
+        models: [{ engine: ENGINE_ID }, { engine: ENGINE_B }],
+        inputs: [streamed('in')],
+        outputs: [streamed('out')],
+      })
+    )
+    bothEngines.setModelBytes(0, entryBytes({ weight: 2 }))
+    bothEngines.setModelBytes(1, entryBytes({ weight: 5 }))
+    const third = await helpers.model(streamed, 3)
+    const pipeline = Pipeline.create(anira)
+      .addInference([bothEngines, third])
+      .addEngine(ENGINE_ID)
+      .addEngine(ENGINE_B)
+    const contract = ContractHandle.async(anira)
+    const handler = InferenceHandler.create(context, pipeline)
+    handler.prepare(contract)
+    pipeline.destroy()
+    contract.destroy()
+    const ownVariant = JobOptionsHandle.create(anira).ext(
+      new ext.JobVariant({ variant: 1 })
+    )
+    const ownBackend = JobOptionsHandle.create(anira).ext(
+      new ext.JobBackend({
+        backend: { engine: anira_engine.ANIRA_ENGINE_CUSTOM, engineId: ENGINE_B },
+      })
+    )
+    const samples = signal(4 * QUANTUM, 11)
+    const runs = [
+      ['the selection', undefined, 2],
+      ['ext.JobVariant 1', ownVariant, 3],
+      [`ext.JobBackend ${ENGINE_B}`, ownBackend, 5],
+    ]
+    const outcomes = []
+    for (const [what, options, weight] of runs) {
+      const input = helpers.input(samples)
+      const output = helpers.destination(samples.length)
+      const ticket = handler.submit([input], [output], options)
+      const status = await ticket.done
+      const worst = worstError(output.data(), scaled(samples, weight))
+      outcomes.push({ what, status, worst, weight, plan: ticket.info().plan })
+      ticket.close()
+      input.destroy()
+      output.destroy()
+    }
+    // A variant without a plan refuses the submit, and no job is made.
+    const noVariant = JobOptionsHandle.create(anira).ext(
+      new ext.JobVariant({ variant: 5 })
+    )
+    let refusal = null
+    const before = handler.jobCounts().submitted
+    const refusedInput = helpers.input(samples)
+    const refusedOutput = helpers.destination(samples.length)
+    try {
+      handler.submit([refusedInput], [refusedOutput], noVariant)
+    } catch (error) {
+      refusal = error
+    }
+    refusedInput.destroy()
+    refusedOutput.destroy()
+    noVariant.destroy()
+    const refused =
+      refusal instanceof AniraError &&
+      refusal.status === anira_status.ANIRA_ERROR_NOT_FOUND &&
+      handler.jobCounts().submitted === before
+    const selection = handler.getPlan()
+    check(
+      outcomes.every((o) => o.status === ANIRA_TICKET_DONE && o.worst === 0) &&
+        refused &&
+        selection === 0,
+      `a job's own variant and backend: ` +
+        outcomes
+          .map(
+            (o) =>
+              `${o.what} ran plan ${o.plan}, times ${o.weight} (worst error ${o.worst})`
+          )
+          .join('; ') +
+        `; ext.JobVariant 5, which has no plan, refuses the submit (${refusal?.message}); ` +
+        `the handler's selection stays plan ${selection}`
+    )
+    ownVariant.destroy()
+    ownBackend.destroy()
+    handler.destroy()
+    third.destroy()
+    bothEngines.destroy()
   }
 
   // Cancel: a job held at its first window and a job queued behind it.

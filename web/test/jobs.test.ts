@@ -15,8 +15,10 @@ import { Worker } from 'node:worker_threads'
 import { AniraBindings, type AbiModule } from '../src/abi/bindings'
 import {
   ANIRA_DTYPE_F32,
+  anira_engine,
   anira_job_stream,
   anira_pad_policy,
+  anira_provider,
   anira_status,
   anira_ticket_status,
 } from '../src/abi/enums'
@@ -24,6 +26,7 @@ import { AniraError } from '../src/AniraError'
 import type { Context } from '../src/Context'
 import type { ContractHandle } from '../src/ContractHandle'
 import { InferenceHandler } from '../src/InferenceHandler'
+import { JobBackend, JobVariant } from '../src/ext'
 import { JobOptionsHandle } from '../src/JobOptions'
 import type { ModelConfig } from '../src/ModelConfig'
 import type { Pipeline } from '../src/Pipeline'
@@ -387,6 +390,22 @@ const stand = () => {
     _anira_job_options_set_ext_json: (_options: number, kind: number, json: number) => {
       calls.push(`ext_json ${text(kind)} ${text(json)}`)
       return anira_status.ANIRA_OK
+    },
+    // The record as the C entry reads it on wasm32 (test/abi/em_jobs.c pins the offsets): the
+    // header, then the variant and its reserved word, or the backend id. A variant above 9 is
+    // refused, as a short header would be.
+    _anira_job_options_set_ext: (_options: number, ext: number) => {
+      const word = (at: number) => u32[(ext + at) >>> 2]
+      const kind = text(word(8))
+      const fields =
+        kind === 'job_variant'
+          ? `variant ${word(12)} ${word(16)}`
+          : `backend ${word(12)} ${word(16)} ${word(20)} ` +
+            `${word(24) === 0 ? '-' : text(word(24))} ${word(28) === 0 ? '-' : text(word(28))}`
+      calls.push(`ext ${kind} ${word(0)} ${word(4)} ${fields} @${ext}`)
+      return kind === 'job_variant' && word(12) > 9
+        ? anira_status.ANIRA_ERROR_INVALID_ARGUMENT
+        : anira_status.ANIRA_OK
     },
     _anira_job_options_set_on_end: () => {
       calls.push('on_end')
@@ -1062,6 +1081,56 @@ test('submit hands its options and its deadline to the C entry', async () => {
     options.destroy()
     s.gate(true)
     await ticket.done
+  } finally {
+    await s.quit()
+  }
+})
+
+// The typed extensions mint the C records the submit reads (as anira::JobOptionsHandle::ext),
+// kept until destroy(), which frees them.
+test('JobOptionsHandle.ext mints the job_variant and job_backend records and keeps them', async () => {
+  const s = stand()
+  try {
+    const options = JobOptionsHandle.create(s.anira)
+    options.ext(new JobVariant({ variant: 2 })).ext(
+      new JobBackend({
+        backend: { engine: anira_engine.ANIRA_ENGINE_CUSTOM, engineId: 'org.example.b' },
+      })
+    )
+    const records = s.calls.filter((call) => call.startsWith('ext '))
+    assert.equal(records.length, 2)
+    assert.match(records[0], /^ext job_variant 20 1 variant 2 0 @\d+$/)
+    assert.match(
+      records[1],
+      new RegExp(
+        `^ext job_backend 32 1 backend 20 ${anira_engine.ANIRA_ENGINE_CUSTOM} ` +
+          `${anira_provider.ANIRA_PROVIDER_NONE} org.example.b - @\\d+$`
+      )
+    )
+    const addresses = records.map((call) => Number(call.split('@')[1]))
+    assert.ok(
+      addresses.every((at) => !s.freed.has(at)),
+      'kept while the handle lives'
+    )
+    assert.throws(
+      () => options.ext({ variant: 1 } as unknown as JobVariant),
+      TypeError,
+      'a plain object is neither class'
+    )
+    // A refused record is freed at once, never kept.
+    assert.throws(() => options.ext(new JobVariant({ variant: 12 })), AniraError)
+    const refused = Number(
+      s.calls
+        .filter((c) => c.startsWith('ext '))
+        .at(-1)!
+        .split('@')[1]
+    )
+    assert.ok(s.freed.has(refused), 'the refused record freed')
+    options.destroy()
+    assert.ok(
+      addresses.every((at) => s.freed.has(at)),
+      'freed by destroy()'
+    )
   } finally {
     await s.quit()
   }
