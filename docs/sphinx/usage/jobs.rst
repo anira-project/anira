@@ -289,9 +289,9 @@ Its session is the call's own, so the playing stream's declared state does not m
 processor's inference hook: the figure takes on what the hooks took at the prepare (the row's
 ``hook_source`` ``ANIRA_HOOK_SOURCE_ESTIMATED``, as a Hard add's), unless a prepare measured that
 model with the same processor's hooks (``ANIRA_HOOK_SOURCE_REUSED``). Its inferences, one at a
-time, go ahead of the playing jobs queued for the class's threads that are not due yet (each is
-due at once under ``REALTIME``; the fair share never charges them under ``NORMAL``), behind the
-inference each of those threads runs.
+time, go ahead of the playing jobs queued for the class's threads, behind the inference each of
+those threads runs: under ``REALTIME`` ahead of the jobs not due yet (each inference is due at
+once), under ``NORMAL`` ahead of the handler's jobs (the fair share never charges the pass).
 
 .. code-block:: cpp
 

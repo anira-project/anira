@@ -6254,8 +6254,9 @@ size_t add_variant_async(anira_handler& handler, const anira_model_config& added
     // Under a contract deadline the pass (D17): the build's session gets a ticket table of one
     // chunk over the handler's form (the pass runs one inference at a time) and joins the run list
     // of the handler's class at its priority or nice (Core::prepare_session), where the threads of
-    // that class take its inferences ahead of the playing session's queued jobs not due yet
-    // (each due at once, and never charged to a fair share), one at a time; it runs no processor's
+    // that class take its inferences ahead of the playing session's queued jobs (under
+    // REALTIME of those not due yet, each due at once; under NORMAL of all, the fair share
+    // never charging the pass), one at a time; it runs no processor's
     // hook (figure_key without the hooks, the handler's own key asked first, then the hooks' times
     // at the prepare added: warm_up_job_plans). Its State pairs are the build's own, on the
     // contract's host domains, so nothing of the playing stream moves. A pass that fails fails
