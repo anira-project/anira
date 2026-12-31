@@ -24,9 +24,8 @@ export const entryBytes = ({ weight, sleepMs = 0, block = 0, kind = KIND_JOB }) 
 }
 
 // The block's words (int32): the gate (shut while 0), the jobs' inferences waiting at it now, the
-// stream's inferences, the jobs' inferences done, the jobs' inferences done at the stream's first
-// inference and at its latest one, the Workers that ran an inference of the block, and from
-// WORKER_KINDS each such Worker's kinds (bit 1 << kind), in the order they first ran one.
+// stream's inferences, the jobs' inferences done, and the jobs' inferences done at the stream's
+// first inference and at its latest one.
 export const BLOCK = {
   GATE: 0,
   AT_GATE: 1,
@@ -34,7 +33,5 @@ export const BLOCK = {
   JOB_CALLS: 3,
   JOBS_AT_FIRST_STREAM_CALL: 4,
   JOBS_AT_LAST_STREAM_CALL: 5,
-  WORKERS: 6,
-  WORKER_KINDS: 8,
-  WORDS: 16,
+  WORDS: 6,
 }

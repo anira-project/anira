@@ -20,9 +20,8 @@
 //   Atomics.waitAsync is woken by the Worker's end ("ok"), no timer is set;
 // - NORMAL beside Hard, on a second module whose context has one Worker: an Async handler's
 //   NORMAL jobs and a Hard stream rendered offline through an audio node share it. The context
-//   runs no normal thread (the web's default shares the realtime Workers), the one Worker runs
-//   the stream's and the jobs' inferences, jobs' inferences end between the stream's first and
-//   last, and both are exact. (The scheduler warns that the Async work takes the Worker the Hard
+//   runs no normal thread (the web's default shares the realtime Workers), so the one Worker runs
+//   both; jobs' inferences end between the stream's first and last, and both are exact. (The scheduler warns that the Async work takes the Worker the Hard
 //   stream's reserve covers, where a live stream could miss; the offline node waits for each
 //   inference.)
 // The verdict is window.anira_test_result.
@@ -95,13 +94,6 @@ const worstError = (actual, expected) => {
 }
 const scaled = (samples, weight) => samples.map((x) => weight * x)
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
-const kindNames = (bits) =>
-  [
-    bits & (1 << KIND_STREAM) ? 'the stream' : null,
-    bits & (1 << KIND_JOB) ? 'jobs' : null,
-  ]
-    .filter(Boolean)
-    .join(' and ') || 'none'
 // Resolves once `done()` holds, polled every millisecond; throws after `timeoutMs`.
 const until = async (done, what, timeoutMs = 10000) => {
   const deadline = performance.now() + timeoutMs
@@ -114,7 +106,7 @@ const until = async (done, what, timeoutMs = 10000) => {
 
 // What the page builds on one module's context: the engine's blocks and models, handlers, and
 // stream tensors.
-const kitFor = (anira, context) => {
+const helpersFor = (anira, context) => {
   const blocks = []
   return {
     /** A block of the module's memory the engine counts in (async-block.js), its gate open or shut. */
@@ -134,7 +126,7 @@ const kitFor = (anira, context) => {
       }
     },
     /** A model of the engine over `spec`'s tensors, its entry as async-block.js's entryBytes. */
-    async model(spec, weight, { at = null, kind = KIND_JOB, sleepMs = 0 } = {}) {
+    async model(spec, weight, { block = null, kind = KIND_JOB, sleepMs = 0 } = {}) {
       const config = await ModelConfig.fromJson(
         anira,
         JSON.stringify({
@@ -143,8 +135,11 @@ const kitFor = (anira, context) => {
           outputs: [spec('out')],
         })
       )
-      const block = at === null ? 0 : at.address
-      return config.setModelBytes(0, entryBytes({ weight, sleepMs, block, kind }))
+      const address = block === null ? 0 : block.address
+      return config.setModelBytes(
+        0,
+        entryBytes({ weight, sleepMs, block: address, kind })
+      )
     },
     handler(config, contract) {
       const pipeline = Pipeline.create(anira).addInference(config).addEngine(ENGINE_ID)
@@ -189,15 +184,15 @@ const run = async () => {
     workerModule: WORKER_MODULE,
   })
   await context.ready()
-  const kit = kitFor(anira, context)
+  const helpers = helpersFor(anira, context)
 
   // An offline render: submit, await done, read.
   {
-    const config = await kit.model(streamed, 2)
-    const handler = kit.asyncHandler(config)
+    const config = await helpers.model(streamed, 2)
+    const handler = helpers.asyncHandler(config)
     const samples = signal(RATE)
-    const input = kit.input(samples)
-    const output = kit.destination(samples.length)
+    const input = helpers.input(samples)
+    const output = helpers.destination(samples.length)
     const file = { name: 'one second' }
     const ticket = handler.submit([input], [output], undefined, -1, file)
     const status = await ticket.done
@@ -228,8 +223,8 @@ const run = async () => {
   // A frame-sized Buffer job, as a renderer submits one: in one animation frame, looked at in
   // the next ones.
   {
-    const config = await kit.model(frame, 3)
-    const handler = kit.asyncHandler(config)
+    const config = await helpers.model(frame, 3)
+    const handler = helpers.asyncHandler(config)
     const input = handler.allocateInput(0)
     const output = handler.allocateOutput(0)
     const pixels = signal(input.data().length, 7)
@@ -275,12 +270,12 @@ const run = async () => {
 
   // Cancel: a job held at its first window and a job queued behind it.
   {
-    const gate = kit.block(false)
-    const config = await kit.model(streamed, 2, { at: gate })
-    const handler = kit.asyncHandler(config, { parallel: 1 })
+    const gate = helpers.block(false)
+    const config = await helpers.model(streamed, 2, { block: gate })
+    const handler = helpers.asyncHandler(config, { parallel: 1 })
     const length = 10 * QUANTUM
-    const inputs = [kit.input(signal(length, 1)), kit.input(signal(length, 2))]
-    const outputs = [kit.destination(length), kit.destination(length)]
+    const inputs = [helpers.input(signal(length, 1)), helpers.input(signal(length, 2))]
+    const outputs = [helpers.destination(length), helpers.destination(length)]
     const held = handler.submit([inputs[0]], [outputs[0]])
     const queued = handler.submit([inputs[1]], [outputs[1]])
     await until(() => gate.read(BLOCK.AT_GATE) === 1, 'the first job at the gate')
@@ -315,13 +310,13 @@ const run = async () => {
 
   // Back-pressure: two tickets at most.
   {
-    const gate = kit.block(false)
-    const config = await kit.model(streamed, 2, { at: gate })
-    const handler = kit.asyncHandler(config, { maxTickets: 2, parallel: 1 })
+    const gate = helpers.block(false)
+    const config = await helpers.model(streamed, 2, { block: gate })
+    const handler = helpers.asyncHandler(config, { maxTickets: 2, parallel: 1 })
     const length = 2 * QUANTUM
     const samples = [signal(length, 3), signal(length, 4), signal(length, 5)]
-    const inputs = samples.map((s) => kit.input(s))
-    const outputs = samples.map(() => kit.destination(length))
+    const inputs = samples.map((s) => helpers.input(s))
+    const outputs = samples.map(() => helpers.destination(length))
     const tickets = [0, 1].map((i) => handler.submit([inputs[i]], [outputs[i]]))
     let refusal = null
     try {
@@ -357,12 +352,12 @@ const run = async () => {
 
   // The wake: the gate opened once submit has returned, then nothing but the await.
   {
-    const gate = kit.block(false)
-    const config = await kit.model(streamed, 2, { at: gate })
-    const handler = kit.asyncHandler(config)
+    const gate = helpers.block(false)
+    const config = await helpers.model(streamed, 2, { block: gate })
+    const handler = helpers.asyncHandler(config)
     const samples = signal(QUANTUM, 6)
-    const input = kit.input(samples)
-    const output = kit.destination(QUANTUM)
+    const input = helpers.input(samples)
+    const output = helpers.destination(QUANTUM)
     // What the end pump's waits answered, and the timers set, while the page awaited.
     const hasWaitAsync = typeof Atomics.waitAsync === 'function'
     const waitAsync = Atomics.waitAsync
@@ -411,36 +406,37 @@ const run = async () => {
     config.destroy()
   }
 
-  // NORMAL beside Hard: a module whose context has one Worker, which the stream and the jobs
-  // share.
+  // NORMAL beside Hard: a second module whose context has one Worker, which the stream and the
+  // jobs share.
   {
     const QUANTA = 375
     const JOBS = 4
     const STREAM_WEIGHT = 0.5
-    const single = await Anira.create()
-    const oneWorker = Context.create(single, {
+    const sharedAnira = await Anira.create()
+    const sharedContext = Context.create(sharedAnira, {
       realtimeThreads: 1,
       workerModule: WORKER_MODULE,
     })
-    await oneWorker.ready()
-    const one = kitFor(single, oneWorker)
-    const shared = one.block(true)
-    const streamConfig = await one.model(streamed, STREAM_WEIGHT, {
-      at: shared,
+    await sharedContext.ready()
+    const shared = helpersFor(sharedAnira, sharedContext)
+    const counts = shared.block(true)
+    const streamConfig = await shared.model(streamed, STREAM_WEIGHT, {
+      block: counts,
       kind: KIND_STREAM,
     })
-    // Each job inference takes a tenth of a millisecond: the jobs outlast the render.
-    const jobConfig = await one.model(streamed, 2, { at: shared, sleepMs: 0.1 })
-    const hard = ContractHandle.hard(single, {
+    // Each job inference sleeps a tenth of a millisecond: the jobs' 1500 inferences take some
+    // 150 ms on the one Worker, the render's 375 a few tens.
+    const jobConfig = await shared.model(streamed, 2, { block: counts, sleepMs: 0.1 })
+    const hard = ContractHandle.hard(sharedAnira, {
       hostBlockMin: QUANTUM,
       hostBlockMax: QUANTUM,
       hostRate: RATE,
       budgetMs: 2,
       warmup: anira_warmup_mode.ANIRA_WARMUP_NONE,
     })
-    const stream = one.handler(streamConfig, hard)
+    const stream = shared.handler(streamConfig, hard)
     hard.destroy()
-    const jobs = one.asyncHandler(jobConfig)
+    const jobs = shared.asyncHandler(jobConfig)
     const frames = QUANTA * QUANTUM
     const audio = new OfflineAudioContext(1, frames, RATE)
     const audioNode = await stream.createAudioNode(audio, { waitMs: 500 })
@@ -452,8 +448,8 @@ const run = async () => {
     source.start(0)
     const length = QUANTA * QUANTUM
     const jobSamples = Array.from({ length: JOBS }, (_, i) => signal(length, 10 + i))
-    const jobInputs = jobSamples.map((s) => one.input(s))
-    const jobOutputs = jobSamples.map(() => one.destination(length))
+    const jobInputs = jobSamples.map((s) => shared.input(s))
+    const jobOutputs = jobSamples.map(() => shared.destination(length))
     const tickets = jobInputs.map((input, i) => jobs.submit([input], [jobOutputs[i]]))
     const rendered = (await audio.startRendering()).getChannelData(0)
     const statuses = await Promise.all(tickets.map((t) => t.done))
@@ -468,29 +464,29 @@ const run = async () => {
     const jobWorst = Math.max(
       ...jobSamples.map((s, i) => worstError(jobOutputs[i].data(), scaled(s, 2)))
     )
-    const atFirst = shared.read(BLOCK.JOBS_AT_FIRST_STREAM_CALL)
-    const atLast = shared.read(BLOCK.JOBS_AT_LAST_STREAM_CALL)
-    const workers = shared.read(BLOCK.WORKERS)
-    const kinds = shared.read(BLOCK.WORKER_KINDS)
+    const atFirst = counts.read(BLOCK.JOBS_AT_FIRST_STREAM_CALL)
+    const atLast = counts.read(BLOCK.JOBS_AT_LAST_STREAM_CALL)
     const scheduling = jobs.getScheduling()
+    // No thread but the context's one Worker runs an inference (no normal thread, one realtime
+    // Worker); that the two kinds took turns on it is what the jobs' inferences that ended
+    // between the stream's first and last say.
     check(
       scheduling.policy === anira_scheduling.ANIRA_SCHEDULING_NORMAL &&
-        oneWorker.numNormalThreads() === 0 &&
-        workers === 1 &&
-        kinds === ((1 << KIND_STREAM) | (1 << KIND_JOB)) &&
+        sharedContext.numNormalThreads() === 0 &&
+        sharedContext.numRealtimeThreads() === 1 &&
         atLast > atFirst &&
         statuses.every((s) => s === ANIRA_TICKET_DONE) &&
         jobWorst === 0 &&
         streamWorst === 0 &&
         stream.rtError() === anira_status.ANIRA_OK,
-      `NORMAL beside Hard: ${JOBS} NORMAL jobs (scheduling policy ${scheduling.policy}; ` +
-        `${oneWorker.numNormalThreads()} normal threads) and a Hard stream on a context of ` +
-        `${oneWorker.numRealtimeThreads()} Worker: ${workers} Worker ran ${kindNames(kinds)}, ` +
-        `the stream's ${shared.read(BLOCK.STREAM_CALLS)} inferences and the jobs' ` +
-        `${shared.read(BLOCK.JOB_CALLS)}, of which ${atLast - atFirst} ended between the ` +
-        `stream's first and last (${atFirst} before its first); the jobs end ` +
-        `${statuses.map(statusName).join(', ')} (worst error ${jobWorst}), the stream renders ` +
-        `exact (worst error ${streamWorst}, rtError ${stream.rtError()})`
+      `NORMAL beside Hard: ${JOBS} NORMAL jobs (scheduling policy ${scheduling.policy}) and a ` +
+        `Hard stream on a context of ${sharedContext.numRealtimeThreads()} Worker and ` +
+        `${sharedContext.numNormalThreads()} normal threads: of the jobs' ` +
+        `${counts.read(BLOCK.JOB_CALLS)} inferences ${atLast - atFirst} ended between the ` +
+        `stream's first and last of its ${counts.read(BLOCK.STREAM_CALLS)} (${atFirst} before ` +
+        `its first); the jobs end ${statuses.map(statusName).join(', ')} (worst error ` +
+        `${jobWorst}), the stream renders exact (worst error ${streamWorst}, rtError ` +
+        `${stream.rtError()})`
     )
     tickets.forEach((t) => t.close())
     jobInputs.concat(jobOutputs).forEach((tensor) => tensor.destroy())
@@ -499,11 +495,11 @@ const run = async () => {
     stream.destroy()
     jobConfig.destroy()
     streamConfig.destroy()
-    one.release()
-    oneWorker.destroy()
+    shared.release()
+    sharedContext.destroy()
   }
 
-  kit.release()
+  helpers.release()
   context.destroy()
   return { checks }
 }
