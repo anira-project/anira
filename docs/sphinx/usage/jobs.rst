@@ -239,10 +239,12 @@ other.
     status = anira_handler_submit(handler, &in, 1, &out, 1, options, -1.0, NULL, &ticket);
     /* ANIRA_ERROR_NOT_FOUND: variant 1 has no plan on the selected backend; no ticket */
 
-Concurrent submitters of one handler read its plan table through eight reader slots of their own,
-each claimed by one compare-and-swap for the call: no lock, no allocation, on any thread. A submit
-that finds all eight held answers ``ANIRA_ERROR_CAPACITY`` (counted as refused, not recorded), as
-rare as eight submits on one handler at one instant; it submits again.
+Concurrent submitters of one handler through ``anira_handler_submit`` read its plan table
+through eight reader slots of their own, each claimed by one compare-and-swap for the call: no
+lock, no allocation, on any thread. A submit that finds all eight held answers
+``ANIRA_ERROR_CAPACITY`` (counted as refused, not recorded), as rare as eight submits on one handler
+at one instant; it submits again. (``InferenceHandler::submit`` keeps its job records under a lock
+of its own, so its submitters reach the C entry one at a time.)
 
 Four hosts
 ----------

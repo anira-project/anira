@@ -45,6 +45,9 @@ template anira::JobOptionsHandle& anira::JobOptionsHandle::ext<anira::ext::JobVa
     const anira::ext::JobVariant&);
 template anira::JobOptionsHandle& anira::JobOptionsHandle::ext<anira::ext::JobBackend>(
     const anira::ext::JobBackend&);
+// A minted job_backend record points into its own copies of the ids: it moves, it never copies.
+static_assert(!std::is_copy_constructible_v<anira::detail::JobBackendNative>);
+static_assert(std::is_nothrow_move_constructible_v<anira::detail::JobBackendNative>);
 // The typed RingView calls, instantiated for an int16 ring and, where a call only reads its
 // span, for a span of const elements.
 template std::size_t anira::RingView::pop_block<int16_t>(uint32_t, std::span<int16_t>) noexcept;

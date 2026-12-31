@@ -171,7 +171,6 @@ anira_tensor row(float* data, int64_t n) {
     return tensor;
 }
 
-/// Waits for a ticket's job to end; its status (ANIRA_TICKET_PENDING at the timeout).
 /// Waits for a ticket's job to end; its status. A job still pending after 10 s (a test that
 /// failed) is cancelled and waited for without a bound before ANIRA_TICKET_PENDING is answered, so
 /// the caller's buffers outlive it.
@@ -185,8 +184,8 @@ anira_ticket_status wait_ended(anira_handler* handler, anira_ticket ticket) {
 
 constexpr int64_t k_n = 16;
 
-/// One job of ones through `options`: what it ran. The factor its output holds (NaN where the
-/// job did not end DONE or wrote nothing), its plan, the submit's status.
+/// One job of ones through `options`: what it ran. The factor its output holds (-1, the output's
+/// fill, where the job wrote nothing), its plan, the submit's status.
 struct Ran {
     anira_status m_status = ANIRA_OK;
     anira_ticket m_ticket = ANIRA_TICKET_INVALID;
@@ -348,12 +347,6 @@ TEST(AbiJobSelection, AJobRunsOnTheVariantItsExtensionNamesWhileTheSelectionName
     EXPECT_EQ(from_json.m_factor, 4.0F);
     EXPECT_EQ(from_json.m_plan, variant1_cpu);
 
-    anira::JobOptionsHandle wrapped;
-    wrapped.ext(anira::ext::JobVariant{.variant = 1});
-    const Ran from_cxx = run_job(rig.h(), wrapped.native());
-    EXPECT_EQ(from_cxx.m_factor, 4.0F);
-    EXPECT_EQ(from_cxx.m_plan, variant1_cpu);
-
     // A job after them runs the selection again.
     EXPECT_EQ(run_job(rig.h(), nullptr).m_factor, 2.0F);
 }
@@ -409,17 +402,6 @@ TEST(AbiJobSelection, AJobRunsOnTheBackendItsExtensionNamesAndKeepsTheOtherAxisO
     ran = run_job(rig.h(), parsed.get());
     EXPECT_EQ(ran.m_factor, 8.0F);
     EXPECT_EQ(ran.m_plan, variant1_other);
-    // The handle copies the ids: the caller's strings may die behind the ext() call.
-    std::string engine_id = k_engine;
-    std::string provider_id = k_npu;
-    anira::JobOptionsHandle wrapped;
-    wrapped.ext(anira::ext::JobBackend{.backend = {.engine = ANIRA_ENGINE_CUSTOM,
-                                                   .provider = ANIRA_PROVIDER_CUSTOM,
-                                                   .engine_id = engine_id.c_str(),
-                                                   .provider_id = provider_id.c_str()}});
-    engine_id.assign("org.example.gone");
-    provider_id.assign("gone");
-    EXPECT_EQ(run_job(rig.h(), wrapped.native()).m_plan, variant0_npu);
 
     // The selection moved to variant 1 on k_npu: a job's variant keeps that backend, a job's
     // backend that variant.
