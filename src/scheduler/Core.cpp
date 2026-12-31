@@ -2892,12 +2892,12 @@ InferenceTimes Core::warm_up_inference(const std::shared_ptr<SessionElement>& se
 
 namespace {
 
-/// Whether a thread inside its loop may take work of `work_class` (ANIRA_THREAD_REALTIME or
-/// ANIRA_THREAD_NORMAL): one that takes REALTIME work for the first; any for the second, since
-/// NORMAL work runs on the threads that serve REALTIME work where none serves it alone.
+/// Whether a thread inside its loop takes work of `work_class` (ANIRA_THREAD_REALTIME or
+/// ANIRA_THREAD_NORMAL): one that takes that class's work, alone or beside the other's.
 bool loop_serves(uint32_t work_class) noexcept {
-    return work_class == ANIRA_THREAD_REALTIME ? scheduler::InferenceThread::any_loop_active()
-                                               : scheduler::InferenceThread::get_num_loops() > 0;
+    return work_class == ANIRA_THREAD_REALTIME
+               ? scheduler::InferenceThread::any_loop_active()
+               : scheduler::InferenceThread::get_num_normal_loops() > 0;
 }
 
 }  // namespace
@@ -2956,25 +2956,19 @@ InferenceTimes Core::warm_up_job(const std::shared_ptr<SessionElement>& session,
                           "the warm-up of plan " + std::to_string(plan) +
                               " found no room on the session's ring of the run list");
     }
-    const auto deadline = std::chrono::steady_clock::now() + k_warm_up_timeout;
+    // No time limit (Hard's k_warm_up_timeout is not this pass's): an Async inference may take
+    // minutes, and the reference may queue behind other handlers' jobs; the prepare never fails
+    // for slowness. Only threads lost while it waits end the wait.
     detail::Backoff backoff;
     while (!jobs.warm_up_ended()) {
         // The reference stays the session's: its quiesce pops it unrun.
         if (!loop_serves(session->m_work_class)) {
             throw StatusError(ANIRA_ERROR_INVALID_STATE,
                               "the warm-up inference of plan " + std::to_string(plan) +
-                                  " lost its inference threads: none is inside its loop");
+                                  " lost its inference threads: none that serves the handler's "
+                                  "class is inside its loop");
         }
-        const auto now = std::chrono::steady_clock::now();
-        if (now >= deadline) {
-            throw StatusError(ANIRA_ERROR_INVALID_STATE,
-                              "the warm-up inference of plan " + std::to_string(plan) +
-                                  " did not end within " +
-                                  std::to_string(k_warm_up_timeout.count()) +
-                                  " s: is a thread of the group that runs the handler's class "
-                                  "running?");
-        }
-        backoff.pause(deadline - now);
+        backoff.pause();
     }
     if (jobs.warm_up_failed()) {
         throw StatusError(ANIRA_ERROR_ENGINE,

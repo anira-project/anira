@@ -273,6 +273,13 @@ struct JobSlot {
     }
     /// Whether the slot is a Streamed one, cut into windows.
     bool streamed() const noexcept { return m_role == ANIRA_ROLE_STREAMED; }
+    /// Whether every job runs the slot at one set of extents (JobForm::fixed_shape): no Time axis
+    /// the job sets, or one whose smallest and largest window are one bounded window, and no
+    /// data-dependent axis.
+    bool one_shape() const noexcept {
+        if (m_data_dependent_axis.has_value()) { return false; }
+        return !m_time_axis.has_value() || (!unbounded() && m_window_min == m_window_max);
+    }
     /// The slot's elements at the anchor's stream position `anchor` (a multiple of m_ratio_den:
     /// every legal anchor hop is one, JobForm).
     int64_t at_anchor(int64_t anchor) const noexcept {
@@ -345,8 +352,8 @@ struct JobForm {
     /// Whether every job runs its windows at one set of extents (D17): no slot whose Time axis
     /// the job sets runs more than one window (its smallest and largest window equal, bounded)
     /// and no output is data-dependent. Its plans are fixed-shape: the warm-up pass measures them
-    /// and admission estimates by their figure. Every other form's plans are dynamic: no figure,
-    /// no admission.
+    /// and admission projects a job's end by their figure. Every other form's plans are dynamic:
+    /// no figure, no admission.
     bool fixed_shape() const noexcept;
     /// Whether slot `i` of a side (the inputs where `input`) is the anchor.
     bool is_anchor(bool input, size_t i) const noexcept {
@@ -465,7 +472,7 @@ struct JobRecord {
     std::atomic<double> m_start_ms{-1.0};
     std::atomic<double> m_end_ms{-1.0};
     std::atomic<double> m_deadline_ms{-1.0};
-    /// The figure admission estimates the job by (D17): one window's inference on the job's plan
+    /// The figure admission projects the job's end by (D17): one window's inference on its plan
     /// (SessionElement::PlanSlot::m_figure_ms, copied by the submit), negative for none (a plan
     /// without a figure is admitted unseen). An atomic: a pick's claim may read a stale record.
     std::atomic<double> m_figure_ms{-1.0};
@@ -601,7 +608,7 @@ public:
      * runs on `chunk` (a chunk of the session's pool it claimed)
      *
      * One window, the next one in order; every window left where the job is cancelled, failed or,
-     * under ANIRA_LATE_DROP, past its deadline (drop_clock(): each skipped by its run,
+     * under ANIRA_LATE_DROP, past its deadline (drop_check_time(): each skipped by its run,
      * whose first look finds the same) or, at the claim of window 0, refused by admission
      * (admission_misses(), likewise). Nothing when no window is left or the slot holds another
      * job (a stale reference). Ahead of its compare-and-swap the claim marks `chunk` with the
@@ -621,10 +628,10 @@ public:
      * The first window of the job to run moves it QUEUED to RUNNING (a job the host cancelled
      * before, one whose submit found it failed, and, under ANIRA_LATE_DROP, one past its deadline
      * at this boundary or one admission refuses are skipped). The window `window` runs, or, for
-     * more than one claimed (`windows`: the pick cut a cancelled or failed job, or one past its
-     * deadline under ANIRA_LATE_DROP), every one of them
-     * is skipped. A run takes its own count on the job's plan slot (retain_chunk; the job's own
-     * count, its submit's, keeps the slot until the job ends), the chunk takes the job's plan,
+     * more than one claimed (`windows`: the pick cut a cancelled or failed job, or under
+     * ANIRA_LATE_DROP one past its deadline or one admission refused at window 0), every one of
+     * them is skipped. A run takes its own count on the job's plan slot (retain_chunk; the job's
+     * own count, its submit's, keeps the slot until the job ends), the chunk takes the job's plan,
      * its ticket and its stream stamp (stream_for(), taken by the job's first window: a NEW job's
      * starts a stateful model's engine and declared state over, and a session whose jobs run one
      * at a time resets its processor, ProcessorRunner::begin_job; a CONTINUE job's carries them).
@@ -708,14 +715,21 @@ public:
     /// Whether that inference failed (a hook or the engine; the inference logged why).
     bool warm_up_failed() const noexcept { return m_warm_up.m_failed; }
 
-    /// The figure a prepare keeps for plan `plan` (its dense index) out of the one it measured:
-    /// `measured_ms`, or in a test the figure seam's answer (set_figure_seam()). Control thread.
-    static double figure_of(uint32_t plan, double measured_ms) noexcept;
-    /// A test seam: `seam(context, plan, measured_ms)` answers the figure an Async prepare keeps
-    /// for a plan (its row, its admission) in place of the one its warm-up measured (the core's
-    /// figure index keeps the measured one); null clears it. Only in a build with ANIRA_TEST_SEAMS.
-    static void set_figure_seam(double (*seam)(void* context, uint32_t plan, double measured_ms),
-                                void* context) noexcept;
+    /// The figure a prepare keeps for a plan out of the one it measured: `measured_ms` (in a test
+    /// the figure seam's answer instead, set_figure_seam()), within [0, 9e12] ms, so that
+    /// admission's projected end stays finite. Control thread.
+    static double figure_of(double measured_ms) noexcept;
+    /// A test seam: `seam(context)` answers the figure an Async prepare keeps for each plan (its
+    /// row, its admission) in place of the one its warm-up measured (the core's figure index
+    /// keeps the measured one); null clears it. Only in a build with ANIRA_TEST_SEAMS.
+    static void set_figure_seam(double (*seam)(void* context), void* context) noexcept;
+
+    /// The rounds of a plan's figure a job of `windows` windows takes at the table's parallel:
+    /// ceil(windows / parallel), what admission projects a job's end by and its error names.
+    uint32_t admission_rounds(uint32_t windows) const noexcept ANIRA_NONBLOCKING {
+        const uint32_t parallel = m_parallel > 0 ? m_parallel : 1U;
+        return (windows / parallel) + (windows % parallel != 0U ? 1U : 0U);
+    }
 
     // ---- the host's entries -------------------------------------------------------------------
 
@@ -911,23 +925,26 @@ private:
     /// What the first look of a window's run finds (run()).
     enum class Begin : uint8_t {
         Run,   ///< the job runs (QUEUED moved to RUNNING by the job's first window to run)
-        Skip,  ///< the job was cancelled, failed or dropped at its deadline: the window ends
-               ///< without an inference
+        Skip,  ///< the job was cancelled, failed, dropped at its deadline or refused at admission:
+               ///< the window ends without an inference
         Gone,  ///< no pending job of that generation (anira's own bug)
     };
     /// The window's chunk boundary: a cancel, another window's failure, or (under ANIRA_LATE_DROP)
     /// the job's deadline passed stops the job here; the first window to run moves it to RUNNING.
     /// A deadline passed names the job's error (name_deadline_error()) and skips the window.
-    /// Where `admits` (the run's claim holds every window of the job from window 0: a job of one
-    /// window, or the cut of a job its window 0's claim refused) the job's start is its admission
-    /// too: a job admission_misses() refuses names its error (name_admission_error()) and skips.
-    Begin begin_window(uint32_t slot, uint32_t generation, bool admits) noexcept ANIRA_NONBLOCKING;
-    /// The time of the clock that decides a job's boundary or its admission (anira_now_ms, read
-    /// here): only under ANIRA_LATE_DROP for a job with a deadline; nothing otherwise, and no
-    /// clock read.
-    std::optional<double> drop_clock(const JobRecord& record) const noexcept ANIRA_NONBLOCKING;
+    /// Where `decides_admission` (the run's claim holds every window of the job from window 0: a
+    /// job of one window, or the cut of a job its window 0's claim refused) the job's start is its
+    /// admission too: a job admission_misses() refuses names its error (name_admission_error())
+    /// and skips.
+    Begin begin_window(uint32_t slot,
+                       uint32_t generation,
+                       bool decides_admission) noexcept ANIRA_NONBLOCKING;
+    /// The time a check under ANIRA_LATE_DROP reads (anira_now_ms, read here: a chunk boundary's
+    /// or admission's), for a job with a deadline under ANIRA_LATE_DROP; nothing otherwise, and
+    /// no clock read.
+    std::optional<double> drop_check_time(const JobRecord& record) const noexcept ANIRA_NONBLOCKING;
     /// Whether admission refuses the job of `record` at `now_ms` (D17): its plan has a figure, and
-    /// now + figure * ceil(windows / parallel) lies past its deadline.
+    /// its projected end, now + figure * admission_rounds(windows), lies past its deadline.
     bool admission_misses(const JobRecord& record,
                           uint32_t windows,
                           double now_ms) const noexcept ANIRA_NONBLOCKING;
@@ -936,8 +953,8 @@ private:
     /// claimed, so the record is the job's.
     static void name_admission_error(JobRecord& record, double now_ms) noexcept ANIRA_NONBLOCKING;
     /// Whether the job of `record` has a deadline and `time_ms` (anira_now_ms) lies past it: the
-    /// one comparison of a chunk boundary (at drop_clock()'s time), of admission (at the end its
-    /// estimate gives) and of a completed job's end (end_job(): ANIRA_TICKET_LATE).
+    /// one comparison of a chunk boundary (at drop_check_time()'s time), of admission (at the
+    /// projected end) and of a completed job's end (end_job(): ANIRA_TICKET_LATE).
     static bool past_deadline(const JobRecord& record, double time_ms) noexcept ANIRA_NONBLOCKING;
     /// Names the job's error ANIRA_ERROR_DEADLINE with the boundary's time `boundary_ms`, unless
     /// an error (a window's failure, a quiesce) came first; the caller skips its window. The

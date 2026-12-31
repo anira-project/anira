@@ -126,6 +126,10 @@ public:
         return (m_work_classes & ANIRA_THREAD_REALTIME) != 0;
     }
 
+    /// Whether the thread takes NORMAL work, the normal run list's (alone, or beside REALTIME
+    /// work).
+    bool takes_normal_work() const noexcept { return (m_work_classes & ANIRA_THREAD_NORMAL) != 0; }
+
     /// The list whose semaphore the thread sleeps on: the REALTIME list for a thread that takes
     /// REALTIME work, the NORMAL list for one that takes NORMAL work alone.
     RunList& sleep_list() const noexcept {
@@ -340,6 +344,13 @@ public:
      * while one runs.
      */
     static unsigned int get_num_loops();
+
+    /**
+     * @brief Number of threads inside run_loop() right now that take NORMAL work (alone, or
+     * beside REALTIME work), on every platform: a NORMAL Async handler's warm-up pass asks it
+     * whether a thread will take its inference (Core::warm_up_job_plan).
+     */
+    static unsigned int get_num_normal_loops();
 
     /**
      * @brief How often an idle thread of the process waited for work, by strategy (test seams)

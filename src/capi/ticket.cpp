@@ -1149,7 +1149,7 @@ anira_status ANIRA_CALL anira_handler_submit(anira_handler* handler,
         record.m_start_ms.store(-1.0, std::memory_order::relaxed);
         record.m_end_ms.store(-1.0, std::memory_order::relaxed);
         record.m_deadline_ms.store(deadline, std::memory_order::relaxed);
-        // The plan's figure, what admission estimates the job by (D17; none for a plan without).
+        // The plan's figure, what admission projects the job's end by (D17; none without one).
         record.m_figure_ms.store(plan->m_figure_ms, std::memory_order::relaxed);
         // Consumed-or-fail: nothing consumes a job's extension in this pre-release, and the check
         // fails the job, never the handler. It ends FAILED at its start (JobTable::run), on the
@@ -1335,11 +1335,11 @@ anira_status ANIRA_CALL anira_handler_ticket_error(const anira_handler* handler,
                 break;
             }
             case JobError::Admission: {
-                // The estimate admission refused (D17): the plan's figure for each of ceil(windows
-                // / parallel) rounds from the look on, how far past the deadline that would end
-                // (rounded up) and the deadline, by integer conversions alone (as above).
+                // The projected end admission refused (D17): the plan's figure for each of
+                // ceil(windows / parallel) rounds from the look on, how far past the deadline that
+                // end lies (rounded up) and the deadline, by integer conversions alone (as above).
                 const uint32_t parallel = std::max<uint32_t>(open.m_table->parallel(), 1U);
-                const uint32_t rounds = (windows + parallel - 1U) / parallel;
+                const uint32_t rounds = open.m_table->admission_rounds(windows);
                 const double figure_ms = record.m_figure_ms.load(std::memory_order::relaxed);
                 const long long figure_us = whole_microseconds(figure_ms, /*up=*/false);
                 const long long late_us = whole_microseconds(

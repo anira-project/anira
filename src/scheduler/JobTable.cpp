@@ -575,24 +575,26 @@ namespace {
 #ifdef ANIRA_TEST_SEAMS
 std::atomic<void (*)(void*)> s_wait_seam{nullptr};
 std::atomic<void*> s_wait_seam_context{nullptr};
-std::atomic<double (*)(void*, uint32_t, double)> s_figure_seam{nullptr};
+std::atomic<double (*)(void*)> s_figure_seam{nullptr};
 std::atomic<void*> s_figure_seam_context{nullptr};
 #endif
 
 }  // namespace
 
-double JobTable::figure_of([[maybe_unused]] uint32_t plan, double measured_ms) noexcept {
+double JobTable::figure_of(double measured_ms) noexcept {
+    double figure = measured_ms;
 #ifdef ANIRA_TEST_SEAMS
-    if (double (*seam)(void*, uint32_t, double) = s_figure_seam.load(std::memory_order::acquire)) {
-        return seam(s_figure_seam_context.load(std::memory_order::relaxed), plan, measured_ms);
+    if (double (*seam)(void*) = s_figure_seam.load(std::memory_order::acquire)) {
+        figure = seam(s_figure_seam_context.load(std::memory_order::relaxed));
     }
 #endif
-    return measured_ms;
+    // Within [0, 9e12] ms (about 285 years, the clock's range): admission's projected end, the
+    // figure times the rounds (at most 2^32) from now, stays finite.
+    constexpr double k_most_ms = 9.0e12;
+    return std::clamp(figure, 0.0, k_most_ms);
 }
 
-void JobTable::set_figure_seam([[maybe_unused]] double (*seam)(void* context,
-                                                               uint32_t plan,
-                                                               double measured_ms),
+void JobTable::set_figure_seam([[maybe_unused]] double (*seam)(void* context),
                                [[maybe_unused]] void* context) noexcept {
 #ifdef ANIRA_TEST_SEAMS
     s_figure_seam_context.store(context, std::memory_order::relaxed);
@@ -889,7 +891,7 @@ WindowClaim JobTable::claim_windows(uint32_t slot,
                    record.m_error.load(std::memory_order::relaxed) !=
                        static_cast<uint32_t>(JobError::None);
         if (!cut && count - claimed > 1U) {
-            if (const std::optional<double> now = drop_clock(record)) {
+            if (const std::optional<double> now = drop_check_time(record)) {
                 cut = past_deadline(record, *now) ||
                       (claimed == 0 && admission_misses(record, count, *now));
             }
@@ -911,7 +913,7 @@ WindowClaim JobTable::claim_windows(uint32_t slot,
 
 JobTable::Begin JobTable::begin_window(uint32_t slot,
                                        uint32_t generation,
-                                       bool admits) noexcept ANIRA_NONBLOCKING {
+                                       bool decides_admission) noexcept ANIRA_NONBLOCKING {
     JobRecord& record = m_records[slot];
     uint32_t word = record.m_word.load(std::memory_order::acquire);
     // The clock of this boundary (under ANIRA_LATE_DROP with a deadline alone), read once.
@@ -930,7 +932,7 @@ JobTable::Begin JobTable::begin_window(uint32_t slot,
             return Begin::Skip;
         }
         if (!read) {
-            now = drop_clock(record);
+            now = drop_check_time(record);
             read = true;
         }
         if (now.has_value()) {
@@ -942,7 +944,7 @@ JobTable::Begin JobTable::begin_window(uint32_t slot,
             }
             // The job's start, where this run decides its admission (D17): one the plan's figure
             // says would end past the deadline is cancelled here, no window run.
-            if (admits && state == static_cast<uint32_t>(JobState::Queued) &&
+            if (decides_admission && state == static_cast<uint32_t>(JobState::Queued) &&
                 admission_misses(record,
                                  record.m_window_count.load(std::memory_order::relaxed),
                                  *now)) {
@@ -967,7 +969,7 @@ bool JobTable::past_deadline(const JobRecord& record, double time_ms) noexcept A
     return deadline >= 0.0 && time_ms > deadline;
 }
 
-std::optional<double> JobTable::drop_clock(const JobRecord& record) const noexcept
+std::optional<double> JobTable::drop_check_time(const JobRecord& record) const noexcept
     ANIRA_NONBLOCKING {
     // No clock read under ANIRA_LATE_FINISH or for a job without a deadline.
     if (m_form.m_on_late != ANIRA_LATE_DROP ||
@@ -983,8 +985,7 @@ bool JobTable::admission_misses(const JobRecord& record,
     const double figure = record.m_figure_ms.load(std::memory_order::relaxed);
     if (figure < 0.0) { return false; }
     // ceil(windows / parallel) rounds of the figure: the windows run parallel at a time.
-    const uint32_t parallel = std::max<uint32_t>(m_parallel, 1U);
-    const uint32_t rounds = (windows + parallel - 1U) / parallel;
+    const uint32_t rounds = admission_rounds(windows);
     return past_deadline(record, now_ms + (figure * static_cast<double>(rounds)));
 }
 
@@ -1109,9 +1110,9 @@ SessionElement::PlanSlot* JobTable::run(SessionElement& session,
     // This run decides the job's admission where its claim holds every window from window 0 (a job
     // of one window, or the cut that window 0's claim made on a refusal); a claim of window 0 alone
     // was admitted at the claim (claim_windows), and nobody asks again.
-    const bool admits =
+    const bool decides_admission =
         window == 0 && windows == record.m_window_count.load(std::memory_order::relaxed);
-    const Begin begin = begin_window(slot, generation, admits);
+    const Begin begin = begin_window(slot, generation, decides_admission);
     if (begin == Begin::Gone) {
         chunk.m_job_window.store(SessionElement::ThreadSafeStruct::k_no_job_window,
                                  std::memory_order::seq_cst);
@@ -1127,8 +1128,8 @@ SessionElement::PlanSlot* JobTable::run(SessionElement& session,
     // its deadline or refused at admission) always begins Skip: its reason never goes away
     // (k_cancel and m_error are never cleared while the job lives), and the claim and this run are
     // one thread reading one steady clock, so a deadline the claim saw passed is passed here too,
-    // and an end it estimated past the deadline is estimated so here too (the same windows, figure
-    // and parallel, from a later time), and its error named.
+    // and a projected end it saw past the deadline is projected so here too (the same windows,
+    // figure and parallel, from a later time), and its error named.
     assert((begin != Begin::Run || windows == 1) && "a cut claim's run finds its reason");
     if (begin == Begin::Run && windows == 1) {
         completed = run_window(session, slot, generation, window, chunk, executor, stop);
@@ -1147,11 +1148,7 @@ SessionElement::PlanSlot* JobTable::run(SessionElement& session,
 
 bool JobForm::fixed_shape() const noexcept {
     const auto fixed = [](const std::vector<JobSlot>& slots) {
-        return std::ranges::all_of(slots, [](const JobSlot& slot) {
-            if (slot.m_data_dependent_axis.has_value()) { return false; }
-            return !slot.m_time_axis.has_value() ||
-                   (!slot.unbounded() && slot.m_window_min == slot.m_window_max);
-        });
+        return std::ranges::all_of(slots, [](const JobSlot& slot) { return slot.one_shape(); });
     };
     return fixed(m_inputs) && fixed(m_outputs);
 }

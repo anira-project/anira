@@ -4461,15 +4461,13 @@ std::string dynamic_form_text(const anira::scheduler::JobForm& form,
         const std::vector<anira_tensor_spec>& specs = is_input ? model.m_inputs : model.m_outputs;
         for (size_t i = 0; i < slots.size() && i < specs.size(); ++i) {
             const anira::scheduler::JobSlot& slot = slots[i];
+            if (slot.one_shape()) { continue; }
             if (slot.m_data_dependent_axis.has_value()) {
                 return job_slot_text(is_input, i, specs[i]) + " is data-dependent";
             }
-            if (slot.m_time_axis.has_value() &&
-                (slot.unbounded() || slot.m_window_min != slot.m_window_max)) {
-                return job_slot_text(is_input, i, specs[i]) + " runs windows of [" +
-                       window_bound_text(slot.m_window_min) + ", " +
-                       window_bound_text(slot.m_window_max) + "]";
-            }
+            return job_slot_text(is_input, i, specs[i]) + " runs windows of [" +
+                   window_bound_text(slot.m_window_min) + ", " +
+                   window_bound_text(slot.m_window_max) + "]";
         }
     }
     return "its jobs set their extents";
@@ -4492,11 +4490,12 @@ void measure_job_plans(anira_handler& handler,
     anira::SessionElement& session = *shared;
     anira::scheduler::JobTable& jobs = session.jobs();
     if (!jobs.form().fixed_shape()) {
-        ANIRA_LOG_INFO(
+        // A Warning: the contract asked for a deadline verdict, and the rows give none.
+        ANIRA_LOG_WARNING(
             anira::log_group::k_capi,
             "anira_handler_prepare: Async: no warm-up, no figure: the plans are "
-            "dynamic (%s), so their rows stay unmeasured and ANIRA_LATE_DROP cancels "
-            "their jobs at chunk boundaries alone, never at admission",
+            "dynamic (%s), so their rows stay unmeasured against the contract's deadline and "
+            "ANIRA_LATE_DROP cancels their jobs at chunk boundaries alone, never at admission",
             dynamic_form_text(jobs.form(),
                               handler.m_pipeline.m_variants[handler.m_pipeline.first_variant()])
                 .c_str());
@@ -4514,10 +4513,10 @@ void measure_job_plans(anira_handler& handler,
         if (loaded == nullptr) { continue; }
         PlanMeasurement measurement =
             measure_job_plan(shared, plan, figure_key(handler, *loaded, handler.m_plans[plan]));
-        // A test may stand a figure of its own for the measured one (never the index's).
+        // The figure the plan keeps, within the clock's range (a test may stand one of its own in
+        // for the measured one; the index keeps the measured one).
         measurement.m_figure.m_figure.m_measured_ms =
-            anira::scheduler::JobTable::figure_of(plan,
-                                                  measurement.m_figure.m_figure.m_measured_ms);
+            anira::scheduler::JobTable::figure_of(measurement.m_figure.m_figure.m_measured_ms);
         anira_plan_info& row = handler.m_plans[plan].m_info;
         set_job_measurement(row, measurement, deadline_ms, parallel);
         report.m_plans[plan] = row;

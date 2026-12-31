@@ -694,8 +694,10 @@ public:
      * so the run list takes it as a job of one window, and its taker runs it as the table's
      * warm-up (scheduler::JobTable::run_warm_up): the chunk at the form's one window over zeros,
      * the inference timed on its thread, no pre_process or post_process. The caller waits for its
-     * end (detail::Backoff: natively it sleeps between two looks, on WebAssembly it spins). The
-     * figure's points carry the anchor's one window at both ends (none without an anchor).
+     * end (detail::Backoff: natively it sleeps between two looks, on WebAssembly it spins),
+     * without a time limit (an Async inference may take minutes, and the reference may queue
+     * behind other handlers' jobs: the prepare never fails for slowness). The figure's points
+     * carry the anchor's one window at both ends (none without an anchor).
      *
      * Control thread of the handler's prepare, after prepare_session() and the user code's
      * prepare, before the handler takes jobs; the table's scratch is made
@@ -703,11 +705,11 @@ public:
      * stateful engine's) is the caller's to clear: a stateful plan's engine resets at the first
      * job's inference, whose stream stamp no warm-up has (scheduler::JobTable::k_warm_up_stream).
      *
-     * @throws StatusError ANIRA_ERROR_INVALID_STATE when no inference thread is inside its loop,
-     * at once when every inference thread left its loop while the pass waits, or when an
-     * inference has not ended within k_warm_up_timeout; ANIRA_ERROR_ENGINE when an inference
-     * failed (its hook or its engine; the inference logged why); ANIRA_ERROR_INTERNAL for a plan
-     * the session does not have or a ring without room
+     * @throws StatusError ANIRA_ERROR_INVALID_STATE when no inference thread that takes the
+     * session's class of work is inside its loop, and at once when every such thread left its
+     * loop while the pass waits (the reference left on the ring is the quiesce's to pop);
+     * ANIRA_ERROR_ENGINE when an inference failed (its hook or its engine; the inference logged
+     * why); ANIRA_ERROR_INTERNAL for a plan the session does not have or a ring without room
      */
     static WarmupFigure warm_up_job_plan(const std::shared_ptr<SessionElement>& session,
                                          uint32_t plan);
@@ -1647,6 +1649,11 @@ private:
                                      uint32_t plan,
                                      int64_t anchor_hop);
 
+    /// One inference of warm_up_job_plan(): the table's seat armed, the reference pushed, its end
+    /// waited for. @throws StatusError as warm_up_job_plan()
+    static InferenceTimes warm_up_job(const std::shared_ptr<SessionElement>& session,
+                                      uint32_t plan);
+
     /**
      * @brief One inference of warm_up_plan(): a free struct stamped with the plan and shaped for
      * the anchor hop @p anchor_hop, submitted as pre_process() submits one, waited for and given
@@ -1659,10 +1666,6 @@ private:
      * processor's own call of each inference hook inside it
      * @throws StatusError as warm_up_plan() (no free struct: ANIRA_ERROR_INTERNAL)
      */
-    /// One inference of warm_up_job_plan(): the table's seat armed, the reference pushed, its end
-    /// waited for. @throws StatusError as warm_up_job_plan()
-    static InferenceTimes warm_up_job(const std::shared_ptr<SessionElement>& session,
-                                      uint32_t plan);
     static InferenceTimes warm_up_inference(const std::shared_ptr<SessionElement>& session,
                                             uint32_t plan,
                                             int64_t anchor_hop);
