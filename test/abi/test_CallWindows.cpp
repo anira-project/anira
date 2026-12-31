@@ -63,6 +63,8 @@ using anira::TensorSpec;
 struct WindowLog {
     static constexpr size_t k_capacity = 4096;
     std::array<int64_t, k_capacity> m_extents{};
+    /// Each logged chunk's continuity (anira_processor_continuity in post_process).
+    std::array<std::pair<uint32_t, bool>, k_capacity> m_continuity{};
     std::atomic<size_t> m_count{0};
     /// The Time extent of input slot 0's template in the processor's prepare record.
     int64_t m_template = 0;
@@ -76,6 +78,10 @@ struct WindowLog {
         const size_t count = std::min(m_count.load(std::memory_order_acquire), k_capacity);
         return {m_extents.begin(), m_extents.begin() + static_cast<std::ptrdiff_t>(count)};
     }
+    std::vector<std::pair<uint32_t, bool>> continuity() const {
+        const size_t count = std::min(m_count.load(std::memory_order_acquire), k_capacity);
+        return {m_continuity.begin(), m_continuity.begin() + static_cast<std::ptrdiff_t>(count)};
+    }
 };
 
 anira_status ANIRA_CALL log_window(const anira_processor_ctx* ctx,
@@ -86,8 +92,16 @@ anira_status ANIRA_CALL log_window(const anira_processor_ctx* ctx,
     if (anira_processor_output_tensor(ctx, 0, &tensor) != ANIRA_OK || tensor.ndim == 0) {
         return ANIRA_ERROR_INTERNAL;
     }
+    uint32_t sequence = 0;
+    anira_bool discontinuity = 0;
+    if (anira_processor_continuity(ctx, &sequence, &discontinuity) != ANIRA_OK) {
+        return ANIRA_ERROR_INTERNAL;
+    }
     const size_t index = log.m_count.load(std::memory_order_relaxed);
-    if (index < WindowLog::k_capacity) { log.m_extents[index] = tensor.shape[tensor.ndim - 1]; }
+    if (index < WindowLog::k_capacity) {
+        log.m_extents[index] = tensor.shape[tensor.ndim - 1];
+        log.m_continuity[index] = {sequence, discontinuity != 0U};
+    }
     log.m_count.store(index + 1, std::memory_order_release);
     return ANIRA_OK;
 }
@@ -842,6 +856,16 @@ TEST(AbiCallWindows, ADropUnderOverloadKeepsTheStreamAligned) {
                 ASSERT_EQ(sequences[k], k) << "the chunks' sequence";
             }
             EXPECT_GE(breaks, 1U) << "a break ahead of the chunk after the dropped hops";
+            // The processor sees the same in its post_process: each chunk's index once, the break.
+            std::vector<uint32_t> seen;
+            size_t seen_breaks = 0;
+            for (const auto& [sequence, discontinuity] : rig.m_log.continuity()) {
+                seen.push_back(sequence);
+                seen_breaks += discontinuity ? 1U : 0U;
+            }
+            std::ranges::sort(seen);
+            EXPECT_TRUE(std::ranges::adjacent_find(seen) == seen.end()) << "each chunk once";
+            EXPECT_GE(seen_breaks, 1U) << "the processor sees the break";
         }
         anira_custom_engine_destroy(engine);
     }

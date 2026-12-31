@@ -2899,6 +2899,21 @@ private:
 };
 
 /**
+ * @brief A chunk's continuity (D32), what an engine call and a processor's phases see of it:
+ * its index in its stream, modulo 2^32 (a Hard session's chunks since its prepare or reset, an
+ * Async job's window in its stream), and whether a break comes ahead of it (hops a Hard session
+ * dropped under overload, a chunk it completed as zeros at its formation; the first window of a
+ * continued job that reports a loss of its stream), at which a model that keeps state may start
+ * it over.
+ */
+// NOLINTBEGIN(readability-identifier-naming) the aggregate's fields are its API
+struct Continuity {
+    uint32_t sequence = 0;
+    bool discontinuity = false;
+};
+// NOLINTEND(readability-identifier-naming)
+
+/**
  * @brief What a phase callback of a Processor sees: a view of the anira_processor_ctx anira fills
  * on its own stack for the call, with the six context accessors of anira/abi/processor.h on it, one
  * C call per method. The tensors and the rings are not in the record: a processor asks per slot,
@@ -2948,20 +2963,13 @@ public:
     /// The ticket of the submitting job under an Async contract; ANIRA_TICKET_INVALID under a
     /// Hard one.
     anira_ticket ticket() const noexcept { return m_ctx->ticket; }
-    /// The chunk's continuity (anira_processor_continuity, D32): its index in its stream.
-    uint32_t sequence() const noexcept {
+    /// The chunk's continuity (anira_processor_continuity, D32; see Continuity): 0 and false in
+    /// a reset, which runs on no chunk.
+    Continuity continuity() const noexcept {
         uint32_t sequence = 0;
         anira_bool discontinuity = 0;
         static_cast<void>(anira_processor_continuity(m_ctx, &sequence, &discontinuity));
-        return sequence;
-    }
-    /// Whether a break comes ahead of the chunk (anira_processor_continuity): hops a Hard session
-    /// dropped under overload, a continued job that restarted its stream.
-    bool discontinuity() const noexcept {
-        uint32_t sequence = 0;
-        anira_bool discontinuity = 0;
-        static_cast<void>(anira_processor_continuity(m_ctx, &sequence, &discontinuity));
-        return discontinuity != 0U;
+        return Continuity{.sequence = sequence, .discontinuity = discontinuity != 0U};
     }
     /// The entry this chunk occupies, 0 .. anira_handler_num_entries() - 1: the same value in
     /// all four phases of the chunk, reused by a later chunk once this one has completed. The
@@ -3647,13 +3655,11 @@ public:
     /// Per-call flags: ANIRA_ENGINE_CALL_OWN_EXECUTOR for a call on the Prepared's own executor,
     /// ANIRA_ENGINE_CALL_DISCONTINUITY where a break comes ahead of the chunk.
     uint32_t flags() const noexcept { return m_ctx->flags; }
-    /// The chunk's index in its stream (D32, anira_engine_ctx::sequence), modulo 2^32: a Hard
-    /// session's chunks since its prepare or reset, an Async job's window in its stream.
-    uint32_t sequence() const noexcept { return m_ctx->sequence; }
-    /// Whether a break comes ahead of the chunk (ANIRA_ENGINE_CALL_DISCONTINUITY): hops a Hard
-    /// session dropped under overload, a continued job that restarted its stream.
-    bool discontinuity() const noexcept {
-        return (m_ctx->flags & ANIRA_ENGINE_CALL_DISCONTINUITY) != 0U;
+    /// The chunk's continuity (D32): anira_engine_ctx::sequence and the
+    /// ANIRA_ENGINE_CALL_DISCONTINUITY bit of flags (see Continuity).
+    Continuity continuity() const noexcept {
+        return Continuity{.sequence = m_ctx->sequence,
+                          .discontinuity = (m_ctx->flags & ANIRA_ENGINE_CALL_DISCONTINUITY) != 0U};
     }
     /// Whether ANIRA_ENGINE_CALL_OWN_EXECUTOR is set: the call runs on the executor the Prepared
     /// built as its own (PrepareInfo::own_executor at its prepare) and claimed no shared slot.

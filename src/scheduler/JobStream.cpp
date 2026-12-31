@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -102,7 +103,9 @@ JobStream::Fit JobStream::plan(int64_t extent,
     out = Plan{};
     out.m_first_job = !m_open;
     out.m_sequence = m_open ? m_windows_planned : 0U;
-    out.m_discontinuity = !m_open && m_restart_broken;
+    out.m_epoch = m_open ? m_epoch : m_epoch + 1;
+    out.m_discontinuity = !m_open && m_restart_lost;
+    out.m_window_bit = out.m_discontinuity || (m_open && m_bit_pending);
     out.m_flushes = flush;
     const int64_t first = m_open ? m_next : restart();
     out.m_origin = m_open ? m_origin : first;
@@ -154,6 +157,30 @@ JobStream::Fit JobStream::plan(int64_t extent,
         }
     }
     return Fit::Planned;
+}
+
+void JobStream::note_loss(uint32_t epoch) noexcept ANIRA_NONBLOCKING {
+    uint64_t losses = m_losses.load(std::memory_order::relaxed);
+    for (;;) {
+        const auto latest = static_cast<uint32_t>(losses >> 32U);
+        // A loss of a stream a later one replaced: nothing to report.
+        if (epoch < latest) { return; }
+        const uint64_t next =
+            epoch == latest ? losses + 1 : ((static_cast<uint64_t>(epoch) << 32U) | 1U);
+        if (m_losses.compare_exchange_weak(losses, next, std::memory_order::relaxed)) { return; }
+    }
+}
+
+bool JobStream::take_loss(uint32_t epoch) noexcept ANIRA_NONBLOCKING {
+    const uint64_t losses = m_losses.load(std::memory_order::relaxed);
+    if (static_cast<uint32_t>(losses >> 32U) != epoch) { return false; }
+    uint64_t reported = m_reported.load(std::memory_order::relaxed);
+    while (reported < losses) {
+        if (m_reported.compare_exchange_weak(reported, losses, std::memory_order::relaxed)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 int64_t JobStream::restart() const noexcept ANIRA_NONBLOCKING {
@@ -222,10 +249,13 @@ void JobStream::commit(const Plan& plan,
     if (plan.m_first_job) {
         m_origin = plan.m_origin;
         m_open = true;
+        m_epoch = plan.m_epoch;
         m_windows_planned = 0;
-        m_restart_broken = false;
+        m_restart_lost = false;
     }
     m_windows_planned += plan.m_windows;
+    // A restart's break bit goes to the stream's first window: this job's, or a later one's.
+    m_bit_pending = plan.m_window_bit && plan.m_windows == 0;
     m_end = plan.m_data_end;
     m_next = plan.m_windows_end;
     if (plan.m_windows > 0) {

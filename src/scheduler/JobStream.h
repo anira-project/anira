@@ -72,6 +72,11 @@ public:
         /// whether its stream restarts behind a broken one (anira_ticket_info.discontinuity).
         uint32_t m_sequence = 0;
         bool m_discontinuity = false;
+        /// The stream the job belongs to (a number per stream since the prepare), which a loss of
+        /// one of its jobs names (note_loss); and whether its first window's chunk carries the
+        /// break bit (the stream's restart, or a restarting job before it that had no window).
+        uint32_t m_epoch = 0;
+        bool m_window_bit = false;
     };
 
     /**
@@ -113,12 +118,14 @@ public:
     void end_by_new() noexcept ANIRA_NONBLOCKING {
         m_ended_by_new.store(true, std::memory_order::relaxed);
     }
-    /// A continued job of the stream ended CANCELLED or FAILED (its samples are lost): the next
-    /// continued submit restarts the stream with zero history and reports the discontinuity
-    /// (D5, D9). The ender's (JobTable::end_job).
-    void mark_broken() noexcept ANIRA_NONBLOCKING {
-        m_broken.store(true, std::memory_order::relaxed);
-    }
+    /// A continued job of stream `epoch` ended CANCELLED or FAILED: its samples are lost (D5, D9).
+    /// The ender's (JobTable::end_job). A loss of a stream that a later one replaced changes
+    /// nothing.
+    void note_loss(uint32_t epoch) noexcept ANIRA_NONBLOCKING;
+    /// Whether the caller reports the unreported loss of stream `epoch` (one caller per loss):
+    /// a continued submit for the open stream, which restarts it, or the first window of a job of
+    /// the stream already on the run list, which reports it at its run. Any thread's.
+    bool take_loss(uint32_t epoch) noexcept ANIRA_NONBLOCKING;
 
     /**
      * @brief The claimed submit's look at the stream ahead of its plan: ends it when a NEW job
@@ -128,11 +135,12 @@ public:
     template <class Ended>
     void release(const Ended& ended) noexcept ANIRA_NONBLOCKING {
         if (m_ended_by_new.exchange(false, std::memory_order::relaxed)) { m_open = false; }
-        // A break since the last look: the stream restarts here, its next job reports it (kept
-        // until a job is on the run list behind it, a refused submit's aside).
-        if (m_broken.exchange(false, std::memory_order::relaxed)) {
+        // A loss of the open stream that no job of it reported yet: the stream restarts here,
+        // and the job that starts the next one reports it (kept until that job is on the run
+        // list, a refused submit's aside).
+        if (m_open && take_loss(m_epoch)) {
             m_open = false;
-            m_restart_broken = true;
+            m_restart_lost = true;
         }
         while (m_head != m_tail) {
             const Entry& entry = m_jobs[m_head % m_jobs.size()];
@@ -241,11 +249,17 @@ private:
     bool m_open = false;
     std::atomic<bool> m_submitting{false};
     std::atomic<bool> m_ended_by_new{false};
-    std::atomic<bool> m_broken{false};
-    /// The windows the open stream planned (the next job's sequence), and whether the stream the
-    /// next job starts follows a break. The claimed submit's.
+    /// The latest loss and the latest reported one: the stream's epoch in the high 32 bits, its
+    /// losses in the low (note_loss, take_loss).
+    std::atomic<uint64_t> m_losses{0};
+    std::atomic<uint64_t> m_reported{0};
+    /// The open stream's epoch and the windows it planned (the next job's sequence); whether the
+    /// stream the next job starts follows a loss, and whether the break bit waits for the next
+    /// window of the stream (its restarting job had none). The claimed submit's.
+    uint32_t m_epoch = 0;
     uint32_t m_windows_planned = 0;
-    bool m_restart_broken = false;
+    bool m_restart_lost = false;
+    bool m_bit_pending = false;
 };
 
 }  // namespace anira::scheduler

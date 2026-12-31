@@ -365,12 +365,13 @@ anira_status move_views(const anira_processor_ctx* ctx,
     return status;
 }
 
-// The prologue of the two pair accessors: whether a ctx may be answered. A NULL ctx and a ctx
+// The prologue of the accessors of the chunk's facts (its engine and provider pairs, its
+// continuity): whether a ctx may be answered. A NULL ctx and a ctx
 // without a frame are refused with no latch to record into; a NULL value out-parameter is
 // recorded. The caller has reset its out-parameters already.
-bool pair_answerable(const anira_processor_ctx* ctx,
-                     bool null_value,
-                     [[maybe_unused]] const char* entry) noexcept ANIRA_NONBLOCKING {
+bool accessor_answerable(const anira_processor_ctx* ctx,
+                         bool null_value,
+                         [[maybe_unused]] const char* entry) noexcept ANIRA_NONBLOCKING {
     const ProcessorFrame* frame = frame_of(ctx);
     if (frame == nullptr) { return false; }
     if (null_value) {
@@ -534,7 +535,7 @@ anira_status ANIRA_CALL anira_processor_continuity(const anira_processor_ctx* ct
     ANIRA_NOEXCEPT ANIRA_NONBLOCKING {
     if (sequence != nullptr) { *sequence = 0; }
     if (discontinuity != nullptr) { *discontinuity = 0; }
-    if (!pair_answerable(ctx, sequence == nullptr || discontinuity == nullptr, __func__)) {
+    if (!accessor_answerable(ctx, sequence == nullptr || discontinuity == nullptr, __func__)) {
         return ANIRA_ERROR_INVALID_ARGUMENT;
     }
     const ProcessorFrame& frame = *frame_of(ctx);
@@ -552,7 +553,9 @@ anira_status ANIRA_CALL anira_processor_engine(const anira_processor_ctx* ctx,
     ANIRA_NOEXCEPT ANIRA_NONBLOCKING {
     if (engine != nullptr) { *engine = ANIRA_ENGINE_FORCE32; }
     if (engine_id != nullptr) { *engine_id = nullptr; }
-    if (!pair_answerable(ctx, engine == nullptr, __func__)) { return ANIRA_ERROR_INVALID_ARGUMENT; }
+    if (!accessor_answerable(ctx, engine == nullptr, __func__)) {
+        return ANIRA_ERROR_INVALID_ARGUMENT;
+    }
     *engine = static_cast<anira_engine>(ctx->engine);
     if (engine_id != nullptr) { *engine_id = ctx->engine_id; }
     return ANIRA_OK;
@@ -564,7 +567,7 @@ anira_status ANIRA_CALL anira_processor_provider(const anira_processor_ctx* ctx,
     ANIRA_NOEXCEPT ANIRA_NONBLOCKING {
     if (provider != nullptr) { *provider = ANIRA_PROVIDER_FORCE32; }
     if (provider_id != nullptr) { *provider_id = nullptr; }
-    if (!pair_answerable(ctx, provider == nullptr, __func__)) {
+    if (!accessor_answerable(ctx, provider == nullptr, __func__)) {
         return ANIRA_ERROR_INVALID_ARGUMENT;
     }
     *provider = static_cast<anira_provider>(ctx->provider);

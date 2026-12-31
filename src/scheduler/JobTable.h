@@ -383,6 +383,9 @@ struct JobRecord {
     /// the stamp until its run gives it back: SessionElement::PlanSlot::retain_chunk) and the
     /// model whose instance its inference claims (null: the session's own executor).
     uint32_t m_plan = 0;
+    /// The job's stream (JobStream's epoch, #351), which a loss of the job names. Written by the
+    /// submitter, read by the job's windows and its end.
+    uint32_t m_stream_epoch = 0;
     SessionElement::PlanSlot* m_plan_slot = nullptr;
     engine::Loaded* m_model = nullptr;
     /// Whether the job continues the handler's stream (ANIRA_JOB_STREAM_CONTINUE) or starts one:
@@ -394,6 +397,9 @@ struct JobRecord {
     /// completes no window (m_no_window, read by ticket_info too) runs no inference: one window
     /// that ends DONE.
     bool m_feeds_stream = false;
+    /// Whether the job's first window's chunk carries the break bit as submitted (its stream's
+    /// restart, or a restarting job before it that had no window; #351).
+    bool m_window_bit = false;
     std::atomic<bool> m_no_window{false};
     /// The job's place in its stream for the host (anira_ticket_info.sequence, .discontinuity;
     /// D9): the index of its first window in its stream (0 for a job that is its own stream) and

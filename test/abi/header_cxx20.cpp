@@ -290,6 +290,13 @@ static_assert(
     noexcept(std::declval<const anira::EngineContext&>().own_executor()) &&
     noexcept(std::declval<const anira::EngineContext&>().inputs()) &&
     noexcept(std::declval<const anira::EngineContext&>().outputs()));
+// The chunk's continuity (D32), one typed record from either context.
+static_assert(std::is_same_v<decltype(std::declval<const anira::EngineContext&>().continuity()),
+                             anira::Continuity>);
+static_assert(std::is_same_v<decltype(std::declval<const anira::ProcessorContext&>().continuity()),
+                             anira::Continuity>);
+static_assert(noexcept(std::declval<const anira::EngineContext&>().continuity()));
+static_assert(noexcept(std::declval<const anira::ProcessorContext&>().continuity()));
 // Every per-inference virtual of the Prepared is noexcept; init and load of the registration
 // and prepare of the Loaded are not.
 static_assert(

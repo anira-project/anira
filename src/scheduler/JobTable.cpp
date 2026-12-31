@@ -1054,7 +1054,19 @@ bool JobTable::run_window(SessionElement& session,
     // The chunk's continuity (D32): the window's index in its stream; a break ahead of the first
     // window of a job whose stream restarted behind a broken one.
     chunk.m_sequence = record.m_sequence.load(std::memory_order::relaxed) + window;
-    chunk.m_discontinuity = window == 0 && record.m_discontinuity.load(std::memory_order::relaxed);
+    // The job's first window carries the break bit where its stream restarted, and reports a
+    // loss of its stream that no job reported yet (a job lost while this one was on the run
+    // list: the stream goes on, its history kept; D9).
+    bool discontinuity = false;
+    if (window == 0) {
+        discontinuity = record.m_window_bit;
+        if (record.m_feeds_stream && m_stream != nullptr &&
+            m_stream->take_loss(record.m_stream_epoch)) {
+            record.m_discontinuity.store(true, std::memory_order::relaxed);
+            discontinuity = true;
+        }
+    }
+    chunk.m_discontinuity = discontinuity;
     // The job's stream stamp, taken by its first window to run (stream_for()): a NEW job's starts
     // the declared state, a stateful engine and the processor over at its inference, a CONTINUE
     // job's carries them. A stateful session's jobs start one at a time in submit order (and its
@@ -1440,9 +1452,9 @@ void JobTable::end_job(uint32_t slot, bool wake) noexcept {
     // A continued job that lost its samples (cancelled, failed) breaks its stream: the next
     // continued submit restarts it with zero history and reports it (D5, D9). A quiesce takes the
     // stream with the table.
-    if (status != ANIRA_TICKET_DONE && error != JobError::Quiesced && record.m_feeds_stream &&
-        m_stream != nullptr) {
-        m_stream->mark_broken();
+    if ((status == ANIRA_TICKET_CANCELLED || status == ANIRA_TICKET_FAILED) &&
+        error != JobError::Quiesced && record.m_feeds_stream && m_stream != nullptr) {
+        m_stream->note_loss(record.m_stream_epoch);
     }
     if (status == ANIRA_TICKET_DONE) {
         // Every output's extent; a Streamed destination's tail past the stream (a head trim

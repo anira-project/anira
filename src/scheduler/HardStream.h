@@ -352,7 +352,7 @@ public:
     /// dropped under overload, a chunk whose pre_process failed or that found no room on the run
     /// list). Plain fields of the driver thread, as the others here.
     uint32_t m_chunk_sequence = 0;
-    bool m_broken = false;
+    bool m_discontinuity = false;
     size_t m_pending_pull_samples = 0;  ///< Generator sessions only (!m_input_driven): samples of
                                         ///< the reference output the driver thread has demanded
                                         ///< that no submitted inference covers yet. Plain field,
