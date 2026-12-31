@@ -2282,8 +2282,9 @@ struct ContinuedRun {
     std::vector<size_t> m_extents;
 };
 
-/// Feeds `x` to the handler as continued jobs of `sizes` frames, the last one flushing, every job
-/// with head trim `trim` (which the stream's first job's sets), one input buffer for every job
+/// Feeds `x` to the handler as continued jobs of `sizes` frames, the last one flushing, the first
+/// with head trim `trim` and every later one with another (the stream's first job's holds), one
+/// input buffer for every job
 /// (overwritten as soon as a submit returns: the job's input was copied), each destination
 /// `spare` frames longer than its job. `wait_each`: each job ends before the next is submitted;
 /// else they are submitted back to back, windows of several in flight at once.
@@ -2297,8 +2298,9 @@ ContinuedRun run_continued(anira_handler* handler,
     const size_t channels = x.size();
     const size_t longest = *std::max_element(sizes.begin(), sizes.end());
     Aligned<float> in(channels * longest);
-    const Continued along({}, trim);
-    const Continued last(true, trim);
+    const Continued first({}, trim);
+    const Continued along({}, trim + 17);
+    const Continued last(true, trim + 17);
     struct Job {
         anira_ticket m_ticket = ANIRA_TICKET_INVALID;
         std::unique_ptr<Aligned<float>> m_out;
@@ -2329,7 +2331,9 @@ ContinuedRun run_continued(anira_handler* handler,
             submit_retrying(handler,
                             input,
                             frames_tensor(job.m_out->data(), channels, job.m_capacity, interleaved),
-                            j + 1 == sizes.size() ? last.m_options : along.m_options);
+                            j + 1 == sizes.size() ? last.m_options
+                            : j == 0              ? first.m_options
+                                                  : along.m_options);
         // The input was copied at submit: the buffer is the host's again.
         std::fill_n(in.data(), channels * longest, -7.0F);
         at += frames;
@@ -2474,7 +2478,8 @@ TEST(AbiJobStream, AStatefulModelsContinuedJobsMakeWhatOneNewJobMakes) {
     const std::vector<anira_backend_id> candidates = custom_candidates();
     Handler handler(context, stateful_filter_model(), candidates, {}, engine.engine());
     // A stateful model runs one window at a time: a continued job holds up to 3 of its hops.
-    const std::vector<size_t> sizes{7, 20, 3, 30, 0, 11, 36, 5};
+    // Its last job flushes with empty inputs: it adds nothing, it runs the rest.
+    const std::vector<size_t> sizes{7, 20, 3, 30, 0, 11, 36, 5, 0};
     size_t total = 0;
     for (const size_t size : sizes) { total += size; }
     const auto frames_of = [](size_t frames) { return static_cast<int64_t>(frames); };
@@ -2568,6 +2573,162 @@ TEST(AbiJobStream, AStatefulModelsContinuedJobsMakeWhatOneNewJobMakes) {
     for (size_t t = 0; t < total; ++t) {
         ASSERT_NEAR(behind[t], oracle[t] + 10.0F, 1.0e-4F) << "frame " << t;
     }
+}
+
+/// A model of two Streamed inputs, the anchor `in` (window 16, overlap 4) and `coarse`, which
+/// follows it at half its rate (window 8, overlap 2): output element j of a window at stream
+/// position p (a multiple of the hop 12) is in[p + j] + coarse[(p + j) / 2], each position's output
+/// a function of the inputs at that position alone, whatever the windows.
+class FollowerEngine : public GateEngine {
+public:
+    anira_status run(const anira_engine_ctx& ctx) noexcept override {
+        const float* x = anira_tensor_data_f32(&ctx.inputs[0]);
+        const float* c = anira_tensor_data_f32(&ctx.inputs[1]);
+        float* y = anira_tensor_data_f32(&ctx.outputs[0]);
+        if (x == nullptr || c == nullptr || y == nullptr) { return ANIRA_ERROR_INVALID_ARGUMENT; }
+        const auto hop = static_cast<size_t>(ctx.outputs[0].shape[1]);
+        const auto overlap = static_cast<size_t>(ctx.inputs[0].shape[1]) - hop;
+        const size_t coarse_overlap = static_cast<size_t>(ctx.inputs[1].shape[1]) - (hop / 2);
+        for (size_t j = 0; j < hop; ++j) { y[j] = x[overlap + j] + c[coarse_overlap + (j / 2)]; }
+        return ANIRA_OK;
+    }
+};
+
+ModelConfig follower_model() {
+    ModelConfig model = custom_model(2);
+    model.input(stream("in", 1, 16, 16, 4));
+    TensorSpec coarse = stream("coarse", 1, 8, 8, 2);
+    coarse.time_ratio(1, 2);
+    model.input(coarse);
+    TensorSpec out = stream("out", 1, 12, 12, 0);
+    out.time_ratio(1, 1);
+    model.output(out);
+    return model;
+}
+
+// A Streamed input that follows the anchor at a time ratio of its own has a ring of its own, read
+// at its positions (half the anchor's here): continued jobs of even sizes, the last flushing, make
+// what one NEW job over the concatenation makes. A continued job off its ratio's grid (an odd
+// extent) is ANIRA_ERROR_CONFIG, and one whose follower is empty beside a filled anchor
+// ANIRA_ERROR_INVALID_ARGUMENT, no ticket either.
+TEST(AbiJobStream, AFollowerAtItsOwnRateCarriesItsHistory) {
+    const Context context;
+    FollowerEngine engine;
+    const std::vector<anira_backend_id> candidates = custom_candidates();
+    Handler handler(context, follower_model(), candidates, {}, engine.engine());
+    ASSERT_EQ(handler.prepare(async_contract(2)), ANIRA_OK) << handler.m_err.message;
+    const std::vector<size_t> sizes{6, 14, 0, 30, 2, 20, 8};
+    size_t total = 0;
+    for (const size_t size : sizes) { total += size; }
+    const auto frames_of = [](size_t frames) { return static_cast<int64_t>(frames); };
+    Aligned<float> x(total);
+    Aligned<float> c(total / 2);
+    for (size_t i = 0; i < total; ++i) { x[i] = sample(i); }
+    for (size_t i = 0; i < total / 2; ++i) { c[i] = sample(i + 500); }
+    const auto submit_two = [&](const anira_tensor& in,
+                                const anira_tensor& coarse,
+                                const anira_tensor& out,
+                                const anira_job_options* options,
+                                anira_status* status) {
+        const std::array<anira_tensor, 2> inputs{in, coarse};
+        anira_ticket ticket = ANIRA_TICKET_INVALID;
+        *status = anira_handler_submit(handler.m_handler,
+                                       inputs.data(),
+                                       2,
+                                       &out,
+                                       1,
+                                       options,
+                                       -1.0,
+                                       nullptr,
+                                       &ticket);
+        return ticket;
+    };
+    // The oracle: one NEW job, flushed.
+    Aligned<float> whole(total);
+    anira_status status = ANIRA_OK;
+    const Options flushed(0, true);
+    const anira_ticket oracle = submit_two(host(x.data(), {1, frames_of(total)}),
+                                           host(c.data(), {1, frames_of(total / 2)}),
+                                           host(whole.data(), {1, frames_of(total)}),
+                                           flushed.m_options,
+                                           &status);
+    ASSERT_EQ(status, ANIRA_OK);
+    ASSERT_EQ(wait_ended(handler.m_handler, oracle), ANIRA_TICKET_DONE);
+    anira_handler_ticket_close(handler.m_handler, oracle);
+    for (size_t t = 0; t < total; ++t) {
+        ASSERT_EQ(whole[t], x[t] + c[t / 2]) << "the oracle, frame " << t;
+    }
+    // The stream, one job at a time.
+    const Continued along;
+    const Continued last(true);
+    Aligned<float> out(30 + 24);
+    std::vector<float> stream;
+    size_t at = 0;
+    for (size_t j = 0; j < sizes.size(); ++j) {
+        const size_t frames = sizes[j];
+        const anira_tensor in = frames == 0 ? empty_tensor() : host(&x[at], {1, frames_of(frames)});
+        const anira_tensor coarse =
+            frames == 0 ? empty_tensor() : host(&c[at / 2], {1, frames_of(frames / 2)});
+        const anira_ticket ticket =
+            submit_two(in,
+                       coarse,
+                       host(out.data(), {1, frames_of(frames + 24)}),
+                       j + 1 == sizes.size() ? last.m_options : along.m_options,
+                       &status);
+        ASSERT_EQ(status, ANIRA_OK) << "job " << j;
+        ASSERT_EQ(wait_ended(handler.m_handler, ticket), ANIRA_TICKET_DONE);
+        const size_t extent = output_extent(handler.m_handler, ticket);
+        for (size_t t = 0; t < extent; ++t) { stream.push_back(out[t]); }
+        anira_handler_ticket_close(handler.m_handler, ticket);
+        at += frames;
+    }
+    ASSERT_EQ(stream.size(), total);
+    for (size_t t = 0; t < total; ++t) { ASSERT_EQ(stream[t], whole[t]) << "frame " << t; }
+    // Off the follower's grid, and a follower left out beside a filled anchor.
+    EXPECT_EQ(submit_two(host(x.data(), {1, 7}),
+                         host(c.data(), {1, 4}),
+                         host(out.data(), {1, 30}),
+                         along.m_options,
+                         &status),
+              ANIRA_TICKET_INVALID);
+    EXPECT_EQ(status, ANIRA_ERROR_CONFIG) << "an odd extent";
+    EXPECT_EQ(submit_two(host(x.data(), {1, 8}),
+                         empty_tensor(),
+                         host(out.data(), {1, 30}),
+                         along.m_options,
+                         &status),
+              ANIRA_TICKET_INVALID);
+    EXPECT_EQ(status, ANIRA_ERROR_INVALID_ARGUMENT) << "an empty follower";
+}
+
+// A continued job's Streamed input of another dtype than its spec's (which a processor that fills
+// pre_process may convert for a NEW job) is ANIRA_ERROR_CONFIG: the ring holds the spec's; and a
+// stretch of another rank is ANIRA_ERROR_CONFIG as a NEW job's is.
+TEST(AbiJobStream, SubmitRefusesAContinuedInputOfAnotherDtypeOrRank) {
+    const Context context;
+    anira_processor_desc desc = ANIRA_PROCESSOR_DESC_INIT;
+    desc.pre_process = &super_pre;
+    const Rig rig(context, filter_model(16, 4), async_contract(1), 1, std::span(&desc, 1));
+    ASSERT_EQ(rig.m_status, ANIRA_OK) << rig.m_handler.m_err.message;
+    Aligned<int16_t> words(24);
+    Aligned<float> floats(24);
+    Aligned<float> out(48);
+    const Continued along;
+    anira_status status = ANIRA_OK;
+    EXPECT_EQ(submit(rig.get(),
+                     host(words.data(), {1, 24}, ANIRA_DTYPE_I16),
+                     host(out.data(), {1, 48}),
+                     along.m_options,
+                     &status),
+              ANIRA_TICKET_INVALID);
+    EXPECT_EQ(status, ANIRA_ERROR_CONFIG) << "another dtype";
+    EXPECT_EQ(submit(rig.get(),
+                     host(floats.data(), {24}),
+                     host(out.data(), {1, 48}),
+                     along.m_options,
+                     &status),
+              ANIRA_TICKET_INVALID);
+    EXPECT_EQ(status, ANIRA_ERROR_CONFIG) << "another rank";
 }
 
 // The rings hold what the jobs ahead may read: with the inference held, continued jobs of a hop
@@ -2714,7 +2875,6 @@ TEST(AbiJobStream, AContinuedJobPastItsDestinationsCapacityFails) {
     const Rig rig(context, filter_model(16, 4), async_contract(1));
     ASSERT_EQ(rig.m_status, ANIRA_OK) << rig.m_handler.m_err.message;
     const Channels x = signal_of(1, 48);
-    const std::vector<float> want = filtered(x.front(), 4);
     Aligned<float> in(24);
     Aligned<float> out(30);
     std::fill_n(out.data(), 30, -1.0F);
@@ -2730,13 +2890,13 @@ TEST(AbiJobStream, AContinuedJobPastItsDestinationsCapacityFails) {
         << error.message;
     for (size_t t = 0; t < 30; ++t) { ASSERT_EQ(out[t], -1.0F) << "nothing written, frame " << t; }
     anira_handler_ticket_close(rig.get(), short_job);
-    // The next job's windows read the failed one's elements as their history.
+    // The stream goes on behind it (what its windows read is #351's: a restart with zero
+    // history; not pinned here).
     pack(x, 24, 24, false, in.data());
     const anira_ticket next =
         submit(rig.get(), host(in.data(), {1, 24}), host(out.data(), {1, 30}), along.m_options);
     ASSERT_EQ(wait_ended(rig.get(), next), ANIRA_TICKET_DONE);
-    ASSERT_EQ(output_extent(rig.get(), next), 24U);
-    for (size_t t = 0; t < 24; ++t) { ASSERT_EQ(out[t], want[24 + t]) << "frame " << t; }
+    EXPECT_EQ(output_extent(rig.get(), next), 24U);
     anira_handler_ticket_close(rig.get(), next);
 }
 
@@ -2898,9 +3058,9 @@ TEST(AbiJobStream, AContinuedJobOfAnOutputAnchorWithAStreamedInputIsNotSupported
     anira_handler_ticket_close(rig.get(), ticket);
 }
 
-// Continued submits from two threads at once: one feeds the stream at a time, the other is
-// refused ANIRA_ERROR_CONCURRENT_CALL (or, the ring full, ANIRA_ERROR_CAPACITY), no ticket;
-// every accepted job ends DONE.
+// Continued submits from two threads at once, NEW ones on a third: one feeds the stream at a
+// time, the other is refused ANIRA_ERROR_CONCURRENT_CALL (or, the ring full,
+// ANIRA_ERROR_CAPACITY), no ticket; every accepted job ends DONE.
 TEST(AbiJobStream, ConcurrentContinuedSubmitsFeedTheStreamOneAtATime) {
     const Context context;
     const Rig rig(context, filter_model(16, 4), async_contract(2));
@@ -2931,9 +3091,32 @@ TEST(AbiJobStream, ConcurrentContinuedSubmitsFeedTheStreamOneAtATime) {
             }
         }
     };
+    // NEW jobs on a third thread reuse the ticket slots the stream's look reads, and end its
+    // stream now and then.
+    std::atomic<bool> feeding{true};
+    std::thread news([&] {
+        Aligned<float> in(24);
+        Aligned<float> out(24);
+        while (feeding.load()) {
+            anira_status status = ANIRA_OK;
+            const anira_ticket ticket = submit(rig.get(),
+                                               host(in.data(), {1, 24}),
+                                               host(out.data(), {1, 24}),
+                                               nullptr,
+                                               &status);
+            if (status != ANIRA_OK) {
+                EXPECT_EQ(status, ANIRA_ERROR_CAPACITY) << anira_status_string(status);
+                continue;
+            }
+            EXPECT_EQ(wait_ended(rig.get(), ticket), ANIRA_TICKET_DONE);
+            anira_handler_ticket_close(rig.get(), ticket);
+        }
+    });
     std::thread other(feed, 100);
     feed(0);
     other.join();
+    feeding.store(false);
+    news.join();
     EXPECT_GT(accepted.load(), 0);
     RecordProperty("concurrent_refusals", concurrent.load());
 }
