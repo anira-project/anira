@@ -187,10 +187,63 @@ int main() {
         bool exact = true;
         anira_handler* const h = handler.native();
 
-        // Reaps the jobs that ended, earliest end first (ended() is nonblocking, so the audio
-        // thread of a host may look as well): each job's levels go into the stream from its first
-        // window's index (its ticket's sequence), then its ticket is closed. Returns how many.
-        const auto reap = [&]() {
+        // One loop feeds the blocks and collects what ended, while a block is left or a job is
+        // open. Each pass submits the next block, then reaps the jobs that ended.
+        std::vector<float> block(static_cast<size_t>(k_longest_block));
+        int64_t at = 0;
+        size_t job = 0;
+        int refusals = 0;  // in a row: a stream that never drains fails the example, not hangs it
+        while (job < destinations.size() || handler.job_counts().open > 0) {
+            if (job < destinations.size()) {
+                const int64_t size = std::min(k_blocks.at(job % k_blocks.size()), length - at);
+                std::copy_n(file.begin() + at, size, block.begin());
+                const std::array<int64_t, 2> in_shape = {1, size};
+                const std::array<int64_t, 2> out_shape = {
+                    1,
+                    static_cast<int64_t>(destinations[job].size())};
+                const anira::Tensor in =
+                    anira::Tensor::from_host(block.data(), ANIRA_DTYPE_F32, in_shape);
+                const anira::Tensor out =
+                    anira::Tensor::from_host(destinations[job].data(), ANIRA_DTYPE_F32, out_shape);
+                const anira_job_options* options =
+                    job + 1 == destinations.size() ? last.native() : along.native();
+
+                // The C entry, nonblocking: what a host's audio thread calls. The job's user data
+                // names its destination.
+                anira_ticket ticket = ANIRA_TICKET_INVALID;
+                const anira_status status = anira_handler_submit(h,
+                                                                 &in,
+                                                                 1,
+                                                                 &out,
+                                                                 1,
+                                                                 options,
+                                                                 -1.0,
+                                                                 &destinations[job],
+                                                                 &ticket);
+                if (status == ANIRA_OK) {
+                    at += size;  // the block was copied: the buffer is free for the next one
+                    ++job;
+                    refusals = 0;
+                } else if (status == ANIRA_ERROR_CAPACITY && ++refusals < 1000) {
+                    // Back-pressure: the stream's ring still holds what the jobs ahead read, or
+                    // every ticket is open. Wait for an end (at once while an ended ticket is
+                    // open); the next pass reaps it and submits the block again. (A host's audio
+                    // thread would not wait: it would keep the block for its next call.)
+                    static_cast<void>(handler.wait_ended(10.0));
+                } else {
+                    std::cerr << "anira: submit refused the block at sample " << at << ": "
+                              << anira_status_string(status) << '\n';
+                    return EXIT_FAILURE;
+                }
+            } else if (handler.wait_ended(10000.0) == ANIRA_TIMEOUT) {
+                // Every block is in, and the jobs still running had 10 s to end.
+                std::cerr << "anira: no job ended within 10 s\n";
+                return EXIT_FAILURE;
+            }
+
+            // The jobs that ended, earliest end first (ended() is nonblocking: any thread may
+            // look). Each job's levels go into the stream from its first window's index, its
+            // ticket's sequence; then its ticket is closed.
             std::array<anira_ticket, 16> ended{};
             uint32_t count = 0;
             static_cast<void>(handler.ended(ended, count));  // ANIRA_INCOMPLETE: the rest later
@@ -216,64 +269,6 @@ int main() {
                 idle_jobs += info.chunks == 0U ? 1U : 0U;
                 static_cast<void>(anira_handler_ticket_close(h, ended.at(i)));
             }
-            return count;
-        };
-
-        std::vector<float> block(static_cast<size_t>(k_longest_block));
-        int64_t at = 0;
-        for (size_t job = 0; job < destinations.size(); ++job) {
-            const int64_t size = std::min(k_blocks.at(job % k_blocks.size()), length - at);
-            std::copy_n(file.begin() + at, size, block.begin());
-            const std::array<int64_t, 2> in_shape = {1, size};
-            const std::array<int64_t, 2> out_shape = {
-                1,
-                static_cast<int64_t>(destinations[job].size())};
-            const anira::Tensor in =
-                anira::Tensor::from_host(block.data(), ANIRA_DTYPE_F32, in_shape);
-            const anira::Tensor out =
-                anira::Tensor::from_host(destinations[job].data(), ANIRA_DTYPE_F32, out_shape);
-            const anira_job_options* options =
-                job + 1 == destinations.size() ? last.native() : along.native();
-
-            // The C entry, nonblocking: what a host's audio thread calls. The job's user data
-            // names its destination.
-            anira_ticket ticket = ANIRA_TICKET_INVALID;
-            anira_status status = anira_handler_submit(h,
-                                                       &in,
-                                                       1,
-                                                       &out,
-                                                       1,
-                                                       options,
-                                                       -1.0,
-                                                       &destinations[job],
-                                                       &ticket);
-            while (status == ANIRA_ERROR_CAPACITY) {
-                // Back-pressure: the stream's ring still holds what the jobs ahead read, or every
-                // ticket is open. Collect what ended, wait for an end, submit the block again. (A
-                // host's audio thread would not wait: it would keep the block for the next call.)
-                if (reap() == 0) { static_cast<void>(handler.wait_ended(10.0)); }
-                status = anira_handler_submit(h,
-                                              &in,
-                                              1,
-                                              &out,
-                                              1,
-                                              options,
-                                              -1.0,
-                                              &destinations[job],
-                                              &ticket);
-            }
-            if (status != ANIRA_OK) {
-                std::cerr << "anira: submit refused the block at sample " << at << ": "
-                          << anira_status_string(status) << '\n';
-                return EXIT_FAILURE;
-            }
-            at += size;  // the block was copied: the buffer is free for the next one
-            reap();
-        }
-        // The jobs still running: wait for each to end and collect it.
-        while (handler.job_counts().open > 0) {
-            static_cast<void>(handler.wait_ended(1000.0));
-            reap();
         }
 
         std::cout << "the file: " << length << " samples at " << k_rate / 1000.0 << " kHz, "

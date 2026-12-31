@@ -194,18 +194,25 @@ Benchmarks, minimal inference, C
   latency is 0. It streams the grid's blocks in any order, prints the windows each call ran and
   the warm-up's three points, and fails unless every block comes back at once, unchanged but
   for the gain; the examples legs of CI run it on Linux, macOS and Windows, shared and static.
-- ``examples/async-stream/`` (target ``async-stream``): continued streams of an Async handler
-  (:ref:`usage-async-continued`). A level meter of the example's own (a window of 1024 samples, an
-  overlap of 512, one RMS level per hop of 512; its engine needs no model file) renders a file,
-  here two seconds the example generates, twice: as one ``NEW`` job, and as continued jobs of the
-  block sizes a host passes (37 to 2048 samples, the contract's ``host_block_max``), submitted
-  through the nonblocking C entry from one reused buffer, the last flushing the stream's tail. It
-  reaps the jobs with ``ended()``, puts each job's levels at its ticket's ``sequence``, prints a
-  coarse meter and fails unless the two renders are equal, level for level; the examples legs of
-  CI run it beside the per-call windows example.
 - ``test/contracts/install/main_c.c`` (``consumer_c``): a C host against the installed package, a
   registered engine, a handler prepared on the defaults, every plan's figure, factor and verdict
   printed, one block through ``anira_handler_process``.
+
+.. _examples-async:
+
+Async: a continued stream
+-------------------------
+
+``examples/async-stream/`` (target ``async-stream``) feeds an Async handler a stream in blocks as
+continued jobs (:ref:`usage-async-continued`). A level meter of the example's own (a window of 1024
+samples, an overlap of 512, one RMS level per hop of 512; its engine needs no model file) renders a
+file, here two seconds the example generates, twice: as one ``NEW`` job, and as continued jobs of
+the block sizes a host passes (37 to 2048 samples, the contract's ``host_block_max``), submitted
+through the nonblocking C entry from one reused buffer, the last flushing the stream's tail. One
+loop submits the blocks and reaps the jobs that ended with ``ended()``, putting each job's levels
+at its ticket's ``sequence``; the example prints a coarse meter and fails unless the two renders
+are equal, level for level. The examples legs of CI run it on Linux, macOS and Windows, shared and
+static, beside the per-call windows example.
 
 .. _examples-web:
 
