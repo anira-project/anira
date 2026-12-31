@@ -61,9 +61,10 @@ the tests by ``extras/models/model_files.h``:
      - the default fill
 
 For the tests, ``model-pool/`` also holds an ONNX model per dtype anira names and a TFLite model with
-quantised int8 I/O. The contract files run the defaults (a measured budget, ``UNTIL_STABLE``), so a
-model's latency depends on the machine (:ref:`latency-measured`). Every example loads a model in a
-few lines:
+quantised int8 I/O. The Hard contract files run the defaults (a measured budget, ``UNTIL_STABLE``), so
+a model's latency depends on the machine (:ref:`latency-measured`); ``tiny_image.contract.json`` is
+an Async contract on its defaults, which a handler prepares as it is (``handler.prepare(contract)``).
+Every example loads a model in a few lines:
 
 .. code-block:: cpp
 
@@ -203,9 +204,11 @@ Benchmarks, minimal inference, C
   LibTorch): an offline render under an Async contract (:ref:`usage-processing-jobs`). A whole
   buffer of 96000 samples through RAVE funk drum as one job, its windows run one at a time (a
   stateful model), the head trim ``-1`` dropping the model's 2048 samples of latency and the tail
-  flush rendering the last ones. It prints the progress from the ticket's info while it waits and
-  fails unless the job ends ``DONE`` with every window done and the destination rendered; the
-  shared examples legs of CI run it (the static builds have no LibTorch).
+  flush rendering the last ones. It prints the model's latency (its output spec's), the progress
+  from the ticket's info while it waits and the windows anira staged (:ref:`usage-edges-jobs`), and
+  fails unless the job ends ``DONE`` with every window done, every sample finite and the
+  destination's last 2048 samples rendered (without the flush they stay zeros); the shared
+  examples legs of CI run it (the static builds have no LibTorch).
 - ``examples/minimal-inference/async-image/`` (target ``minimal-async-image``, built with ONNX
   Runtime): one image through TinyImageNetwork as one Buffer job (:ref:`usage-edges-jobs`), its
   tensors from ``allocate_input`` and ``allocate_output``, the destination in the model's output

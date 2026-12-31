@@ -475,9 +475,10 @@ streaming model, RAVE funk drum, as one job. Its tensors have the spec's rank, `
 the destination as long as the input. anira cuts the job into the model's 2048-sample windows and
 writes each window's output into the destination. The job holds the whole stream, so no buffering
 latency is added; the head trim ``-1`` drops the model's own (the 2048 samples by which RAVE's
-output lags its input), so output sample n answers input sample n, and the tail flush renders the
-last 2048 samples past the input's end (:ref:`usage-async-windows`). The host reads the progress
-from the ticket while it waits:
+output lags its input), so output sample n answers input sample n, and the tail flush runs the
+stream 2048 samples past the input's end, on zeros, so the destination's last 2048 samples are
+rendered instead of left zeros (:ref:`usage-async-windows`). The host reads the progress from the
+ticket while it waits:
 
 .. code-block:: cpp
 
