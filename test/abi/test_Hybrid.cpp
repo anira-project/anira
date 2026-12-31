@@ -543,7 +543,13 @@ public:
     explicit OfferSeam(std::function<void()> seam) : m_seam(std::move(seam)) {
         RunList::set_pick_seam(&call, this);
     }
-    ~OfferSeam() { RunList::set_pick_seam(nullptr, nullptr); }
+    /// Removed while the handler's threads may still pick (the object dies ahead of its test's
+    /// handler): behind the removal a grace period ends every pick that loaded the seam, so none
+    /// calls into this object once it is gone (#340).
+    ~OfferSeam() {
+        RunList::set_pick_seam(nullptr, nullptr);
+        anira::Core::synchronize_run_lists();
+    }
     OfferSeam(const OfferSeam&) = delete;
     OfferSeam& operator=(const OfferSeam&) = delete;
     OfferSeam(OfferSeam&&) = delete;

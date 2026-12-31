@@ -829,6 +829,14 @@ uint32_t Core::num_realtime_units() {
 #endif
 }
 
+void Core::synchronize_run_lists() {
+    void* existing = s_state.load(std::memory_order_acquire);
+    if (existing == nullptr) { return; }
+    State& state = *static_cast<State*>(existing);
+    state.m_lists.m_realtime.synchronize();
+    state.m_lists.m_normal.synchronize();
+}
+
 uint32_t Core::num_realtime_wake_calls() {
 #ifdef __EMSCRIPTEN__
     return 0;

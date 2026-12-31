@@ -309,9 +309,11 @@ private:
 TEST(AbiJobVariantChange, ARemovalWithABacklogOfFiftyReturnsAfterOneInference) {
     constexpr int k_backlog = 50;
     constexpr int k_others = 5;
+    // Ahead of the handler: a job's on_end may run after a wait saw its end, until the
+    // handler's destroy returns (anira_job_options_set_on_end), #340.
+    Wakes wakes;
     Rig rig(/*parallel=*/1, /*max_tickets=*/64);
     ASSERT_EQ(rig.m_status, ANIRA_OK) << rig.m_message;
-    Wakes wakes;
     const Options removed_variant(1U, &wakes);
     const Options selected(std::nullopt, &wakes);
 
@@ -411,9 +413,11 @@ TEST(AbiJobVariantChange, ARemovalWithABacklogOfFiftyReturnsAfterOneInference) {
 // once, without a wake; the other variant's job behind them runs. The removal waits for the one
 // window alone.
 TEST(AbiJobVariantChange, ARemovalCutsAStreamedJobBehindItsWindowInFlight) {
+    // Ahead of the handler: a job's on_end may run after a wait saw its end, until the
+    // handler's destroy returns (anira_job_options_set_on_end), #340.
+    Wakes wakes;
     Rig rig(/*parallel=*/1, /*max_tickets=*/8, ANIRA_SCHEDULING_REALTIME, k_hop);
     ASSERT_EQ(rig.m_status, ANIRA_OK) << rig.m_message;
-    Wakes wakes;
     const Options removed_variant(1U, &wakes);
     const Options selected(std::nullopt, &wakes);
 
@@ -588,9 +592,11 @@ TEST(AbiJobVariantChange, ALossAheadOfAReportOfItsStreamIsNotReportedAgain) {
 // waits for its window in flight, behind which the job ends CANCELLED with the host's ANIRA_OK
 // ("cancelled"), not the removal's NOT_FOUND, woken there, its first window written and none after.
 TEST(AbiJobVariantChange, ARemovalKeepsTheHostsCancelOfAStreamedJobInFlight) {
+    // Ahead of the handler: a job's on_end may run after a wait saw its end, until the
+    // handler's destroy returns (anira_job_options_set_on_end), #340.
+    Wakes wakes;
     Rig rig(/*parallel=*/1, /*max_tickets=*/8, ANIRA_SCHEDULING_REALTIME, k_hop);
     ASSERT_EQ(rig.m_status, ANIRA_OK) << rig.m_message;
-    Wakes wakes;
     const Options removed_variant(1U, &wakes);
     rig.m_engine.m_gate_open.store(false);
     rig.m_engine.m_gated_factor.store(k_removed_factor);
@@ -692,9 +698,11 @@ TEST(AbiJobVariantChange, OtherVariantsJobsRunWhileTheRemovalWaits) {
 // ANIRA_ERROR_EXTENSION_UNCONSUMED, as its start would have ended each; a job the removal is the
 // first to end ends CANCELLED with ANIRA_ERROR_NOT_FOUND. None of them runs or is woken.
 TEST(AbiJobVariantChange, ARemovalKeepsAQueuedJobsFirstCause) {
+    // Ahead of the handler: a job's on_end may run after a wait saw its end, until the
+    // handler's destroy returns (anira_job_options_set_on_end), #340.
+    Wakes wakes;
     Rig rig(/*parallel=*/1, /*max_tickets=*/16);
     ASSERT_EQ(rig.m_status, ANIRA_OK) << rig.m_message;
-    Wakes wakes;
     const Options removed_variant(1U, &wakes);
     // The variant's options with an extension nothing consumes beside the variant's choice.
     anira_job_options* unconsumed = nullptr;

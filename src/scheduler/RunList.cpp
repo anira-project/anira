@@ -163,6 +163,13 @@ void RunList::note_offer_dropped() noexcept {
 void RunList::set_pick_seam(void (*seam)(void* context, PickSeamPoint point),
                             void* context) noexcept {
 #ifdef ANIRA_TEST_SEAMS
+    // A removal clears the seam alone: a pick that loaded the old seam ahead of it loads its
+    // context behind it (pick_seam's two loads), so the context stays, and the remover's grace
+    // period (Core::synchronize_run_lists) ends that pick before what it names dies.
+    if (seam == nullptr) {
+        s_pick_seam.store(nullptr, std::memory_order::release);
+        return;
+    }
     s_pick_context.store(context, std::memory_order::release);
     s_pick_seam.store(seam, std::memory_order::release);
 #else
@@ -174,6 +181,11 @@ void RunList::set_pick_seam(void (*seam)(void* context, PickSeamPoint point),
 void RunList::set_scan_seam(void (*seam)(void* context, const SessionElement& session),
                             void* context) noexcept {
 #ifdef ANIRA_TEST_SEAMS
+    // As set_pick_seam: a removal clears the seam alone and keeps the context.
+    if (seam == nullptr) {
+        s_scan_seam.store(nullptr, std::memory_order::release);
+        return;
+    }
     s_scan_context.store(context, std::memory_order::release);
     s_scan_seam.store(seam, std::memory_order::release);
 #else

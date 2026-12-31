@@ -1315,3 +1315,71 @@ TEST(RunList, EveryChunkIsTakenOnceUnderManyPickersAndPushers) {
     EXPECT_EQ(model->free_instances(), 2U);
     for (const auto& session : sessions) { list.remove(session->session()); }
 }
+
+namespace {
+
+/// A pick seam that holds the pick inside it at Chosen until released (HeldSeam).
+struct HeldSeam {
+    std::atomic<bool> m_entered{false};
+    std::atomic<bool> m_release{false};
+    std::atomic<int> m_calls{0};
+};
+
+/// Whether a seam was ever called without its context (a removal that cleared it under a pick).
+std::atomic<bool> g_seam_without_context{false};
+
+void hold_in_the_seam(void* context, RunList::PickSeamPoint point) {
+    if (context == nullptr) {
+        g_seam_without_context.store(true);
+        return;
+    }
+    if (point != RunList::PickSeamPoint::Chosen) { return; }
+    auto& held = *static_cast<HeldSeam*>(context);
+    held.m_calls.fetch_add(1);
+    held.m_entered.store(true);
+    while (!held.m_release.load()) { std::this_thread::sleep_for(std::chrono::microseconds(50)); }
+}
+
+}  // namespace
+
+// A pick seam removed while a pick runs it (#340: the hybrid test's seam died ahead of its
+// handler, whose threads still picked): the removal keeps the context the pick reads, and a grace
+// period behind it waits for that pick to leave the seam, so what the context names may die
+// behind it; a pick behind the removal calls no seam.
+TEST(RunList, ASeamRemovedWhileAPickRunsItIsWaitedForByTheGracePeriod) {
+    const StandIn session(10, 2);
+    ASSERT_TRUE(session.push(0, 900));
+    ASSERT_TRUE(session.push(1, 901));
+    RunList list;
+    const RunList::Reader reader = list.acquire_reader();
+    list.add(session.session());
+    g_seam_without_context.store(false);
+    HeldSeam held;
+    RunList::set_pick_seam(&hold_in_the_seam, &held);
+    Taken first;
+    std::thread picker([&list, &reader, &first] { EXPECT_TRUE(list.take(reader, first)); });
+    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (!held.m_entered.load() && std::chrono::steady_clock::now() < until) {
+        std::this_thread::sleep_for(std::chrono::microseconds(50));
+    }
+    ASSERT_TRUE(held.m_entered.load()) << "the pick never reached the seam";
+    RunList::set_pick_seam(nullptr, nullptr);
+    std::atomic<bool> synchronized{false};
+    std::thread grace([&list, &synchronized] {
+        list.synchronize();
+        synchronized.store(true);
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    EXPECT_FALSE(synchronized.load()) << "the grace period ended with a pick inside the seam";
+    held.m_release.store(true);
+    grace.join();
+    picker.join();
+    EXPECT_TRUE(synchronized.load());
+    give_back(first);
+    Taken second;
+    ASSERT_TRUE(list.take(reader, second));
+    give_back(second);
+    EXPECT_EQ(held.m_calls.load(), 1) << "a pick behind the removal called the seam";
+    EXPECT_FALSE(g_seam_without_context.load()) << "a seam ran without its context";
+    list.remove(session.session());
+}
