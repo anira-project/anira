@@ -1134,11 +1134,12 @@ ANIRA_API void ANIRA_CALL anira_handler_destroy(anira_handler* handler) ANIRA_NO
  *         the contract, the model or a spec that this build does not know or nothing consumes;
  *         ANIRA_ERROR_NO_SUCH_FILE, ANIRA_ERROR_MODEL_LOAD or ANIRA_ERROR_ENGINE when a model
  *         does not load; ANIRA_ERROR_ENGINE when an inference of the warm-up pass fails,
- *         ANIRA_ERROR_INVALID_STATE when a warm-up finds no inference thread inside its loop or
- *         an inference of it does not complete within 10 s; ANIRA_ERROR_EDGE_UNREACHABLE when
- *         no plan is within the contract's edge cost, every dropped plan's slots named in the
- *         message; the status a processor's prepare function returned;
- *         ANIRA_ERROR_INVALID_STATE while an audio node streams through the handler
+ *         ANIRA_ERROR_INVALID_STATE when a warm-up finds no inference thread inside its loop
+ *         that takes the handler's class of work, or (a Hard handler's) an inference of it does
+ *         not complete within 10 s (an Async handler's pass has no time limit);
+ *         ANIRA_ERROR_EDGE_UNREACHABLE when no plan is within the contract's edge cost, every
+ *         dropped plan's slots named in the message; the status a processor's prepare function
+ *         returned; ANIRA_ERROR_INVALID_STATE while an audio node streams through the handler
  *         (WebAssembly: its render callback may be inside a process call; re-prepare through
  *         anira_em_audio_node_prepare), and when called from inside a callback of a control
  *         entry of the same handler, or from inside a driver-thread entry of it (a processor's

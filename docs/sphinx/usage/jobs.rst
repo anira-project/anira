@@ -299,9 +299,13 @@ The prepare never fails for slowness: a deadline one window cannot meet prepares
 ``ANIRA_RT_NOT_REALTIME``, and the log says so at Warning. A **dynamic** plan, whose jobs set their
 extents, gets no figure: its rows stay ``ANIRA_RT_UNMEASURED`` (a Warning says why), and its
 jobs are cancelled at chunk boundaries only, never at admission. Without a contract deadline
-nothing is measured. The pass needs a running thread that takes the handler's class of work
-(``ANIRA_ERROR_INVALID_STATE`` without one), and on WebAssembly ``await context.ready()`` first, as
-every measuring prepare does; it waits as long as an inference takes, with no time limit.
+nothing is measured. The pass needs a thread inside its loop that takes the handler's class of
+work (``ANIRA_ERROR_INVALID_STATE`` at once without one), and on WebAssembly ``await
+context.ready()`` first, as every measuring prepare does; it waits as long as an inference
+takes, with no time limit. On the web ``ready()`` awaits the Workers of the group that runs
+REALTIME work: a NORMAL handler's pass on normal Workers of their own finds them outside their
+loops at its first prepare, and fails; prepare it again once they run, or give it a REALTIME
+class.
 
 .. code-block:: cpp
 
