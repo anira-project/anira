@@ -38,11 +38,13 @@ export class EndPump {
   /**
    * Settle every open Ticket whose job has ended, now. The handler's `prepare` and `destroy`
    * call it first. A job whose record cannot be read (its ticket closed through the raw C entry
-   * meanwhile) is forgotten (its `done` resolved `ANIRA_TICKET_FAILED`), and the others are read
-   * all the same. Throws only when the list itself is refused (the handler is no longer prepared
-   * under an Async contract) or cannot be made (no memory).
+   * between the list and the read) is forgotten (its `done` resolved `ANIRA_TICKET_FAILED`), and
+   * the others are read all the same; one closed through it before the list is listed no more,
+   * and waits for the handler's next prepare or destroy (`Ticket.native` says so). Throws only
+   * when the list itself is refused (the handler is no longer prepared under an Async contract)
+   * or cannot be made (no memory).
    */
-  reap(): void {
+  settleEnded(): void {
     if (this.open.size === 0) return
     for (const value of listEnded(this.abi, this.handler)) {
       const ticket = this.open.get(value)
@@ -101,7 +103,7 @@ export class EndPump {
     // The word first, then the list: an end behind the read moves the word past `seen`.
     const seen = Atomics.load(view, index)
     try {
-      this.reap()
+      this.settleEnded()
     } catch (error) {
       // A refused list: the handler is no longer prepared under an Async contract, and its
       // prepare or destroy forgets the Tickets. Anything else (no memory for the list) is tried

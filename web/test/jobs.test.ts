@@ -25,6 +25,7 @@ import type { Context } from '../src/Context'
 import type { ContractHandle } from '../src/ContractHandle'
 import { InferenceHandler } from '../src/InferenceHandler'
 import { JobOptionsHandle } from '../src/JobOptions'
+import type { ModelConfig } from '../src/ModelConfig'
 import type { Pipeline } from '../src/Pipeline'
 import { Tensor } from '../src/Tensor'
 
@@ -102,10 +103,11 @@ const stand = () => {
   // Whether an Async session answers (job counts, the ticket entries).
   let prepared = true
   let failMalloc = 0
-  // The ticket whose record the info entry refuses (its read fails), and what a prepare runs
-  // inside it (a JavaScript processor's callback).
+  // The ticket whose record the info entry refuses (its read fails), and what a control entry
+  // runs inside it (a JavaScript processor's callback: the prepare's, the variant entries', and
+  // the destroy's release, behind its drop), named by the entry.
   let failInfoOf = 0
-  let onPrepare: (() => void) | null = null
+  let onCallback: ((entry: string) => void) | null = null
   let nextHandler = HANDLER
   const text = (ptr: number) => {
     let end = ptr
@@ -187,7 +189,7 @@ const stand = () => {
     },
     _anira_handler_prepare: () => {
       calls.push('prepare')
-      onPrepare?.()
+      onCallback?.('prepare')
       if (refusePrepare === 'keep') return anira_status.ANIRA_ERROR_INVALID_STATE
       drop()
       if (refusePrepare === 'release') {
@@ -201,6 +203,18 @@ const stand = () => {
     _anira_handler_destroy: () => {
       calls.push('destroy')
       drop()
+      onCallback?.('release')
+    },
+    _anira_handler_add_variant: (_handler: number, _model: number, out: number) => {
+      calls.push('add_variant')
+      onCallback?.('add_variant')
+      u32[out >>> 2] = 1
+      return anira_status.ANIRA_OK
+    },
+    _anira_handler_remove_variant: () => {
+      calls.push('remove_variant')
+      onCallback?.('remove_variant')
+      return anira_status.ANIRA_OK
     },
     _anira_em_handler_end_word: () => L.WORD,
     _anira_handler_submit: (
@@ -423,8 +437,8 @@ const stand = () => {
     failInfoOf: (ticket: number) => {
       failInfoOf = ticket
     },
-    onPrepare: (hook: (() => void) | null) => {
-      onPrepare = hook
+    onCallback: (hook: ((entry: string) => void) | null) => {
+      onCallback = hook
     },
     createHandler,
     stack: () => sp,
@@ -756,6 +770,13 @@ test("the handler's own tensors: allocate, free, and gone with a prepare", async
     assert.equal(s.handler.freeTensor(output), anira_status.ANIRA_ERROR_INVALID_ARGUMENT)
     const foreign = Tensor.allocate(s.anira, ANIRA_DTYPE_F32, [1])
     assert.equal(s.handler.freeTensor(foreign), anira_status.ANIRA_ERROR_INVALID_ARGUMENT)
+    const destroyed = s.handler.allocateOutput(0)
+    destroyed.destroy()
+    assert.equal(
+      s.handler.freeTensor(destroyed),
+      anira_status.ANIRA_ERROR_INVALID_ARGUMENT,
+      "one the page destroyed is no longer the handler's to free"
+    )
     s.handler.prepare(s.contract)
     assert.throws(() => input.data(), AniraError, 'gone with the prepare')
     input.destroy()
@@ -1069,6 +1090,17 @@ test("another handler's tensor is refused at submit", async () => {
       "its prepare and destroy would not wait for this handler's job"
     )
     assert.ok(!s.calls.slice(before).some((call) => call.startsWith('submit')))
+    // Slot by slot: a destroyed input ahead of the foreign output is the refusal.
+    const destroyed = tensorOf(s.anira, 1)
+    destroyed.destroy()
+    assert.throws(
+      () => s.handler.submit([destroyed], [foreign]),
+      (error: unknown) =>
+        error instanceof AniraError &&
+        error.status === anira_status.ANIRA_ERROR_INVALID_STATE &&
+        error.message.includes('input 0'),
+      'the destroyed input first'
+    )
     // Its own handler takes it.
     const ticket = other.submit([tensorOf(s.anira, 1)], [foreign])
     s.gate(true)
@@ -1087,7 +1119,7 @@ test("a destroy from inside a callback of the handler's prepare throws and chang
     )
     let refusal: unknown = null
     s.refusePrepare('keep')
-    s.onPrepare(() => {
+    s.onCallback(() => {
       try {
         s.handler.destroy()
       } catch (error) {
@@ -1101,7 +1133,7 @@ test("a destroy from inside a callback of the handler's prepare throws and chang
       'the destroy refused'
     )
     assert.ok(!s.calls.includes('destroy'), 'no C destroy')
-    s.onPrepare(null)
+    s.onCallback(null)
     s.gate(true)
     assert.equal(
       await ticket.done,
@@ -1123,6 +1155,110 @@ test('jobCounts reads the C record', async () => {
     assert.equal(s.handler.jobCounts().pending, 1)
     assert.equal(s.handler.jobCounts().done, 0)
   } finally {
+    await s.quit()
+  }
+})
+
+test("a destroy from inside the variant entries' callbacks and the destroy's release throws", async () => {
+  const s = stand()
+  try {
+    const refused: string[] = []
+    const tried = new Set<string>()
+    s.onCallback((entry) => {
+      // Once per entry: a destroy the release let through would run the release again.
+      if (tried.has(entry)) return
+      tried.add(entry)
+      try {
+        s.handler.destroy()
+      } catch (error) {
+        if (
+          error instanceof AniraError &&
+          error.status === anira_status.ANIRA_ERROR_INVALID_STATE
+        ) {
+          refused.push(entry)
+        }
+      }
+    })
+    s.handler.addVariant({ native: () => 4 } as unknown as ModelConfig)
+    s.handler.removeVariant(1)
+    assert.deepEqual(refused, ['add_variant', 'remove_variant'])
+    assert.ok(!s.calls.includes('destroy'), 'no C destroy from either')
+    s.handler.destroy()
+    assert.deepEqual(refused, ['add_variant', 'remove_variant', 'release'])
+    assert.equal(
+      s.calls.filter((call) => call === 'destroy').length,
+      1,
+      "one C destroy: the release's own refused"
+    )
+  } finally {
+    await s.quit()
+  }
+})
+
+test("a handler's tensors are gone inside the callbacks of its prepare and its destroy", async () => {
+  const s = stand()
+  try {
+    const seen: string[] = []
+    let current = s.handler.allocateInput(0)
+    s.onCallback((entry) => {
+      try {
+        current.data()
+        seen.push(`${entry}: live`)
+      } catch (error) {
+        if (
+          error instanceof AniraError &&
+          error.status === anira_status.ANIRA_ERROR_INVALID_STATE
+        ) {
+          seen.push(`${entry}: gone`)
+        }
+      }
+    })
+    // A prepare refused before it touched the session gives them back behind the call.
+    s.refusePrepare('keep')
+    assert.throws(() => s.handler.prepare(s.contract), AniraError)
+    assert.equal(current.data().length, ELEMENTS, 'kept by the refused prepare')
+    s.refusePrepare(null)
+    s.handler.prepare(s.contract)
+    current = s.handler.allocateInput(0)
+    s.handler.destroy()
+    assert.deepEqual(seen, ['prepare: gone', 'prepare: gone', 'release: gone'])
+  } finally {
+    await s.quit()
+  }
+})
+
+test('failures while a retry is pending share its one timer', async () => {
+  const s = stand()
+  const atomics = Atomics as unknown as { waitAsync: typeof Atomics.waitAsync }
+  const waitAsync = atomics.waitAsync
+  let refusing = true
+  atomics.waitAsync = ((...args: Parameters<typeof Atomics.waitAsync>) => {
+    if (refusing) throw new TypeError('refused')
+    return waitAsync(...args)
+  }) as typeof Atomics.waitAsync
+  const timeout = globalThis.setTimeout
+  let retries = 0
+  globalThis.setTimeout = ((handler: () => void, ms?: number) => {
+    if (ms === 10) ++retries
+    return timeout(handler, ms)
+  }) as unknown as typeof setTimeout
+  try {
+    // Each submit arms, and each wait is refused at once.
+    const tickets = [1, 2, 3].map((value) =>
+      s.handler.submit(
+        [tensorOf(s.anira, value)],
+        [Tensor.allocate(s.anira, ANIRA_DTYPE_F32, [ELEMENTS])]
+      )
+    )
+    assert.equal(retries, 1, 'one timer for three refused waits')
+    refusing = false
+    s.gate(true)
+    for (const ticket of tickets) {
+      assert.equal(await ticket.done, anira_ticket_status.ANIRA_TICKET_DONE)
+    }
+  } finally {
+    atomics.waitAsync = waitAsync
+    globalThis.setTimeout = timeout
     await s.quit()
   }
 })

@@ -104,7 +104,7 @@ export type Ended = {
 export class Ticket {
   /** The job's final status, once the end pump has read its end. */
   readonly done: Promise<number>
-  /** The submit's `userData`. */
+  /** The submit's `jobUserData`. */
   readonly userData: unknown
   private readonly abi: AniraBindings
   private readonly handler: number
@@ -139,7 +139,11 @@ export class Ticket {
     })
   }
 
-  /** The ticket's value (`anira_ticket`), what the raw entries take. */
+  /**
+   * The ticket's value (`anira_ticket`), what the raw entries take. Close the Ticket with
+   * `close()`, never with `anira_handler_ticket_close`: the end pump would list its job no more,
+   * and its `done` would wait for the handler's next prepare or destroy.
+   */
   native(): number {
     return this.ticket
   }
@@ -303,8 +307,8 @@ export class Ticket {
     if (this.closed || this.gone) {
       throw new AniraError(
         anira_status.ANIRA_ERROR_TICKET_STALE,
-        `anira: Ticket.${what}: the ticket was closed, or its handler was prepared again or ` +
-          'destroyed'
+        `anira: Ticket.${what}: the ticket was closed, its handler was prepared again or ` +
+          'destroyed, or its record could not be read (its C ticket closed through the raw entry)'
       )
     }
   }
