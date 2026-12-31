@@ -260,7 +260,39 @@ Continued streams
 A ``CONTINUE`` job of a model whose Streamed anchor is an input continues the handler's stream
 instead of being a stretch of its own: the stream's Streamed history (the overlap, and the elements
 no window has used yet) carries across the boundary, so windows span jobs. An analyser on a host's
-audio thread submits each callback's block so, and reads its results as the windows complete.
+audio thread submits each callback's block so, and reads its results as the windows complete
+(below); ``examples/async-stream/`` feeds a file so (:ref:`examples-benchmarks`).
+
+.. list-table:: A Streamed job, ``NEW`` and ``CONTINUE``
+   :header-rows: 1
+   :widths: 20 40 40
+
+   * - ``JobOptions::stream``
+     - ``ANIRA_JOB_STREAM_NEW`` (the default)
+     - ``ANIRA_JOB_STREAM_CONTINUE``
+   * - Its stretch
+     - A stream of its own: zero history before its first element
+     - The next part of the handler's stream, behind the history the jobs before it left
+   * - Its Streamed inputs
+     - Borrowed until the job ends, bound in place where they conform
+     - Copied into the stream's ring at ``submit``: the buffer is the host's again when ``submit``
+       returns
+   * - Its windows
+     - Every window of its stretch, the last over its tail and the zeros past it
+     - The windows the stream completes with its elements, possibly none; the rest is carried
+   * - Head trim, tail flush
+     - Its own; the flush on by default
+     - The trim at the stream's first job alone; the flush where the job asks for it (the
+       stream's last job)
+   * - Its Streamed destinations
+     - Each the stretch's extent by its time ratio
+     - Capacities: the windows' outputs at their front, ``output_extent`` says how many
+   * - The declared state
+     - Starts from zeros
+     - Carries on from the stream's previous job
+   * - The stream
+     - Ends it: the next continued job starts one
+     - Goes on; a lost job's break is reported by the job behind it (below)
 
 - **The copy at submit.** Each Streamed input slot has a ring, allocated at prepare from the
   effective maximum window, the overlap, ``parallel`` and the host's block maximum: ``2 *
@@ -343,6 +375,57 @@ bit of its flags (``anira::EngineContext::continuity()``), and ``anira_processor
 state over at a break; under a Hard contract too, where hops dropped under overload, and a chunk
 that found no room on the run list or in its call's batch or whose ``pre_process`` failed, are the
 break.
+
+**An analyser on the audio thread.** The host's audio callback submits each block as a continued
+job through the C entry, which is nonblocking and copies the block into the ring, so the callback
+reuses its buffer at once. Each job's results land in a destination the host keeps until the job
+ended: a pool of them, one per ticket that may be open, made before the stream starts, each holding
+what a block's windows complete (one result per hop of the longest block and of the rest the
+stream carries, one more for a flushing job). Another thread (a UI timer, the main thread) collects
+what ended with ``ended()``, nonblocking too, reads each job's results at its ``sequence`` (one per
+window, for an output of one element per hop) and closes the ticket, which frees its destination
+for a later block. A submit refused with ``ANIRA_ERROR_CAPACITY`` (the jobs ahead still read the
+ring, or every ticket is open) leaves the block out of the stream: keep it and submit it with the
+next callback's block, within the longest job, or drop it and mark the gap yourself; no job
+reports a block that never entered the stream.
+
+.. code-block:: cpp
+
+    // prepare, on the main thread: an analyser at a hop of 512, the callback's blocks up to 2048
+    handler.prepare(anira::Async{.host_block_max = 2048});
+    const anira::JobOptionsHandle along(anira::JobOptions{.stream = ANIRA_JOB_STREAM_CONTINUE});
+
+    // the audio callback: the block in, a free destination out, never a wait
+    Destination* free = pool.take();                  // a lock-free pool of the host's
+    anira_status status = ANIRA_ERROR_CAPACITY;
+    if (free != nullptr) {
+        const anira::Tensor in = anira::Tensor::from_host(block, ANIRA_DTYPE_F32, block_shape);
+        const anira::Tensor out =
+            anira::Tensor::from_host(free->results.data(), ANIRA_DTYPE_F32, results_shape);
+        anira_ticket ticket = ANIRA_TICKET_INVALID;
+        status = anira_handler_submit(handler.native(), &in, 1, &out, 1, along.native(), -1.0,
+                                      free, &ticket);  // the job's user data: its destination
+        if (status != ANIRA_OK) { pool.give_back(free); }
+    }
+    if (status != ANIRA_OK) { /* the block is not in the stream: carry it on, or mark the gap */ }
+
+    // a timer on another thread: what ended, earliest end first
+    std::array<anira_ticket, 32> ended{};
+    uint32_t count = 0;
+    handler.ended(ended, count);                      // ANIRA_INCOMPLETE: the rest next time
+    for (uint32_t i = 0; i < std::min<uint32_t>(count, ended.size()); ++i) {
+        anira_ticket_info info = ANIRA_TICKET_INFO_INIT;
+        void* user_data = nullptr;
+        size_t made = 0;
+        anira_handler_ticket_info(handler.native(), ended[i], &info);
+        anira_handler_ticket_user_data(handler.native(), ended[i], &user_data);
+        anira_handler_ticket_output_extent(handler.native(), ended[i], 0, &made);
+        auto* done = static_cast<Destination*>(user_data);
+        if (info.discontinuity != 0U) { /* windows are missing ahead of window info.sequence */ }
+        show(done->results.data(), made, info.sequence);   // windows sequence, sequence + 1, ...
+        anira_handler_ticket_close(handler.native(), ended[i]);
+        pool.give_back(done);
+    }
 
 .. _usage-job-plan:
 
