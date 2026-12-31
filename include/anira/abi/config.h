@@ -2167,13 +2167,15 @@ ANIRA_API void ANIRA_CALL anira_model_config_destroy(anira_model_config* config)
 /**
  * @brief Creates job options with the defaults: no head trim, tail flush on, ANIRA_PAD_REJECT
  * for a job whose extent is no legal window, ANIRA_JOB_STREAM_NEW, no wake
- * (anira_job_options_set_on_end). Build once, reuse across submits; never mutate
- * concurrently with a submit that reads it. An extension set on them
- * (anira_job_options_set_ext, _set_ext_json) that nothing consumes is no refusal of the
- * submit: the submit hands out the ticket, and the job ends ANIRA_TICKET_FAILED at its
- * start, without an inference, on the inference thread that would have run it
- * (anira_handler_ticket_error: ANIRA_ERROR_EXTENSION_UNCONSUMED); until then its ticket
- * is pending, as every job's is.
+ * (anira_job_options_set_on_end), no choice of the job's own plan (the handler's
+ * selection). Build once, reuse across submits; never mutate concurrently with a submit
+ * that reads it. A job's own variant or backend is an extension on them that
+ * anira_handler_submit consumes itself (anira_ext_job_variant, anira_ext_job_backend).
+ * An extension set on them (anira_job_options_set_ext, _set_ext_json) that nothing
+ * consumes is no refusal of the submit: the submit hands out the ticket, and the job
+ * ends ANIRA_TICKET_FAILED at its start, without an inference, on the inference thread
+ * that would have run it (anira_handler_ticket_error: ANIRA_ERROR_EXTENSION_UNCONSUMED);
+ * until then its ticket is pending, as every job's is.
  * @param out Receives the handle on success.
  * @param err Nullable.
  * @return ANIRA_OK, or ANIRA_ERROR_INVALID_ARGUMENT for a NULL out.
@@ -2279,9 +2281,16 @@ ANIRA_API anira_status ANIRA_CALL anira_job_options_set_stream(anira_job_options
 
 /**
  * @brief Sets a per-job extension (host "job"): borrowed, not copied, because submit is
- * ANIRA_NONBLOCKING and copies what it needs into the job record; the consumed-or-fail
- * check runs at submit and fails the job, not the handler: the submit succeeds, and the
- * job ends FAILED at its start, without an inference, on the thread that ends it
+ * ANIRA_NONBLOCKING and copies what it needs into the job record; one slot per kind, a
+ * second set of a kind replacing the first and the kind's JSON form
+ * (anira_job_options_set_ext_json). The submit consumes two kinds itself, the job's own
+ * variant and backend (anira_ext_job_variant, anira_ext_job_backend, version 1), and
+ * resolves the job's plan from them; a pair without a plan is the one refusal of the
+ * submit an extension causes (ANIRA_ERROR_NOT_FOUND, no ticket: no job could run it),
+ * and a record of the two that cannot be read is ANIRA_ERROR_INVALID_ARGUMENT. For every
+ * other kind, and the two at another version, the consumed-or-fail check runs at submit
+ * and fails the job, not the handler: the submit succeeds, and the job ends FAILED at
+ * its start, without an inference, on the thread that ends it
  * (anira_handler_ticket_error: ANIRA_ERROR_EXTENSION_UNCONSUMED).
  * @param options The options.
  * @param ext The payload; BORROWED until every submit that reads the options has returned.
@@ -2295,6 +2304,9 @@ ANIRA_API anira_status ANIRA_CALL anira_job_options_set_ext(anira_job_options* o
 
 /**
  * @brief The JSON twin every config handle carries; the parsed payload is owned by the options.
+ * One slot per kind across both forms: a set replaces the kind's record set by
+ * anira_job_options_set_ext. The JSON forms of the job's own variant and backend are
+ * their records' (anira_ext_job_variant, anira_ext_job_backend).
  * @param options The options.
  * @param kind The extension kind.
  * @param utf8 The extension object as JSON text.
