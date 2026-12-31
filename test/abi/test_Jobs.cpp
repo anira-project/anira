@@ -583,14 +583,15 @@ TEST(AbiJobs, TheEntriesOfTheOtherContractAreRefused) {
         anira_handler_submit(unprepared.m_handler, &io, 1, &io, 1, nullptr, -1.0, nullptr, &ticket),
         ANIRA_ERROR_NOT_PREPARED);
     EXPECT_EQ(anira_handler_ticket_close(unprepared.m_handler, 0x10000U), ANIRA_ERROR_NOT_PREPARED);
-    // The variants of a prepared Async handler change while it is unprepared alone.
+    // A prepared Async handler's variants are added and removed with its jobs in flight (#359,
+    // test_JobVariantChange.cpp), but never its last one removed.
     anira_error err = ANIRA_ERROR_INIT;
-    EXPECT_EQ(anira_handler_remove_variant(handler.get(), 0, &err), ANIRA_ERROR_NOT_SUPPORTED);
+    EXPECT_EQ(anira_handler_remove_variant(handler.get(), 0, &err), ANIRA_ERROR_INVALID_STATE);
     const ModelConfig other = identity_model();
     uint32_t variant = 0;
-    EXPECT_EQ(anira_handler_add_variant(handler.get(), other.native(), &variant, &err),
-              ANIRA_ERROR_NOT_SUPPORTED);
-    EXPECT_NE(std::string(err.message).find("Async"), std::string::npos) << err.message;
+    EXPECT_EQ(anira_handler_add_variant(handler.get(), other.native(), &variant, &err), ANIRA_OK)
+        << err.message;
+    EXPECT_EQ(variant, 1U);
     // An Async handler has no stream: its latencies read 0.
     EXPECT_EQ(anira_handler_get_latency(handler.get(), 0), 0U);
     std::array<uint32_t, 1> latencies{7};
