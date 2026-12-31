@@ -1,7 +1,9 @@
 // The loss of an Async handler's continued stream (src/scheduler/JobStream.h, #351), white-box:
 // one job reports each loss, never one ahead of the lost job's windows nor one of another stream;
-// losses of one stream before a report make one report; the windows' indices and the streams'
-// epochs wrap. The stream itself: test/abi/test_JobWindows.cpp (AbiJobStream).
+// losses of one stream before a report make one report, and a loss ahead of a report (a job ahead
+// of the reporter that ended behind it) is part of it; the windows' indices and the streams'
+// epochs (31 bits) wrap, and a report covers no loss past its horizon. The stream itself:
+// test/abi/test_JobWindows.cpp (AbiJobStream), a removal: test/abi/test_JobVariantChange.cpp.
 
 #include <gtest/gtest.h>
 
@@ -14,6 +16,9 @@ namespace {
 
 using anira::scheduler::JobForm;
 using anira::scheduler::JobStream;
+
+/// The last stream epoch: the loss word holds 31 bits of it.
+constexpr uint32_t k_last_epoch = 0x7FFF'FFFFU;
 
 }  // namespace
 
@@ -68,13 +73,46 @@ TEST(JobStream, ALossOfAnotherStreamReplacesTheOneWaiting) {
 TEST(JobStream, ALossSurvivesTheWrapOfTheWindowsAndTheEpochs) {
     const JobForm form;
     JobStream stream(form, 1, 4);
-    stream.note_loss(UINT32_MAX, UINT32_MAX - 1);
-    EXPECT_FALSE(stream.take_loss(UINT32_MAX, UINT32_MAX - 3)) << "ahead of it";
-    EXPECT_TRUE(stream.take_loss(UINT32_MAX, 2)) << "behind it, past the windows' wrap";
+    stream.note_loss(k_last_epoch, UINT32_MAX - 1);
+    EXPECT_FALSE(stream.take_loss(k_last_epoch, UINT32_MAX - 3)) << "ahead of it";
+    EXPECT_TRUE(stream.take_loss(k_last_epoch, 2)) << "behind it, past the windows' wrap";
     stream.note_loss(1, 3);
     EXPECT_TRUE(stream.take_loss(1, 3)) << "a stream past the epochs' wrap";
-    stream.note_loss(UINT32_MAX, 5);
-    stream.note_loss(UINT32_MAX, 3);
-    EXPECT_FALSE(stream.take_loss(UINT32_MAX, 4)) << "the loss at 5 covers the one at 3";
-    EXPECT_TRUE(stream.take_loss(UINT32_MAX, 5));
+    stream.note_loss(k_last_epoch, 5);
+    stream.note_loss(k_last_epoch, 3);
+    EXPECT_FALSE(stream.take_loss(k_last_epoch, 4)) << "the loss at 5 covers the one at 3";
+    EXPECT_TRUE(stream.take_loss(k_last_epoch, 5));
+}
+
+// A report covers a loss ahead of it (the review of #349's lane-end merge, S1): in a session whose
+// windows run in parallel, a job ahead of the reporter may end behind the report, and its loss is
+// part of the break already reported, so no later job reports it again; a loss behind the
+// reporter is a new one, which the next job reports.
+TEST(JobStream, AReportCoversALossAheadOfIt) {
+    const JobForm form;
+    JobStream stream(form, 1, 4);
+    stream.note_loss(1, 9);
+    EXPECT_TRUE(stream.take_loss(1, 9)) << "the job behind the loss reports it";
+    stream.note_loss(1, 4);
+    EXPECT_FALSE(stream.take_loss(1, 14)) << "a loss ahead of the reporter, noted behind it";
+    stream.note_loss(1, 12);
+    EXPECT_FALSE(stream.take_loss(1, 10)) << "a job ahead of the new loss";
+    EXPECT_TRUE(stream.take_loss(1, 14)) << "a loss behind the reporter is a new break";
+    stream.note_loss(2, 4);
+    EXPECT_TRUE(stream.take_loss(2, 4)) << "another stream's loss replaces the report";
+}
+
+// A report covers losses within its horizon alone (the windows the ring holds ahead of a job still
+// reading it; for a form without a ring, a quarter of the windows' indices): a loss far ahead of an
+// old report, once the windows' indices wrapped past it, is a new break, never hidden by it.
+TEST(JobStream, AReportHidesNoLossPastItsHorizon) {
+    const JobForm form;
+    JobStream stream(form, 1, 4);
+    stream.note_loss(1, 5);
+    ASSERT_TRUE(stream.take_loss(1, 5));
+    const uint32_t far = 5U + (uint32_t{1} << 31U) + 3U;
+    stream.note_loss(1, far);
+    EXPECT_TRUE(stream.take_loss(1, far)) << "2^31 windows on: a new break";
+    stream.note_loss(1, far - 7U);
+    EXPECT_FALSE(stream.take_loss(1, far + 1U)) << "7 windows ahead of the report: covered";
 }

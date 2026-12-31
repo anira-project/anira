@@ -2568,7 +2568,10 @@ bool withdraw_removed(void* context, const scheduler::ChunkRef& ref) noexcept {
                              })) {
         return false;
     }
-    removed.m_table->end_unclaimed(ref.m_entry, ref.generation(), scheduler::JobError::Removed);
+    removed.m_table->end_unclaimed(ref.m_entry,
+                                   ref.generation(),
+                                   scheduler::JobError::Removed,
+                                   ref.several_windows());
     return true;
 }
 
@@ -3312,7 +3315,8 @@ void Core::quiesce_session(const std::shared_ptr<SessionElement>& session) {
             // its inference thread (JobTable::end_unclaimed).
             session->jobs().end_unclaimed(ref.m_entry,
                                           ref.generation(),
-                                          scheduler::JobError::Quiesced);
+                                          scheduler::JobError::Quiesced,
+                                          ref.several_windows());
             continue;
         }
         if (ref.offer()) { scheduler::RunList::note_offer_dropped(); }
