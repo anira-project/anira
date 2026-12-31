@@ -1,6 +1,6 @@
 // What the Hard entries ask the allocator for on the driver thread (#267): nothing, under inline
 // execution, under worker execution at a driver ratio above 0, whose entries wait, and under
-// hybrid execution (#260), whose calls hand tickets to the inference threads and wait. The run of
+// hybrid execution (#260), whose calls hand offers to the inference threads and wait. The run of
 // realtime_run.h (every block shape, the six Hard entries, under inline the four twins too,
 // resets, a variant switch and Static stores beside it) with a meter around each entry that
 // counts the driver thread's requests to operator new. The allocator is the allocation suites'
@@ -146,7 +146,7 @@ TEST(HardEntryAllocation, AWorkerRunUnderARatioAllocatesNothing) {
     }
 }
 
-// Hybrid (#260): the tickets of a call of several hops, the driver thread's own share, and its
+// Hybrid (#260): the offers of a call of several hops, the driver thread's own share, and its
 // wait for the inference threads' chunks, under either driver_wait.
 TEST(HardEntryAllocation, AHybridRunAllocatesNothing) {
     const anira_test::Context context(3);

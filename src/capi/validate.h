@@ -24,6 +24,7 @@
 
 #include <anira/abi/context.h>
 #include <anira/abi/enums.h>
+#include <anira/abi/export.h>
 
 #include <cstddef>
 #include <cstdint>
@@ -34,13 +35,35 @@
 #include "handles.h"
 
 namespace anira {
-/// The ring dtype of every slot (include/anira/scheduler/SessionElement.h).
+/// The ring dtype of every slot (src/scheduler/HardStream.h).
 struct RingDtypes;
 /// A latency per output tensor replacing the computed one (the same header).
 struct CustomLatencies;
 }  // namespace anira
 
 namespace anira::capi {
+
+/// ceil(a / b) for a >= 0, b > 0.
+inline int64_t ceil_div(int64_t a, int64_t b) noexcept ANIRA_NONBLOCKING {
+    return (a / b) + (a % b != 0 ? 1 : 0);
+}
+
+/// ceil(value * num / den) for value >= 0 and num, den > 0, without a product past int64 on the
+/// way; -1 where the result passes int64. A count scaled by a time ratio and rounded up.
+inline int64_t ceil_scaled(int64_t value, int64_t num, int64_t den) noexcept ANIRA_NONBLOCKING {
+    const int64_t whole = value / den;
+    const int64_t rest = value % den;
+    if (whole > INT64_MAX / num || rest > INT64_MAX / num) { return -1; }
+    const int64_t covered = whole * num;
+    const int64_t more = ceil_div(rest * num, den);
+    return covered > INT64_MAX - more ? -1 : covered + more;
+}
+
+/// a * b of non-negative operands; nothing where it passes int64.
+inline std::optional<int64_t> checked_product(int64_t a, int64_t b) noexcept ANIRA_NONBLOCKING {
+    if (a != 0 && b > INT64_MAX / a) { return std::nullopt; }
+    return a * b;
+}
 
 /// What the validator derives for one tensor spec.
 struct DerivedSpec {
@@ -49,19 +72,86 @@ struct DerivedSpec {
                                             ///< element type of its chunk buffer
     int64_t m_channels = 1;                 ///< Streamed: the Channel axis extent, 1 without one;
                                             ///< Static and Buffer: 1 (the tag names an axis there)
-    /// Streamed only: the window in effect, [m_window_min, m_window_max] and m_overlap. The
-    /// spec's when it declares one (window_min > 0); else derived (m_window_derived): from a
-    /// fixed Time extent E the fixed window E, from a dynamic one the flexible window [1,
-    /// ANIRA_UNBOUNDED], overlap 0 either way. The spec itself is never written, so a model
-    /// config written back keeps whether it declared a window.
+    /// A Streamed tensor, and a Buffer tensor whose Time axis the job sets (it has one, not
+    /// ANIRA_DATA_DEPENDENT): the window in effect, [m_window_min, m_window_max] and m_overlap
+    /// (always 0 on a Buffer); 0, 0, 0 for every other tensor. The spec's when it declares one
+    /// (window_min > 0); else derived (m_window_derived): from a fixed Time extent E the fixed
+    /// window E, from a dynamic one the flexible window [1, ANIRA_UNBOUNDED], overlap 0 either
+    /// way. The spec itself is never written, so a model config written back keeps whether it
+    /// declared a window.
     int64_t m_window_min = 0;
     int64_t m_window_max = 0;
     int64_t m_overlap = 0;
     bool m_window_derived = false;
-    int64_t m_window_used = 0;  ///< Streamed only: the window, a flexible one pinned from the
-                                ///< anchor hop (pin_anchor_hop)
-    int64_t m_hop = 0;          ///< Streamed: window_used - overlap; Static and Buffer: 0
+    /// The spec's window quantum on a tensor with a window: the legal windows are its multiples
+    /// inside [m_window_min, m_window_max]; 0 for none, a declared 1 included (the one spelling
+    /// every reader compares); check_spec refused a window that holds no multiple.
+    int64_t m_window_quantum = 0;
+    /// Streamed only: the window each inference runs at, a fixed one as it is, a flexible one at
+    /// the smallest anchor hop the model allows (Derived::m_anchor_hops); 0 on a Buffer.
+    int64_t m_window_used = 0;
+    int64_t m_hop = 0;  ///< Streamed: window_used - overlap; Static, State and Buffer: 0
+    /// A Streamed tensor whose hop follows the anchor hop (the anchor, a tensor with a declared
+    /// time ratio, a flexible window): its hop is the anchor hop times m_follow_num / m_follow_den,
+    /// the ratio reduced (1/1 for the anchor and for a flexible window without a ratio). 0 / 0 for
+    /// a tensor that keeps its own hop (a fixed window without a declared ratio) and for every
+    /// tensor of another role (window_at_anchor_hop).
+    int64_t m_follow_num = 0;
+    int64_t m_follow_den = 0;
     std::optional<size_t> m_time_axis;  ///< the Time axis, when the spec has one
+};
+
+/// The anchor hops a model allows (D31): every hop T with T = m_first + i * m_step up to m_last,
+/// the joint grid of the time ratios' denominators and of the window quanta of every Streamed
+/// tensor that follows the anchor hop, within each such tensor's window. A Hard session's calls
+/// run legal anchor hops only. All 0 for a model without a Streamed anchor.
+struct AnchorHops {
+    int64_t m_first = 0;  ///< the smallest legal anchor hop
+    int64_t m_step = 0;   ///< the distance between two legal ones; 0 where m_first is the only one
+    int64_t m_last = 0;   ///< the largest; INT64_MAX where no window bounds it
+
+    /// Whether more than one anchor hop is legal: the windows that follow it vary per call.
+    bool varies() const noexcept ANIRA_NONBLOCKING { return m_last > m_first; }
+
+    /// Whether no window bounds the hops (m_last INT64_MAX): under an Async contract a
+    /// pass-through, every job one window at its own extent.
+    bool unbounded() const noexcept ANIRA_NONBLOCKING { return m_last == INT64_MAX; }
+
+    /// Whether `hop` is a legal anchor hop: on the grid, from m_first to m_last.
+    bool legal(int64_t hop) const noexcept ANIRA_NONBLOCKING {
+        if (m_first <= 0 || hop < m_first || hop > m_last) { return false; }
+        return m_step <= 0 ? hop == m_first : (hop - m_first) % m_step == 0;
+    }
+
+    /// The largest legal anchor hop at or below `bound`; 0 below m_first.
+    int64_t at_or_below(int64_t bound) const noexcept ANIRA_NONBLOCKING {
+        if (m_first <= 0 || bound < m_first) { return 0; }
+        if (m_step <= 0) { return m_first; }
+        const int64_t top = bound < m_last ? bound : m_last;
+        return m_first + ((top - m_first) / m_step * m_step);
+    }
+
+    /// The smallest legal anchor hop at or above `hop`; 0 where none is (above m_last).
+    int64_t at_or_above(int64_t hop) const noexcept ANIRA_NONBLOCKING {
+        if (m_first <= 0 || hop > m_last) { return 0; }
+        if (hop <= m_first) { return m_first; }
+        if (m_step <= 0) { return 0; }
+        const int64_t steps = ceil_div(hop - m_first, m_step);
+        if (steps > (INT64_MAX - m_first) / m_step) { return 0; }
+        const int64_t next = m_first + (steps * m_step);
+        return next > m_last ? 0 : next;
+    }
+
+    /// These hops under a cap of `cap`: the largest legal at or below it the last (an Async
+    /// contract's window_max on the anchor's hop, D3's effective maximum); a cap below m_first
+    /// leaves no hop (all 0).
+    AnchorHops capped(int64_t cap) const noexcept ANIRA_NONBLOCKING {
+        const int64_t last = at_or_below(cap);
+        if (last == 0) { return {}; }
+        return {.m_first = m_first, .m_step = last > m_first ? m_step : 0, .m_last = last};
+    }
+
+    bool operator==(const AnchorHops& other) const = default;
 };
 
 /// One plan of the table the validator derives: a model entry on a provider. A row is a plan
@@ -87,10 +177,19 @@ struct Derived {
     std::vector<PlanKey> m_plans;  ///< the plan table: the plans of every surviving row, in
                                    ///< entry order and, within a row, candidate order; the
                                    ///< dense plan index of the handler is the position here
-    bool m_anchor_named = false;   ///< false: the first Streamed input, else the first
-                                   ///< Streamed output (2.x k_first_streamable)
+    /// Whether the model has an anchor: false for a model with neither a Streamed tensor nor a
+    /// Buffer input whose Time axis the job sets (an image model), which only an Async contract
+    /// runs; the two fields below then name input 0 and mean nothing.
+    bool m_has_anchor = true;
+    bool m_anchor_named = false;  ///< false: the first Streamed input, else the first Streamed
+                                  ///< output (2.x k_first_streamable), else the first Buffer
+                                  ///< input whose Time axis the job sets
+    /// The anchor: a Streamed tensor, or (without a contract, and under Async) a Buffer tensor
+    /// whose Time axis the job sets, which has no anchor hops (m_anchor_hops).
     bool m_anchor_is_input = true;
     size_t m_anchor_index = 0;
+    /// The anchor hops the model allows (a Streamed anchor's; all 0 otherwise).
+    AnchorHops m_anchor_hops;
     /// The model carries state from one inference to the next: a stateful model, or one with a
     /// declared State pair, whatever it says (the state of inference k is the input of
     /// inference k + 1, which also serialises the processor runner's feed, capture and
@@ -191,6 +290,111 @@ std::vector<int64_t> engine_dims_of(const anira_tensor_spec& spec,
                                     const DerivedSpec& derived,
                                     const std::vector<uint32_t>& layout);
 
+/// The index of a slot's Time axis among the engine's extents of engine_dims_of: the spec's own
+/// index for a row without a layout for the slot, else the engine axis the layout takes it to.
+/// None for a spec without a Time axis, and for a layout that leaves it out.
+std::optional<size_t> engine_time_axis(const DerivedSpec& derived,
+                                       const std::vector<uint32_t>& layout);
+
+/// The hop a tensor that follows the anchor hop (DerivedSpec::m_follow_den above 0) advances under
+/// the anchor hop `anchor_hop`: anchor_hop * m_follow_num / m_follow_den, saturated at INT64_MAX.
+/// Its own hop (m_hop) for a tensor that keeps its own hop, and 0 for one without a stream.
+int64_t hop_at_anchor_hop(const DerivedSpec& derived, int64_t anchor_hop) noexcept;
+
+/// The anchor's derivation (Derived::m_anchor_is_input, m_anchor_index): the tensor whose Time
+/// axis is the model's clock; none for a model without an anchor (Derived::m_has_anchor) or an
+/// index its side does not hold. The one lookup of every reader of the anchor's facts.
+const DerivedSpec* anchor_spec(const Derived& derived) noexcept;
+
+/// The window a tensor that follows the anchor hop (DerivedSpec::m_follow_den above 0) runs at
+/// under the anchor hop `anchor_hop`: its hop there (hop_at_anchor_hop) plus its overlap, saturated
+/// at INT64_MAX. Its own window_used for a tensor that keeps its own hop.
+int64_t window_at_anchor_hop(const DerivedSpec& derived, int64_t anchor_hop) noexcept;
+
+/// The anchor's window at the anchor hop `anchor_hop` (window_at_anchor_hop of anchor_spec), the
+/// length D34's estimate and the plan row's measured points count in; the hop itself for a model
+/// without an anchor.
+int64_t anchor_window_at(const Derived& derived, int64_t anchor_hop) noexcept;
+
+/// The anchor hops the calls of a Hard session can run (D22): the smallest legal one
+/// (Derived::m_anchor_hops), the step between two legal ones and the largest one a call can hold.
+/// Before a call fewer anchor elements than the smallest wait (each call runs every window its
+/// elements allow), and one call brings at most ceil(host_block_max) of them, so the largest is the
+/// largest legal anchor hop at or below the smallest - 1 + ceil(host_block_max). A derivation
+/// without anchor hops (a model without a Streamed anchor, or one a test built without the
+/// validator) runs the anchor's own hop, 0 for an anchor without a stream; the smallest twice, and
+/// no step, without host blocks or where only one hop is legal.
+///
+/// Each call runs the largest legal windows its elements allow (D22, the design document's window
+/// semantics): the anchor elements accumulate until the smallest legal anchor hop, and every window
+/// is then the largest legal one at or below what has accumulated, at most the largest a call
+/// holds (next_hop), one after the other over what remains, until fewer than the smallest are
+/// left. The three members are plain arithmetic over integers: no allocation, no lock, the driver
+/// thread's.
+struct CallAnchorHops {
+    int64_t m_smallest = 0;
+    int64_t m_step = 0;  ///< between two legal anchor hops; 0 where the calls run one
+    int64_t m_largest = 0;
+
+    /// Whether the calls of the session may run windows of more than one length.
+    bool varies() const noexcept { return m_largest > m_smallest; }
+
+    /// The anchor hop of the next window over `available` anchor elements: the largest legal one
+    /// at or below them, at most m_largest; 0 (no window) below m_smallest.
+    int64_t next_hop(int64_t available) const noexcept;
+
+    /// The windows the calls form one after the other over `available` anchor elements (next_hop
+    /// over what each leaves), counted up to `at_most`.
+    int64_t windows_over(int64_t available, int64_t at_most) const noexcept;
+
+    /// The most windows one call forms when it brings at most `brought` anchor elements beside the
+    /// fewer than m_smallest that may wait, whatever waits: a bound over every count windows_over
+    /// gives for at most m_smallest - 1 + `brought` elements. Several of the largest, one between,
+    /// and, where the step passes the smallest, the smallest ones a remainder below the step
+    /// still holds.
+    int64_t most_windows(int64_t brought) const noexcept;
+
+    /// The most anchor elements one call holds when it brings at most `brought`: fewer than
+    /// m_smallest waiting beside them, m_smallest - 1 + `brought`, saturated at INT64_MAX. What
+    /// most_windows() and the time of a call's windows (D34) count over.
+    int64_t held(int64_t brought) const noexcept;
+
+    /// The legal anchor hop nearest the middle of m_smallest and m_largest (the lower of two
+    /// equally near), the middle length D34's warm-up measures; 0 where no legal anchor hop lies
+    /// strictly between the two (the calls run one or two lengths).
+    int64_t middle_hop() const noexcept;
+
+    /// The Time axis (in the spec's order) of `derived` where its extent varies with the calls:
+    /// they vary (varies()) and it is a Streamed tensor that follows the anchor hop, which is then
+    /// a flexible window on a dynamic Time axis (every Streamed tensor follows where the calls
+    /// vary); none otherwise. The one test of every place that sets such a tensor's extent at an
+    /// anchor hop: the engine's load record, the chunks, the prepare record's templates.
+    std::optional<size_t> varying_time_axis(const DerivedSpec& derived) const noexcept {
+        if (!varies() || derived.m_follow_den <= 0) { return std::nullopt; }
+        return derived.m_time_axis;
+    }
+};
+CallAnchorHops call_anchor_hops(const Derived& derived, const HardContract& hard) noexcept;
+
+/// A Streamed or a Buffer tensor of a model whose window is flexible (window_min below window_max,
+/// declared or derived, on a dynamic Time axis): the promise that the model runs any legal length
+/// per call (D31; a Buffer is an Async job's whole tensor, whose extent is the call's, D3). The
+/// first one, inputs before outputs, or none. The pointers point into the model and the
+/// derivation it was found in.
+struct FlexibleWindow {
+    bool m_is_input = true;
+    size_t m_slot = 0;
+    const anira_tensor_spec* m_spec = nullptr;
+    const DerivedSpec* m_derived = nullptr;
+};
+std::optional<FlexibleWindow> first_flexible_window(const anira_model_config& model,
+                                                    const Derived& derived);
+
+/// A flexible window as a refusal names it: "input slot 0 'in' declares the flexible window
+/// [1, unbounded] (derived: its Time axis is dynamic), the promise that the model runs any legal
+/// length per call".
+std::string flexible_window_text(const FlexibleWindow& flexible);
+
 /// The lower-case engine name of the JSON vocabulary, or the custom id.
 /// The row's engine in a message (words.h engine_label over its two fields).
 std::string engine_label(const ModelEntry& row);
@@ -199,8 +403,12 @@ std::string engine_label(const ModelEntry& row);
 std::vector<anira_engine> enabled_engines();
 
 /// Runs every section-2 rule the 2.x runtime can honour, in order, and derives the
-/// per-tensor quantities; contract may be NULL (no contract rule runs, flexible windows
-/// take the smallest anchor hop the windows and time ratios allow). The candidates narrow
+/// per-tensor quantities; contract may be NULL (no contract rule runs, and the anchor rules are
+/// the Async contract's, which admit a Buffer anchor and a model without one). The anchor hops
+/// (Derived::m_anchor_hops) are the model's own, whatever the contract: no host block pins a
+/// flexible window, whose window_used is the one at the smallest legal anchor hop. Under a Hard
+/// contract a Streamed tensor that keeps its own hop (a fixed window without a declared time
+/// ratio) is refused beside anchor hops that vary. The candidates narrow
 /// the model entries and make the plan table
 /// (Derived::m_plans): NULL keeps every row as one plan (the bridge's rule; the handler always
 /// names its set), a built-in engine keeps its rows, ANIRA_ENGINE_CUSTOM with an engine_id
@@ -230,8 +438,9 @@ void validate(const anira_model_config& model,
 /// one set of State buffers, one latency model). Compares what the validator derived for the
 /// variant `other_variant` under the contract the first was derived under: the number of tensors
 /// per side and, at every position, the role, the canonical name, the dtype, the resolved extents,
-/// the channel count, the window in effect (its minimum, its maximum, the overlap and the
-/// value a flexible one is pinned to), the hop and the Time axis; then the anchor, the State
+/// the channel count, the window in effect (its minimum, its maximum, the overlap, the window
+/// quantum, 0 and 1 alike, and the window it runs at), the hop and the Time
+/// axis; then the anchor (or that there is none), the range of anchor hops, the State
 /// pairs (which output feeds which input) and whether the model is stateful; and, for a
 /// stateless model, max_instances. The comparison is on the resolved quantities,
 /// so two configs that spell a window differently (declared against derived from the Time

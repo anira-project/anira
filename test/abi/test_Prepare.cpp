@@ -50,8 +50,10 @@
 #include "float_face.h"
 #include "handler_support.h"
 #include "scheduler/Core.h"
+#include "scheduler/HardStream.h"
 #include "scheduler/LatencyCalculator.h"
 #include "scheduler/SessionElement.h"
+#include "utils/Logger.h"
 
 namespace {
 
@@ -170,15 +172,20 @@ void expect_unprepared(anira_handler* handler) {
 // The contract rules through prepare
 // ============================================================================================
 
-TEST(AbiPrepare, AnAsyncContractIsNotSupported) {
+// An Async contract over a model with a Streamed tensor cuts its jobs into windows (#346); a
+// window_max below the anchor's smallest window leaves no window of a job to run: refused at
+// prepare, naming the anchor.
+TEST(AbiPrepare, AnAsyncWindowMaxBelowAStreamedAnchorsWindowIsRefused) {
     const Context context;
     const ModelConfig model = gain_with_custom();
     const std::vector<anira_backend_id> candidates = custom_candidates();
     Handler handler(context, model, candidates);
     anira_error err = ANIRA_ERROR_INIT;
-    EXPECT_EQ(handler.prepare(ContractHandle(anira::Async{}), &err), ANIRA_ERROR_NOT_SUPPORTED);
-    expect_contains(err.message, "contract: an Async contract");
+    EXPECT_EQ(handler.prepare(ContractHandle(anira::Async{.window_max = 1}), &err),
+              ANIRA_ERROR_CONFIG);
+    expect_contains(err.message, "is below the smallest window of the anchor");
     expect_unprepared(handler.m_handler);
+    EXPECT_EQ(handler.prepare(ContractHandle(anira::Async{}), &err), ANIRA_OK) << err.message;
 }
 
 // The create-time defaults (MEASURED, UNTIL_STABLE) prepare: the warm-up pass measures the
@@ -231,9 +238,10 @@ TEST(AbiPrepare, MissingHostBlocksAreConfig) {
     EXPECT_EQ(handler.prepare(contract, &err), ANIRA_OK) << err.message;
 }
 
-// A step stored beside unset host blocks, which the host then patches into a range narrower than
-// the step, is refused at prepare, naming both; the step within the range prepares.
-TEST(AbiPrepare, AStepWiderThanTheRangeIsConfig) {
+// A quantum stored beside unset host blocks, which the host then patches into a range no wider
+// than the quantum, prepares: the multiples rule makes the range its two ends, 32 and 64 (the step
+// of 0.4 refused this pair as "wider than the range"). A quantum of half the range prepares too.
+TEST(AbiPrepare, AQuantumAsWideAsTheRangeIsItsTwoEnds) {
     const Context context;
     const ModelConfig model = gain_with_custom();
     const std::vector<anira_backend_id> candidates = custom_candidates();
@@ -243,14 +251,49 @@ TEST(AbiPrepare, AStepWiderThanTheRangeIsConfig) {
     Hard hard{.budget = std::chrono::milliseconds(5)};
     hard.warmup = ANIRA_WARMUP_FIXED;
     ContractHandle contract(hard);
-    ASSERT_EQ(anira_contract_hard_set_host_block_step(contract.native(), 64.0), ANIRA_OK);
+    ASSERT_EQ(anira_contract_hard_set_host_block_quantum(contract.native(), 64.0), ANIRA_OK);
     contract.hard_host_blocks(32, 64, 48000.0);
-    EXPECT_EQ(handler.prepare(contract, &err), ANIRA_ERROR_CONFIG);
-    expect_contains(err.message,
-                    "contract: host_block_step 64 exceeds the width of the range 32 to 64");
-    ASSERT_EQ(anira_contract_hard_set_host_block_step(contract.native(), 32.0), ANIRA_OK);
+    EXPECT_EQ(handler.prepare(contract, &err), ANIRA_OK) << err.message;
+    ASSERT_EQ(anira_contract_hard_set_host_block_quantum(contract.native(), 32.0), ANIRA_OK);
     EXPECT_EQ(handler.prepare(contract, &err), ANIRA_OK) << err.message;
 }
+
+#ifdef ENABLE_LOGGING
+// D28's default quantum below one anchor element: a range whose smallest block is a fraction of an
+// anchor element and that declares no quantum is counted in steps of that block, and its prepare
+// logs one Warning naming the step and the field to set; a declared quantum, a smallest block of a
+// whole element and a fixed fractional block log none.
+TEST(AbiPrepare, ASubElementMinimumWithoutAQuantumWarnsOnce) {
+    const Context context(2, anira_test::k_default_wait, ANIRA_LOG_WARNING);
+    const ModelConfig model = gain_with_custom();
+    const std::vector<anira_backend_id> candidates = custom_candidates();
+    Handler handler(context, model, candidates);
+    anira_error err = ANIRA_ERROR_INIT;
+    const anira_log_level previous = anira::get_log_level();
+    anira::set_log_level(ANIRA_LOG_WARNING);
+    const auto warnings = [&](double block_min, double block_max, double quantum) {
+        Hard hard{.host_block_min = block_min,
+                  .host_block_max = block_max,
+                  .host_block_quantum = quantum,
+                  .host_rate = 48000.0,
+                  .budget = std::chrono::milliseconds(5)};
+        hard.warmup = ANIRA_WARMUP_FIXED;
+        anira_test::RecordCollector collector;
+        EXPECT_EQ(handler.prepare(ContractHandle(hard), &err), ANIRA_OK) << err.message;
+        anira_drain_log();
+        return count_records(collector,
+                             "host blocks counted in steps of host_block_min (1/32 of an anchor "
+                             "element); declare host_block_quantum if the host's blocks are finer",
+                             "native");
+    };
+    EXPECT_EQ(warnings(1.0 / 32.0, 512.0, 0.0), 1U);
+    EXPECT_EQ(warnings(1.0 / 32.0, 512.0, 1.0 / 2048.0), 0U) << "a declared quantum";
+    EXPECT_EQ(warnings(1.0 / 32.0, 512.0, 1.0 / 32.0), 0U) << "the same quantum, declared";
+    EXPECT_EQ(warnings(1.0, 512.0, 0.0), 0U) << "a smallest block of one anchor element";
+    EXPECT_EQ(warnings(1.0 / 32.0, 1.0 / 32.0, 0.0), 0U) << "a fixed block: no steps";
+    anira::set_log_level(previous);
+}
+#endif
 
 TEST(AbiPrepare, RingDtypeRulesAreConfigAtPrepare) {
     const Context context;
@@ -1139,7 +1182,7 @@ TEST(AbiPrepare, AModelThatDoesNotLoadIsReportedAtPrepare) {
             << err.message;
         expect_unprepared(handler.m_handler);
         EXPECT_EQ(anira::Core::get_num_sessions(), 0);
-        EXPECT_EQ(anira_num_inference_threads(), 0U) << "the create-session rollback";
+        EXPECT_EQ(anira_num_realtime_threads(), 0U) << "the create-session rollback";
     }
 #ifdef USE_ONNXRUNTIME
     {
@@ -1165,7 +1208,7 @@ TEST(AbiPrepare, AModelThatDoesNotLoadIsReportedAtPrepare) {
             expect_contains(err.message, "onnxruntime");
             expect_unprepared(handler.m_handler);
             EXPECT_EQ(anira::Core::get_num_sessions(), 0);
-            EXPECT_EQ(anira_num_inference_threads(), 0U);
+            EXPECT_EQ(anira_num_realtime_threads(), 0U);
         }
         std::filesystem::remove(model_path);
     }
@@ -1274,8 +1317,9 @@ TEST(AbiPrepare, ThePlanReportIsLoggedAtInfo) {
 
 // The window a slot runs at, in the plan report's rows and the prepare log's slot lines, the same
 // in every plan: a window derived from the Time extent ("in"), one derived on a dynamic Time
-// axis and pinned to the anchor hop ("out"), a declared flexible one pinned likewise ("env"),
-// and no window on a Static slot ("gain").
+// axis, which follows the anchor hop ("out"), a declared flexible one likewise ("env"), at the
+// smallest anchor hop (the anchor's fixed window here, the only one), and no window on a Static
+// slot ("gain"). A flexible window needs an engine with per-call lengths (D31).
 TEST(AbiPrepare, ThePlanReportShowsTheWindowInUseAndWhetherItWasDerived) {
     const Context context(2, ANIRA_WAIT_SPIN_BACKOFF, ANIRA_LOG_INFO);
     RecordCollector collector;
@@ -1291,7 +1335,9 @@ TEST(AbiPrepare, ThePlanReportShowsTheWindowInUseAndWhetherItWasDerived) {
     model.output(stream("out", ANIRA_DYNAMIC));
     model.output(stream("env", ANIRA_DYNAMIC).window(1, ANIRA_UNBOUNDED, 0));
     const std::vector<anira_backend_id> candidates = custom_candidates();
-    Handler handler(context, model, candidates);
+    anira_test::GateEngine per_call;  // a pass-through with per-call lengths
+    per_call.m_flags = ANIRA_ENGINE_FLAG_DYNAMIC_TIME;
+    Handler handler(context, model, candidates, {}, per_call.engine());
     ASSERT_EQ(handler.prepare(explicit_contract()), ANIRA_OK) << handler.m_err.message;
     const anira_plan_report* report = anira_handler_plan_report(handler.m_handler);
     const uint32_t num_plans = anira_plan_report_num_plans(report);
@@ -1314,11 +1360,11 @@ TEST(AbiPrepare, ThePlanReportShowsTheWindowInUseAndWhetherItWasDerived) {
         {{.m_name = "out",
           .m_derived = 1U,
           .m_window = k_block_size,
-          .m_log = ", window 512 (derived, flexible, pinned to the anchor hop), hop 512, bound"},
+          .m_log = ", window 512 (derived, flexible: the smallest a call runs), hop 512, bound"},
          {.m_name = "env",
           .m_derived = 0U,
           .m_window = k_block_size,
-          .m_log = ", window 512 (flexible, pinned to the anchor hop), hop 512, bound"}}};
+          .m_log = ", window 512 (flexible: the smallest a call runs), hop 512, bound"}}};
     for (uint32_t plan = 0; plan < num_plans; ++plan) {
         for (const bool is_input : {true, false}) {
             std::array<anira_plan_slot, 2> rows{};
@@ -1501,7 +1547,7 @@ TEST(AbiPrepare, AFailedPrepareLeavesTheHandlerUnprepared) {
     anira_handler* h = handler.m_handler;
     run_waited_block(h, 1);
 
-    EXPECT_EQ(handler.prepare(ContractHandle(anira::Async{})), ANIRA_ERROR_NOT_SUPPORTED);
+    EXPECT_EQ(handler.prepare(ContractHandle(anira::Async{.window_max = 1})), ANIRA_ERROR_CONFIG);
     expect_unprepared(h);
     EXPECT_EQ(anira_handler_plan_report(h), nullptr);
     EXPECT_EQ(anira::Core::get_num_sessions(), 0);
@@ -1515,7 +1561,9 @@ TEST(AbiPrepare, TheContextOutlivesItsDestroyWhileAHandlerLives) {
     anira_context_config* config = nullptr;
     anira_context* context = nullptr;
     ASSERT_EQ(anira_context_config_create(&config, &err), ANIRA_OK) << err.message;
-    ASSERT_EQ(anira_context_config_set_threads(config, 2, ANIRA_WAIT_SPIN_BACKOFF), ANIRA_OK);
+    ASSERT_EQ(anira_context_config_set_realtime_threads(config, 2), ANIRA_OK);
+    ASSERT_EQ(anira_context_config_set_realtime_idle_wait(config, ANIRA_WAIT_SPIN_BACKOFF),
+              ANIRA_OK);
     ASSERT_EQ(anira_context_config_set_log_level(config, ANIRA_LOG_ERROR), ANIRA_OK);
     ASSERT_EQ(anira_context_config_set_log_drain(config, ANIRA_LOG_DRAIN_MANUAL, 10), ANIRA_OK);
     ASSERT_EQ(anira_context_create(config, &context, &err), ANIRA_OK) << err.message;
@@ -1553,7 +1601,7 @@ TEST(AbiPrepare, TheContextOutlivesItsDestroyWhileAHandlerLives) {
     run_waited_block(h, 2);
     EXPECT_EQ(anira_shutdown(), ANIRA_ERROR_INVALID_STATE) << "a session lives too";
     for (size_t k = 3; k <= 6; ++k) { run_waited_block(h, k); }
-    EXPECT_EQ(anira_num_inference_threads(), 2U) << "the handler's copy of the config";
+    EXPECT_EQ(anira_num_realtime_threads(), 2U) << "the handler's copy of the config";
 
     anira_handler_destroy(h);
     EXPECT_EQ(anira_shutdown(), ANIRA_OK);
@@ -1775,13 +1823,13 @@ TEST(AbiWarmup, TheSessionRunsTheSlowestPlansFigure) {
     const std::shared_ptr<anira::SessionElement> session =
         anira_test::session_of(handler.m_handler);
     ASSERT_NE(session, nullptr);
-    EXPECT_DOUBLE_EQ(session->m_budget_ms, slowest);
+    EXPECT_DOUBLE_EQ(session->hard_stream().m_budget.peak(), slowest);
     EXPECT_GE(engine.m_calls.load(), 4) << "UNTIL_STABLE runs four at least";
 }
 
 // A model too slow for the stream prepares: an inference of 30 ms at a hop of 512 at 48 kHz
 // (10.7 ms) on one instance is sized as an infeasible explicit budget is (for one host block's
-// burst), its budget what the pass measured; a Hard prepare never answers ANIRA_ERROR_BUDGET.
+// burst), its budget what the pass measured; a Hard prepare never answers ANIRA_ERROR_DEADLINE.
 // The stream runs, its misses filled under on_miss.
 TEST(AbiWarmup, AModelTooSlowForTheStreamStillPrepares) {
     ASSERT_TRUE(anira_test::fresh_core());
@@ -1802,10 +1850,10 @@ TEST(AbiWarmup, AModelTooSlowForTheStreamStillPrepares) {
     EXPECT_EQ(count_records(collector, verdict, "native"), 1U);
     EXPECT_EQ(find_record(collector, verdict, "native").m_level,
               static_cast<uint32_t>(ANIRA_LOG_WARNING));
-    EXPECT_EQ(count_records(collector, "the pool cannot keep up", "native"), 1U);
+    EXPECT_EQ(count_records(collector, "the inference threads cannot keep up", "native"), 1U);
     // The Warning names the pickup margin the session is sized for beside the budget.
     const std::string warning =
-        find_record(collector, "the pool cannot keep up", "native").m_message;
+        find_record(collector, "the inference threads cannot keep up", "native").m_message;
     EXPECT_NE(warning.find(", pickup margin " + anira_test::pickup_text(ANIRA_WAIT_SPIN_BACKOFF) +
                            ", counted once per call: "),
               std::string::npos)
@@ -1814,7 +1862,7 @@ TEST(AbiWarmup, AModelTooSlowForTheStreamStillPrepares) {
     const std::shared_ptr<anira::SessionElement> session =
         anira_test::session_of(handler.m_handler);
     ASSERT_NE(session, nullptr);
-    EXPECT_DOUBLE_EQ(session->m_budget_ms, plan_row(handler).budget_ms);
+    EXPECT_DOUBLE_EQ(session->hard_stream().m_budget.peak(), plan_row(handler).budget_ms);
     std::vector<float> block(k_block, 0.5F);
     const std::array<float*, 1> ptrs{block.data()};
     const anira_tensor io = anira_test::planar_f32(ptrs.data(), 1, k_block);
@@ -1838,7 +1886,7 @@ TEST(AbiWarmup, AnExplicitBudgetIsNotReplacedByTheMeasurement) {
     const std::shared_ptr<anira::SessionElement> session =
         anira_test::session_of(handler.m_handler);
     ASSERT_NE(session, nullptr);
-    EXPECT_DOUBLE_EQ(session->m_budget_ms, 1.0);
+    EXPECT_DOUBLE_EQ(session->hard_stream().m_budget.peak(), 1.0);
     // The factor and the verdict are the measurement's, not the declared budget's.
     EXPECT_GE(plan_row(handler).measured_ms, 30.0);
     EXPECT_GE(plan_row(handler).rt_factor, 2.8);
@@ -1953,12 +2001,12 @@ TEST(AbiWarmup, AnEntryCountThatMovesPreparesTheUserCodeAgain) {
                                            hard,
                                            session->m_num_instances,
                                            anira::LatencyCalculator::pass_sizing_ms(hard),
-                                           session->m_pickup_margin_ms);
+                                           session->hard_stream().m_pickup_margin_ms);
     const anira::LatencyCalculator at_figure(handler.m_handler->m_derived,
                                              hard,
                                              session->m_num_instances,
-                                             session->m_budget_ms,
-                                             session->m_pickup_margin_ms);
+                                             session->hard_stream().m_budget,
+                                             session->hard_stream().m_pickup_margin_ms);
     ASSERT_NE(at_pass.get_num_structs(), at_figure.get_num_structs())
         << "the geometry no longer moves the entry count";
     EXPECT_EQ(slow.m_prepares.load(), 2);

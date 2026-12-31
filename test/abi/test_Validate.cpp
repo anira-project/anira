@@ -19,10 +19,12 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "../support/v2_documents.h"
@@ -30,6 +32,7 @@
 #include "capi/handles.h"
 #include "capi/validate.h"
 #include "fixtures.h"
+#include "scheduler/HardStream.h"
 #include "scheduler/LatencyCalculator.h"
 #include "scheduler/SessionElement.h"
 #include "utils/StatusError.h"
@@ -153,6 +156,18 @@ Outcome derive(const ModelConfig& model, const Hard& hard = explicit_hard()) {
     return derive(model, contract);
 }
 
+/// What the validator derives without a contract: anira_handler_create's structural pass, whose
+/// anchor rules are the Async contract's (a Buffer anchor, a model without an anchor).
+Outcome derive_structural(const ModelConfig& model) {
+    Outcome outcome;
+    anira_error err = ANIRA_ERROR_INIT;
+    outcome.m_status = classified(&err, [&] {
+        anira::capi::validate(*model.native(), nullptr, nullptr, 0, outcome.m_derived);
+    });
+    outcome.m_message = err.message;
+    return outcome;
+}
+
 /// The facts of one side of a derivation, per slot, in the shape of the expectations below.
 using Shapes = std::vector<std::vector<int64_t>>;
 Shapes dims(const std::vector<anira::capi::DerivedSpec>& side) {
@@ -196,6 +211,17 @@ std::vector<int64_t> engine_dims(const anira::capi::ModelEntry& row,
     const auto binding = row.m_tensors.find(spec.m_name);
     return anira::capi::engine_dims_of(
         spec,
+        derived,
+        binding == row.m_tensors.end() ? std::vector<uint32_t>{} : binding->second.m_layout);
+}
+
+/// The index of a row's engine's Time axis for one tensor: the derived Time axis under the
+/// row's layout for it, if it has one.
+std::optional<size_t> engine_time_axis(const anira::capi::ModelEntry& row,
+                                       const anira_tensor_spec& spec,
+                                       const anira::capi::DerivedSpec& derived) {
+    const auto binding = row.m_tensors.find(spec.m_name);
+    return anira::capi::engine_time_axis(
         derived,
         binding == row.m_tensors.end() ? std::vector<uint32_t>{} : binding->second.m_layout);
 }
@@ -407,9 +433,12 @@ TEST(AbiValidate, ADynamicTimeExtentResolvesToTheWindow) {
     EXPECT_EQ(dims(outcome.m_derived.m_inputs), (Shapes{{1, 1, 1024}}));
 }
 
-// A flexible window covers one host block per inference when the anchor hop can be the block:
-// host_block_max scaled by the time ratio, plus the context, within [window_min, window_max].
-TEST(AbiValidate, AFlexibleWindowIsPinnedFromTheContractsHostBlocks) {
+// No host block pins a flexible window (D31): the anchor hops are the model's, every hop its
+// windows and time ratios allow, and a flexible window's window_used is the one at the smallest of
+// them, whatever the blocks: the smallest a call runs (each runs its largest legal windows, D22).
+// A call runs at most the largest legal anchor hop at or below what it can hold: fewer elements
+// than the smallest waiting beside one host block's (call_anchor_hops).
+TEST(AbiValidate, AFlexibleWindowIsDerivedAtTheSmallestAnchorHopWhateverTheBlocks) {
     ModelConfig model;
     model.add_model_path(k_custom, "model.custom");
     model.input(TensorSpec("in", ANIRA_DTYPE_F32, ANIRA_ROLE_STREAMED)
@@ -418,34 +447,49 @@ TEST(AbiValidate, AFlexibleWindowIsPinnedFromTheContractsHostBlocks) {
     model.output(TensorSpec("out", ANIRA_DTYPE_F32, ANIRA_ROLE_STREAMED)
                      .axis(0, ANIRA_AXIS_TIME, ANIRA_DYNAMIC)
                      .window(1, ANIRA_UNBOUNDED, 0));
-    Hard hard = explicit_hard();
-    hard.host_block_min = 512;
-    hard.host_block_max = 512;
-    hard.host_rate = 48000;
-    const Outcome pinned = derive(model, hard);
-    ASSERT_EQ(pinned.m_status, ANIRA_OK) << pinned.m_message;
-    EXPECT_EQ(dims(pinned.m_derived.m_inputs), (Shapes{{576}}));
-    EXPECT_EQ(hops(pinned.m_derived.m_inputs), (std::vector<size_t>{512}));
-    EXPECT_EQ(dims(pinned.m_derived.m_outputs), (Shapes{{512}}));
+    const ContractHandle contract(host_blocks(512));
+    const Outcome outcome = derive(model, contract);
+    ASSERT_EQ(outcome.m_status, ANIRA_OK) << outcome.m_message;
+    // The input's smallest window, 256, is a hop of 192 beside its overlap of 64; the output
+    // (time ratio 1/1, a flexible window's default) follows that hop.
+    EXPECT_EQ(outcome.m_derived.m_anchor_hops,
+              (anira::capi::AnchorHops{.m_first = 192,
+                                       .m_step = 1,
+                                       .m_last = std::numeric_limits<int64_t>::max()}));
+    EXPECT_EQ(dims(outcome.m_derived.m_inputs), (Shapes{{256}}));
+    EXPECT_EQ(hops(outcome.m_derived.m_inputs), (std::vector<size_t>{192}));
+    EXPECT_EQ(dims(outcome.m_derived.m_outputs), (Shapes{{192}}));
+    // A call holds at most 191 waiting elements beside a block of 512.
+    const anira::capi::CallAnchorHops calls =
+        anira::capi::call_anchor_hops(outcome.m_derived, *contract.native()->hard());
+    EXPECT_EQ(calls.m_smallest, 192);
+    EXPECT_EQ(calls.m_step, 1);
+    EXPECT_EQ(calls.m_largest, 703);
+    EXPECT_EQ(anira::capi::window_at_anchor_hop(outcome.m_derived.m_inputs[0], calls.m_largest),
+              767);
 
-    // Without host blocks the smallest anchor hop is used: the input's smallest window, and the
-    // output (time ratio 1/1, a flexible window's default) follows that hop of 192.
-    const Outcome smallest = derive(model);
-    ASSERT_EQ(smallest.m_status, ANIRA_OK) << smallest.m_message;
-    EXPECT_EQ(dims(smallest.m_derived.m_inputs), (Shapes{{256}}));
-    EXPECT_EQ(hops(smallest.m_derived.m_inputs), (std::vector<size_t>{192}));
-    EXPECT_EQ(dims(smallest.m_derived.m_outputs), (Shapes{{192}}));
+    // Without host blocks the same derivation.
+    const Outcome structural = derive_structural(model);
+    ASSERT_EQ(structural.m_status, ANIRA_OK) << structural.m_message;
+    EXPECT_EQ(structural.m_derived.m_anchor_hops, outcome.m_derived.m_anchor_hops);
+    EXPECT_EQ(dims(structural.m_derived.m_inputs), (Shapes{{256}}));
 
-    // window_max caps the pinned window.
+    // window_max caps the largest anchor hop, and with it the largest window a call runs.
     ModelConfig capped;
     capped.add_model_path(k_custom, "model.custom");
     capped.input(TensorSpec("in", ANIRA_DTYPE_F32, ANIRA_ROLE_STREAMED)
                      .axis(0, ANIRA_AXIS_TIME, ANIRA_DYNAMIC)
                      .window(256, 300, 64));
-    capped.output(streamed("out", 512));
-    const Outcome clamped = derive(capped, hard);
+    capped.output(flexible("out", 1));
+    const Outcome clamped = derive(capped, contract);
     ASSERT_EQ(clamped.m_status, ANIRA_OK) << clamped.m_message;
-    EXPECT_EQ(dims(clamped.m_derived.m_inputs), (Shapes{{300}}));
+    EXPECT_EQ(dims(clamped.m_derived.m_inputs), (Shapes{{256}}));
+    const anira::capi::CallAnchorHops clamped_calls =
+        anira::capi::call_anchor_hops(clamped.m_derived, *contract.native()->hard());
+    EXPECT_EQ(clamped_calls.m_largest, 236);
+    EXPECT_EQ(
+        anira::capi::window_at_anchor_hop(clamped.m_derived.m_inputs[0], clamped_calls.m_largest),
+        300);
 }
 
 // A flexible window follows the anchor hop scaled by its time ratio. The anchor's fixed window
@@ -462,50 +506,123 @@ TEST(AbiValidate, ATimeRatioScalesTheAnchorHopIntoTheFlexibleWindow) {
         ASSERT_EQ(outcome.m_status, ANIRA_OK) << outcome.m_message;
         EXPECT_EQ(hops(outcome.m_derived.m_inputs), (std::vector<size_t>{2048}));
         EXPECT_EQ(hops(outcome.m_derived.m_outputs), (std::vector<size_t>{1}));
+        EXPECT_FALSE(outcome.m_derived.m_anchor_hops.varies()) << "the fixed anchor fixes them";
     }
 }
 
-// The anchor hop is chosen once for the whole model: the largest that every tensor's window and
-// time ratio allow at or below the host block, else the smallest above it. A time ratio of
-// 1/2048 makes every anchor hop a multiple of 2048, so a block of 3000 runs 2048 per inference
-// (one or two inferences per call), and a block below the step, a fractional one included, the
-// step (one inference every few calls).
-TEST(AbiValidate, TheAnchorHopIsTheLargestStepAtOrBelowTheBlock) {
+// The anchor hops are the joint grid of the time ratios (D31): a time ratio of 1/2048 makes every
+// anchor hop a multiple of 2048. Every block derives the smallest, 2048; the largest a call runs
+// is the largest multiple a call can hold (2047 waiting beside the block), so a block of 3000 runs
+// up to 4096 per inference, one of 512 or a fractional one 2048 alone.
+TEST(AbiValidate, TheAnchorHopsAreTheJointGridOfTheTimeRatios) {
     ModelConfig model;
     model.add_model_path(k_custom, "model.custom");
     model.input(flexible("audio", 1));
     model.output(flexible("latent", 1).time_ratio(1, 2048));
     struct Case {
         double m_block;
-        size_t m_anchor_hop;
+        int64_t m_largest;
     };
-    for (const Case c : {Case{.m_block = 3000.0, .m_anchor_hop = 2048},
-                         Case{.m_block = 4096.0, .m_anchor_hop = 4096},
-                         Case{.m_block = 6000.0, .m_anchor_hop = 4096},
-                         Case{.m_block = 512.0, .m_anchor_hop = 2048},
-                         Case{.m_block = 0.25, .m_anchor_hop = 2048}}) {
+    for (const Case c : {Case{.m_block = 3000.0, .m_largest = 4096},
+                         Case{.m_block = 4096.0, .m_largest = 4096},
+                         Case{.m_block = 6000.0, .m_largest = 6144},
+                         Case{.m_block = 512.0, .m_largest = 2048},
+                         Case{.m_block = 0.25, .m_largest = 2048}}) {
         SCOPED_TRACE(c.m_block);
-        const Outcome outcome = derive(model, host_blocks(c.m_block));
+        const ContractHandle contract(host_blocks(c.m_block));
+        const Outcome outcome = derive(model, contract);
         ASSERT_EQ(outcome.m_status, ANIRA_OK) << outcome.m_message;
-        EXPECT_EQ(dims(outcome.m_derived.m_inputs),
-                  (Shapes{{static_cast<int64_t>(c.m_anchor_hop)}}));
-        EXPECT_EQ(hops(outcome.m_derived.m_outputs), (std::vector<size_t>{c.m_anchor_hop / 2048}));
+        EXPECT_EQ(outcome.m_derived.m_anchor_hops,
+                  (anira::capi::AnchorHops{.m_first = 2048,
+                                           .m_step = 2048,
+                                           .m_last = std::numeric_limits<int64_t>::max()}));
+        EXPECT_EQ(dims(outcome.m_derived.m_inputs), (Shapes{{2048}}));
+        EXPECT_EQ(hops(outcome.m_derived.m_outputs), (std::vector<size_t>{1}));
+        EXPECT_EQ(
+            anira::capi::call_anchor_hops(outcome.m_derived, *contract.native()->hard()).m_largest,
+            c.m_largest);
     }
 
-    // Without host blocks the smallest step.
-    const Outcome smallest = derive(model);
-    ASSERT_EQ(smallest.m_status, ANIRA_OK) << smallest.m_message;
-    EXPECT_EQ(dims(smallest.m_derived.m_inputs), (Shapes{{2048}}));
-
-    // window_max caps the hop below the block: the largest step within it.
+    // window_max caps the anchor hops: the largest multiple within it.
     ModelConfig capped;
     capped.add_model_path(k_custom, "model.custom");
     capped.input(flexible("audio", 1, 5000));
     capped.output(flexible("latent", 1).time_ratio(1, 2048));
-    const Outcome clamped = derive(capped, host_blocks(8192.0));
+    const ContractHandle contract(host_blocks(8192.0));
+    const Outcome clamped = derive(capped, contract);
     ASSERT_EQ(clamped.m_status, ANIRA_OK) << clamped.m_message;
-    EXPECT_EQ(dims(clamped.m_derived.m_inputs), (Shapes{{4096}}));
-    EXPECT_EQ(hops(clamped.m_derived.m_outputs), (std::vector<size_t>{2}));
+    EXPECT_EQ(clamped.m_derived.m_anchor_hops,
+              (anira::capi::AnchorHops{.m_first = 2048, .m_step = 2048, .m_last = 4096}));
+    const anira::capi::CallAnchorHops calls =
+        anira::capi::call_anchor_hops(clamped.m_derived, *contract.native()->hard());
+    EXPECT_EQ(calls.m_largest, 4096);
+    EXPECT_EQ(anira::capi::window_at_anchor_hop(clamped.m_derived.m_outputs[0], calls.m_largest),
+              2);
+}
+
+// What a call can hold and the window it runs there stay inside int64_t: a window_min next to 2^63
+// clamps what a call holds to INT64_MAX, and a time ratio whose window there passes 2^63 saturates
+// (no load takes such a template).
+TEST(AbiValidate, TheWindowsACallCanRunStayInsideInt64) {
+    constexpr int64_t k_max = std::numeric_limits<int64_t>::max();
+    ModelConfig near_max;
+    near_max.add_model_path(k_custom, "model.custom");
+    near_max.input(flexible("in", k_max - 10));
+    near_max.output(flexible("out", 1));
+    const ContractHandle blocks(host_blocks(512));
+    Outcome outcome = derive_structural(near_max);
+    ASSERT_EQ(outcome.m_status, ANIRA_OK) << outcome.m_message;
+    EXPECT_EQ(outcome.m_derived.m_anchor_hops.m_first, k_max - 10);
+    EXPECT_EQ(anira::capi::call_anchor_hops(outcome.m_derived, *blocks.native()->hard()).m_largest,
+              k_max);
+
+    ModelConfig steep;
+    steep.add_model_path(k_custom, "model.custom");
+    steep.input(flexible("in", 1));
+    steep.output(flexible("out", 1).time_ratio(int64_t{1} << 40, 1));
+    const ContractHandle large(host_blocks(1073741824.0));  // 2^30 anchor elements
+    outcome = derive(steep, large);
+    ASSERT_EQ(outcome.m_status, ANIRA_OK) << outcome.m_message;
+    const anira::capi::CallAnchorHops calls =
+        anira::capi::call_anchor_hops(outcome.m_derived, *large.native()->hard());
+    EXPECT_EQ(calls.m_largest, int64_t{1} << 30);
+    EXPECT_EQ(anira::capi::window_at_anchor_hop(outcome.m_derived.m_outputs[0], calls.m_largest),
+              k_max)
+        << "2^70 saturates";
+    EXPECT_EQ(anira::capi::window_at_anchor_hop(outcome.m_derived.m_outputs[0], 2),
+              int64_t{1} << 41);
+}
+
+// A fixed window without a declared time ratio keeps a hop of its own, its ratio derived from the
+// anchor hop; beside anchor hops that vary per call it has none to derive, and a Hard contract
+// refuses it, naming the tensor and the anchor hops. A fixed window on the anchor fixes them; the
+// structural pass (no contract) derives the smallest.
+TEST(AbiValidate, AFixedWindowOfItsOwnHopNeedsAFixedAnchorHop) {
+    ModelConfig model;
+    model.add_model_path(k_custom, "model.custom");
+    model.input(TensorSpec("in", ANIRA_DTYPE_F32, ANIRA_ROLE_STREAMED)
+                    .axis(0, ANIRA_AXIS_TIME, ANIRA_DYNAMIC)
+                    .window(256, 300, 64));
+    model.output(streamed("out", 512));
+    Outcome outcome = derive(model, host_blocks(512));
+    EXPECT_EQ(outcome.m_status, ANIRA_ERROR_CONFIG);
+    expect_contains(outcome.m_message,
+                    "tensor 'out': window 512 without a time ratio keeps a hop of its own, but "
+                    "each call runs an anchor hop of its own (192 to 236), which a hop of its own "
+                    "does not follow: declare its time ratio, or a fixed window on the anchor");
+    outcome = derive_structural(model);
+    ASSERT_EQ(outcome.m_status, ANIRA_OK) << outcome.m_message;
+    EXPECT_EQ(hops(outcome.m_derived.m_inputs), (std::vector<size_t>{192}));
+
+    ModelConfig anchored;
+    anchored.add_model_path(k_custom, "model.custom");
+    anchored.input(TensorSpec("in", ANIRA_DTYPE_F32, ANIRA_ROLE_STREAMED)
+                       .axis(0, ANIRA_AXIS_TIME, ANIRA_DYNAMIC)
+                       .window(300, 300, 64));
+    anchored.output(streamed("out", 512));
+    outcome = derive(anchored, host_blocks(512));
+    ASSERT_EQ(outcome.m_status, ANIRA_OK) << outcome.m_message;
+    EXPECT_EQ(hops(outcome.m_derived.m_outputs), (std::vector<size_t>{512}));
 }
 
 // A fixed anchor window is the anchor hop, and every flexible window follows it, the host block
@@ -661,8 +778,8 @@ TEST(AbiValidate, BytesAreBorrowedNotCopied) {
     EXPECT_EQ(row.m_bytes->size(), k_bytes.size());
 }
 
-// A layout on an entry reorders the extents its engine is handed; the derived extents stay the
-// spec's.
+// A layout on an entry reorders the extents its engine is handed, and its Time axis with them; the
+// derived extents stay the spec's.
 TEST(AbiValidate, ALayoutReordersTheEnginesExtents) {
     ModelConfig model;
     const uint32_t custom = model.add_model_path(k_custom, "model.custom");
@@ -681,6 +798,24 @@ TEST(AbiValidate, ALayoutReordersTheEnginesExtents) {
     EXPECT_EQ(engine_dims(row, native.m_outputs[0], cfg.m_outputs[0]),
               (std::vector<int64_t>{1, 1, 2048}));
     EXPECT_EQ(elements(cfg.m_inputs), (std::vector<size_t>{15380}));
+    EXPECT_EQ(engine_time_axis(row, native.m_inputs[0], cfg.m_inputs[0]), std::optional<size_t>{1});
+    EXPECT_EQ(engine_time_axis(row, native.m_outputs[0], cfg.m_outputs[0]),
+              std::optional<size_t>{2});
+}
+
+// The engine's Time axis under a layout that inserts unit axes is where the layout takes the
+// spec's; a spec without a Time axis has none.
+TEST(AbiValidate, TheEnginesTimeAxisFollowsTheLayout) {
+    anira::capi::DerivedSpec derived;
+    derived.m_time_axis = 1;
+    EXPECT_EQ(anira::capi::engine_time_axis(derived, {}), std::optional<size_t>{1});
+    EXPECT_EQ(anira::capi::engine_time_axis(derived, {ANIRA_AXIS_INSERT, 0, ANIRA_AXIS_INSERT, 1}),
+              std::optional<size_t>{3});
+    EXPECT_EQ(anira::capi::engine_time_axis(derived, {1, 0}), std::optional<size_t>{0});
+    // A layout that leaves the Time axis out (an axis of extent 1 may be dropped) names none.
+    EXPECT_EQ(anira::capi::engine_time_axis(derived, {0}), std::nullopt);
+    derived.m_time_axis.reset();
+    EXPECT_EQ(anira::capi::engine_time_axis(derived, {1, 0}), std::nullopt);
 }
 
 #if !defined(__ANDROID__) && !defined(__APPLE__)
@@ -837,18 +972,41 @@ TEST(AbiValidate, DynamicExtentRules) {
     batch.output(streamed("out"));
     Outcome outcome = derive(batch);
     EXPECT_EQ(outcome.m_status, ANIRA_ERROR_CONFIG);
-    expect_contains(outcome.m_message, "tensor 'in': axis 0 is dynamic");
+    expect_contains(outcome.m_message,
+                    "tensor 'in': axis 0 is dynamic; only the Time axis of a Streamed or Buffer "
+                    "tensor may be");
 
-    // Dynamic Time on a Buffer tensor: the 2.x runtime binds a fixed shape.
+    // Dynamic Time on a Buffer tensor: the job sets it, within the window derived from it, [1,
+    // unbounded]; the extent stays dynamic (a Buffer pins nothing) and the tensor never advances.
+    // (A Hard prepare refuses the Buffer spec itself, before validate: check_buffer_specs.)
     ModelConfig buffer;
     buffer.add_model_path(k_custom, "model.custom");
     buffer.input(streamed("in"));
     buffer.input(TensorSpec("whole", ANIRA_DTYPE_F32, ANIRA_ROLE_BUFFER)
                      .axis(0, ANIRA_AXIS_TIME, ANIRA_DYNAMIC));
     buffer.output(streamed("out"));
-    outcome = derive(buffer);
-    EXPECT_EQ(outcome.m_status, ANIRA_ERROR_NOT_SUPPORTED);
-    expect_contains(outcome.m_message, "tensor 'whole': a dynamic Time extent on a Buffer tensor");
+    for (const Outcome& derived : {derive(buffer), derive_structural(buffer)}) {
+        ASSERT_EQ(derived.m_status, ANIRA_OK) << derived.m_message;
+        const anira::capi::DerivedSpec& whole = derived.m_derived.m_inputs[1];
+        EXPECT_EQ(whole.m_window_min, 1);
+        EXPECT_EQ(whole.m_window_max, ANIRA_UNBOUNDED);
+        EXPECT_TRUE(whole.m_window_derived);
+        EXPECT_EQ(whole.m_hop, 0);
+        EXPECT_EQ(whole.m_window_used, 0) << "nothing pinned";
+        EXPECT_EQ(whole.m_dims, (std::vector<int64_t>{ANIRA_DYNAMIC}));
+    }
+
+    // Dynamic off the Time axis of a Buffer tensor: every axis but Time stays fixed.
+    ModelConfig image;
+    image.add_model_path(k_custom, "model.custom");
+    image.input(streamed("in"));
+    image.input(TensorSpec("frame", ANIRA_DTYPE_F32, ANIRA_ROLE_BUFFER)
+                    .axis(0, ANIRA_AXIS_HEIGHT, ANIRA_DYNAMIC)
+                    .axis(1, ANIRA_AXIS_WIDTH, 64));
+    image.output(streamed("out"));
+    outcome = derive_structural(image);
+    EXPECT_EQ(outcome.m_status, ANIRA_ERROR_CONFIG);
+    expect_contains(outcome.m_message, "tensor 'frame': axis 0 is dynamic");
 }
 
 TEST(AbiValidate, WindowRules) {
@@ -878,7 +1036,22 @@ TEST(AbiValidate, WindowRules) {
     outcome = with_window(512, 512, 512);
     EXPECT_EQ(outcome.m_status, ANIRA_ERROR_CONFIG);
     expect_contains(outcome.m_message, "tensor 'in': overlap 512 must be below window_min 512");
-    EXPECT_EQ(with_window(512, ANIRA_UNBOUNDED, 511).m_status, ANIRA_OK);
+    // A flexible window runs any legal length per call (D31), which needs a dynamic Time axis: on
+    // the fixed extent 512 it is refused; on a dynamic axis an overlap of 511 below window_min 512
+    // is legal.
+    outcome = with_window(512, ANIRA_UNBOUNDED, 511);
+    EXPECT_EQ(outcome.m_status, ANIRA_ERROR_CONFIG);
+    expect_contains(
+        outcome.m_message,
+        "tensor 'in': window [512, unbounded] is flexible on the fixed Time extent 512: "
+        "a flexible window runs any legal length per call, which a dynamic Time axis "
+        "(ANIRA_DYNAMIC) carries; declare one, or the fixed window");
+    ModelConfig dynamic;
+    dynamic.add_model_path(k_custom, "model.custom");
+    dynamic.input(flexible("in", 512, ANIRA_UNBOUNDED, 511));
+    dynamic.output(flexible("out", 1));
+    outcome = derive(dynamic);
+    EXPECT_EQ(outcome.m_status, ANIRA_OK) << outcome.m_message;
 }
 
 namespace {
@@ -935,22 +1108,20 @@ TEST(AbiValidate, AnOmittedWindowIsDerivedFromTheTimeAxis) {
         EXPECT_EQ(spec->m_window_max, 0);
     }
 
-    // A dynamic Time axis: a flexible window, pinned to the anchor hop from the host blocks (the
-    // largest at or below the block: the block itself, with no other bound), else the smallest.
+    // A dynamic Time axis: a flexible window, at the smallest anchor hop whatever the blocks.
     ModelConfig dynamic;
     dynamic.add_model_path(k_custom, "model.custom");
     dynamic.input(unwindowed("in", ANIRA_DYNAMIC));
     dynamic.output(unwindowed("out", ANIRA_DYNAMIC));
-    for (const int64_t block : {int64_t{256}, int64_t{2048}}) {
+    for (const double block : {256.0, 2048.0}) {
         SCOPED_TRACE(block);
-        const Outcome outcome = derive(dynamic, host_blocks(static_cast<double>(block)));
+        const Outcome outcome = derive(dynamic, host_blocks(block));
         ASSERT_EQ(outcome.m_status, ANIRA_OK) << outcome.m_message;
         for (const anira::capi::DerivedSpec& spec :
              {outcome.m_derived.m_inputs[0], outcome.m_derived.m_outputs[0]}) {
-            EXPECT_EQ(
-                window_of(spec),
-                (Window{.m_values = {1, ANIRA_UNBOUNDED, 0, block, block}, .m_derived = true}));
-            EXPECT_EQ(spec.m_dims, (std::vector<int64_t>{1, 2, block}));
+            EXPECT_EQ(window_of(spec),
+                      (Window{.m_values = {1, ANIRA_UNBOUNDED, 0, 1, 1}, .m_derived = true}));
+            EXPECT_EQ(spec.m_dims, (std::vector<int64_t>{1, 2, 1}));
         }
     }
     const Outcome smallest = derive(dynamic);
@@ -1006,6 +1177,8 @@ TEST(AbiValidate, StaticAndBufferRules) {
     EXPECT_EQ(outcome.m_status, ANIRA_ERROR_CONFIG);
     expect_contains(outcome.m_message, "tensor 'gain': a Static tensor has no window");
 
+    // A Buffer tensor with a Time axis states its Time against the anchor; one without a Time
+    // axis has none to state.
     ModelConfig ratio;
     ratio.add_model_path(k_custom, "model.custom");
     ratio.input(streamed("in"));
@@ -1014,8 +1187,30 @@ TEST(AbiValidate, StaticAndBufferRules) {
                     .time_ratio(1, 2));
     ratio.output(streamed("out"));
     outcome = derive(ratio);
+    EXPECT_EQ(outcome.m_status, ANIRA_OK) << outcome.m_message;
+    ModelConfig timeless_ratio;
+    timeless_ratio.add_model_path(k_custom, "model.custom");
+    timeless_ratio.input(streamed("in"));
+    timeless_ratio.input(TensorSpec("frame", ANIRA_DTYPE_F32, ANIRA_ROLE_BUFFER)
+                             .axis(0, ANIRA_AXIS_HEIGHT, 64)
+                             .time_ratio(1, 2));
+    timeless_ratio.output(streamed("out"));
+    outcome = derive(timeless_ratio);
     EXPECT_EQ(outcome.m_status, ANIRA_ERROR_CONFIG);
-    expect_contains(outcome.m_message, "tensor 'whole': a Buffer tensor has no time ratio");
+    expect_contains(outcome.m_message,
+                    "tensor 'frame': a Buffer tensor without a Time axis has no time ratio");
+    ModelConfig zero_ratio;
+    zero_ratio.add_model_path(k_custom, "model.custom");
+    zero_ratio.input(streamed("in"));
+    zero_ratio.input(TensorSpec("whole", ANIRA_DTYPE_F32, ANIRA_ROLE_BUFFER)
+                         .axis(0, ANIRA_AXIS_TIME, 64)
+                         .time_ratio(0, 3));
+    zero_ratio.output(streamed("out"));
+    outcome = derive(zero_ratio);
+    EXPECT_EQ(outcome.m_status, ANIRA_ERROR_CONFIG);
+    expect_contains(outcome.m_message,
+                    "tensor 'whole': time ratio 0/3: a Buffer tensor's Time extent follows the "
+                    "anchor's");
 
     // Two Channel axes stay refused on a non-Streamed tensor too.
     ModelConfig channels;
@@ -1051,6 +1246,507 @@ TEST(AbiValidate, StaticAndBufferRules) {
     outcome = derive(buffer);
     ASSERT_EQ(outcome.m_status, ANIRA_OK) << outcome.m_message;
     EXPECT_EQ(hops(outcome.m_derived.m_inputs), (std::vector<size_t>{512, 0}));
+}
+
+namespace {
+/// A model of one Buffer input `whole` (the spec given) beside a Streamed pair.
+ModelConfig beside_a_stream(const TensorSpec& whole) {
+    ModelConfig model;
+    model.add_model_path(k_custom, "model.custom");
+    model.input(streamed("in"));
+    model.input(whole);
+    model.output(streamed("out"));
+    return model;
+}
+
+/// A Buffer float32 spec [batch 1, time <time>].
+TensorSpec buffer_spec(std::string_view name, int64_t time) {
+    TensorSpec spec(name, ANIRA_DTYPE_F32, ANIRA_ROLE_BUFFER);
+    spec.axis(0, ANIRA_AXIS_BATCH, 1).axis(1, ANIRA_AXIS_TIME, time);
+    return spec;
+}
+}  // namespace
+
+// The window of a Buffer tensor (D3): the Time extents one inference accepts, declared or derived
+// as a Streamed tensor's (a fixed Time extent T gives [T, T], a dynamic one [1, unbounded]); its
+// overlap is 0, naming the tensor; a Buffer without a Time axis has no window. A Buffer never
+// advances: hop 0, and nothing is pinned.
+TEST(AbiValidate, ABufferTensorHasAWindowWithoutOverlap) {
+    // BERT: a dynamic token axis with the model's 512 positions.
+    Outcome outcome =
+        derive_structural(beside_a_stream(buffer_spec("tokens", ANIRA_DYNAMIC).window(1, 512, 0)));
+    ASSERT_EQ(outcome.m_status, ANIRA_OK) << outcome.m_message;
+    EXPECT_EQ(window_of(outcome.m_derived.m_inputs[1]),
+              (Window{.m_values = {1, 512, 0, 0, 0}, .m_derived = false}));
+    EXPECT_EQ(outcome.m_derived.m_inputs[1].m_dims, (std::vector<int64_t>{1, ANIRA_DYNAMIC}));
+
+    // Derived from a fixed Time extent.
+    outcome = derive_structural(beside_a_stream(buffer_spec("clip", 4096)));
+    ASSERT_EQ(outcome.m_status, ANIRA_OK) << outcome.m_message;
+    EXPECT_EQ(window_of(outcome.m_derived.m_inputs[1]),
+              (Window{.m_values = {4096, 4096, 0, 0, 0}, .m_derived = true}));
+
+    // An overlap, declared with a window or without one, names the tensor.
+    TensorSpec declared = buffer_spec("clip", ANIRA_DYNAMIC);
+    declared.window(64, 4096, 16);
+    TensorSpec bare = buffer_spec("clip", 4096);
+    bare.window(0, 0, 16);
+    for (const TensorSpec* spec : {&declared, &bare}) {
+        outcome = derive_structural(beside_a_stream(*spec));
+        EXPECT_EQ(outcome.m_status, ANIRA_ERROR_CONFIG);
+        expect_contains(outcome.m_message,
+                        "tensor 'clip': overlap 16 on a Buffer tensor, whose overlap is 0");
+    }
+
+    // The declared window's own rules, as a Streamed tensor's.
+    outcome =
+        derive_structural(beside_a_stream(buffer_spec("clip", ANIRA_DYNAMIC).window(512, 256, 0)));
+    EXPECT_EQ(outcome.m_status, ANIRA_ERROR_CONFIG);
+    expect_contains(outcome.m_message, "tensor 'clip': window_max 256 is below window_min 512");
+
+    // No Time axis, no window.
+    outcome =
+        derive_structural(beside_a_stream(TensorSpec("frame", ANIRA_DTYPE_F32, ANIRA_ROLE_BUFFER)
+                                              .axis(0, ANIRA_AXIS_HEIGHT, 64)
+                                              .window(64, 64, 0)));
+    EXPECT_EQ(outcome.m_status, ANIRA_ERROR_CONFIG);
+    expect_contains(outcome.m_message,
+                    "tensor 'frame': a Buffer tensor without a Time axis has no window");
+}
+
+// The window quantum (D3): the legal windows are its multiples inside the window, declared or
+// derived, whose ends need not be multiples; a window without a multiple is CONFIG, naming the
+// tensor, its window and the quantum; 0 and 1 declare none; a tensor without a window has no
+// quantum either.
+TEST(AbiValidate, TheWindowQuantumNeedsAMultipleInsideTheWindow) {
+    const auto with_input = [](const TensorSpec& spec) {
+        ModelConfig model;
+        model.add_model_path(k_custom, "model.custom");
+        model.input(spec);
+        model.output(streamed("out"));
+        return derive_structural(model);
+    };
+    // [100, 1000] admits 128 to 896; an unbounded window has a multiple unless its first one
+    // passes int64; 1 is no quantum.
+    Outcome outcome = with_input(flexible("in", 100, 1000).window_quantum(128));
+    ASSERT_EQ(outcome.m_status, ANIRA_OK) << outcome.m_message;
+    EXPECT_EQ(outcome.m_derived.m_inputs[0].m_window_quantum, 128);
+    EXPECT_EQ(with_input(flexible("in", 100).window_quantum(1 << 20)).m_status, ANIRA_OK);
+    EXPECT_EQ(with_input(flexible("in", 3, 5).window_quantum(1)).m_status, ANIRA_OK);
+    EXPECT_EQ(with_input(streamed("in", 512).window_quantum(128)).m_status, ANIRA_OK);
+    EXPECT_EQ(with_input(flexible("in", 1000, 1024).window_quantum(1024)).m_status, ANIRA_OK)
+        << "the upper end itself is a multiple";
+
+    outcome = with_input(flexible("in", INT64_MAX - 1).window_quantum(int64_t{1} << 62));
+    EXPECT_EQ(outcome.m_status, ANIRA_ERROR_CONFIG);
+    expect_contains(outcome.m_message,
+                    "holds no multiple of its window_quantum 4611686018427387904 "
+                    "within int64");
+
+    outcome = with_input(flexible("in", 100, 120).window_quantum(128));
+    EXPECT_EQ(outcome.m_status, ANIRA_ERROR_CONFIG);
+    expect_contains(outcome.m_message,
+                    "tensor 'in': window [100, 120] holds no multiple of its window_quantum 128");
+    outcome = with_input(streamed("in", 500).window_quantum(128));
+    EXPECT_EQ(outcome.m_status, ANIRA_ERROR_CONFIG);
+    expect_contains(outcome.m_message,
+                    "tensor 'in': window 500 holds no multiple of its window_quantum 128");
+    outcome = with_input(unwindowed("in", 500).window_quantum(128));
+    EXPECT_EQ(outcome.m_status, ANIRA_ERROR_CONFIG);
+    expect_contains(outcome.m_message,
+                    "tensor 'in': window 500 (derived from the Time extent) holds no multiple of "
+                    "its window_quantum 128");
+    // A window near the top of int64_t forms no product past it.
+    EXPECT_EQ(
+        with_input(flexible("in", INT64_MAX - 1, INT64_MAX).window_quantum(INT64_MAX)).m_status,
+        ANIRA_OK);
+    outcome = with_input(flexible("in", INT64_MAX - 2, INT64_MAX - 1).window_quantum(INT64_MAX));
+    EXPECT_EQ(outcome.m_status, ANIRA_ERROR_CONFIG);
+
+    // A Buffer tensor's quantum, as a Streamed one's.
+    outcome = derive_structural(
+        beside_a_stream(buffer_spec("clip", ANIRA_DYNAMIC).window(1, 1000, 0).window_quantum(128)));
+    ASSERT_EQ(outcome.m_status, ANIRA_OK) << outcome.m_message;
+    EXPECT_EQ(outcome.m_derived.m_inputs[1].m_window_quantum, 128);
+
+    // No window, no quantum.
+    outcome =
+        derive_structural(beside_a_stream(TensorSpec("gain", ANIRA_DTYPE_F32, ANIRA_ROLE_STATIC)
+                                              .axis(0, ANIRA_AXIS_ANY, 1)
+                                              .window_quantum(64)));
+    EXPECT_EQ(outcome.m_status, ANIRA_ERROR_CONFIG);
+    expect_contains(outcome.m_message,
+                    "tensor 'gain': a Static tensor has no window quantum (got 64)");
+    // 0 and 1 declare none on every tensor, one without a window included.
+    EXPECT_EQ(
+        derive_structural(beside_a_stream(TensorSpec("gain", ANIRA_DTYPE_F32, ANIRA_ROLE_STATIC)
+                                              .axis(0, ANIRA_AXIS_ANY, 1)
+                                              .window_quantum(1)))
+            .m_status,
+        ANIRA_OK);
+    outcome =
+        derive_structural(beside_a_stream(TensorSpec("frame", ANIRA_DTYPE_F32, ANIRA_ROLE_BUFFER)
+                                              .axis(0, ANIRA_AXIS_HEIGHT, 64)
+                                              .window_quantum(64)));
+    EXPECT_EQ(outcome.m_status, ANIRA_ERROR_CONFIG);
+    expect_contains(outcome.m_message,
+                    "tensor 'frame': a Buffer tensor without a Time axis has no window quantum");
+}
+
+// The window quanta are part of the anchor hops (D31): the legal anchor hops are those whose
+// window on every tensor that follows them is a legal one, a multiple of its quantum, whatever the
+// host blocks (no block pins a window any more). A flexible window runs at the smallest of them;
+// the structural pass (no contract) derives the same.
+TEST(AbiValidate, TheWindowQuantaArePartOfTheAnchorHops) {
+    const auto hops_of = [](const Outcome& outcome) { return outcome.m_derived.m_anchor_hops; };
+    ModelConfig model;
+    model.add_model_path(k_custom, "model.custom");
+    model.input(flexible("in", 1).window_quantum(64));
+    model.output(flexible("out", 1));
+    for (const double block : {512.0, 500.0, 0.25}) {
+        SCOPED_TRACE(block);
+        const Outcome outcome = derive(model, host_blocks(block));
+        ASSERT_EQ(outcome.m_status, ANIRA_OK) << outcome.m_message;
+        EXPECT_EQ(hops_of(outcome),
+                  (anira::capi::AnchorHops{.m_first = 64,
+                                           .m_step = 64,
+                                           .m_last = std::numeric_limits<int64_t>::max()}));
+        EXPECT_EQ(outcome.m_derived.m_inputs[0].m_window_used, 64);
+        EXPECT_EQ(outcome.m_derived.m_outputs[0].m_window_used, 64);
+    }
+    Outcome outcome = derive_structural(model);
+    ASSERT_EQ(outcome.m_status, ANIRA_OK) << outcome.m_message;
+    EXPECT_EQ(outcome.m_derived.m_inputs[0].m_window_used, 64) << "the same without a contract";
+
+    // With an overlap the window is the hop plus the overlap: hops of 32 plus a multiple of 64
+    // make the windows 64, 128, ...
+    ModelConfig overlapped;
+    overlapped.add_model_path(k_custom, "model.custom");
+    overlapped.input(flexible("in", 64, ANIRA_UNBOUNDED, 32).window_quantum(64));
+    overlapped.output(flexible("out", 1));
+    outcome = derive(overlapped, host_blocks(512));
+    ASSERT_EQ(outcome.m_status, ANIRA_OK) << outcome.m_message;
+    EXPECT_EQ(hops_of(outcome),
+              (anira::capi::AnchorHops{.m_first = 32,
+                                       .m_step = 64,
+                                       .m_last = std::numeric_limits<int64_t>::max()}));
+    EXPECT_EQ(outcome.m_derived.m_inputs[0].m_window_used, 64);
+    EXPECT_EQ(outcome.m_derived.m_inputs[0].m_hop, 32);
+
+    // Two quanta meet on their least common multiple, an output's as an input's.
+    ModelConfig both;
+    both.add_model_path(k_custom, "model.custom");
+    both.input(flexible("in", 1, 1000).window_quantum(64));
+    both.output(flexible("out", 1).window_quantum(48));
+    outcome = derive(both, host_blocks(500));
+    ASSERT_EQ(outcome.m_status, ANIRA_OK) << outcome.m_message;
+    EXPECT_EQ(hops_of(outcome),
+              (anira::capi::AnchorHops{.m_first = 192, .m_step = 192, .m_last = 960}));
+
+    // A fixed window off the grid the others make is refused, naming both.
+    ModelConfig off_grid;
+    off_grid.add_model_path(k_custom, "model.custom");
+    off_grid.input(flexible("in", 1).window_quantum(64));
+    off_grid.output(streamed("out", 100).time_ratio(1, 1));
+    outcome = derive(off_grid, host_blocks(512));
+    EXPECT_EQ(outcome.m_status, ANIRA_ERROR_CONFIG);
+    expect_contains(outcome.m_message,
+                    "tensor 'out': time ratio 1/1 and window 100 need an anchor hop of 100, but "
+                    "tensor 'in' allows an anchor hop that is a multiple of 64 in [1, unbounded]");
+
+    // Two grids that never meet: the input's windows are even hops, the output's (an overlap of
+    // 1 on a quantum of 2) odd ones.
+    ModelConfig apart;
+    apart.add_model_path(k_custom, "model.custom");
+    apart.input(flexible("in", 1).window_quantum(2));
+    apart.output(flexible("out", 2, ANIRA_UNBOUNDED, 1).window_quantum(2));
+    outcome = derive_structural(apart);
+    EXPECT_EQ(outcome.m_status, ANIRA_ERROR_CONFIG);
+    expect_contains(outcome.m_message,
+                    "tensor 'out': time ratio 1/1 (a flexible window's default) and window [2, "
+                    "unbounded] on window_quantum 2 with overlap 1 need an anchor hop that is 1 "
+                    "plus a multiple of 2 in [1, unbounded], but tensor 'in' allows an anchor hop "
+                    "that is a multiple of 2 in [1, unbounded]");
+
+    // A ratio, an overlap and a quantum that no hop satisfies: the windows 2 T + 1 are odd.
+    ModelConfig odd;
+    odd.add_model_path(k_custom, "model.custom");
+    odd.input(flexible("in", 1));
+    odd.output(flexible("out", 4, ANIRA_UNBOUNDED, 1).window_quantum(4).time_ratio(2, 1));
+    outcome = derive_structural(odd);
+    EXPECT_EQ(outcome.m_status, ANIRA_ERROR_CONFIG);
+    expect_contains(outcome.m_message,
+                    "tensor 'out': time ratio 2/1 and window [4, unbounded] on window_quantum 4 "
+                    "with overlap 1 admit no whole anchor hop");
+}
+
+// ANIRA_DATA_DEPENDENT (D4): an extent the model decides, on one axis of a Buffer output, any
+// tag; refused on an input, on another role, on a second axis, beside a time ratio, and on a Time
+// axis beside a window or a quantum. A data-dependent Time axis has no window.
+TEST(AbiValidate, ADataDependentAxisIsABufferOutputsAlone) {
+    const auto with_output = [](const TensorSpec& spec) {
+        ModelConfig model;
+        model.add_model_path(k_custom, "model.custom");
+        model.input(streamed("in"));
+        model.output(streamed("out"));
+        model.output(spec);
+        return derive_structural(model);
+    };
+    // A detector's boxes [1, N, 6], and a sequence generated inside one call [1, T].
+    const auto boxes = [] {
+        TensorSpec spec("boxes", ANIRA_DTYPE_F32, ANIRA_ROLE_BUFFER);
+        spec.axis(0, ANIRA_AXIS_BATCH, 1)
+            .axis(1, ANIRA_AXIS_ANY, ANIRA_DATA_DEPENDENT)
+            .axis(2, ANIRA_AXIS_FEATURE, 6);
+        return spec;
+    };
+    Outcome outcome = with_output(boxes());
+    ASSERT_EQ(outcome.m_status, ANIRA_OK) << outcome.m_message;
+    EXPECT_EQ(outcome.m_derived.m_outputs[1].m_dims,
+              (std::vector<int64_t>{1, ANIRA_DATA_DEPENDENT, 6}));
+    EXPECT_EQ(outcome.m_derived.m_outputs[1].m_window_min, 0) << "no Time axis, no window";
+    outcome = with_output(buffer_spec("sequence", ANIRA_DATA_DEPENDENT));
+    ASSERT_EQ(outcome.m_status, ANIRA_OK) << outcome.m_message;
+    EXPECT_EQ(window_of(outcome.m_derived.m_outputs[1]),
+              (Window{.m_values = {0, 0, 0, 0, 0}, .m_derived = false}))
+        << "a data-dependent Time axis has no window";
+    EXPECT_EQ(derive(beside_a_stream(boxes())).m_status, ANIRA_ERROR_CONFIG)
+        << "an input is no output";
+
+    const auto refused = [](const Outcome& result, std::string_view needle) {
+        EXPECT_EQ(result.m_status, ANIRA_ERROR_CONFIG);
+        expect_contains(result.m_message, needle);
+    };
+    // On an input, on a Streamed or Static output.
+    refused(derive_structural(beside_a_stream(buffer_spec("whole", ANIRA_DATA_DEPENDENT))),
+            "tensor 'whole': axis 1 is data-dependent (ANIRA_DATA_DEPENDENT), which only an axis "
+            "of a Buffer output may be");
+    refused(with_output(TensorSpec("tail", ANIRA_DTYPE_F32, ANIRA_ROLE_STREAMED)
+                            .axis(0, ANIRA_AXIS_TIME, 512)
+                            .axis(1, ANIRA_AXIS_ANY, ANIRA_DATA_DEPENDENT)),
+            "tensor 'tail': axis 1 is data-dependent");
+    refused(with_output(TensorSpec("score", ANIRA_DTYPE_F32, ANIRA_ROLE_STATIC)
+                            .axis(0, ANIRA_AXIS_ANY, ANIRA_DATA_DEPENDENT)),
+            "tensor 'score': axis 0 is data-dependent");
+    // Two axes of one output.
+    refused(with_output(TensorSpec("grid", ANIRA_DTYPE_F32, ANIRA_ROLE_BUFFER)
+                            .axis(0, ANIRA_AXIS_HEIGHT, ANIRA_DATA_DEPENDENT)
+                            .axis(1, ANIRA_AXIS_WIDTH, ANIRA_DATA_DEPENDENT)),
+            "tensor 'grid': axes 0 and 1 are both data-dependent (ANIRA_DATA_DEPENDENT); an "
+            "output has at most one");
+    // A time ratio, on a Time axis or beside one.
+    refused(with_output(buffer_spec("sequence", ANIRA_DATA_DEPENDENT).time_ratio(1, 2)),
+            "tensor 'sequence': an output with a data-dependent axis (ANIRA_DATA_DEPENDENT) has "
+            "no time ratio");
+    refused(with_output(boxes().axis(3, ANIRA_AXIS_TIME, 64).time_ratio(1, 1)),
+            "tensor 'boxes': an output with a data-dependent axis");
+    // A window or a quantum on a data-dependent Time axis.
+    refused(with_output(buffer_spec("sequence", ANIRA_DATA_DEPENDENT).window(1, 64, 0)),
+            "tensor 'sequence': a Buffer output whose Time axis is data-dependent has no window");
+    refused(with_output(buffer_spec("sequence", ANIRA_DATA_DEPENDENT).window_quantum(8)),
+            "tensor 'sequence': a Buffer output whose Time axis is data-dependent has no window "
+            "quantum");
+}
+
+// The anchor on a Buffer tensor (D3): without a contract (and under Async) the anchor may be a
+// Buffer tensor whose Time axis the job sets, named or as the default of a model without a
+// Streamed tensor; a model with neither (an image model) has no anchor. Under a Hard contract the
+// anchor is a Streamed tensor, which the model must have.
+TEST(AbiValidate, TheAnchorMayBeABufferTensorWithoutAHardContract) {
+    // A whole-clip model: Buffer in, Buffer out, both on a dynamic Time axis.
+    ModelConfig clip;
+    clip.add_model_path(k_custom, "model.custom");
+    clip.input(TensorSpec("gain", ANIRA_DTYPE_F32, ANIRA_ROLE_STATIC).axis(0, ANIRA_AXIS_ANY, 1));
+    clip.input(buffer_spec("audio", ANIRA_DYNAMIC));
+    clip.output(buffer_spec("stems", ANIRA_DYNAMIC));
+    Outcome outcome = derive_structural(clip);
+    ASSERT_EQ(outcome.m_status, ANIRA_OK) << outcome.m_message;
+    EXPECT_TRUE(outcome.m_derived.m_has_anchor);
+    EXPECT_FALSE(outcome.m_derived.m_anchor_named);
+    EXPECT_TRUE(outcome.m_derived.m_anchor_is_input);
+    EXPECT_EQ(outcome.m_derived.m_anchor_index, 1U) << "the first Buffer input with a Time axis";
+    outcome = derive(clip);
+    EXPECT_EQ(outcome.m_status, ANIRA_ERROR_CONFIG);
+    expect_contains(outcome.m_message,
+                    "no Streamed tensor: a Hard contract's reference stream needs one on either "
+                    "side (a model without one runs under an Async contract)");
+
+    // An encoder-decoder anchors its target, a Buffer output.
+    ModelConfig named = std::move(clip);
+    named.anchor("stems");
+    outcome = derive_structural(named);
+    ASSERT_EQ(outcome.m_status, ANIRA_OK) << outcome.m_message;
+    EXPECT_TRUE(outcome.m_derived.m_anchor_named);
+    EXPECT_FALSE(outcome.m_derived.m_anchor_is_input);
+    EXPECT_EQ(outcome.m_derived.m_anchor_index, 0U);
+
+    // An image model has no Time axis and no anchor.
+    ModelConfig image;
+    image.add_model_path(k_custom, "model.custom");
+    image.input(TensorSpec("frame", ANIRA_DTYPE_F32, ANIRA_ROLE_BUFFER)
+                    .axis(0, ANIRA_AXIS_BATCH, 1)
+                    .axis(1, ANIRA_AXIS_CHANNEL, 3)
+                    .axis(2, ANIRA_AXIS_HEIGHT, 224)
+                    .axis(3, ANIRA_AXIS_WIDTH, 224));
+    image.output(TensorSpec("classes", ANIRA_DTYPE_F32, ANIRA_ROLE_BUFFER)
+                     .axis(0, ANIRA_AXIS_BATCH, 1)
+                     .axis(1, ANIRA_AXIS_FEATURE, 1000));
+    outcome = derive_structural(image);
+    ASSERT_EQ(outcome.m_status, ANIRA_OK) << outcome.m_message;
+    EXPECT_FALSE(outcome.m_derived.m_has_anchor);
+    // Without an anchor a time ratio has nothing to be stated against.
+    ModelConfig unanchored_ratio;
+    unanchored_ratio.add_model_path(k_custom, "model.custom");
+    unanchored_ratio.input(
+        TensorSpec("frame", ANIRA_DTYPE_F32, ANIRA_ROLE_BUFFER).axis(0, ANIRA_AXIS_HEIGHT, 8));
+    unanchored_ratio.output(buffer_spec("sequence", ANIRA_DYNAMIC).time_ratio(2, 1));
+    outcome = derive_structural(unanchored_ratio);
+    EXPECT_EQ(outcome.m_status, ANIRA_ERROR_CONFIG);
+    expect_contains(outcome.m_message,
+                    "tensor 'sequence': a time ratio is stated against the anchor, and the model "
+                    "has none");
+    unanchored_ratio.anchor("sequence");
+    outcome = derive_structural(unanchored_ratio);
+    EXPECT_EQ(outcome.m_status, ANIRA_ERROR_CONFIG)
+        << "named, it is the anchor, whose ratio is 1:1";
+    expect_contains(outcome.m_message, "the anchor's time ratio is 1:1 by definition");
+
+    // A named Buffer anchor beside a stream: the structural pass takes it, a Hard contract does
+    // not; a Buffer without a Time axis, or with a data-dependent one, is never the anchor.
+    ModelConfig beside = beside_a_stream(buffer_spec("whole", 64));
+    beside.anchor("whole");
+    outcome = derive_structural(beside);
+    ASSERT_EQ(outcome.m_status, ANIRA_OK) << outcome.m_message;
+    EXPECT_EQ(outcome.m_derived.m_anchor_index, 1U);
+    EXPECT_EQ(outcome.m_derived.m_inputs[0].m_hop, 512) << "a fixed window keeps its hop";
+    // A Buffer anchor pins nothing: a flexible Streamed tensor beside it stays unpinned (no
+    // window used, no hop, its dynamic extent unresolved); what such a stream does under Async is
+    // M3-C's.
+    ModelConfig flexible_beside;
+    flexible_beside.add_model_path(k_custom, "model.custom");
+    flexible_beside.input(flexible("in", 64, 4096));
+    flexible_beside.input(buffer_spec("whole", ANIRA_DYNAMIC));
+    flexible_beside.output(flexible("out", 64, 4096));
+    flexible_beside.anchor("whole");
+    outcome = derive_structural(flexible_beside);
+    ASSERT_EQ(outcome.m_status, ANIRA_OK) << outcome.m_message;
+    for (const anira::capi::DerivedSpec& spec :
+         {outcome.m_derived.m_inputs[0], outcome.m_derived.m_outputs[0]}) {
+        EXPECT_EQ(window_of(spec), (Window{.m_values = {64, 4096, 0, 0, 0}, .m_derived = false}));
+        EXPECT_EQ(spec.m_dims, (std::vector<int64_t>{ANIRA_DYNAMIC}));
+    }
+    // Nor does it check a Streamed tensor's time ratio against the Buffer: no anchor hop is
+    // chosen, so a ratio no hop could satisfy is taken here (M3-C chooses the Async windows).
+    ModelConfig ratio_beside;
+    ratio_beside.add_model_path(k_custom, "model.custom");
+    ratio_beside.input(buffer_spec("whole", 64));
+    ratio_beside.output(flexible("out", 64, 64).time_ratio(1, 3));
+    ratio_beside.anchor("whole");
+    outcome = derive_structural(ratio_beside);
+    ASSERT_EQ(outcome.m_status, ANIRA_OK) << outcome.m_message;
+    EXPECT_EQ(outcome.m_derived.m_outputs[0].m_hop, 64)
+        << "a fixed window keeps its own hop; the ratio is not folded";
+    outcome = derive(beside);
+    EXPECT_EQ(outcome.m_status, ANIRA_ERROR_CONFIG);
+    expect_contains(outcome.m_message,
+                    "anchor 'whole' is a Buffer tensor; under a Hard contract the anchor is a "
+                    "Streamed tensor");
+    ModelConfig timeless = beside_a_stream(
+        TensorSpec("frame", ANIRA_DTYPE_F32, ANIRA_ROLE_BUFFER).axis(0, ANIRA_AXIS_HEIGHT, 64));
+    timeless.anchor("frame");
+    outcome = derive_structural(timeless);
+    EXPECT_EQ(outcome.m_status, ANIRA_ERROR_CONFIG);
+    expect_contains(outcome.m_message,
+                    "anchor 'frame' is a Buffer tensor without a Time axis; the anchor is a "
+                    "Streamed tensor, or under an Async contract a Buffer tensor whose Time axis "
+                    "the job sets");
+    ModelConfig decided;
+    decided.add_model_path(k_custom, "model.custom");
+    decided.input(streamed("in"));
+    decided.output(buffer_spec("sequence", ANIRA_DATA_DEPENDENT));
+    decided.anchor("sequence");
+    outcome = derive_structural(decided);
+    EXPECT_EQ(outcome.m_status, ANIRA_ERROR_CONFIG);
+    expect_contains(outcome.m_message,
+                    "anchor 'sequence' is a Buffer output whose Time axis is data-dependent");
+
+    // A Static model has no anchor without a contract; a Hard contract refuses it.
+    ModelConfig scalars;
+    scalars.add_model_path(k_custom, "model.custom");
+    scalars.input(scalar("gain"));
+    scalars.output(scalar("gain_out"));
+    outcome = derive_structural(scalars);
+    ASSERT_EQ(outcome.m_status, ANIRA_OK) << outcome.m_message;
+    EXPECT_FALSE(outcome.m_derived.m_has_anchor);
+}
+
+// The form rule compares the window quantum (0 and 1 alike) and whether there is an anchor.
+// The windows start at 64, so that every quantum below leaves the smallest one where it is.
+TEST(AbiValidate, TheFormRuleComparesTheQuantumAndTheAnchor) {
+    const auto model_with = [](int64_t quantum) {
+        ModelConfig model;
+        model.add_model_path(k_custom, "model.custom");
+        model.input(flexible("in", 64).window_quantum(quantum));
+        model.output(flexible("out", 1));
+        return model;
+    };
+    const ModelConfig none = model_with(0);
+    const ModelConfig one = model_with(1);
+    const ModelConfig grid = model_with(64);
+    const Outcome first = derive_structural(none);
+    ASSERT_EQ(first.m_status, ANIRA_OK) << first.m_message;
+    const auto compare = [&](const ModelConfig& other) {
+        const Outcome derived = derive_structural(other);
+        Outcome outcome;
+        anira_error err = ANIRA_ERROR_INIT;
+        outcome.m_status = classified(&err, [&] {
+            anira::capi::check_same_form(*none.native(),
+                                         first.m_derived,
+                                         *other.native(),
+                                         derived.m_derived,
+                                         1);
+        });
+        outcome.m_message = err.message;
+        return outcome;
+    };
+    EXPECT_EQ(compare(one).m_status, ANIRA_OK) << "0 and 1 declare the same";
+    const Outcome refused = compare(grid);
+    EXPECT_EQ(refused.m_status, ANIRA_ERROR_CONFIG);
+    expect_contains(
+        refused.m_message,
+        "variants[1]: input slot 0 'in': the window quantum is 64, but 0 in variants[0]");
+
+    // An image-to-sequence model has no anchor by default; one variant naming its Buffer output
+    // the anchor is of another form than one that does not.
+    const auto sequence_model = [](bool anchored) {
+        ModelConfig model;
+        model.add_model_path(k_custom, "model.custom");
+        model.input(
+            TensorSpec("frame", ANIRA_DTYPE_F32, ANIRA_ROLE_BUFFER).axis(0, ANIRA_AXIS_HEIGHT, 8));
+        model.output(buffer_spec("sequence", 64));
+        if (anchored) { model.anchor("sequence"); }
+        return model;
+    };
+    const ModelConfig unanchored = sequence_model(false);
+    const ModelConfig anchored = sequence_model(true);
+    const Outcome without = derive_structural(unanchored);
+    const Outcome with = derive_structural(anchored);
+    ASSERT_EQ(without.m_status, ANIRA_OK) << without.m_message;
+    ASSERT_EQ(with.m_status, ANIRA_OK) << with.m_message;
+    EXPECT_FALSE(without.m_derived.m_has_anchor);
+    EXPECT_TRUE(with.m_derived.m_has_anchor);
+    anira_error err = ANIRA_ERROR_INIT;
+    EXPECT_EQ(classified(&err,
+                         [&] {
+                             anira::capi::check_same_form(*unanchored.native(),
+                                                          without.m_derived,
+                                                          *anchored.native(),
+                                                          with.m_derived,
+                                                          1);
+                         }),
+              ANIRA_ERROR_CONFIG);
+    expect_contains(err.message,
+                    "variants[1]: the anchor is output slot 0 'sequence', but none in variants[0]");
 }
 
 TEST(AbiValidate, LatencyIsAnOutputProperty) {
@@ -1138,7 +1834,7 @@ TEST(AbiValidate, AnchorRules) {
     not_streamed.anchor("gain");
     outcome = derive(not_streamed);
     EXPECT_EQ(outcome.m_status, ANIRA_ERROR_CONFIG);
-    expect_contains(outcome.m_message, "anchor 'gain' is Static");
+    expect_contains(outcome.m_message, "anchor 'gain' is a Static tensor");
 
     ModelConfig ratio;
     ratio.add_model_path(k_custom, "model.custom");
@@ -1341,10 +2037,11 @@ TEST(AbiValidate, ContractRules) {
     outcome = derive(model, hold_last);
     EXPECT_EQ(outcome.m_status, ANIRA_OK) << outcome.m_message;
 
+    // An Async contract derives: its own rules (a Streamed tensor refused in this pre-release,
+    // the effective window) are the prepare's.
     const ContractHandle async_contract{anira::Async{}};
     outcome = derive(model, async_contract);
-    EXPECT_EQ(outcome.m_status, ANIRA_ERROR_NOT_SUPPORTED);
-    expect_contains(outcome.m_message, "contract: an Async contract");
+    EXPECT_EQ(outcome.m_status, ANIRA_OK) << outcome.m_message;
 
     ContractHandle dtype(explicit_hard());
     dtype.hard_ring_dtype("in", ANIRA_DTYPE_I16);
@@ -1453,11 +2150,11 @@ TEST(AbiValidate, AFractionalHostBlockIsTheCalculatorsRational) {
     }
 }
 
-// A flexible window under a fractional host_block_max: the block scaled by the time ratio (half an
-// element of the output per call) is no window, so the window follows the anchor hop instead,
-// the anchor's fixed window of 1. The output at time ratio 2/1 gets a window of 2, one inference
-// every fourth call, which the latency calculation counts as a quarter of a hop per block.
-TEST(AbiValidate, AFractionalBlockPinsTheFlexibleWindowFromTheAnchorHop) {
+// A flexible window under a fractional host_block_max follows the anchor hop, the anchor's fixed
+// window of 1, whatever the block (half an element of the output per call). The output at time
+// ratio 2/1 gets a window of 2, one inference every fourth call, which the latency calculation
+// counts as a quarter of a hop per block.
+TEST(AbiValidate, AFlexibleWindowFollowsAFixedAnchorUnderAFractionalBlock) {
     ModelConfig model;
     model.add_model_path(k_custom, "model.custom");
     model.input(streamed("latent", 1));
@@ -1515,4 +2212,81 @@ TEST(AbiValidate, EnabledEnginesMatchTheBuild) {
     }
     EXPECT_FALSE(anira::capi::engine_enabled(ANIRA_ENGINE_CUSTOM))
         << "a custom row is served by the pipeline's engines";
+}
+
+namespace {
+
+/// The legal anchor hops m_first + i m_step up to m_last (0: unbounded), and the largest of them at
+/// or below a count of elements found by walking down: independent of capi::CallAnchorHops.
+struct WalkedHops {
+    int64_t m_first = 1;
+    int64_t m_step = 1;
+    int64_t m_last = 0;
+
+    int64_t largest_at_or_below(int64_t available) const {
+        const int64_t top = m_last > 0 ? std::min(available, m_last) : available;
+        for (int64_t hop = top; hop >= m_first; --hop) {
+            if ((hop - m_first) % m_step == 0) { return hop; }
+        }
+        return 0;
+    }
+};
+
+}  // namespace
+
+// The windows of a call (D22): the elements accumulate until the smallest legal anchor hop, and
+// every window is then the largest legal one at or below what has accumulated, one after the
+// other, until fewer than the smallest are left. anira::capi::CallAnchorHops::next_hop gives the
+// walk's hop at every count, and windows_over its count.
+TEST(AbiValidate, TheNextHopIsTheLargestLegalOneAtOrBelowTheElements) {
+    for (const WalkedHops& hops : {WalkedHops{.m_first = 64, .m_step = 1, .m_last = 256},
+                                   WalkedHops{.m_first = 64, .m_step = 32, .m_last = 256},
+                                   WalkedHops{.m_first = 10, .m_step = 100, .m_last = 410},
+                                   WalkedHops{.m_first = 1, .m_step = 1, .m_last = 0}}) {
+        const anira::capi::CallAnchorHops calls{.m_smallest = hops.m_first,
+                                                .m_step = hops.m_step,
+                                                .m_largest = hops.m_last > 0 ? hops.m_last : 4096};
+        const WalkedHops capped{.m_first = hops.m_first,
+                                .m_step = hops.m_step,
+                                .m_last = calls.m_largest};
+        for (int64_t available = 0; available <= 1000; ++available) {
+            EXPECT_EQ(calls.next_hop(available), capped.largest_at_or_below(available))
+                << "smallest " << hops.m_first << ", step " << hops.m_step << ", " << available;
+        }
+    }
+    // Accumulate, run one, split: 32 waits, 100 runs at once, 600 runs 256, 256, 64 and leaves 24.
+    const anira::capi::CallAnchorHops calls{.m_smallest = 64, .m_step = 1, .m_largest = 256};
+    EXPECT_EQ(calls.windows_over(32, 8), 0);
+    EXPECT_EQ(calls.windows_over(100, 8), 1);
+    EXPECT_EQ(calls.windows_over(600, 8), 3);
+    EXPECT_EQ(calls.windows_over(600, 2), 2) << "counted up to at_most";
+}
+
+// most_windows bounds every count windows_over gives a call: for every block and every leftover
+// below the smallest anchor hop, the windows over them are at most most_windows(block).
+TEST(AbiValidate, MostWindowsBoundsEveryCallsCount) {
+    for (const WalkedHops& hops : {WalkedHops{.m_first = 64, .m_step = 1, .m_last = 256},
+                                   WalkedHops{.m_first = 64, .m_step = 32, .m_last = 256},
+                                   WalkedHops{.m_first = 10, .m_step = 100, .m_last = 410},
+                                   WalkedHops{.m_first = 7, .m_step = 3, .m_last = 52},
+                                   WalkedHops{.m_first = 1, .m_step = 1, .m_last = 512}}) {
+        const anira::capi::CallAnchorHops calls{.m_smallest = hops.m_first,
+                                                .m_step = hops.m_step,
+                                                .m_largest = hops.m_last};
+        for (int64_t brought = 1; brought <= 1200; ++brought) {
+            int64_t most = 0;
+            for (int64_t waiting = 0; waiting < hops.m_first; ++waiting) {
+                most = std::max(most, calls.windows_over(waiting + brought, INT64_MAX));
+            }
+            EXPECT_GE(calls.most_windows(brought), most) << "smallest " << hops.m_first << ", step "
+                                                         << hops.m_step << ", brought " << brought;
+            if (hops.m_step == 1) {
+                EXPECT_LE(calls.most_windows(brought), most + 1) << "tight to one window";
+            }
+        }
+    }
+    // A block of the largest window from an empty call: one window, the main plugin case.
+    const anira::capi::CallAnchorHops plugin{.m_smallest = 1, .m_step = 1, .m_largest = 512};
+    EXPECT_EQ(plugin.most_windows(512), 1);
+    EXPECT_EQ(plugin.most_windows(1), 1);
 }

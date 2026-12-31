@@ -3,6 +3,7 @@
 
 #include <anira/abi/enums.h>
 #include <anira/abi/export.h>
+#include <anira/abi/status.h>
 #include <anira/abi/tensor.h>
 
 #include <chrono>
@@ -12,8 +13,10 @@
 #include <vector>
 
 #include "Core.h"
+#include "HardStream.h"
 #include "InferenceThread.h"
 #include "SessionElement.h"
+#include "TimeEstimate.h"
 #include "Warmup.h"
 
 /// The context config the 3.x constructor takes (its body is src/capi/handles.h).
@@ -74,6 +77,7 @@ public:
      * against the configuration in effect) and the handler's real-time latch. The table is
      * the session's for its life: nothing replaces it.
      *
+     * @param handler The C handler the session is made for (SessionElement::m_handler)
      * @param processor The handler's processor runner: the phases of every chunk, and the port
      * vectors that hold the session's rings (it outlives the manager)
      * @param bounds What sizes the session over the handler's variants (VariantBounds), copied
@@ -89,7 +93,8 @@ public:
      * manager); nullptr gives the session its own
      * @throws std::invalid_argument for an empty request list
      */
-    InferenceManager(capi::ProcessorRunner& processor,
+    InferenceManager(const anira_handler& handler,
+                     capi::ProcessorRunner& processor,
                      const VariantBounds& bounds,
                      const capi::Derived& derived,
                      const capi::HardContract& hard,
@@ -121,24 +126,26 @@ public:
     void prepare(const CustomLatencies& custom_latencies = {}, const RingDtypes& ring_dtypes = {});
 
     /**
-     * @brief The inference time the next prepare() sizes the session for
+     * @brief The inference time at each window the next prepare() sizes the session for
      *
-     * The contract's explicit budget until it is set (SessionElement::m_budget_ms): a handler
-     * sets it before each prepare, the provisional figure of its warm-up pass and then the
-     * pass's result. Control thread, while no chunk of the session exists.
+     * The contract's explicit budget for every window until it is set (HardStream::m_budget): a
+     * handler sets it before each prepare, the provisional figure of its warm-up pass and then
+     * the pass's result, the estimate covering every plan's (D34). Control thread, while no chunk
+     * of the session exists.
      *
-     * @param budget_ms The inference time in ms (LatencyCalculator's T)
+     * @param budget The inference time at each window in ms (LatencyCalculator's T)
      */
-    void set_budget(double budget_ms) noexcept;
+    void set_budget(const TimeEstimate& budget) noexcept;
 
     /**
-     * @brief One plan's warm-up pass through the prepared session (Core::warm_up_plan())
+     * @brief One plan's warm-up through the prepared session (Core::warm_up_plan()): one pass,
+     * or one per window length D34 measures where the calls vary in length
      *
      * Control thread, after prepare() and before any chunk of the session exists; a
-     * prepare() again clears what the pass left.
+     * prepare() again clears what the passes left.
      *
      * @param plan The plan's dense index
-     * @return What the pass measured
+     * @return What the passes measured, the points among it
      * @throws StatusError as Core::warm_up_plan()
      */
     WarmupFigure warm_up_plan(uint32_t plan);
@@ -264,12 +271,13 @@ public:
      * Like process_nowait(), but waits for what the call needs. A finite budget counts from the
      * call's start (the clock is read before anything moves) and waits by the block rule
      * (wait_for_block()): until the call's block is deliverable, at most to the deadline, and
-     * not for later chunks in flight; a call that requests no Streamed output waits until the
-     * chunks it formed are collected. A budget of std::chrono::steady_clock::duration::max()
-     * waits without limit by the every-chunk rule (Core::wait_for_every_chunk()): every chunk
-     * in flight is collected, this call's included. Either way a
-     * chunk is waited for by Core::wait_for_chunk(), which re-checks that an inference thread
-     * runs (Core::WaitOutcome::NoThread otherwise), unless `waiter` is the driver ratio's.
+     * not for later chunks in flight; a call that requests no Streamed output, and every call of a
+     * session whose figures count on it (LatencyCalculator::calls_collect_what_they_form), waits
+     * until the chunks it formed are collected. A budget of
+     * std::chrono::steady_clock::duration::max() waits without limit by the every-chunk rule
+     * (Core::wait_for_every_chunk()): every chunk in flight is collected, this call's included.
+     * Either way a chunk is waited for by Core::wait_for_chunk(), which re-checks that an inference
+     * thread runs (Core::WaitOutcome::NoThread otherwise), unless `waiter` is the driver ratio's.
      * Reads the clock, loads the call's counts (load_call_counts()) and runs its body,
      * process_wait_loaded(), which process() runs on the counts it loaded when the call waits.
      *
@@ -345,7 +353,8 @@ public:
      * When the call waits (waits_by_ratio(): a resolved driver ratio above 0 and a Streamed
      * output requested) this is pop_data_wait() with ratio_budget(), the deadline counted from
      * the call's start, as the driver ratio's wait (Core::Waiter::DriverRatio), the outcome
-     * dropped; otherwise pop_data_nowait(), which reads no clock. The call's counts are loaded
+     * dropped; otherwise pop_data_nowait(), which never waits and reads the clock only to date
+     * a chunk it hands to the inference threads (begin_call()). The call's counts are loaded
      * once, at its top (load_call_counts()), for the wait decision and the stem's body
      * (pop_data_wait_loaded(), pop_data_nowait_loaded()) alike. The stem of
      * anira_handler_pop_data and anira_handler_pop_data_multi.
@@ -397,7 +406,8 @@ public:
      * call's block on the reference stream, the deadline counted from the call's start, as the
      * driver ratio's wait (Core::Waiter::DriverRatio: bounded by its deadline, whether an
      * inference thread is in its loop or not), the outcome dropped: the wait the latency was
-     * sized for. Otherwise it is process_nowait(), which reads no clock. The call's counts are
+     * sized for. Otherwise it is process_nowait(), which never waits and reads the clock only to
+     * date a chunk it hands to the inference threads (begin_call()). The call's counts are
      * loaded once, at its top (load_call_counts()), for the wait decision and the stem's body
      * (process_wait_loaded(), process_nowait_loaded()) alike. The stem of
      * anira_handler_process and anira_handler_process_multi; the tensors pass through as they
@@ -451,7 +461,7 @@ public:
      * - Hybrid: only when a wait can come, so that a call that runs everything itself reads no
      *   clock: a chunk of an earlier call is still in flight (the inference threads hold it, or
      *   it is done and not collected yet), or this call shares its chunks (`share`, and the call
-     *   can complete two hops or more, hops_formable()).
+     *   can form two chunks or more, forms_several_chunks()).
      *
      * Reads the counts its entry loaded (load_call_counts(), at the top of process() and
      * pop_data()); loads nothing.
@@ -470,25 +480,28 @@ public:
      *
      * Read once per call, by its entry (process(), pop_data(), push_data(), the deadline pop and
      * a C entry that runs a stem directly, a _wait twin's), and passed down: the wait decision
-     * (waits_by_ratio()) and the batch runner (Core::run_batch, whose tickets it decides) see one
+     * (waits_by_ratio()) and the batch runner (Core::run_batch, whose offers it decides) see one
      * answer for the call. Wait-free, one relaxed load.
      */
     bool shares_call() const noexcept;
 
     /**
-     * @brief How many hops the call could form before it forms any, an upper bound: what decides
-     * whether a hybrid call shares its chunks
+     * @brief Whether the call could form two chunks or more before it forms any (an upper bound:
+     * the call forms fewer when the struct pool runs out): what decides whether a hybrid call
+     * shares its chunks
      *
-     * An input-driven session: per Streamed input the samples its send ring holds and the call
-     * pushes, in whole hops, the smallest count over the inputs (a pop pushes nothing and forms
-     * nothing). A generator: the demand and the call's request on the reference output, in whole
-     * hops. The call forms fewer when the struct pool runs out. Reads the counts the call's
-     * entry loaded (load_call_counts()); no clock.
+     * The windows the call forms (D22, capi::CallAnchorHops::windows_over over the Hard stream's
+     * call hops) over its anchor elements: an input-driven session's, per Streamed input the
+     * samples its send ring holds and the call pushes, in anchor elements (a slot that follows the
+     * anchor hop by its ratio; where only one anchor hop is legal in whole hops of each slot),
+     * the fewest over the inputs (a pop pushes nothing and forms nothing); a generator's, the
+     * demand and the call's request on the reference output. Reads the counts the call's entry
+     * loaded (load_call_counts()); no clock.
      *
      * @param inputs One tensor per input slot, or NULL for a pop
-     * @return The hops
+     * @return Whether the call forms two chunks or more
      */
-    size_t hops_formable(const anira_tensor* inputs) const;
+    bool forms_several_chunks(const anira_tensor* inputs) const;
 
     /**
      * @brief The wait of one ordinary call under the driver ratio: the ratio's share of the
@@ -576,7 +589,7 @@ public:
      *
      * @return The latency in samples per output tensor index
      */
-    const std::vector<unsigned int>& latencies() const noexcept { return m_session->m_latency; }
+    const std::vector<unsigned int>& latencies() const noexcept { return m_stream.m_latency; }
 
     /**
      * @brief The session behind this manager
@@ -904,22 +917,26 @@ private:
     /**
      * @brief The block rule: the wait of every call with a deadline
      *
-     * While the call's block is not deliverable (block_deliverable()), collects the next chunk
-     * in flight, waiting for it until the deadline; once it is, collects only what is done,
-     * without waiting (Core::collect_while()). Samples come out in order, so the oldest chunk in
-     * flight is always one the block needs; a later chunk is not waited for: a later call
-     * collects it, its Static output with it, unless it is done by the time this call's block
-     * is (then this call collects it). Under the non-real-time mode every step waits without
-     * limit (the every-chunk rule).
+     * While the call waits on (waits_on(): its block not deliverable, or, where the session's
+     * figures count on every call collecting what it formed, a chunk in flight), collects the next
+     * chunk in flight, waiting for it until the deadline; once it does not, collects only what is
+     * done, without waiting (Core::collect_while()). Samples come out in order, so the oldest chunk
+     * in flight is always one the block needs, or, after the block, one the call (or the push
+     * before it) formed. In other sessions a
+     * later chunk is not waited for: a later call collects it, its Static output with it, unless
+     * it is done by the time this call's block is (then this call collects it). Under the
+     * non-real-time mode every step waits without limit (the every-chunk rule).
      *
      * @param outputs The call's output tensors (their dtypes: an output the copy path refuses
      * is not waited for)
      * @param deadline The call's start plus its budget
-     * @param formed The chunks this call formed (what a call without a Streamed output waits for)
+     * @param formed The chunks this call formed (what a call without a Streamed output waits for,
+     * and every call of a session that collects what it forms)
      * @param waiter Whose wait (Core::Waiter): a twin's or the 2.x deadline pop's (Explicit), or
      * the ordinary entry's under the driver ratio
-     * @return Done (the block is deliverable, or nothing more can arrive), Deadline (a chunk the
-     * block needs was not done by the deadline: a miss), NoThread (an Explicit wait only)
+     * @return Done (the block is deliverable, or nothing more can arrive; also where the deadline
+     * ended the wait for the chunks the call formed), Deadline (a chunk the block needs was not
+     * done by the deadline: a miss), NoThread (an Explicit wait only)
      */
     Core::WaitOutcome wait_for_block(const anira_tensor* outputs,
                                      Core::Deadline deadline,
@@ -927,16 +944,32 @@ private:
                                      Core::Waiter waiter = Core::Waiter::Explicit);
 
     /**
+     * @brief Whether the running call waits on: its block is not deliverable (block_deliverable()),
+     * or, in a session whose figures count on every call collecting what it formed
+     * (HardStream::m_calls_collect_what_they_form,
+     * LatencyCalculator::calls_collect_what_they_form), a chunk is in flight: one the call formed,
+     * or one of a push before a pop (a push never waits; the pop forms nothing)
+     *
+     * @param outputs The call's output tensors
+     * @param formed The chunks this call formed
+     */
+    bool waits_on(const anira_tensor* outputs, size_t formed) const;
+
+    /**
      * @brief Whether the running call's block is deliverable now
      *
      * rings_hold_block() over the call's requests, the test process_output() delivers by. A call
      * that requests no Streamed output (requests_stream()) has no block: true once the chunks it
-     * formed are collected (nothing is in flight any more), and at once when it formed none.
+     * formed are collected (nothing_in_flight(): samples come out in order, and nothing is formed
+     * while a call waits), and at once when it formed none.
      *
      * @param outputs The call's output tensors
      * @param formed The chunks this call formed
      */
     bool block_deliverable(const anira_tensor* outputs, size_t formed) const;
+
+    /// Whether no chunk of the stream is in flight: every chunk submitted is collected.
+    bool nothing_in_flight() const noexcept;
 
     /// Whether output `slot` is a block the call delivers: a Streamed slot, requested, in its
     /// ring dtype (process_output() zero-fills one in another dtype and delivers nothing of it).
@@ -957,6 +990,20 @@ private:
      * @param num_samples The requests per output slot
      */
     bool rings_hold_block(const anira_tensor* outputs, const size_t* num_samples) const;
+
+    /**
+     * @brief Marks the chunks in flight that no call can deliver any more (#338)
+     *
+     * Behind a missed block (process_output()'s starvation path): the oldest chunks in flight
+     * whose samples, on every streamed output, all lie among the late ones the catch-up discards
+     * (m_missing_samples) are undeliverable (SessionElement::ThreadSafeStruct::m_undeliverable),
+     * and an inference thread that takes one passes it over instead of running it. A stateless
+     * session under worker execution whose outputs all stream, without a processor that sees a
+     * chunk after its pre_process, alone: a stateful session runs every chunk in order, a Static
+     * output reaches the host from every chunk collected, and such a processor may carry a chunk
+     * into the next. The driver thread's; reads no clock, allocates nothing, takes no lock.
+     */
+    void mark_undeliverable() ANIRA_NONBLOCKING;
 
     /// DroppedHops: consumes the hop every Streamed send ring holds at its read
     /// position and keeps its fill under the miss policy (ZEROS keeps none).
@@ -999,9 +1046,49 @@ private:
      */
     void submit(const SessionElement::PlanTable* plans, bool share);
 
+    /**
+     * @brief Starts a call with its start unread (m_call_start the epoch)
+     *
+     * The clock is read at most once per call, and only where the call needs it: at the start
+     * of its wait (wait_start()), or else when it hands its first chunk to the inference threads
+     * (Core::new_data_submitted), where its chunks' deadlines on the run list count from. A call
+     * that does neither (an inline call, a hybrid call that shares nothing, a call that forms no
+     * chunk) reads none. Driver thread, first thing in every entry that may submit.
+     */
+    void begin_call() noexcept ANIRA_NONBLOCKING { m_call_start = {}; }
+
+    /**
+     * @brief The start a wait of `budget` counts from: the clock now, which the call's chunks'
+     * deadlines then count from too (m_call_start); none for duration::max() (every chunk,
+     * without limit), which reads no clock
+     */
+    Core::Deadline wait_start(std::chrono::steady_clock::duration budget) noexcept
+        ANIRA_NONBLOCKING;
+
+    /**
+     * @brief The least the call may carry on the reference stream, its block: what the deadlines
+     * of the chunks it forms count from (ChunkDeadline::after_call_of_elements)
+     *
+     * From the call's loaded counts: an input reference's count, a generator's request on its
+     * reference output (m_reference_request), an output reference's request where the call
+     * carries one, each less the fraction of an element a position on a fractional grid may hold
+     * (ChunkDeadline::reference_range); a call of an input-driven session that carries no request
+     * on its output reference (a push) takes the least its Streamed inputs' counts allow
+     * (HardStream::inputs_anchor_range). The least gives the earliest deadline. 0 or less where
+     * the call carries none. A plain read, the driver thread's.
+     */
+    double reference_block_of_call() const noexcept;
+
 private:
     std::shared_ptr<SessionElement> m_session;  ///< Shared pointer to the current inference session
+    /// The session's Hard stream: what the stems drive (the rings, the time stamps, the
+    /// latency, the contract's Hard half). Every manager's session is built under a Hard
+    /// contract, so it has one; it lives as long as m_session.
+    HardStream& m_stream;
 
+    /// Per streamed output, the samples ahead of the chunk mark_undeliverable() looks at:
+    /// sized by prepare(), so that the driver thread's look allocates nothing.
+    std::vector<size_t> m_undeliverable_ahead;
     std::vector<size_t> m_missing_samples;  ///< Track missing samples for latency compensation and
                                             ///< buffering
 
@@ -1026,6 +1113,13 @@ private:
     /// for a call that does not carry it; 0 before the first such call of a prepare. Driver
     /// thread only.
     size_t m_reference_block = 0;
+    /// The running call's request on an output reference (request_output(); 0 for an input
+    /// reference and for a push, which carries no output): its block where the reference is an
+    /// output (reference_block_of_call()). Driver thread only.
+    size_t m_reference_request = 0;
+    /// The running call's start, the epoch until the call reads the clock (begin_call(): at the
+    /// start of its wait, or at its first chunk for the inference threads). Driver thread only.
+    std::chrono::steady_clock::time_point m_call_start{};
     /// The calls process() and pop_data() sent to the driver ratio's wait (ratio_waits()).
     uint64_t m_ratio_waits = 0;
     std::vector<size_t> m_input_counts;        ///< Per input slot: the request of the running call

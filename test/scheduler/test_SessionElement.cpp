@@ -5,15 +5,31 @@
 #include <anira/abi/status.h>
 #include <anira/abi/tensor.h>
 
+#include "capi/context.h"  // IWYU pragma: keep (the complete anira_context of m_config)
+#include "capi/handler.h"
+#include "capi/port.h"
 #include "capi/validate.h"
+#include "engines/Adapter.h"
+#include "engines/Adapters.h"
+#include "engines/DescriptorAdapter.h"
+#include "scheduler/Actor.h"
+#include "scheduler/ChunkMark.h"
 #include "scheduler/ChunkStorage.h"
 #include "scheduler/CompletionWord.h"
+#include "scheduler/Core.h"
+#include "scheduler/HardStream.h"
+#include "scheduler/InferenceThread.h"
+#include "scheduler/JobTable.h"
+#include "scheduler/RunList.h"
+#include "scheduler/RunLists.h"
 #include "scheduler/SessionElement.h"
+#include "utils/StatusError.h"
 
 #if defined(ANIRA_WITH_ASAN) || defined(ANIRA_WITH_LSAN)
 #include <sanitizer/lsan_interface.h>
 #endif
 
+#include <algorithm>
 #include <anira/anira.hpp>
 #include <array>
 #include <atomic>
@@ -30,6 +46,7 @@
 #include <vector>
 
 #include "../abi/handler_support.h"
+#include "../support/log_record_collector.h"
 #include "../support/session_cases.h"
 #include "gtest/gtest.h"
 
@@ -88,8 +105,9 @@ SizingResult prepare_and_measure(const anira::ModelConfig& model,
                                  const SizingHostBlocks& blocks,
                                  double budget_ms = 10.0,
                                  double driver_ratio = 0.0) {
-    const SizingSession session(model,
-                                anira_test::sizing_contract(blocks, budget_ms, driver_ratio));
+    const SizingSession session(
+        model,
+        anira_test::sizing_contract(blocks, model, budget_ms, driver_ratio));
     EXPECT_EQ(session.prepared(), ANIRA_OK) << session.message();
     return session.measure();
 }
@@ -176,29 +194,35 @@ struct RingDtypeSession {
 TEST(SessionElementRingDtypes, ASlotsRingHoldsItsRingDtype) {
     const RingDtypeSession floats(ANIRA_DTYPE_F32, ANIRA_DTYPE_F32);
     ASSERT_EQ(floats.m_status, ANIRA_OK) << floats.m_handler.m_err.message;
-    ASSERT_EQ(floats.session().send_ring(0).dtype(), ANIRA_DTYPE_F32);
-    ASSERT_EQ(floats.session().receive_ring(0).dtype(), ANIRA_DTYPE_F32);
+    ASSERT_EQ(floats.session().hard_stream().send_ring(0).dtype(), ANIRA_DTYPE_F32);
+    ASSERT_EQ(floats.session().hard_stream().receive_ring(0).dtype(), ANIRA_DTYPE_F32);
 
     const RingDtypeSession int16_in(ANIRA_DTYPE_I16, ANIRA_DTYPE_F32);
     ASSERT_EQ(int16_in.m_status, ANIRA_OK) << int16_in.m_handler.m_err.message;
-    EXPECT_EQ(int16_in.session().send_ring(0).dtype(), ANIRA_DTYPE_I16);
-    EXPECT_EQ(int16_in.session().receive_ring(0).dtype(), ANIRA_DTYPE_F32) << "not named: float32";
-    EXPECT_EQ(int16_in.session().m_send_buffer_size, floats.session().m_send_buffer_size);
-    EXPECT_EQ(int16_in.session().m_receive_buffer_size, floats.session().m_receive_buffer_size);
-    EXPECT_EQ(int16_in.session().send_ring(0).capacity(), floats.session().send_ring(0).capacity());
-    EXPECT_EQ(int16_in.session().send_ring(0).num_channels(),
-              floats.session().send_ring(0).num_channels());
+    EXPECT_EQ(int16_in.session().hard_stream().send_ring(0).dtype(), ANIRA_DTYPE_I16);
+    EXPECT_EQ(int16_in.session().hard_stream().receive_ring(0).dtype(), ANIRA_DTYPE_F32)
+        << "not named: float32";
+    EXPECT_EQ(int16_in.session().hard_stream().m_send_buffer_size,
+              floats.session().hard_stream().m_send_buffer_size);
+    EXPECT_EQ(int16_in.session().hard_stream().m_receive_buffer_size,
+              floats.session().hard_stream().m_receive_buffer_size);
+    EXPECT_EQ(int16_in.session().hard_stream().send_ring(0).capacity(),
+              floats.session().hard_stream().send_ring(0).capacity());
+    EXPECT_EQ(int16_in.session().hard_stream().send_ring(0).num_channels(),
+              floats.session().hard_stream().send_ring(0).num_channels());
 
     const RingDtypeSession int16_out(ANIRA_DTYPE_F32, ANIRA_DTYPE_I16);
     ASSERT_EQ(int16_out.m_status, ANIRA_OK) << int16_out.m_handler.m_err.message;
-    EXPECT_EQ(int16_out.session().receive_ring(0).dtype(), ANIRA_DTYPE_I16);
-    EXPECT_EQ(int16_out.session().receive_ring(0).capacity(),
-              floats.session().receive_ring(0).capacity());
-    EXPECT_EQ(int16_out.session().receive_ring(0).available(0),
-              floats.session().receive_ring(0).available(0))
+    EXPECT_EQ(int16_out.session().hard_stream().receive_ring(0).dtype(), ANIRA_DTYPE_I16);
+    EXPECT_EQ(int16_out.session().hard_stream().receive_ring(0).capacity(),
+              floats.session().hard_stream().receive_ring(0).capacity());
+    EXPECT_EQ(int16_out.session().hard_stream().receive_ring(0).available(0),
+              floats.session().hard_stream().receive_ring(0).available(0))
         << "the latency priming is the same element count, typed";
     int16_t primed = 7;
-    ASSERT_EQ(int16_out.session().receive_ring(0).pop_block(0, &primed, ANIRA_DTYPE_I16, 1), 1U);
+    ASSERT_EQ(
+        int16_out.session().hard_stream().receive_ring(0).pop_block(0, &primed, ANIRA_DTYPE_I16, 1),
+        1U);
     EXPECT_EQ(primed, 0);
 
     const RingDtypeSession lanes(ANIRA_MAKE_DTYPE(ANIRA_DTYPE_FLOAT, 32, 4), ANIRA_DTYPE_F32);
@@ -343,29 +367,57 @@ INSTANTIATE_TEST_SUITE_P(
         row({2048, 48000}, mono(2048), mono(2048), 40.0, 0.0, {2048}, 4, {2048}, {10240}),
         // collected inside the blocking wait: one slot in flight
         row({2048, 48000}, mono(2048), mono(2048), 17.0, 0.5, {0}, 2, {2048}, {4096}),
-        // send buffer: one block plus hop - 1
+        // send buffer: one block plus hop - 1. The ranges (true) report the latency over a
+        // sequence of their blocks (#330): a burst host's period of 2048 that completes a hop in
+        // its first sample holds it whole, 2047 + 2048, and the inference beyond (every block held
+        // from call to call: 3976, 3016, 4095 and 4095)
         row({2048, 48000, true},
             mono(2048),
             mono(2048),
             20.0,
             0.5,
-            {by_pickup(k_default_wait, 3976U, 4014U)},
-            4,
+            {by_pickup(k_default_wait, 5059U, 5078U)},
+            6,
             {4095},
-            {by_pickup<size_t>(k_default_wait, 12168, 12206)}),
+            {by_pickup<size_t>(k_default_wait, 17347, 17366)}),
         row({2048, 48000, true},
             mono(2048),
             mono(2048),
             10.0,
             0.5,
-            {by_pickup(k_default_wait, 3016U, 3054U)},
-            2,
+            {by_pickup(k_default_wait, 4579U, 4598U)},
+            6,
             {4095},
-            {by_pickup<size_t>(k_default_wait, 7112, 7150)}),
-        row({2048, 48000, true}, mono(2048), mono(2048), 19.0, 0.0, {4095}, 4, {4095}, {12287}),
-        row({1, 48000.0 / 2048, true}, mono(1), mono(2048), 20.0, 0.0, {4095}, 4, {1}, {12287}),
+            {by_pickup<size_t>(k_default_wait, 16867, 16886)}),
+        row({2048, 48000, true},
+            mono(2048),
+            mono(2048),
+            19.0,
+            0.0,
+            {by_pickup(k_default_wait, 5011U, 5030U)},
+            6,
+            {4095},
+            {by_pickup<size_t>(k_default_wait, 17299, 17318)}),
+        row({1, 48000.0 / 2048, true},
+            mono(1),
+            mono(2048),
+            20.0,
+            0.0,
+            {by_pickup(k_default_wait, 5059U, 5078U)},
+            6,
+            {1},
+            {by_pickup<size_t>(k_default_wait, 17347, 17366)}),
         row({1, 48000.0 / 2048}, mono(1), mono(2048), 50.0, 0.0, {4096}, 6, {1}, {16384}),
-        row({1, 48000.0 / 2048, true}, mono(1), mono(2048), 51.0, 0.0, {6143}, 6, {1}, {18431}),
+        // Over a sequence of blocks (#330; every block held from call to call: 6143, 6 structs)
+        row({1, 48000.0 / 2048, true},
+            mono(1),
+            mono(2048),
+            51.0,
+            0.0,
+            {by_pickup(k_default_wait, 6547U, 6566U)},
+            8,
+            {1},
+            {by_pickup<size_t>(k_default_wait, 22931, 22950)}),
         row({256, 48000.0},
             mono(2048),
             {{.m_elements = 4, .m_channels = 4}},
@@ -380,10 +432,11 @@ INSTANTIATE_TEST_SUITE_P(
             mono(2048),
             40.0,
             0.0,
-            {by_pickup(k_default_wait, 3975U, 3993U)},
+            // Over a sequence of blocks (#330; every block held from call to call: 3975)
+            {by_pickup(k_default_wait, 3979U, 3998U)},
             2,
             {1},
-            {by_pickup<size_t>(k_default_wait, 8071, 8089)}),
+            {by_pickup<size_t>(k_default_wait, 8075, 8094)}),
         row({1., 48000. / 2048.},
             {{.m_elements = 16, .m_channels = 16}},
             {{.m_elements = 2048}, {.m_elements = 512, .m_channels = 2}},
@@ -398,10 +451,12 @@ INSTANTIATE_TEST_SUITE_P(
             {{.m_elements = 2048}, {.m_elements = 384, .m_channels = 3}},
             5.0,
             0.0,
-            {4096, 256},
-            4,
+            // Over a sequence of blocks (#330; every block held from call to call: 4096 and 256,
+            // 4 structs)
+            by_pickup<std::vector<unsigned int>>(k_default_wait, {4352, 272}, {4368, 273}),
+            6,
             {1, 511},
-            {12288, 768}),
+            by_pickup<std::vector<size_t>>(k_default_wait, {16640, 1040}, {16656, 1041})),
         row(anchored(600., 48000. / 8, false, 1),
             {{.m_elements = 16, .m_channels = 16}, {.m_elements = 512, .m_channels = 2}},
             {{.m_elements = 2048}, {.m_elements = 384, .m_channels = 3}},
@@ -420,39 +475,46 @@ INSTANTIATE_TEST_SUITE_P(
             mono(2048),
             13.0,
             0.0,
-            {by_pickup(k_default_wait, 2759U, 2783U)},
+            // Over a sequence of blocks (#330; every block held from call to call: 2759)
+            {by_pickup(k_default_wait, 2775U, 2794U)},
             2,
             {2147},
-            {by_pickup<size_t>(k_default_wait, 6855, 6879)}),
+            {by_pickup<size_t>(k_default_wait, 6871, 6890)}),
         row({300, 44100}, mono(1024), mono(1024), 40.0, 0.0, {2820}, 6, {1320}, {8964}),
         row({2.5, 48000. / 2048., true},
             {{.m_elements = 8, .m_channels = 8}},
             mono(1024),
             12.0,
             0.0,
-            {3583},
-            10,
+            // Over a sequence of blocks (#330; every block held from call to call: 3583, 10
+            // structs)
+            {by_pickup(k_default_wait, 3873U, 3882U)},
+            12,
             {3},
-            {13823}),
+            {by_pickup<size_t>(k_default_wait, 16161, 16170)}),
         row({2.5, 48000. / 1024., true},
             {{.m_elements = 8, .m_channels = 8}},
             mono(1024),
             4.0,
             0.5,
-            {by_pickup(k_default_wait, 1416U, 1454U)},
-            6,
+            // A burst of 2.5 frames that completes a frame in its first sample holds the period
+            // whole and the inference beyond it, 3779/1024 frames (#330); every block held from
+            // call to call needs 1416, the largest block's inference inside its wait
+            {by_pickup(k_default_wait, 3779U, 3798U)},
+            12,
             {3},
-            {by_pickup<size_t>(k_default_wait, 7560, 7598)}),
+            {by_pickup<size_t>(k_default_wait, 16067, 16086)}),
         // A window of 10000 samples moving 2048 per inference.
         row({2048, 48000, true},
             {{.m_elements = 10000, .m_hop = 2048}},
             mono(2048),
             21.0,
             0.0,
-            {by_pickup(k_default_wait, 4095U, 4109U)},
-            4,
+            // Over a sequence of blocks (#330; every block held from call to call: 4095)
+            {by_pickup(k_default_wait, 5107U, 5126U)},
+            6,
             {12047},
-            {by_pickup<size_t>(k_default_wait, 12287, 12301)}),
+            {by_pickup<size_t>(k_default_wait, 17395, 17414)}),
         // Edge cases with very small buffer sizes. 30 ms of inference per 11.6 ms hop on
         // two processors exceeds the pool's capacity (LatencyCalculator::is_feasible);
         // the values size one host block on an idle pool.
@@ -468,7 +530,17 @@ INSTANTIATE_TEST_SUITE_P(
         // Test with large buffer sizes
         row({4096, 96000}, mono(1024), mono(1024), 20.0, 0.0, {4096}, 16, {4096}, {20480}),
         // Test with very short inference times
-        row({512, 48000, true}, mono(256), mono(256), 1.0, 0.0, {767}, 8, {767}, {2815}),
+        // Over a sequence of blocks (#330): 255 + 512 and the inference with the pickup (every
+        // block held from call to call: 767, 8 structs)
+        row({512, 48000, true},
+            mono(256),
+            mono(256),
+            1.0,
+            0.0,
+            {by_pickup(k_default_wait, 819U, 838U)},
+            10,
+            {767},
+            {by_pickup<size_t>(k_default_wait, 3379, 3398)}),
         // Test with very long inference times: 100 ms per 5.3 ms hop on two processors is
         // far beyond the pool's capacity; sized for one host block on an idle pool.
         row({512, 48000}, mono(256), mono(256), 100.0, 0.0, {5120}, 44, {512}, {16384})),
@@ -500,7 +572,11 @@ namespace {
 struct ClearDeadlockFixture {
     anira_test::SizingSession m_handler{
         anira_test::sizing_model({{.m_elements = 2048}}, {{.m_elements = 2048}}, 2),
-        anira_test::sizing_contract(anira_test::sizing_host_blocks(2048, 48000), 40.0, 0.5)};
+        anira_test::sizing_contract(
+            anira_test::sizing_host_blocks(2048, 48000),
+            anira_test::sizing_model({{.m_elements = 2048}}, {{.m_elements = 2048}}, 2),
+            40.0,
+            0.5)};
     std::atomic<bool> m_cleared{false};
 };
 }  // namespace
@@ -514,7 +590,7 @@ TEST(SessionElementClearTest, ClearWithBlockingRatioDoesNotFreeze) {
     // Mixed signal state: one struct carries a completion and a count a withdrawn waiter left
     // on its semaphore, the others neither. clear() reads and clears the completion words
     // alone and never touches a semaphore — a blind acquire() on a count-0 semaphore blocks
-    // forever, since the callers' drain_inference_queue() guarantees no inference thread will
+    // forever, since the callers' quiesce_session() guarantees no inference thread will
     // signal this session again.
     CompletionWord& word = session->m_struct_pool[0]->m_completion;
     word.complete();
@@ -767,9 +843,11 @@ TEST(OneSidedStreamingPrepareStandalone, GeneratorPrepareTerminates) {
     auto fixture = std::make_unique<GeneratorPrepareFixture>();
     GeneratorPrepareFixture* const raw = fixture.get();
     std::thread([raw] {
-        raw->m_handler.emplace(
-            generator_model(),
-            anira_test::sizing_contract(host_blocks(512, 48000, true), 10.0, 0.0));
+        raw->m_handler.emplace(generator_model(),
+                               anira_test::sizing_contract(host_blocks(512, 48000, true),
+                                                           generator_model(),
+                                                           10.0,
+                                                           0.0));
         raw->m_prepared.store(true, std::memory_order_release);
     }).detach();
 
@@ -842,9 +920,454 @@ TEST(OneSidedStreamingPrepareStandalone, InvalidReferenceIsRefused) {
     // A name that is no tensor, both directions.
     EXPECT_EQ(create_status(anchored_at(generator_twin_model(), "in5")), ANIRA_ERROR_CONFIG);
     EXPECT_EQ(create_status(anchored_at(generator_twin_model(), "out5")), ANIRA_ERROR_CONFIG);
-    // No streamable tensor anywhere.
-    EXPECT_EQ(create_status(anira_test::sizing_model({{.m_elements = 4, .m_hop = 0}},
-                                                     {{.m_elements = 1, .m_hop = 0}},
-                                                     2)),
-              ANIRA_ERROR_CONFIG);
+    // No streamable tensor anywhere: a model only an Async contract runs (#318), which create
+    // takes and a Hard prepare refuses, naming the missing stream.
+    const anira::ModelConfig scalars = anira_test::sizing_model({{.m_elements = 4, .m_hop = 0}},
+                                                                {{.m_elements = 1, .m_hop = 0}},
+                                                                2);
+    EXPECT_EQ(create_status(scalars), ANIRA_OK);
+    const anira_test::Context context(2);
+    anira_test::Handler handler(context, scalars);
+    ASSERT_NE(handler.m_handler, nullptr) << handler.m_err.message;
+    const anira::ContractHandle contract(anira::Hard{.host_block_min = 2048,
+                                                     .host_block_max = 2048,
+                                                     .host_rate = 48000,
+                                                     .budget = std::chrono::milliseconds(1)});
+    EXPECT_EQ(handler.prepare(contract), ANIRA_ERROR_CONFIG);
+    EXPECT_NE(std::string(handler.m_err.message).find("no Streamed tensor"), std::string::npos)
+        << handler.m_err.message;
+}
+
+// The contract-neutral part of a session on its own (#315): the core builds and prepares a
+// session without a Hard half, over the form, the processor runner and the plan of a prepared
+// handler's session. It has no Hard stream, runs on the inference threads, publishes its plan
+// table, builds one chunk per instance and stamps a chunk from the table; the core releases it.
+TEST(SessionWithoutHardStream, IsBuiltAndPreparedWithoutAHardContract) {
+    const anira_test::Context context(2);
+    anira_test::Handler handler(context, anira_test::mono_stream_model());
+    ASSERT_EQ(handler.prepare(anira_test::explicit_contract()), ANIRA_OK) << handler.m_err.message;
+    anira_handler& prepared = *handler.m_handler;
+    const std::shared_ptr<SessionElement> hard_session = anira_test::session_of(&prepared);
+    ASSERT_NE(hard_session, nullptr);
+    ASSERT_TRUE(hard_session->has_hard_stream());
+    ASSERT_FALSE(hard_session->m_plans.empty());
+    const SessionElement::PlanSlot& hard_plan = *hard_session->m_plans.front();
+    ASSERT_TRUE(hard_plan.m_registered) << "the pass-through engine is the pipeline's own";
+    ASSERT_FALSE(prepared.m_pipeline.m_engines.empty());
+
+    // One plan over the handler's engine with the record of its first plan, as the handler asks
+    // for it: the core's pool serves it from the loaded model of the Hard session.
+    engine::PlanRequest request;
+    request.m_source = engine::Source::Registered;
+    request.m_variant = hard_plan.m_variant;
+    request.m_model = hard_plan.m_loaded->model();
+    request.m_carrier = prepared.m_pipeline.m_engines.front();
+    request.m_context = prepared.m_context;
+    request.m_loaded = std::make_shared<engine::DescriptorLoaded>(
+        request.m_carrier,
+        0U,
+        std::make_shared<const anira_model_config>(
+            capi::clone_model_config(prepared.m_pipeline.m_variants.front())));
+    std::vector<engine::PlanRequest> requests;
+    requests.push_back(std::move(request));
+    const VariantBounds bounds{
+        .m_internal_latency = std::vector<size_t>(hard_session->num_outputs(), 0),
+        .m_max_instances = 2};
+
+    const std::shared_ptr<SessionElement> session =
+        Core::create_session(nullptr,
+                             *prepared.m_pp,
+                             bounds,
+                             prepared.m_derived,
+                             nullptr,
+                             std::move(requests),
+                             prepared.m_context->m_config);
+    ASSERT_NE(session, nullptr);
+    EXPECT_EQ(Core::get_num_sessions(), 2);
+    EXPECT_FALSE(session->has_hard_stream());
+    EXPECT_EQ(session->execution(), ANIRA_EXECUTION_WORKER);
+    EXPECT_TRUE(session->uses_inference_threads());
+    EXPECT_FALSE(session->on_driver_thread());
+    EXPECT_FALSE(session->one_chunk_at_a_time());
+    EXPECT_FALSE(session->own_executor());
+    EXPECT_EQ(session->m_num_instances, 2U);
+    ASSERT_EQ(session->m_plans.size(), 1U);
+    EXPECT_EQ(session->m_plans.front()->m_loaded, hard_plan.m_loaded)
+        << "the pool serves the record the Hard session loaded";
+
+    Core::prepare_session(session);
+    EXPECT_TRUE(session->m_initialized.load());
+    // One chunk per instance, each over the form's tensors, free, at its entry.
+    EXPECT_EQ(session->m_num_structs, size_t{session->m_num_instances});
+    ASSERT_EQ(session->m_struct_pool.size(), session->m_num_structs);
+    for (size_t entry = 0; entry < session->m_struct_pool.size(); ++entry) {
+        const SessionElement::ThreadSafeStruct& chunk = *session->m_struct_pool[entry];
+        EXPECT_EQ(chunk.m_entry, entry);
+        EXPECT_TRUE(chunk.m_free.load());
+        ASSERT_EQ(chunk.m_input_tensors.size(), session->num_inputs());
+        ASSERT_EQ(chunk.m_output_tensors.size(), session->num_outputs());
+        const std::vector<int64_t>& dims = prepared.m_derived.m_inputs.front().m_dims;
+        ASSERT_EQ(chunk.m_input_tensors.front().ndim, dims.size());
+        for (size_t axis = 0; axis < dims.size(); ++axis) {
+            EXPECT_EQ(chunk.m_input_tensors.front().shape[axis], dims[axis]) << "axis " << axis;
+        }
+        EXPECT_NE(chunk.m_input_tensors.front().handle.host.ptr, nullptr);
+    }
+
+    // The published plan table: a chunk is stamped from it with the selected plan and counts on
+    // the plan's slot until its worker side is done.
+    {
+        const std::optional<SessionElement::PlanLease> lease = session->claim_plans();
+        if (!lease.has_value()) {
+            ADD_FAILURE() << "no lease on a table nobody reads";
+            Core::release_session(session);
+            return;
+        }
+        ASSERT_EQ(lease->data().m_slots.size(), 1U);
+        SessionElement::ThreadSafeStruct& chunk = *session->m_struct_pool.front();
+        session->stamp_selected_plan(chunk, lease->data());
+        EXPECT_EQ(chunk.m_plan, 0U);
+        EXPECT_EQ(chunk.m_slot, session->m_plans.front().get());
+        EXPECT_EQ(session->m_plans.front()->active_chunks(), 1U);
+        chunk.leave_slot();
+        EXPECT_EQ(session->m_plans.front()->active_chunks(), 0U);
+    }
+    // Without a Hard stream a switch to another variant starts the state over.
+    EXPECT_EQ(session->stamp_state_epoch(0), 0U);
+    EXPECT_EQ(session->stamp_state_epoch(1), 1U);
+
+    // The wait-free clear resets the free chunks alone: there is no stream to clear.
+    SessionElement::ThreadSafeStruct& used = *session->m_struct_pool.front();
+    used.m_time_stamp = 7;
+    used.m_completion.complete();
+    session->clear();
+    EXPECT_EQ(used.m_time_stamp, 0U);
+    EXPECT_FALSE(used.m_completion.done());
+
+    Core::release_session(session);
+    EXPECT_EQ(Core::get_num_sessions(), 1);
+}
+
+// A chunk's block is sized with every product and sum checked (#341): two buffers that fit the
+// address space one by one but not together are refused (StatusError ANIRA_ERROR_CONFIG naming the
+// slot), never wrapped into a smaller block, for any session.
+TEST(SessionElementChunk, ABlockPastTheAddressSpaceIsRefused) {
+    capi::DerivedSpec half;
+    half.m_dtype = ANIRA_DTYPE_U8;
+    half.m_dims = {static_cast<int64_t>(SIZE_MAX / 2 > INT64_MAX ? INT64_MAX : SIZE_MAX / 2)};
+    const std::vector<capi::DerivedSpec> inputs{half};
+    const std::vector<capi::DerivedSpec> outputs{half, half};
+    try {
+        const SessionElement::ThreadSafeStruct chunk(inputs,
+                                                     outputs,
+                                                     std::vector<bool>{false},
+                                                     std::vector<bool>{false, false},
+                                                     host_chunk_storage(),
+                                                     64);
+        ADD_FAILURE() << "a block past the address space was built";
+    } catch (const StatusError& error) {
+        EXPECT_EQ(error.status(), ANIRA_ERROR_CONFIG);
+        EXPECT_NE(std::string(error.what()).find("address space"), std::string::npos)
+            << error.what();
+    }
+}
+
+// An Async session (#341): install_jobs gives it its job table and prepare() builds the table's
+// parallel chunks, every one free; a claim takes a free chunk within the count and a release gives
+// it back; a chunk stamped with a slot its job already counts on copies the plan's facts and takes
+// no count of its own.
+TEST(SessionWithJobs, ItsPoolIsTheTablesParallelChunks) {
+    capi::Ports inputs{0};
+    capi::Ports outputs{0};
+    capi::ProcessorRunner runner{nullptr, inputs, outputs};
+    const capi::Derived derived;
+    auto session = std::make_shared<SessionElement>(0,
+                                                    nullptr,
+                                                    runner,
+                                                    std::vector<size_t>{},
+                                                    derived,
+                                                    nullptr,
+                                                    1);
+    EXPECT_FALSE(session->has_jobs());
+    session->install_jobs(std::make_unique<scheduler::JobTable>(scheduler::JobForm{}, 3, 4, 1));
+    ASSERT_TRUE(session->has_jobs());
+    EXPECT_EQ(session->jobs().parallel(), 3U);
+    EXPECT_EQ(session->jobs().max_tickets(), 4U);
+    session->prepare();
+    EXPECT_EQ(session->m_num_structs, 3U);
+    ASSERT_EQ(session->m_struct_pool.size(), 3U);
+    EXPECT_EQ(session->free_job_chunks(), 3U);
+
+    std::vector<uint32_t> entries;
+    for (int i = 0; i < 3; ++i) {
+        uint32_t entry = 99;
+        ASSERT_TRUE(session->claim_job_chunk(entry));
+        EXPECT_FALSE(session->m_struct_pool[entry]->m_free.load());
+        entries.push_back(entry);
+    }
+    std::ranges::sort(entries);
+    EXPECT_EQ(entries, (std::vector<uint32_t>{0, 1, 2})) << "three chunks, each once";
+    uint32_t none = 99;
+    EXPECT_FALSE(session->claim_job_chunk(none)) << "every chunk runs a job";
+    EXPECT_EQ(none, 99U);
+    EXPECT_EQ(session->free_job_chunks(), 0U);
+    session->release_job_chunk(1);
+    EXPECT_EQ(session->free_job_chunks(), 1U);
+    uint32_t again = 99;
+    ASSERT_TRUE(session->claim_job_chunk(again));
+    EXPECT_EQ(again, 1U);
+    for (const uint32_t entry : entries) { session->release_job_chunk(entry); }
+    EXPECT_EQ(session->free_job_chunks(), 3U);
+
+    SessionElement::PlanSlot slot;
+    slot.m_variant = 2;
+    slot.m_engine = ANIRA_ENGINE_ONNXRUNTIME;
+    SessionElement::ThreadSafeStruct& chunk = *session->m_struct_pool.front();
+    SessionElement::stamp_counted_slot(chunk, 7, &slot);
+    EXPECT_EQ(chunk.m_plan, 7U);
+    EXPECT_EQ(chunk.m_slot, &slot);
+    EXPECT_EQ(chunk.m_variant, 2U);
+    EXPECT_EQ(chunk.m_engine, ANIRA_ENGINE_ONNXRUNTIME);
+    EXPECT_EQ(slot.active_chunks(), 0U) << "the job's submit holds the count";
+    SessionElement::stamp_counted_slot(chunk, 0, nullptr);
+    EXPECT_EQ(chunk.m_slot, nullptr);
+    EXPECT_EQ(chunk.m_engine, ANIRA_ENGINE_NONE);
+}
+
+namespace {
+
+/// A session without a Hard half, built through the core over a prepared C handler's form,
+/// processor runner and plan record and made for `owner` (nullptr for none): registered
+/// (Core::create_session), its registered plan's handle prepared with the session's own executor as
+/// the handler prepares a registered engine's, and not yet prepared itself (Core::prepare_session);
+/// nullptr when the handler has no session. Its request is not marked Async (PlanRequest::m_async),
+/// so the session shares the Hard handler's loaded model, as a C Async handler never does; the
+/// tests that use it run no call on a shared slot.
+std::shared_ptr<SessionElement> session_without_hard_stream(anira_handler& prepared,
+                                                            const anira_handler* owner) {
+    const std::shared_ptr<SessionElement> hard_session = anira_test::session_of(&prepared);
+    if (hard_session == nullptr) { return nullptr; }
+    const SessionElement::PlanSlot& hard_plan = *hard_session->m_plans.front();
+    engine::PlanRequest request;
+    request.m_source = engine::Source::Registered;
+    request.m_variant = hard_plan.m_variant;
+    request.m_model = hard_plan.m_loaded->model();
+    request.m_carrier = prepared.m_pipeline.m_engines.front();
+    request.m_context = prepared.m_context;
+    request.m_loaded = std::make_shared<engine::DescriptorLoaded>(
+        request.m_carrier,
+        0U,
+        std::make_shared<const anira_model_config>(
+            capi::clone_model_config(prepared.m_pipeline.m_variants.front())));
+    std::vector<engine::PlanRequest> requests;
+    requests.push_back(std::move(request));
+    const VariantBounds bounds{
+        .m_internal_latency = std::vector<size_t>(hard_session->num_outputs(), 0),
+        .m_max_instances = ANIRA_INSTANCES_AUTO};
+    std::shared_ptr<SessionElement> session = Core::create_session(owner,
+                                                                   *prepared.m_pp,
+                                                                   bounds,
+                                                                   prepared.m_derived,
+                                                                   nullptr,
+                                                                   std::move(requests),
+                                                                   prepared.m_context->m_config);
+    SessionElement::PlanSlot& plan = *session->m_plans.front();
+    plan.m_prepared = plan.m_loaded->prepare(
+        engine::PrepareRequest{.m_exclusive = true, .m_own_executor = true, .m_info = nullptr});
+    return session;
+}
+
+}  // namespace
+
+// The executors of a session without a Hard half (#315): the inference threads run a stateful
+// one's chunks on its own executor, as they run a held Hard session's, though the run list does
+// not hold it (one chunk in its pool keeps it at one). Built and prepared through the core over a
+// prepared stateful handler's form, processor runner and plan record; its plan's handle is
+// prepared with an own executor as the handler prepares a registered engine's, and one chunk runs
+// there. The context starts no threads: a thread of the test's own takes the chunk.
+TEST(SessionWithoutHardStream, AStatefulOneRunsItsChunkOnItsOwnExecutor) {
+    const anira_test::Context context(0);
+    anira::ModelConfig model = anira_test::mono_stream_model();
+    model.state(ANIRA_MODEL_STATEFUL);
+    anira_test::Handler handler(context, model);
+    ASSERT_EQ(handler.prepare(anira_test::explicit_contract()), ANIRA_OK) << handler.m_err.message;
+    anira_handler& prepared = *handler.m_handler;
+    const std::shared_ptr<SessionElement> hard_session = anira_test::session_of(&prepared);
+    ASSERT_NE(hard_session, nullptr);
+    ASSERT_TRUE(hard_session->one_chunk_at_a_time())
+        << "a stateful worker Hard session's chunks run one at a time";
+    const std::shared_ptr<SessionElement> session = session_without_hard_stream(prepared, nullptr);
+    ASSERT_NE(session, nullptr);
+    EXPECT_FALSE(session->has_hard_stream());
+    EXPECT_TRUE(session->stateful());
+    EXPECT_TRUE(session->own_executor());
+    EXPECT_TRUE(session->inference_threads_run_own_executor());
+    EXPECT_FALSE(session->one_chunk_at_a_time()) << "the run list's hold is the Hard stream's";
+    EXPECT_EQ(session->m_num_instances, 1U);
+    const SessionElement::PlanSlot& plan = *session->m_plans.front();
+    Core::prepare_session(session);
+    ASSERT_EQ(session->m_struct_pool.size(), 1U) << "one chunk: one inference at a time";
+
+    // One chunk of the session, stamped from the published table and pushed on its ring as the
+    // driver thread pushes one, on a run list of the test's own with a unit posted for it: the
+    // thread names the session's own executor and the engine runs (a stateful plan has no shared
+    // slot, so the claim loop on the shared slots would complete the chunk as zeros).
+    SessionElement::ThreadSafeStruct& chunk = *session->m_struct_pool.front();
+    chunk.m_free.store(false);
+    {
+        const std::optional<SessionElement::PlanLease> lease = session->claim_plans();
+        if (!lease.has_value()) {
+            ADD_FAILURE() << "no lease on a table nobody reads";
+            Core::release_session(session);
+            return;
+        }
+        session->stamp_selected_plan(chunk, lease->data());
+    }
+    chunk.m_dispatch_generation = session->m_generation.load();
+    chunk.m_state_epoch = session->stamp_state_epoch(chunk.m_variant);
+    chunk.m_completed_as_zeros = false;
+    ASSERT_EQ(chunk.m_slot, &plan);
+    ASSERT_TRUE(session->m_actor.push(scheduler::ChunkRef{.m_entry = chunk.m_entry}));
+    scheduler::RunLists lists;
+    scheduler::RunList& list = lists.m_realtime;
+    list.add(*session);
+    list.post(1);
+    {
+        scheduler::InferenceThread thread(lists, ANIRA_WAIT_SPIN_BACKOFF);
+        EXPECT_TRUE(thread.execute());
+    }
+    list.remove(*session);
+    EXPECT_TRUE(chunk.m_completion.done());
+    EXPECT_FALSE(chunk.m_completed_as_zeros) << "the own executor ran the engine";
+    EXPECT_EQ(session->m_active_inferences->load(), 0);
+    EXPECT_EQ(plan.active_chunks(), 0U);
+    EXPECT_EQ(session->m_rt->rt_error(), ANIRA_OK);
+    EXPECT_EQ(plan.m_engine_generation, chunk.m_dispatch_generation)
+        << "the plan's first inference of the stream reset its engine and adopted the stamp";
+
+    Core::release_session(session);
+    EXPECT_EQ(Core::get_num_sessions(), 1);
+}
+
+// An Async session counts in the Hard reserve's facts from its prepare on, not from its
+// registration (Core::create_session), so that the reserve's Warning is the prepare's that makes
+// the reserve cover the threads (#342: "that prepare logs a Warning"). Two realtime threads and
+// three Hard sessions of one inference each; an Async session built through the core over the first
+// Hard handler's form, processor runner and plan record (as above) is registered and not yet
+// prepared while the third Hard handler's destroy leaves the other two reserving both threads:
+// that destroy finds no Async work there and stays silent, and the Async session's prepare warns.
+// No engine or processor code runs between a C handler's registration and its prepare (a log sink
+// may, for the edge cost's Info record, but only where a plan is dropped), so a session built by
+// hand holds that window open.
+TEST(SessionWithoutHardStream, CountsInTheReserveFromItsPrepareOn) {
+    ASSERT_TRUE(anira_test::fresh_core());
+    anira_test::RecordCollector collector;
+    const anira_test::Context context(anira_test::Context::Groups{.m_realtime = 2, .m_normal = 1},
+                                      ANIRA_LOG_WARNING);
+    anira::ModelConfig stateful = anira_test::mono_stream_model();
+    stateful.state(ANIRA_MODEL_STATEFUL);
+    anira_test::Handler first(context, stateful);
+    ASSERT_EQ(first.prepare(anira_test::explicit_contract()), ANIRA_OK) << first.m_err.message;
+    anira_test::Handler second(context, anira_test::mono_stream_model(anira_test::k_block, 1));
+    ASSERT_EQ(second.prepare(anira_test::explicit_contract()), ANIRA_OK) << second.m_err.message;
+    std::optional<anira_test::Handler> third;
+    third.emplace(context, anira_test::mono_stream_model(anira_test::k_block, 1));
+    ASSERT_EQ(third->prepare(anira_test::explicit_contract()), ANIRA_OK) << third->m_err.message;
+    ASSERT_NE(Core::hard_reserve(), nullptr);
+    ASSERT_EQ(Core::hard_reserve()->hard(), 3U);
+
+    const std::shared_ptr<SessionElement> session =
+        session_without_hard_stream(*first.m_handler, nullptr);
+    ASSERT_NE(session, nullptr);
+    ASSERT_FALSE(session->has_hard_stream());
+
+    third.reset();
+    EXPECT_EQ(Core::hard_reserve()->hard(), 2U);
+    EXPECT_FALSE(collector.has("reserve all", "native"))
+        << "a change before the Async session's prepare warned for it";
+
+    session->install_jobs(std::make_unique<scheduler::JobTable>(scheduler::JobForm{}, 1, 2, 1));
+    Core::prepare_session(session);
+    EXPECT_EQ(anira_test::count_records(collector, "reserve all 2 realtime threads", "native"), 1U)
+        << "the Async session's prepare made the reserve cover the threads";
+    Core::release_session(session);
+}
+
+// A re-prepare to an Async session gives its handler's held places (Core::ReserveHold) back at the
+// Async session's prepare, before the groups' start re-reads the Warning: an Async session takes
+// none, so the count of Hard inferences falls there, inside the hold, and the held place does not
+// make the reserve cover the one realtime thread beside the new Async work. Built by hand as above
+// (no model passes both a Hard and an Async contract in this pre-release, so no C handler takes
+// this path yet): the hold of the Hard handler's one place, then an Async session made for that
+// handler and prepared.
+TEST(SessionWithoutHardStream, AnAsyncReprepareGivesTheHeldPlacesBackAtItsPrepare) {
+    ASSERT_TRUE(anira_test::fresh_core());
+    anira_test::RecordCollector collector;
+    const anira_test::Context context(anira_test::Context::Groups{.m_realtime = 1, .m_normal = 1},
+                                      ANIRA_LOG_WARNING);
+    anira::ModelConfig stateful = anira_test::mono_stream_model();
+    stateful.state(ANIRA_MODEL_STATEFUL);
+    anira_test::Handler hard(context, stateful);
+    ASSERT_EQ(hard.prepare(anira_test::explicit_contract()), ANIRA_OK) << hard.m_err.message;
+    ASSERT_NE(Core::hard_reserve(), nullptr);
+    ASSERT_EQ(Core::hard_reserve()->hard(), 1U);
+    {
+        const Core::ReserveHold hold(hard.m_handler);
+        EXPECT_EQ(Core::hard_reserve()->hard(), 1U) << "the hold keeps the place counted";
+        const std::shared_ptr<SessionElement> session =
+            session_without_hard_stream(*hard.m_handler, hard.m_handler);
+        ASSERT_NE(session, nullptr);
+        session->install_jobs(std::make_unique<scheduler::JobTable>(scheduler::JobForm{}, 1, 2, 1));
+        Core::prepare_session(session);
+        EXPECT_EQ(Core::hard_reserve()->hard(), 0U)
+            << "the Async session's prepare did not give the held place back";
+        EXPECT_FALSE(collector.has("reserve all", "native"))
+            << "the held place counted at the Async session's start";
+        Core::release_session(session);
+    }
+    EXPECT_EQ(Core::hard_reserve()->hard(), 0U);
+}
+
+// The mark of a thread that runs a chunk (#307, #319): a session names the C handler it was made
+// for, and ChunkMark::runs_chunk_of answers true for the handler of every session whose mark the
+// calling thread holds, the innermost and each one outside it, and false for any other handler
+// and on any other thread. A mark gives the chain back to the one outside it when it ends.
+TEST(ChunkMark, NamesTheHandlersWhoseSessionsTheThreadRunsAChunkOf) {
+    const anira_test::Context context(2);
+    anira_test::Handler first(context, anira_test::mono_stream_model());
+    anira_test::Handler second(context, anira_test::mono_stream_model());
+    ASSERT_EQ(first.prepare(anira_test::explicit_contract()), ANIRA_OK) << first.m_err.message;
+    ASSERT_EQ(second.prepare(anira_test::explicit_contract()), ANIRA_OK) << second.m_err.message;
+    const std::shared_ptr<SessionElement> first_session = anira_test::session_of(first.m_handler);
+    const std::shared_ptr<SessionElement> second_session = anira_test::session_of(second.m_handler);
+    ASSERT_NE(first_session, nullptr);
+    ASSERT_NE(second_session, nullptr);
+    EXPECT_EQ(first_session->m_handler, first.m_handler);
+    EXPECT_EQ(second_session->m_handler, second.m_handler);
+    const anira_handler& one = *first.m_handler;
+    const anira_handler& two = *second.m_handler;
+    // What another thread answers for `handler` meanwhile.
+    const auto elsewhere = [](const anira_handler& handler) {
+        bool marked = true;
+        std::thread([&marked, &handler] { marked = ChunkMark::runs_chunk_of(handler); }).join();
+        return marked;
+    };
+
+    EXPECT_FALSE(ChunkMark::runs_chunk_of(one));
+    EXPECT_FALSE(ChunkMark::runs_chunk_of(two));
+    {
+        const ChunkMark outer(*first_session);
+        EXPECT_TRUE(ChunkMark::runs_chunk_of(one));
+        EXPECT_FALSE(ChunkMark::runs_chunk_of(two));
+        EXPECT_FALSE(elsewhere(one)) << "another thread runs no chunk";
+        {
+            const ChunkMark inner(*second_session);
+            EXPECT_TRUE(ChunkMark::runs_chunk_of(two));
+            EXPECT_TRUE(ChunkMark::runs_chunk_of(one)) << "the outer mark is in the chain";
+        }
+        EXPECT_TRUE(ChunkMark::runs_chunk_of(one));
+        EXPECT_FALSE(ChunkMark::runs_chunk_of(two)) << "the inner mark gave the chain back";
+    }
+    EXPECT_FALSE(ChunkMark::runs_chunk_of(one));
+    EXPECT_FALSE(ChunkMark::runs_chunk_of(two));
 }

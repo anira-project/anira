@@ -49,13 +49,15 @@ is an :cpp:class:`anira::Tensor`, the ``anira_tensor`` of :doc:`../usage/tensors
        with an explicit timeout or ``ANIRA_WAIT_FOREVER``, and their forms over every slot
        (``anira_handler_pop_data_wait`` and the other C twins, each its bare form with
        ``double timeout_ms`` appended as the last parameter). A finite timeout counts from
-       the start of the call and waits for the call's own block alone; 2.x waited for every
+       the start of the call and waits for the call's own block alone (over a range whose calls
+       collect what they submit, also for the inferences in flight); 2.x waited for every
        inference in flight. ``ANIRA_WAIT_FOREVER`` waits for every one, as
        ``set_non_realtime`` did (:ref:`usage-wait`).
    * - the wait inside ``process`` under ``blocking_ratio``
      - The ordinary ``process`` and ``pop_data`` under the contract's ``driver_ratio`` (the
        ``blocking_ratio``): they wait for a requested block up to that share of its period, for
-       the call's own block alone, from the start of the call (:ref:`usage-ratio-wait`).
+       the call's own block alone (over a range whose calls collect what they submit, also for
+       the inferences in flight), from the start of the call (:ref:`usage-ratio-wait`).
    * - the returned sample count
      - ``delivered``, a nullable pure out parameter written on every return; the returned
        ``anira_status`` says what happened: ``ANIRA_OK``, ``ANIRA_MISSED`` for a block the miss
@@ -94,11 +96,12 @@ is an :cpp:class:`anira::Tensor`, the ``anira_tensor`` of :doc:`../usage/tensors
        (``anira_handler_set_plan`` / ``anira_handler_get_plan``): pick the index of a plan on
        that engine from ``report.plans()``.
    * - ``drain_log()``, ``get_num_inference_threads()``
-     - ``anira::drain_log()``, ``anira::num_inference_threads()`` (``anira_drain_log``,
-       ``anira_num_inference_threads``): process-wide, no handler member.
+     - ``anira::drain_log()``, ``anira::num_realtime_threads()`` (``anira_drain_log``,
+       ``anira_num_realtime_threads``: 2.x's pool is the realtime threads): process-wide, no
+       handler member.
    * - ``anira::Context::make_inference_thread()`` on a ``ContextConfig`` of 0 threads
-     - ``anira::InferenceThread thread(context)`` on a ``context.threads(0)`` context
-       (``anira_inference_thread_create``).
+     - ``anira::InferenceThread thread(context, ANIRA_THREAD_REALTIME)`` on a
+       ``context.realtime_threads(0)`` context (``anira_inference_thread_create``).
 
 .. _migration-processor:
 
@@ -265,11 +268,11 @@ What each virtual of a custom ``anira::BackendBase`` becomes on the engine (the 
        binds and flips.
    * - a static of the backend class, shared by every instance of it (a device context, a
        thread pool)
-     - ``init(info, user_data)`` / ``Engine::init(const InitInfo&)``: once per engine object,
-       at the first ``anira_handler_prepare`` that reaches it, before its first load, with an
-       ``anira_init_info`` (``anira/abi/lifecycle.h``: the log level, the size of the
-       inference thread pool, the handler's context); a refused init fails that prepare and
-       the next one calls init again.
+     - ``init(info, user_data)`` / ``Engine::init(const InitInfo&)``: once per engine object, at the
+       first ``anira_handler_prepare`` that reaches it, before its first load, with an
+       ``anira_init_info`` (``anira/abi/lifecycle.h``: the log level, the sizes of the realtime and
+       the normal threads, the handler's context); a refused init fails that prepare and the next
+       one calls init again.
    * - the destructor
      - ``unprepare(prepared, user_data)`` once per successful prepare, at the handler's next
        prepare and at its destroy (``Engine::Prepared`` is deleted there);
@@ -335,6 +338,6 @@ objects to :cpp:class:`anira::InferenceHandler`:
 What the bridge refused because the 2.x runtime could not run it runs on the 3.x handler: a spec
 dtype other than float32, a host ring dtype other than float32 (``Hard::ring_dtypes``), the
 ``UNTIL_STABLE`` warm-up, a measured budget, an ``on_miss`` other than ``BYPASS``, a provider pin and
-the provider options, a custom engine under any id. The Async contract and a layout that moves an
-axis of extent above 1 (a transpose) are still refused at prepare with ``ANIRA_ERROR_NOT_SUPPORTED``
-(:ref:`usage-pre-release`), as they were by the bridge.
+the provider options, a custom engine under any id. A layout that moves an axis of extent above 1
+(a transpose) is still refused at prepare with ``ANIRA_ERROR_NOT_SUPPORTED``
+(:ref:`usage-pre-release`), as it was by the bridge.

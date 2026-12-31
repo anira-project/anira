@@ -118,12 +118,46 @@ struct SlotSignature {
     const Side& side(bool input) const noexcept { return input ? m_inputs : m_outputs; }
 };
 
+/**
+ * @brief The session of a handler prepared under an Async contract (anira/abi/ticket.h)
+ *
+ * What anira::InferenceManager is to a Hard handler: the owner of the session (built without a
+ * Hard stream, with a job table: SessionElement::install_jobs), which it releases when it dies
+ * (Core::release_session: off the run list, the queued jobs ended CANCELLED, the running ones
+ * waited for, the prepared handles given back). Built and destroyed on a control thread.
+ */
+class JobSession {
+public:
+    explicit JobSession(std::shared_ptr<anira::SessionElement> session) noexcept
+        : m_session(std::move(session)) {}
+    ~JobSession();  // ticket.cpp: release()
+    JobSession(const JobSession&) = delete;
+    JobSession& operator=(const JobSession&) = delete;
+    JobSession(JobSession&&) = delete;
+    JobSession& operator=(JobSession&&) = delete;
+
+    anira::SessionElement& session() const noexcept { return *m_session; }
+    const std::shared_ptr<anira::SessionElement>& shared_session() const noexcept {
+        return m_session;
+    }
+
+    /// Releases the session once (Core::release_session: off the run list, the queued jobs
+    /// ended CANCELLED, the running ones waited for); the generation the handler's next table
+    /// starts at (scheduler::JobTable::first_generation_after), nothing for a session without a
+    /// table (a prepare refused before it installed one). Control thread.
+    std::optional<uint16_t> release() noexcept;
+
+private:
+    std::shared_ptr<anira::SessionElement> m_session;
+    bool m_released = false;
+};
+
 /// The parts of a control entry that the allocation test is told the start and the end of
 /// (anira_handler::m_allocation_probe; test/abi/test_VariantSetAllocation.cpp).
 enum class AllocationScope : uint8_t {
     /// The part of anira_handler_add_variant or anira_handler_remove_variant that cannot fail
     /// and allocates nothing: it makes the call's result visible (commit_added_plans,
-    /// finish_removal in handler.cpp). The test counts the requests in here, which must be 0.
+    /// finish_removal in control.cpp). The test counts the requests in here, which must be 0.
     Commit,
     /// The JSON record of a registered engine's variant, which the pool tells two variants
     /// apart by (model_config_json). It is made with nlohmann::json, which allocates in the
@@ -254,6 +288,14 @@ struct anira_handler {
     std::unique_ptr<anira::InferenceManager> m_manager;  ///< the session; null while
                                                          ///< unprepared (declared after m_pp:
                                                          ///< destroyed first)
+    /// The session of a handler prepared under an Async contract (anira/abi/ticket.h); null
+    /// while unprepared and under a Hard contract, whose session is m_manager's. Declared after
+    /// m_pp: destroyed first.
+    std::unique_ptr<anira::capi::JobSession> m_jobs;
+    /// The tensors anira_handler_allocate_input and _output made, each one block of aligned,
+    /// zeroed host memory: freed by anira_handler_free_tensor, by the next prepare and by the
+    /// handler's destroy. Main thread.
+    std::vector<std::unique_ptr<anira::ChunkBlock>> m_allocated;
     /// dense index -> variant/row/backend, over every variant in variant order; rebuilt at
     /// prepare, in the order the session's plan table is built in from the same derivations
     /// (plan_requests), and extended by anira_handler_add_variant, which appends the plans of
@@ -312,12 +354,21 @@ struct anira_handler {
                                           ///< after its last callback returned: the Hard
                                           ///< entries and reset run; cleared first by
                                           ///< unprepare; acquire in those entries
-    anira::RtLatch m_rt;                  ///< rt_error, the kind bits, the suppressed count
+    /// Whether the last prepare built an Async session (m_jobs): stored by prepare before
+    /// m_runnable, cleared by unprepare. What a Hard entry and a ticket entry read to tell the
+    /// two contracts apart (ANIRA_ERROR_WRONG_CONTRACT), with one load.
+    std::atomic<bool> m_async{false};
+    anira::RtLatch m_rt;  ///< rt_error, the kind bits, the suppressed count
     /// The audio nodes that stream through this handler (WebAssembly, anira_em_audio_node_create
     /// counts up, anira_em_audio_node_destroy down). While any exists its render callback may be
     /// inside a process call, so anira_handler_prepare refuses; the node re-prepares the handler
     /// under its own hold (anira_em_audio_node_prepare). Always 0 on other targets.
     std::atomic<uint32_t> m_audio_nodes{0};
+    /// The end word (WebAssembly, anira_em_handler_end_word): every end of one of the handler's
+    /// jobs increments it and notifies its waiters (scheduler::JobTable::signal_end), which the
+    /// web package's end pump waits on with Atomics.waitAsync. The handler's for its life, so its
+    /// address outlasts the ticket tables of its prepares. Never moved on other targets.
+    std::atomic<uint32_t> m_end_word{0};
     /// What a slot number names on either side (SlotSignature): the canonical names, set by
     /// anira_handler_create, and the empty tensors, set by every prepare. With the ports it is
     /// everything an entry reads about a slot while the stream runs; none of them reads
@@ -348,6 +399,13 @@ struct anira_handler {
     /// ANIRA_EXECUTION_AUTO while the handler is unprepared, as the ratio's getter answers
     /// ANIRA_DRIVER_RATIO_AUTO.
     std::atomic<anira_execution> m_execution{ANIRA_EXECUTION_AUTO};
+    /// The scheduling class and value the last prepare resolved (the snapshot's m_scheduling,
+    /// anira::capi::resolved_scheduling), stored by prepare before m_prepared as one word:
+    /// anira_handler_get_scheduling loads it, and answers AUTO and 0 while the handler is
+    /// unprepared, as the execution's getter answers ANIRA_EXECUTION_AUTO.
+    std::atomic<anira::capi::Scheduling> m_scheduling{};
+    static_assert(std::atomic<anira::capi::Scheduling>::is_always_lock_free,
+                  "anira_handler_get_scheduling is nonblocking: one lock-free word");
     /// The latency of every output slot in samples, 0 for a tensor without a ring (Static,
     /// State): stored by prepare from the session's vector at every sizing of the session, so
     /// anira_handler_get_latency and anira_handler_get_latencies answer with plain loads and
@@ -374,7 +432,7 @@ struct anira_handler {
     /// anira_handler_get_available_samples; anira_handler_reset calls no callback and is not
     /// marked), the value-initialised identity while none is: stored by that entry behind its
     /// claim of the plan table's reader slot and cleared before it gives the slot back
-    /// (DriverEntry in handler.cpp), so one entry at a time writes it. A control entry called
+    /// (DriverEntry in hard.cpp), so one entry at a time writes it. A control entry called
     /// from inside such an entry (from a processor's phase or hook, or the miss callback, which
     /// run on the driver thread) finds itself there and is refused with
     /// ANIRA_ERROR_INVALID_STATE: it would wait for the slot this very thread holds (a removal),
@@ -402,6 +460,11 @@ struct anira_handler {
     /// overwritten them, so the entry skips its own get step for that block. Cleared by every
     /// multi form before its stem. Driver thread only.
     bool m_miss_fn_ran = false;
+    /// The generation the next Async prepare's ticket table starts its slots at
+    /// (scheduler::JobTable): past every generation the handler's previous table handed out
+    /// (JobSession::release at its unprepare), so that no ticket of an earlier table names a job
+    /// of the next one until the 16 bits wrap. Control thread.
+    uint16_t m_next_ticket_generation = 1;
 };
 
 // NOLINTEND(readability-identifier-naming)
@@ -410,7 +473,7 @@ namespace anira::capi {
 
 /// What breaks the invariant every reader of a ring relies on, for a derivation and the ports of
 /// a handler: one port per tensor on either side, and a stream port for every tensor with a
-/// stream (a hop above 0; SessionElement::send_ring / receive_ring reach the ring through it).
+/// stream (a hop above 0; HardStream::send_ring / receive_ring reach the ring through it).
 /// Empty when both hold, else the side and the slot. anira_handler_create and
 /// anira_handler_prepare refuse a derivation it names (ANIRA_ERROR_INTERNAL; an assertion in a
 /// debug build): validate gives a hop to a Streamed tensor alone and create gives every one a

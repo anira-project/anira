@@ -7,9 +7,10 @@
 // has no plan, ANIRA_ERROR_INVALID_ARGUMENT for a backend against the pair rule,
 // ANIRA_ERROR_CONCURRENT_CALL beside another call. rtError returns the recorded status the same
 // way. getDriverRatio answers what anira_handler_get_driver_ratio answers, as
-// anira::InferenceHandler::get_driver_ratio does, and getExecution what
-// anira_handler_get_execution answers, as anira::InferenceHandler::get_execution does. A
-// stand-in module.
+// anira::InferenceHandler::get_driver_ratio does, getExecution what
+// anira_handler_get_execution answers, as anira::InferenceHandler::get_execution does, and
+// getScheduling the pair anira_handler_get_scheduling writes, as
+// anira::InferenceHandler::get_scheduling does. A stand-in module.
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { AniraBindings, type AbiModule } from '../src/abi/bindings'
@@ -18,6 +19,7 @@ import {
   anira_engine,
   anira_execution,
   anira_provider,
+  anira_scheduling,
   anira_status,
 } from '../src/abi/enums'
 import type { Context } from '../src/Context'
@@ -53,9 +55,13 @@ const fakes = (status: () => number = () => anira_status.ANIRA_OK) => {
   let driverRatio: number = ANIRA_DRIVER_RATIO_AUTO
   const executionReads: number[] = []
   let execution: number = anira_execution.ANIRA_EXECUTION_AUTO
+  const schedulingReads: number[] = []
+  let scheduling = { policy: anira_scheduling.ANIRA_SCHEDULING_AUTO, value: 0 }
+  const i32 = new Int32Array(buffer)
   const module = {
     HEAPU8: u8,
     HEAPU32: u32,
+    HEAP32: i32,
     stackSave: () => sp,
     stackRestore: (to: number) => {
       sp = to
@@ -99,6 +105,12 @@ const fakes = (status: () => number = () => anira_status.ANIRA_OK) => {
       executionReads.push(handler)
       return execution
     },
+    _anira_handler_get_scheduling: (handler: number, policy: number, value: number) => {
+      schedulingReads.push(handler)
+      u32[policy >>> 2] = scheduling.policy
+      i32[value >>> 2] = scheduling.value
+      return anira_status.ANIRA_OK
+    },
   }
   const abi = new AniraBindings(module as unknown as AbiModule)
   const handler = InferenceHandler.create(
@@ -117,6 +129,10 @@ const fakes = (status: () => number = () => anira_status.ANIRA_OK) => {
     },
     resolveExecution: (resolved: number) => {
       execution = resolved
+    },
+    schedulingReads,
+    resolveScheduling: (resolved: { policy: number; value: number }) => {
+      scheduling = resolved
     },
     stack: () => sp,
   }
@@ -144,6 +160,30 @@ test('getExecution answers what anira_handler_get_execution answers', () => {
     'what the prepare resolved'
   )
   assert.deepEqual(executionReads, [55, 55], 'the handler is the C one')
+})
+
+test('getScheduling answers the pair anira_handler_get_scheduling writes and restores the stack', () => {
+  const { handler, schedulingReads, resolveScheduling, stack } = fakes()
+  const before = stack()
+  assert.deepEqual(
+    handler.getScheduling(),
+    { policy: anira_scheduling.ANIRA_SCHEDULING_AUTO, value: 0 },
+    'unprepared: AUTO, nothing resolved'
+  )
+  resolveScheduling({ policy: anira_scheduling.ANIRA_SCHEDULING_REALTIME, value: 80 })
+  assert.deepEqual(
+    handler.getScheduling(),
+    { policy: anira_scheduling.ANIRA_SCHEDULING_REALTIME, value: 80 },
+    'what the prepare resolved'
+  )
+  // A nice value is signed: the pair reads it as the C entry wrote it.
+  resolveScheduling({ policy: anira_scheduling.ANIRA_SCHEDULING_NORMAL, value: -5 })
+  assert.deepEqual(handler.getScheduling(), {
+    policy: anira_scheduling.ANIRA_SCHEDULING_NORMAL,
+    value: -5,
+  })
+  assert.deepEqual(schedulingReads, [55, 55, 55], 'the handler is the C one')
+  assert.equal(stack(), before, 'the out-parameters are given back')
 })
 
 test('setPlan and setVariant hand their index to the C entry; setBackend writes the backend record it reads; each returns ANIRA_OK', () => {

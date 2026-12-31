@@ -25,13 +25,17 @@ directory decides the binary (``test/CMakeLists.txt``).
 
 - ``scheduler/``, ``utils/`` and ``engines/`` (the adapters) map one to one; ``test/abi/`` covers
   the C ABI (``include/anira/abi/``, implemented under ``src/capi/``) and holds the header gates.
+  The exception is ``test/engines/test_Extents<Engine>.cpp``: they probe the runtime behind an
+  adapter, and the adapter over it where it runs each call at its own extents
+  (``test_engine_extents`` below).
 - The ``anira.hpp`` handler (``test_InferenceHandler``), the 2.x face (``test_InferenceHandlerApi``)
   and the cross-unit suites (``test_OneSidedStreaming``) are root-level ``test_*.cpp`` files. A
   file's binary follows the API it targets: the white-box cases of a black-box suite go to a
   white-box binary (``scheduler/test_OneSidedStreamingInternals.cpp`` in ``test_scheduler``).
 - ``test/contracts/`` checks the build, link and packaging contracts: engine linkage, the
   library-unload harness, the installed-package consumers. ``test/support/`` is shared
-  infrastructure.
+  infrastructure, and holds the one test of a piece of it, ``test_MallocProbe.cpp`` (the counting
+  ``malloc`` of ``test_engine_extents``, below), since the piece covers no unit of ``src/``.
 - ``test/emscripten/`` holds the C++ test sources that the Emscripten toolchain alone compiles
   (``em_backoff.cpp`` of the node gate ``anira_em_backoff``; ``test/abi/CMakeLists.txt`` defines
   the target). The native compile database has no command for such a file, so the directory
@@ -40,32 +44,97 @@ directory decides the binary (``test/CMakeLists.txt``).
   checked against that database.
 - A binary is white-box or black-box (``anira_add_test_binary(<target> [WHITE_BOX] ...)``). The
   white-box ones (``test_utils``, ``test_scheduler``, ``test_platform``, ``test_engines``,
-  ``test_abi``, ``test_allocation``, ``test_clock``) link the library's objects with ``src/`` on
-  the include path and ``ANIRA_STATIC``; every other binary links ``anira::anira`` and sees only
-  what a consumer sees.
+  ``test_abi``, ``test_allocation``, ``test_clock``, ``test_engine_extents``) link the library's
+  objects with ``src/`` on the include path and ``ANIRA_STATIC``; every other binary links
+  ``anira::anira`` and sees only what a consumer sees.
 - ``test_allocation`` (``test/abi/test_VariantSetAllocation.cpp``,
-  ``test/abi/test_HardEntryAllocation.cpp``, ``test/scheduler/test_DrainAllocation.cpp``) is a
+  ``test/abi/test_HardEntryAllocation.cpp``, ``test/abi/test_ReserveAllocation.cpp``,
+  ``test/scheduler/test_RunListAllocation.cpp``, ``test/utils/test_LogSinkAllocation.cpp``) is a
   binary of its own because it replaces the global ``operator new`` and ``operator delete``
   (``test/support/allocation_probe.h``): it counts what a thread allocates and makes the n-th
-  request fail, so that a suite fails each allocation of a control entry in turn, or the one a
-  drain grows its stack with, and checks that the Hard entries of an inline handler, of a
-  worker handler under a driver ratio above 0 and of a hybrid handler, ask for nothing on the
-  driver thread. It is built
-  on Linux and macOS, and not under ThreadSanitizer or LeakSanitizer, whose runtimes define these
-  operators themselves (``test/CMakeLists.txt`` has the reasons).
+  request fail, so that a suite fails each allocation of a control entry in turn, and checks that
+  the Hard entries of an inline handler, of a worker handler under a driver ratio above 0 and of a
+  hybrid handler, ask for nothing on the driver thread, that the run list's removal of a session
+  allocates nothing, that a re-prepare whose hold of the Hard reserve's places cannot allocate fails
+  whole, that a host thread's destroy that raises the reserve's Warning completes whatever request
+  fails, and that a log record whose dispatch cannot allocate leaves no sink counted in flight. It
+  is built on Linux and macOS, and not under ThreadSanitizer or LeakSanitizer, whose runtimes define
+  these operators themselves (``test/CMakeLists.txt`` has the reasons).
+- The offline oracle (``test/abi/test_OfflineOracle.cpp`` over ``test/abi/offline_oracle.h``,
+  #347) is the M3 exit: the Streamed outputs of an Async job with a head trim of -1 on every
+  output and the tail flush on equal the output of a Hard twin of the same model (a worker
+  handler whose calls wait for every inference, so both run in the inference threads'
+  floating-point mode) advanced by that
+  handler's reported latency, bit for bit. ``AbiCompat.TheNonRealtimeOutputEqualsTheAsyncRender``
+  holds the same against the 2.x shim's ``set_non_realtime`` output, the Async twin built from the
+  shim's own model configuration, for the gain model on every gain plan, the steerable-nafx CNN
+  (an overlap, where the build has one of its engines) and two inputs and two outputs with
+  declared latencies. Expected values come from
+  the twin, never from literals. Its fixtures are the gain model, the small CNN (an overlap), the
+  stateful accumulator, the typed gain models (int16, int8, float16), and two custom-row models
+  (two inputs and two outputs with a declared latency; a time ratio of 1/2), at lengths on the
+  hop, off it and shorter than a hop. The bundled models run on every built-in engine the build
+  has (a build without one runs the custom-row cases alone), and each length renders two jobs of
+  different inputs, the second checked against the first for a stale output.
+- The exhaustive searches of ``test_scheduler`` (``test/scheduler/test_UnitProtocol.cpp``,
+  ``test/scheduler/test_HardShares.cpp``, #342) reach every small state of the units' protocol of
+  the two run lists (thread objects of each kind made and destroyed, Async jobs of both classes, a
+  session whose jobs run one at a time, jobs of two windows that stay at their ring's head between
+  their picks (#346, in the Async world) and whose deadline may pass under ``ANIRA_LATE_DROP``, so
+  that a pick claims every window left at once (#354), and in two more worlds a Hard session's
+  chunks beside them,
+  pushed by its driver, on an instance or one at a time; picks, races of two and three picks
+  through the pick seam, and inside a pick at each seam point a thread object made or destroyed, a
+  Hard place, a job submitted or a chunk pushed, or another thread's pick and the end of what it
+  took; a pick between a submit's or a driver's push and its look, a driver's look inside a pick
+  where its scan chose a session, took a hold or claimed an instance, and work pushed behind a
+  scan's read of its ring with another thread's pick there (a scan is no snapshot); ends, the Hard
+  places)
+  and of the Hard places across prepares (two handlers' prepares, builds of each kind, failures,
+  destroys, beside threads and Async places), on the production objects without a thread, each
+  state by replaying the events that reached it.
+  After every event they assert that a semaphore with an idle thread and work its threads may start
+  holds a unit, that every pending job and chunk some thread serves runs, that a prepare keeps its
+  handler's places until a session takes them over, and that no place leaks, and they assert that
+  something ran inside a pick at every seam point the world reaches and that a pick took a Hard
+  chunk between its push and its look; a path that breaks one prints its events. The units' three
+  searches take about a minute and a half together in a Debug build; they are skipped under
+  ThreadSanitizer, since they run no second thread.
 - ``test_clock`` (``test/abi/test_DriverClock.cpp``) is a binary of its own because it defines
   ``clock_gettime`` and ``gettimeofday`` (``test/support/clock_probe.h``): ELF symbol interposition
   binds every clock read of the process to them, the C++ runtime's included, and they count the
   reads per thread before they forward to the C library. It checks that the driver thread reads no
-  clock inside the Hard entries of an inline handler, of a worker handler at a driver ratio of 0,
-  of a call that requests no Streamed output under a ratio above 0, and of a hybrid call that
-  shares nothing and has nothing in flight (one that shares its chunks reads it at its start, as a
-  wait can come). Each case first counts
+  clock inside the Hard entries of an inline handler and of a hybrid call that shares nothing and
+  has nothing in flight (one that shares its chunks reads it at its start, as a wait can come),
+  and at most once per call inside those of a worker handler at a driver ratio of 0 and of a
+  call that requests no Streamed output under a ratio above 0 (the read that dates the chunks it
+  hands to the inference threads, #337). Each case first counts
   what a measuring prepare reads on the same thread and skips, never passes, where the probe saw
   nothing. It is built on Linux alone, and not under AddressSanitizer or ThreadSanitizer, whose
   runtimes define ``clock_gettime`` themselves, nor under LeakSanitizer; elsewhere the inline
   path's proof is that a stream chunk is never timed
   (``AbiExecution.AnInlineStreamReadsNoClockAndWaitsForNothing``).
+- ``test_engine_extents`` (``test/engines/test_Extents<Engine>.cpp`` and ``extent_probe.h``)
+  asks each built-in engine's runtime itself, through its own API, what it does with a Time
+  extent that changes from call to call and with an output whose extent the model decides: the
+  model's Time axis as the runtime reports it, every extent in place or copied, a bounded and an
+  unbounded template, an extent above an export's bound, and whether a change of extent allocates
+  more than a call at a steady length once a warm-up ran both ends of the range. It is a binary of
+  its own because it defines the C library's allocation entries (``test/support/malloc_probe.h``:
+  ``malloc`` and its siblings, which count every request of the process while a probe counts and
+  forward to glibc's allocator; ``test/support/test_MallocProbe.cpp`` tests the counter itself).
+  For the engines' headers it links each engine's ``anira::<engine>`` target, as a consumer whose
+  own code calls an engine does. A case pins a relation between kinds of call and prints its
+  counts (``[extents]`` lines); where it compares a call with a steady one, it also checks that
+  the counter saw the runtime allocate (every engine's steady call does today but TensorFlow
+  Lite's with the bundled model, whose every change of extent does instead). It is built on Linux
+  alone (ELF interposition and glibc's ``__libc_malloc``), and not under AddressSanitizer,
+  ThreadSanitizer, LeakSanitizer or RealtimeSanitizer, whose runtimes define these entries
+  themselves (an UndefinedBehaviorSanitizer tree builds it); the shared, static and tflite legs run
+  its five engines between them. Each engine's file also asks the same of anira's adapter over it
+  (``AdapterRunner``; every built-in adapter sets ``ANIRA_ENGINE_FLAG_DYNAMIC_TIME``): a load
+  record whose Time axis varies, every call through the engine room's own-executor path, counted
+  from the first call after the executor's own warm-up.
 - The core's C++ headers are private and never installed. What anira installs is the list of
   ``cmake/public-headers.cmake``; a header under ``include/anira`` that is not listed fails the
   configure.
@@ -134,24 +203,25 @@ Three sanitizer presets gate the merge queue; each reproduces locally:
    library exempts four things on purpose (``detail::RtsanExempt`` in
    ``src/utils/RealtimeSanitizer.h``): the wait of an ordinary Hard entry under a driver ratio above
    0 (opened in ``Core::wait_for_chunk`` around the wait alone; the non-real-time mode's wait stays
-   checked); the wake of the inference threads asleep on the job queue, once per call that submits
-   jobs to a pool of ``ANIRA_WAIT_BLOCKING`` (opened in ``detail::JobQueue::wake`` around the
-   kernel's wake alone, which only a sleeping thread calls for; the count's adds stay checked;
+   checked); the wake of the inference threads asleep on their group's semaphore, once per call
+   that pushes chunks to the run list for inference threads of ``ANIRA_WAIT_BLOCKING`` (opened in
+   ``scheduler::RunList::wake`` around the kernel's wake alone, which only a sleeping thread calls
+   for; the count's adds stay checked;
    ``AbiExecution.ASubmitWakesASleepingInferenceThreadOutsideTheScope`` proves it, and without the
    exemption it fails); the ``reset`` and ``process`` of an engine without
-   ``ANIRA_ENGINE_FLAG_REALTIME_SAFE`` that a forced inline handler runs on the driver thread (opened
-   in ``Core::call_engine`` around the engine call alone; a promising engine's calls and anira's own
-   code stay checked); and a processor phase whose bit is not in ``realtime_phases``, on whichever
-   thread runs it (opened in ``ProcessorRunner::run_phase`` around the processor's call alone; that
-   function is ``ANIRA_NONBLOCKING``, so an inference hook runs in a real-time context on an
-   inference thread too, and a promised phase stays checked there). Prepare refuses an unpromised
-   phase the driver thread would run, so the phases that run unpromised are ``before_inference``
-   and ``after_inference`` under worker execution, on an inference thread; on the driver thread
-   every phase is checked. Everything else stays checked. The
-   compile-time half is ``anira_abi_rt_contract`` (``test/abi/test_rt_contract.c``) under
-   ``-Werror=function-effects``: a nonblocking body calls only ``ANIRA_NONBLOCKING`` entries, and a
-   function converted to a nonblocking callback type (``anira_miss_fn``) is declared
-   ``ANIRA_NONBLOCKING`` itself.
+   ``ANIRA_ENGINE_FLAG_REALTIME_SAFE`` that a forced inline handler runs on the driver thread
+   (opened in ``Core::call_engine`` around the engine call alone; a promising engine's calls and
+   anira's own code stay checked); and a processor phase whose bit is not in ``realtime_phases``, on
+   whichever thread runs it (opened in ``ProcessorRunner::run_phase`` around the processor's call
+   alone; that function is ``ANIRA_NONBLOCKING``, so an inference hook runs in a real-time context
+   on an inference thread too, and a promised phase stays checked there). Prepare refuses an
+   unpromised phase the driver thread would run, so the phases that run unpromised are
+   ``before_inference`` and ``after_inference`` under worker execution, and under an Async contract
+   ``pre_process`` and ``post_process`` as well (a job's windows), each on an inference thread; on
+   the driver thread every phase is checked. Everything else stays checked. The compile-time half is
+   ``anira_abi_rt_contract`` (``test/abi/test_rt_contract.c``) under ``-Werror=function-effects``: a
+   nonblocking body calls only ``ANIRA_NONBLOCKING`` entries, and a function converted to a
+   nonblocking callback type (``anira_miss_fn``) is declared ``ANIRA_NONBLOCKING`` itself.
 
    The inline path's proof runs here. ``test/abi/realtime_run.h`` is a pipeline with every
    per-chunk piece (a Static input and output, a declared State pair, a processor that fills and
@@ -217,18 +287,23 @@ probe is no test and has no ctest entry; it is built with every desktop test tre
 spelled ``immediate:paused:yield:first_sleep_us:factor:cap_us``; ``library`` is the schedule the
 build ships and ``blocking`` the library's ``ANIRA_WAIT_BLOCKING`` (an inference thread waiting
 for work, a driver-thread wait under ``driver_wait`` ``ANIRA_WAIT_BLOCKING``: the one wait of
-#302, the library schedule's immediate and paused looks and then a sleep on the job queue's
-semaphore or the chunk's, ``anira::Semaphore``). ``blocking:immediate:paused`` is that wait with
-another spin, ``blocking:0:0`` the semaphore alone. ``std`` is the driver-thread wait on
+#302, the library schedule's immediate and paused looks and then a sleep on the run list's
+semaphore, ``scheduler::RunList``, or the chunk's, ``anira::Semaphore``).
+``blocking:immediate:paused`` is that wait with another spin, ``blocking:0:0`` the semaphore
+alone. ``std`` is the driver-thread wait on
 ``std::binary_semaphore`` instead,
 the backend ``anira::Semaphore`` had on Linux and Apple platforms before #281
 (``src/utils/NativeSemaphore.h`` says what its timed wait does): it runs the ``completion``,
 ``driver_cpu`` and ``deadline`` metrics alone, and with libstdc++ ``std_spin``. Per shape it
 writes CSV rows of p50, p99 and max:
 
-- ``pickup``: an idle inference thread's latency from an enqueue to the job's dequeue, after idle
-  gaps of 0 to 1000 ms (the library's ``scheduler::InferenceThread`` on the shape, over a queue of
-  the probe's own and a stand-in session's placeholder jobs);
+- ``pickup``: an idle inference thread's latency from a chunk's push to its done signal, after
+  idle gaps of 0 to 1000 ms (the library's ``scheduler::InferenceThread`` on the shape, over a run
+  list of the probe's own, taking the one chunk of a stand-in session that was never initialised,
+  so that it runs no model and completes the chunk as zeros); with ``--sessions N`` the run list
+  holds N - 1 more stand-in sessions, their rings empty, which every pick scans beside the measured
+  one (the condition ``gap_ms=G/sessions=N``): what the run list costs a pickup under many
+  sessions;
 - ``gap_cpu``: the inference thread's CPU over each of those idle gaps;
 - ``completion`` and ``driver_cpu``: a driver-thread wait's overshoot past a completion 0.002 to
   10 ms after its start (2 µs: within a blocking wait's spin; 10 µs: just past it), and the
@@ -296,6 +371,52 @@ too. A second dispatch on the same ref cancels a run still in progress, its prob
 runners are shared virtual machines: their numbers rank shapes and promise no latency.
 :ref:`usage-backoff` has the table of the measurement behind the shipped schedule.
 
+.. _contributing-realtime-harness:
+
+The real-time harness
+---------------------
+
+``anira_realtime_harness`` (``test/scheduler/realtime_harness.cpp``) counts the blocks a host paced
+at its device period misses on the machine it runs on, through the public API alone. Each of its
+``--hosts`` threads is an audio callback woken at its block's period by an absolute sleep, as a
+device's callback comes (every host on the same phase, the worst case), and processes ``--sessions``
+Hard handlers in turn, one ``InferenceHandler::process()`` of ``--block`` samples each. The model's
+window is the block, on an engine of the harness's that needs no model file and spins its inference
+for ``--load`` times the block's period of the thread's CPU time (the wall clock on Windows), so
+that a preemption delays it as it would a model. With ``--spike-every N`` one inference of every Nth
+block spins ``--spike-factor`` times as long: a transient overload of a known size, on the same
+blocks on both sides of a comparison. The handlers run under worker execution on ``--threads``
+realtime threads, idle under ``--wait`` (and at ``SCHED_FIFO`` ``--thread-fifo`` where the release
+lets a host set it), at the latency their prepare computes.
+
+Each block's samples are its call's index plus one, so a block that comes back carrying anything but
+the index its latency names (the zeros of a miss or of a dropped hop, a stale result) counts as
+wrong, whatever the call's status said. Per run the harness appends one CSV row: the process calls
+counted (after ``--warmup`` seconds), those that returned ``ANIRA_MISSED``, the blocks delivered
+wrong, any other status, the callbacks, those that ran past their period, the periods the host
+skipped behind one, and p50, p99 and max (nearest rank, as the probe's) of a call, of a callback and
+of a callback's wake past its period's start. The paced threads allocate nothing and touch no new
+page: the vectors are sized and touched before the loop. The host threads ask for ``SCHED_FIFO``
+(``--host-fifo``, 70 by default, 0 for none) and, on Linux, a timer slack of 1 ns; the stderr line
+says whether they got it, and the library's log what the inference threads got.
+
+It builds against 3.0.0-alpha.5 as well (that release's thread-count setter; it sets its threads'
+``SCHED_FIFO`` 50 itself, so give the later side ``--thread-fifo 50`` to compare at one priority),
+so that one source measures both sides of a scheduler change: #338 ran it against ``main``'s job
+queue and the run list. Nothing builds it against that release automatically. Like the probe
+it is no test and has no ctest entry, and it is built with every desktop test tree:
+
+.. code-block:: bash
+
+    cmake --build build/probe --target anira_realtime_harness
+    # one host thread, eight sessions, each inference a fifth of the block's period, two threads
+    taskset -c 8-15 build/probe/test/anira_realtime_harness --sessions 8 --load 0.2 --threads 2 \
+          --seconds 20 --label heavy --out harness.csv
+
+``--help`` lists the options. Pin it to cores nothing else uses, and give it real-time rights where
+the misses should be an audio machine's: in the normal class a loaded machine delays the host's own
+wake-ups by milliseconds, which shows as overruns and wake times, not as anira's misses.
+
 The web package
 ---------------
 
@@ -323,5 +444,12 @@ context then plays into the browser's fake output, a timer that asks for callbac
 on a regular grid, on a machine with a sound card as on a CI runner without one. ``live.html``
 compares ``measureRenderGeometry`` with the context's ``baseLatency``, which describes that output;
 a real device may hand the browser its callbacks in bunches (two or three at a time from an ALSA
-card), and the page's comparisons then fail on every run. The wasm gates are listed in
-:doc:`abi`.
+card), and the page's comparisons then fail on every run.
+
+A page that changes something in the middle of an offline render needs a known point to do it at,
+never a timer: a render runs some hundred times faster than real time, and Firefox has no
+``OfflineAudioContext.suspend``. Hold the render thread instead: with a worklet node of the page's
+ahead of anira's (``render-gate.js``, ``growth.html``), outside every anira callback, so a re-prepare
+can run while the render stands still; or with a JavaScript processor whose ``pre_process`` holds a
+chunk (``variants-worklet.js``), where a call that waits for the render callback must open the gate
+first. The wasm gates are listed in :doc:`abi`.

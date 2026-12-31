@@ -28,6 +28,7 @@
 
 #include "../../capi/capi_internal.h"
 #include "../../capi/handles.h"
+#include "../../scheduler/Core.h"
 #include "../../scheduler/InferenceThread.h"
 #include "../../utils/Backoff.h"
 #include "../../utils/Logger.h"
@@ -302,9 +303,8 @@ std::atomic<uint32_t> s_next_model_serial{1};
 // The loaded models of now, by serial: what a scope's registry measures its objects against
 // when a model was unloaded (anira::em::release_unloaded_js_models). The descriptor's load adds
 // a serial and its unload takes it out, on the control threads; a thread that runs engine calls
-// copies the list. A spin lock of atomics alone, as the scheduler's wait lists have (a Wasm
-// Worker and the main thread wait on it alike), held for a few words and never across a call
-// into JavaScript.
+// copies the list. A spin lock of atomics alone (a Wasm Worker and the main thread wait on it
+// alike), held for a few words and never across a call into JavaScript.
 std::atomic<bool> s_loaded_locked{false};
 std::vector<uint32_t> s_loaded_serials;
 
@@ -352,12 +352,12 @@ anira_status ANIRA_CALL engine_load(const anira_engine_load_info* info,
 }
 
 // The C unload: the control thread of the handler that held the model last, behind the last
-// inference of the model on any thread (a session's release drains its jobs, a removal waits
-// for the chunks of its plans). It cannot call the engine: the engine's objects of this model
-// are in the realms of the threads that ran it. The model leaves the list of the loaded ones,
-// and the wake word brings every parked inference thread to its next look at the queue, where
-// it releases its own (release_unloaded_js_models); a thread inside an inference of another
-// model gets there when that one returns. Nothing here waits for them.
+// inference of the model on any thread (a session's release empties its ring and waits for its
+// chunks in flight, a removal waits for the chunks of its plans). It cannot call the engine: the
+// engine's objects of this model are in the realms of the threads that ran it. The model leaves the
+// list of the loaded ones, and the wake word brings every parked inference thread to its next look
+// at the run list, where it releases its own (release_unloaded_js_models); a thread inside an
+// inference of another model gets there when that one returns. Nothing here waits for them.
 void ANIRA_CALL engine_unload(void* loaded, void* /*user_data*/) noexcept {
     const std::unique_ptr<EngineModel> model(static_cast<EngineModel*>(loaded));
     {
@@ -657,6 +657,17 @@ bool anira::em::is_javascript_engine(const anira_engine_desc& desc) noexcept {
 }
 
 uint32_t ANIRA_CALL anira_em_inference_threads_in_loop(void) ANIRA_NOEXCEPT ANIRA_NONBLOCKING {
+    // Every thread inside its loop, whatever work it takes: a normal thread of a group of its own
+    // counts, so that the count reaches anira_num_realtime_threads plus anira_num_normal_threads
+    // (anira_em_realtime_work_threads_in_loop counts the threads that take REALTIME work alone).
+    return anira::scheduler::InferenceThread::get_num_loops();
+}
+
+uint32_t ANIRA_CALL anira_em_group_threads_in_loop(void) ANIRA_NOEXCEPT try {
+    return anira::Core::get_num_group_threads_in_loop();
+} catch (...) { return 0; }
+
+uint32_t ANIRA_CALL anira_em_realtime_work_threads_in_loop(void) ANIRA_NOEXCEPT ANIRA_NONBLOCKING {
     return anira::scheduler::InferenceThread::get_num_loop_active();
 }
 

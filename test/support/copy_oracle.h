@@ -17,13 +17,16 @@
 // Determinism. The session's model is a gate (test/abi/handler_support.h: a GateEngine added to
 // the C handler's pipeline) that a scenario keeps closed while it calls the library: an
 // inference submitted by a call is held on its inference thread, so no call ever sees a result
-// of its own submissions, whatever the machine load or the sanitizer. Between two calls
-// settle() opens the gate, collects until the session has no submitted inference left (the
-// driver-thread list SessionElement::m_time_stamps is empty) and closes the gate again: the
-// next call finds every earlier result in the receive rings, in submission order. A scenario
-// that wants a starved block leaves the settle out. Nothing is synchronised by a sleep of a
-// chosen length and nothing is measured against the wall clock; the one wait is a poll with a
-// failure timeout that a passing run never reaches.
+// of its own submissions, whatever the machine load or the sanitizer. A chunk the thread passes
+// over unrun (its block missed, #338) is held at the same gate (handler_support.h's
+// PassOversAtTheGate, through the library's pass-over seam): it completes no sooner than it would
+// have had it run, so whether a thread took a chunk before a miss marked it or after changes
+// nothing a call sees. Between two calls settle() opens the gate, collects until the session has no
+// submitted inference left (the driver-thread list HardStream::m_time_stamps is empty) and closes
+// the gate again: the next call finds every earlier result in the receive rings, in submission
+// order. A scenario that wants a starved block leaves the settle out. Nothing is synchronised by a
+// sleep of a chosen length and nothing is measured against the wall clock; the one wait is a poll
+// with a failure timeout that a passing run never reaches.
 //
 // Two kinds of call wait inside the library and cannot run against a closed gate. The waiting
 // stems of InferenceManager are recorded on a non-real-time session, where every collection
@@ -72,7 +75,9 @@
 
 #include "../abi/handler_support.h"
 #include "capi/port.h"
+#include "scheduler/HardStream.h"
 #include "scheduler/InferenceManager.h"
+#include "scheduler/InferenceThread.h"
 #include "scheduler/SessionElement.h"
 #include "utils/RingBuffer.h"
 
@@ -330,10 +335,10 @@ void settle(GateEngine& gate, const anira::SessionElement& session, Collect&& co
     const auto start = std::chrono::steady_clock::now();
     while (true) {
         std::forward<Collect>(collect)();
-        if (session.m_time_stamps.empty()) { break; }
+        if (session.hard_stream().m_time_stamps.empty()) { break; }
         if (std::chrono::steady_clock::now() > start + std::chrono::seconds(k_wait_s)) {
-            ADD_FAILURE() << "timeout while collecting " << session.m_time_stamps.size()
-                          << " submitted inferences";
+            ADD_FAILURE() << "timeout while collecting "
+                          << session.hard_stream().m_time_stamps.size() << " submitted inferences";
             break;
         }
         std::this_thread::sleep_for(std::chrono::microseconds(10));
@@ -497,6 +502,7 @@ public:
                    Model engine = Model::PassThrough,
                    std::span<const anira_processor_desc> processors = {})
         : m_gate(make_gate(engine))
+        , m_pass_overs(*m_gate)
         , m_handler(m_context, model, m_candidates, processors, m_gate->engine()) {
         const anira_status prepared = m_handler.prepare(contract);
         EXPECT_EQ(prepared, ANIRA_OK) << m_handler.m_err.message;
@@ -530,6 +536,8 @@ private:
                                                 .provider = ANIRA_PROVIDER_CPU,
                                                 .engine_id = k_custom}};
     std::unique_ptr<GateEngine> m_gate;  ///< before the handler, which dies first
+    /// The passed-over chunks held at the gate (the session that is made last holds them).
+    PassOversAtTheGate m_pass_overs;
     Handler m_handler;
     std::shared_ptr<anira::SessionElement> m_session;
 };
@@ -544,7 +552,8 @@ inline std::vector<const anira::RingBuffer*> rings_of(const anira::SessionElemen
     for (size_t slot = 0; slot < slots; ++slot) {
         const size_t hop = inputs ? session.input_hop(slot) : session.output_hop(slot);
         if (hop > 0) {
-            rings[slot] = inputs ? &session.send_ring(slot) : &session.receive_ring(slot);
+            rings[slot] = inputs ? &session.hard_stream().send_ring(slot)
+                                 : &session.hard_stream().receive_ring(slot);
         }
     }
     return rings;

@@ -5,10 +5,12 @@
 #include <anira/abi/export.h>
 #include <anira/abi/status.h>
 #include <anira/abi/tensor.h>
-#include <concurrentqueue.h>
+#include <anira/abi/thread.h>
 #include <tanh/core/threading/RCU.h>
 
 #include <atomic>
+#include <cassert>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -20,17 +22,25 @@
 
 #include "../utils/RcuReaderSlot.h"
 #include "../utils/RealtimeSanitizer.h"
-#include "../utils/RingBuffer.h"
 #include "../utils/RtLatch.h"
+#include "Actor.h"
 #include "ChunkStorage.h"
 #include "CompletionWord.h"
-#include "JobQueue.h"
-#include "LatencyCalculator.h"
-#if defined(_WIN32)
-#include "../utils/HighResolutionTimer.h"
-#endif
+#include "JobView.h"
 
 namespace anira {
+
+/// The Hard stream's part of a session (src/scheduler/HardStream.h): the rings' sizing, the
+/// latency, the fills and the deadline rule of a session built under a Hard contract. Held
+/// through a smart pointer, which needs no complete type here (the destructor of the session is
+/// defined where it is complete).
+class HardStream;
+
+namespace scheduler {
+/// The Async contract's part of a session (src/scheduler/JobTable.h): the form of its jobs and
+/// the ticket table. Held like the Hard stream.
+class JobTable;
+}  // namespace scheduler
 
 namespace engine {
 /// The engine room's interface (src/engines/Adapter.h): the loaded model a plan of the session
@@ -41,11 +51,6 @@ class Loaded;
 class Prepared;
 }  // namespace engine
 
-/// The jobs that wait for a free shared instance of one loaded model (src/scheduler/
-/// InstanceWaitList.h, private to the scheduler): held through a smart pointer like the two
-/// engine-room types above.
-class InstanceWaitList;
-
 namespace capi {
 /// The processor of a C-created handler's session (src/capi/processor.h, private): what the
 /// session runs every phase of a chunk on, and what holds the handler's two port vectors, the
@@ -54,69 +59,15 @@ namespace capi {
 class ProcessorRunner;
 /// What the validator derived for the handler's model config, and the Hard half of the
 /// contract the handler was prepared under (src/capi/validate.h and src/capi/handles.h,
-/// private): the session reads both, with the model config, by reference, for as long as it
-/// lives; the handler holds all three.
+/// private): the session reads the first, its Hard stream the second, by reference, for as long
+/// as it lives; the handler holds both.
 struct Derived;
 struct DerivedSpec;
 struct HardContract;
 }  // namespace capi
 
-/**
- * @brief Session management class for individual inference instances
- *
- * The SessionElement class represents a single inference session, managing all
- * resources and state required for neural network inference processing. Each session
- * is independent and can have different configurations, backends, and processing
- * parameters while sharing the global inference thread pool and core.
- *
- * Key responsibilities:
- * - Managing input/output ring buffers for continuous audio streaming
- * - Coordinating with backend processors (LibTorch, ONNX, TensorFlow Lite)
- * - Latency compensation (the latency itself is computed by LatencyCalculator)
- * - Managing thread-safe data structures for multi-threaded processing
- * - Session lifecycle management and resource cleanup
- *
- * The session uses ring buffers for efficient audio streaming and maintains
- * multiple thread-safe structures to enable concurrent processing without
- * blocking the audio thread. Latency, the number of those structures and the ring
- * sizes are computed in closed form by LatencyCalculator from what the validator derived
- * for the model config and from the Hard contract.
- *
- * The session's configuration is the C handler's, read by reference and never copied: the
- * model config of its variant, what the validator derived for it under the contract
- * (capi::Derived: every tensor's extents, hop and channel count, the anchor, the
- * statefulness) and the contract's Hard half (capi::HardContract: the host blocks, the budget, the
- * driver ratio). The handler installs the three before it builds the session and keeps them
- * until the session is released.
- *
- * @note Each session has a unique ID and maintains its own processing state
- *       while participating in the global inference scheduling system.
- */
-/**
- * @brief The element type of every send and receive ring of a session, per slot.
- *
- * What the driver pushes into an input ring and pops out of an output ring: the ring dtype the
- * host declared for the slot on the Hard contract (`anira_contract_hard_set_ring_dtype`). A slot
- * beyond the end of a vector, or an empty vector, is float32.
- */
-struct RingDtypes {
-    std::vector<anira_dtype> m_inputs;   ///< Per input tensor: the send ring's element type
-    std::vector<anira_dtype> m_outputs;  ///< Per output tensor: the receive ring's element type
-};
-
-/**
- * @brief A caller's latency per output tensor, replacing the computed one.
- *
- * One entry per output tensor, in samples of that output's stream: a value of 0 or more
- * replaces the latency LatencyCalculator computed for that output (clamped up to the model's
- * internal latency, which the receive ring must still cover), a negative value keeps the
- * computed one. An empty vector, or one whose length is not the number of output tensors,
- * keeps every computed latency. A non-streamable output has no stream latency whatever its
- * entry says.
- */
-struct CustomLatencies {
-    std::vector<long> m_outputs;  ///< Per output tensor: the latency in samples, or negative
-};
+struct CustomLatencies;
+struct RingDtypes;
 
 /**
  * @brief What a session is sized by over the variants of its handler's inference stage.
@@ -145,52 +96,56 @@ struct VariantBounds {
 };
 
 /**
- * @brief What fills the hops a session's submission drops: the InferenceManager, under the
- * contract's miss policy
+ * @brief Session management class for individual inference instances
  *
- * drop() runs once per dropped hop, at the drop, while every Streamed send ring holds the hop at
- * its read position: it consumes the hop and keeps its fill. place() runs once per dropped hop at
- * its ordered placement (SessionElement::place_pending_fills), in the order of the drops: it
- * pushes the oldest fill not yet placed into every Streamed receive ring, each of which has room
- * for a hop. Driver thread only; real-time safe.
+ * The SessionElement class represents a single inference session, managing all
+ * resources and state required for neural network inference processing. Each session
+ * is independent and can have different configurations, backends, and processing
+ * parameters while sharing the global inference thread pool and core.
+ *
+ * A session has two parts. The contract-neutral part, this class, is what any scheduling
+ * contract uses: the form of the stream (capi::Derived: every tensor's extents, hop and channel
+ * count, the anchor, the statefulness), the plan table and its publication, the chunk pool, the
+ * executors (the plans' prepared handles, an own executor for a stateful or a driver-thread
+ * session), the generation and the state epoch, and the counts (the instances, the chunks, the
+ * jobs in flight). The Hard stream's part (HardStream, hard_stream()) is what a stream of host
+ * blocks needs on top: the contract's Hard half, the latency, the rings' sizing, the collection
+ * order, the fills of dropped hops and the deadline rule. A session built under a Hard contract
+ * has both (Core::create_session with a Hard half); one built without has the neutral part
+ * alone, runs its chunks on the inference threads and sizes its pool by its instances.
+ *
+ * The session's configuration is the C handler's, read by reference and never copied: what the
+ * validator derived for its variants (the form) and, for the Hard stream, the contract's Hard
+ * half (capi::HardContract: the host blocks, the budget, the driver ratio). The handler installs
+ * them before it builds the session and keeps them until the session is released.
+ *
+ * @note Each session has a unique ID and maintains its own processing state
+ *       while participating in the global inference scheduling system.
  */
-class DroppedHops {
-public:
-    DroppedHops() = default;
-    virtual ~DroppedHops() = default;
-    DroppedHops(const DroppedHops&) = delete;
-    DroppedHops& operator=(const DroppedHops&) = delete;
-    DroppedHops(DroppedHops&&) = delete;
-    DroppedHops& operator=(DroppedHops&&) = delete;
-
-    virtual void drop() ANIRA_NONBLOCKING = 0;
-    virtual void place() ANIRA_NONBLOCKING = 0;
-};
-
 class SessionElement {
 public:
     /**
      * @brief Constructor that initializes a session with specified components
      *
      * Creates a new session element with a unique ID and associates it with the C handler's
-     * processor runner and configuration. The session is not fully initialized until prepare()
-     * is called.
+     * processor runner and configuration, and its Hard stream when a Hard half is given. The
+     * session is not fully initialized until prepare() is called.
      *
      * @param new_session_id Unique identifier for this session
+     * @param handler The C handler the session is made for (see m_handler), nullptr for none
      * @param processor The handler's processor runner: every phase of a chunk runs on it, and
-     * its port vectors hold the session's rings (it outlives the session)
+     * its port vectors hold the Hard stream's rings (it outlives the session)
      * @param internal_latency The model's own latency of every output, the largest over the
      * handler's variants (VariantBounds::m_internal_latency), copied
      * @param derived The form of the stream: what the validator derived for the handler's
      * variants under the contract, the same for every one (it outlives the session)
-     * @param hard The Hard half of the contract the handler is prepared under (it outlives the
-     * session)
+     * @param hard The Hard half of the contract the handler is prepared under, which the
+     * session's Hard stream reads (it outlives the session); nullptr builds a session without a
+     * Hard stream
      * @param num_instances The instance count, resolved by Core::create_session (1 for a
      * stateful session and for an inline one, else the max_instances the handler's variants
      * declare, ANIRA_INSTANCES_AUTO the pool's size, clamped to the pool, plus 1 for a hybrid
      * session's driver thread)
-     * @param producer_token Producer token bound to the global inference queue, moved into the
-     * session (see m_producer_token)
      * @param rt_latch The real-time latch this session records its failures into (see m_rt):
      * a 3.x handler's own, so anira_handler_rt_error reads one word; nullptr (a 2.x session)
      * gives the session its own latch (m_rt_own)
@@ -199,22 +154,28 @@ public:
      * (a 2.x session) gives the session its own (m_current_plan_own). Set to 0 here.
      */
     SessionElement(int new_session_id,
+                   const anira_handler* handler,
                    capi::ProcessorRunner& processor,
                    std::vector<size_t> internal_latency,
                    const capi::Derived& derived,
-                   const capi::HardContract& hard,
+                   const capi::HardContract* hard,
                    uint32_t num_instances,
-                   moodycamel::ProducerToken&& producer_token,
                    anira::RtLatch* rt_latch = nullptr,
                    std::atomic<uint32_t>* selection = nullptr);
+    // Defined where HardStream is complete (SessionElement.cpp).
+    ~SessionElement();
+    SessionElement(const SessionElement&) = delete;
+    SessionElement& operator=(const SessionElement&) = delete;
+    SessionElement(SessionElement&&) = delete;
+    SessionElement& operator=(SessionElement&&) = delete;
 
     /**
-     * @brief Wait-free clear of the session's audio-thread-owned state.
+     * @brief Wait-free clear of the session's driver-thread-owned state.
      *
-     * Resets the audio-thread-owned state (the rings of the Streamed slots, timestamp
-     * bookkeeping, latency re-seed) and any ThreadSafeStruct that is currently
+     * Resets the Hard stream's driver-thread state (the rings of the Streamed slots, timestamp
+     * bookkeeping, latency re-seed; HardStream::clear) and any ThreadSafeStruct that is currently
      * free, but never touches a struct that a worker still holds in flight
-     * (m_free == false). It therefore does NOT require Core::drain_inference_queue()
+     * (m_free == false). It therefore does NOT require Core::quiesce_session()
      * as a precondition and never blocks the caller.
      *
      * Correctness is provided by the session generation (see m_generation): the
@@ -223,91 +184,102 @@ public:
      * the collection (Core::collect_next) and its struct is reclaimed by
      * Core::reclaim_stale_structs() (run from new_data_submitted()) once the
      * worker publishes completion. Valid for all session types; the stateful
-     * dispatch chain is reconciled separately (see discard_pending_dispatches()
-     * and the generation filter in try_acquire_next_dispatch()).
+     * dispatch chain is reconciled separately (see HardStream::discard_pending_dispatches()
+     * and the generation filter in HardStream::try_acquire_next_dispatch()).
      */
     void clear();
 
     /**
-     * @brief Prepares the session for the Hard contract it reads
+     * @brief Prepares the session: its Hard stream for the contract it reads, then its chunks
      *
-     * Calculates the latencies, sizes the ring of every Streamed slot in its stream port and
-     * builds the chunks, for the contract's host blocks, budget and driver ratio. This method must
-     * be called before the session can process audio data. The host block in hops is stored
-     * in m_block_hops and whether an input streams in m_input_driven, for the real-time path.
+     * With a Hard stream: calculates the latencies, sizes the ring of every Streamed slot in its
+     * stream port and resets the dispatch chain (HardStream::prepare), for the contract's host
+     * blocks, budget and driver ratio, then builds as many chunks as the Hard stream asks for.
+     * Without one: builds one chunk per instance (m_num_instances), the parallel inferences the
+     * session runs. Either way the plans' reset boundaries, the state epoch and the plan the
+     * stream starts on start over. This method must be called before the session can process
+     * data.
      *
      * @param custom_latencies A caller's latency per output tensor (see CustomLatencies; empty
      * keeps every computed latency); entries for non-streamable outputs are ignored, their
-     * latency is always 0
+     * latency is always 0. Read by the Hard stream alone.
      * @param ring_dtypes The element type of every send and receive ring, per slot (see
      * RingDtypes; float32 for every slot the vectors do not name); the ring sizes are element
-     * counts, so they do not depend on it
+     * counts, so they do not depend on it. Read by the Hard stream alone.
      * @throws std::invalid_argument if the contract's host blocks cannot size the session (see
      *         LatencyCalculator), or if a ring dtype is not one of the scalar dtypes the rings
      *         store
+     * @throws StatusError ANIRA_ERROR_CONFIG for a chunk whose storage does not fit the address
+     *         space (ThreadSafeStruct), and std::bad_alloc. A throw leaves the pool half built:
+     *         the session is fit only to be released (every caller releases it)
      */
-    void prepare(const CustomLatencies& custom_latencies = {}, const RingDtypes& ring_dtypes = {});
+    void prepare(const CustomLatencies& custom_latencies, const RingDtypes& ring_dtypes);
+    /// prepare() with every computed latency and float32 rings.
+    void prepare();
+
+    /// Whether the session has a Hard stream: it was built under a Hard contract.
+    bool has_hard_stream() const noexcept { return m_hard_stream != nullptr; }
+    /// The session's Hard stream: the caller knows the session has one (has_hard_stream()). One
+    /// load, legal on the driver thread.
+    HardStream& hard_stream() noexcept ANIRA_NONBLOCKING {
+        assert(m_hard_stream != nullptr && "the Hard stream of a session built without one");
+        return *m_hard_stream;
+    }
+    const HardStream& hard_stream() const noexcept ANIRA_NONBLOCKING {
+        assert(m_hard_stream != nullptr && "the Hard stream of a session built without one");
+        return *m_hard_stream;
+    }
 
     /**
-     * @brief Whether every streamable receive ring can take one more inference result
+     * @brief Makes the session an Async one: its job table (the form of its jobs, the ticket
+     * table), installed by the C handler's Async prepare before the session's prepare
      *
-     * True if each streamable output's ring buffer has at least postprocess_output_size
-     * free samples (trivially true when no output is streamable). Used by the push-side
-     * collection in Core::collect_completed() so that a completed result is only
-     * post-processed when it fits, and unread output is never overwritten.
-     *
-     * @return True if a completed inference can be post-processed without overflowing a ring
+     * The session's prepare then builds the table's parallel chunks, each with storage for the
+     * slots the form gives storage, and its ring of the run list holds a job reference per ticket,
+     * pushed by any thread at once (scheduler::Actor::push_shared). The table gets the reader slots
+     * of the plan table a submit claims (scheduler::JobTable::with_plans). A session without a Hard
+     * stream alone; control thread, while the session is off the run list.
      */
-    bool receive_rings_have_room();
-
-    /// Drops one hop: consumes it from every Streamed send ring and keeps its fill
-    /// (m_dropped_hops; without one, the fill is silence). Driver thread only.
-    void drop_hop();
-
-    /**
-     * @brief Owes the receive rings one hop of fill per dropped hop, in stream order
-     *
-     * A hop the submission dropped (no slot was free: every slot holds a chunk not yet
-     * collected) produces one hop of fill on every streamable output at its own stream
-     * position, behind every chunk claimed before it: counted on the youngest chunk not yet
-     * collected (ThreadSafeStruct::m_fills_after), which Core::post_process moves to
-     * m_pending_fills behind its own output. With no such chunk (after a wait-free reset the
-     * slots in flight are stale), the fill is due at once. Driver thread only.
-     *
-     * @param hops The hops dropped
-     */
-    void owe_fills(size_t hops);
+    void install_jobs(std::unique_ptr<scheduler::JobTable> jobs);
+    /// Whether the session is an Async one (install_jobs()).
+    bool has_jobs() const noexcept { return m_jobs != nullptr; }
+    /// The session's job table: the caller knows the session has one (has_jobs()).
+    scheduler::JobTable& jobs() noexcept ANIRA_NONBLOCKING {
+        assert(m_jobs != nullptr && "the job table of a session without one");
+        return *m_jobs;
+    }
+    const scheduler::JobTable& jobs() const noexcept ANIRA_NONBLOCKING {
+        assert(m_jobs != nullptr && "the job table of a session without one");
+        return *m_jobs;
+    }
 
     /**
-     * @brief Places the fills owed ahead of every chunk not yet collected
+     * @name The chunk pool of an Async session (has_jobs())
      *
-     * One hop of fill on every streamable output per owed hop (DroppedHops::place, or zeros),
-     * while every receive ring has room for one; the collection calls it before it places the
-     * next chunk. Driver thread only.
-     *
-     * @return True when nothing is owed any more, false when a ring is full
+     * The pool holds the table's parallel chunks; a job runs on one, claimed by the run list's
+     * pick before it takes the job (scheduler::RunList::take), so that no job is taken without
+     * one, and given back by the thread that ran it, behind the job's end, before it looks at the
+     * list again. The count is what the pick reads first (sequentially consistent: a release's
+     * look and a pick pair as the run list's posts do).
+     * @{
      */
-    bool place_pending_fills();
-
-    /**
-     * @brief The ring of a Streamed input or output slot
-     *
-     * The ring lives in the slot's stream port, in the handler's port vector the processor
-     * runner holds (one container, one index space); the session's prepare sizes it in place.
-     * Only a Streamed slot has one: the caller checks that the slot streams (its hop is above 0)
-     * before it asks.
-     *
-     * @param slot The slot, the tensor's position in its side of the model config
-     */
-    RingBuffer& send_ring(size_t slot) const noexcept;
-    RingBuffer& receive_ring(size_t slot) const noexcept;
+    /// Claims a free chunk: its entry, or false when every chunk runs a job.
+    bool claim_job_chunk(uint32_t& entry) noexcept ANIRA_NONBLOCKING;
+    /// Gives a chunk claim_job_chunk() handed out back.
+    void release_job_chunk(uint32_t entry) noexcept ANIRA_NONBLOCKING;
+    /// How many chunks are free now.
+    uint32_t free_job_chunks() const noexcept ANIRA_NONBLOCKING {
+        return m_free_job_chunks.load(std::memory_order::seq_cst);
+    }
+    /** @} */
 
     /**
      * @name The facts of the configuration the core reads
      *
      * Read from what the validator derived for the handler's variants (the form they share)
-     * and the Hard contract (m_derived, m_hard), one source each, by reference. A slot is a
-     * tensor's position in its side of the model config.
+     * and, for the execution, the Hard contract (m_derived, the Hard stream's
+     * HardStream::m_contract), one source each, by reference. A slot is a tensor's position in
+     * its side of the model config.
      * @{
      */
     /// The number of input and output tensors of the model config.
@@ -318,6 +290,16 @@ public:
     /// State), which has no ring.
     size_t input_hop(size_t slot) const noexcept;
     size_t output_hop(size_t slot) const noexcept;
+    /// A slot's hop under the anchor hop `anchor_hop` (D22, ThreadSafeStruct::m_anchor_hop): a
+    /// Streamed slot that follows the anchor hop (capi::DerivedSpec::m_follow_den above 0) advances
+    /// anchor_hop * m_follow_num / m_follow_den, every other slot its own hop (input_hop(),
+    /// output_hop()). Where the calls of the session run one anchor hop this is that hop's.
+    size_t input_hop_at(size_t slot, int64_t anchor_hop) const noexcept;
+    size_t output_hop_at(size_t slot, int64_t anchor_hop) const noexcept;
+    /// The anchor elements `elements` of input `slot` cover, for a Streamed slot that follows the
+    /// anchor hop: elements * m_follow_den / m_follow_num, rounded down, at most INT64_MAX;
+    /// nothing for any other slot (std::nullopt), whose own hop is its unit.
+    std::optional<int64_t> input_anchor_elements(size_t slot, size_t elements) const noexcept;
     /// A slot's channel count: the Channel axis extent of a Streamed slot, 1 without one and
     /// for every other slot.
     size_t input_channels(size_t slot) const noexcept;
@@ -333,44 +315,52 @@ public:
     /// stream. The model's fact, whatever the execution.
     bool stateful() const noexcept;
     /// The session's execution (GLOSSARY.md): the one the handler's prepare resolved into the
-    /// contract it reads (capi::HardContract::m_execution), WORKER, INLINE or HYBRID, never
-    /// AUTO. The execution's fact, whatever the model. What a switch over the execution reads:
+    /// contract its Hard stream reads (capi::HardContract::m_execution), WORKER, INLINE or HYBRID,
+    /// never AUTO; WORKER for a session without a Hard stream, whose chunks the inference threads
+    /// run (only the Hard contract runs inline: execution_under()). The execution's fact,
+    /// whatever the model. What a switch over the execution reads:
     /// under worker execution the inference threads run every chunk; under inline execution the
     /// call runs and collects every chunk it forms, so it never waits for one; under hybrid
-    /// execution its calls that complete two hops or more hand every chunk but the first to the
-    /// inference threads as tickets (Core::run_batch), which an inference thread serves on a
+    /// execution its calls that run two inferences or more hand every chunk but the first to the
+    /// inference threads as offers (Core::run_batch), which an inference thread serves on a
     /// shared slot of the plan's pooled model when one is free at once, and its instance count is
     /// k, the driver thread's executor plus the shared slots the pool can run
     /// (Core::create_session), the latency's parallel inferences. A plain read, safe on the
     /// driver thread.
     anira_execution execution() const noexcept;
+    /// The execution of a session built with the Hard half `hard` (Core::create_session asks
+    /// before the session exists): the Hard half's, or WORKER without one.
+    static anira_execution execution_under(const capi::HardContract* hard) noexcept;
     /// Whether the session runs its inferences on the driver thread: inline or hybrid execution
-    /// (capi::runs_on_driver_thread over execution()). Such a session's chunks never enter the
-    /// inference queue: the call that forms them runs them (Core::run_batch), and under hybrid
-    /// execution an inference thread may claim one through its ticket.
+    /// (capi::runs_on_driver_thread over execution()). Such a session's chunks are the call's
+    /// that forms them, which runs them (Core::run_batch); under hybrid execution an inference
+    /// thread may claim one through the call's offer on the run list.
     bool on_driver_thread() const noexcept;
     /// Whether the session runs its inferences on the inference threads: worker or hybrid
-    /// execution (capi::uses_inference_threads over execution()). Such a session has room in the
-    /// inference queue and starts the pool (Core::prepare_session); an inline session's call
-    /// collects every chunk it forms, and nothing of it enters the inference queue.
+    /// execution (capi::uses_inference_threads over execution()). Such a session is on the run
+    /// list and starts the inference threads (Core::prepare_session); an inline session's call
+    /// collects every chunk it forms, and nothing of it is on the run list.
     bool uses_inference_threads() const noexcept;
-    /// Whether the session's chunks pass the dispatch gate, which lets one job of the session be
-    /// queued or running at a time (a gated session): a stateful session under worker execution,
-    /// stateful() && !on_driver_thread(), the two facts together. The gate's pending queue, its
-    /// token and its continuation on the inference threads exist for such a session alone.
-    bool has_dispatch_gate() const noexcept;
-    /// The most jobs of the session the inference queue can hold at once, what prepare reserves
-    /// for it there (Core::reserve_inference_capacity): one for a session with the dispatch gate
-    /// (it lets one job be queued or running), else the struct pool (a queued job holds a struct
-    /// that is not free until its chunk is collected). Valid after prepare.
-    size_t queue_capacity() const noexcept;
+    /// Whether the inference threads run the session's chunks on its own executor
+    /// (Core::k_own) instead of the claim loop on the shared slots: a stateful session under
+    /// worker execution, stateful() && !on_driver_thread(), whatever its contract. Its chunks run
+    /// one at a time and in order: its actor on the run list is held by the thread that runs one
+    /// (one_chunk_at_a_time); a session with neither part holds one chunk in its pool (one
+    /// instance).
+    bool inference_threads_run_own_executor() const noexcept;
+    /// Whether the run list runs the session's chunks one at a time, in order: a session with a
+    /// Hard stream or a job table whose chunks the inference threads run on its own executor
+    /// (scheduler::Actor::try_hold): a stateful Async session's jobs run one at a time in submit
+    /// order (D12).
+    bool one_chunk_at_a_time() const noexcept;
     /// Whether the session runs on an executor of its own beside the shared slots of its plans'
     /// loaded models (engine::PrepareRequest::m_own_executor, ANIRA_PREPARE_OWN_EXECUTOR at the
     /// engines' prepare): stateful() || on_driver_thread(). A stateful session's
     /// calls claim no shared slot, and the driver thread of an inline or hybrid session runs every
-    /// call it claims there; the inference threads call the shared slots alone (a gated
-    /// session's job excepted, the own executor's one caller then), a hybrid session's helpers
-    /// at once with the driver thread's own calls.
+    /// call it claims there; the inference threads call the shared slots alone (the job of a
+    /// stateful worker session excepted, inference_threads_run_own_executor(), the own
+    /// executor's one caller then), a hybrid session's helpers at once with the driver thread's
+    /// own calls.
     bool own_executor() const noexcept;
     /** @} */
 
@@ -404,13 +394,17 @@ public:
          * runner's to bind over the pair's port ahead of every inference.
          *
          * @param inputs What the validator derived per input tensor: the spec's extents and
-         * dtype (capi::DerivedSpec::m_dims, m_dtype)
+         * dtype (capi::DerivedSpec::m_dims, m_dtype), a Streamed slot's Time extent at the largest
+         * window a call runs (SessionElement::prepare; shape_chunk narrows a chunk to its own)
          * @param outputs The same per output tensor
          * @param input_state Per input tensor: whether it is a State slot
          * @param output_state Per output tensor: whether it is a State slot
          * @param storage Where the block lives (host_chunk_storage() in this pre-release)
          * @param alignment The boundary every slot's buffer starts on, in bytes, a power of two
          * (the largest any of the session's plans' engines needs, buffer_alignment)
+         * @throws StatusError ANIRA_ERROR_CONFIG when the block (each buffer's bytes and their
+         * padded sum, every product and sum checked) does not fit the address space, naming the
+         * slot; std::bad_alloc when it fits and cannot be allocated
          */
         ThreadSafeStruct(const std::vector<capi::DerivedSpec>& inputs,
                          const std::vector<capi::DerivedSpec>& outputs,
@@ -434,14 +428,24 @@ public:
         /// The boundary every slot's buffer of this chunk starts on, in bytes.
         size_t alignment() const noexcept { return m_block.alignment(); }
 
+        /// A slot's buffer in the chunk's storage: empty for a State slot, and for a slot an
+        /// Async session gives no storage (scheduler::JobSlot::has_storage).
+        std::span<std::byte> input_storage(size_t slot) const noexcept {
+            return slot < m_input_bytes.size() ? m_input_bytes[slot] : std::span<std::byte>{};
+        }
+        std::span<std::byte> output_storage(size_t slot) const noexcept {
+            return slot < m_output_bytes.size() ? m_output_bytes[slot] : std::span<std::byte>{};
+        }
+
         /// Takes the chunk's plan slot off the chunk (m_slot is NULL afterwards): the caller
         /// holds the chunk, uses the slot for the rest of the chunk's worker side and gives the
         /// chunk's count back (PlanSlot::release_chunk) when it is done with the slot. NULL
         /// when the slot was taken before, or never stamped.
         PlanSlot* take_slot() noexcept;
-        /// Ends the chunk's count on its plan slot, for a chunk that no inference thread gets
-        /// (dropped before or at an enqueue, discarded from a queue, completed by a drain): the
-        /// slot is taken off the chunk and the count given back at once. Nothing for a chunk
+        /// Ends the chunk's count on its plan slot, for a chunk that no inference thread runs
+        /// (dropped before or at its push, discarded from its ring by a reset, completed as zeros
+        /// by a release's or a prepare's quiesce): the slot is taken off the chunk and the count
+        /// given back at once. Nothing for a chunk
         /// whose slot was taken before. The caller holds the chunk.
         void leave_slot() noexcept;
 
@@ -466,13 +470,6 @@ public:
         // wrap within any realistic session lifetime (unsigned long is 32-bit on
         // LLP64/Windows).
         uint64_t m_dispatch_generation{0};
-        // Dispatch-gate token this struct was dispatched under (stamped in
-        // try_acquire_next_dispatch, stateful sessions only). The holder passes it
-        // back to release_dispatch(), whose epoch check makes a laggard release
-        // from before a force_reset_dispatch_chain() fail silently instead of
-        // stomping a newer era's in-flight dispatch. Plain field: stable for the
-        // dispatch's lifetime, synced by the gate/queue handoffs.
-        uint64_t m_dispatch_epoch{0};
         // The state epoch this chunk was formed under (stamped in Core::pre_process beside
         // the dispatch generation, from SessionElement::m_state_epoch): the driver thread
         // opens a new one when it forms the first chunk on another variant than the chunk
@@ -480,18 +477,30 @@ public:
         // plan's engine reset compare it as they compare the generation: a chunk of a new
         // epoch starts its plan's state over ahead of its inference. Unlike the generation
         // it makes no chunk stale: what is in flight across a variant switch is delivered.
-        // Plain field, synced by the queue handoffs like the stamps above.
+        // Plain field, synced by the ring's push and pop like the stamps above.
         uint64_t m_state_epoch{0};
+        // When the driver thread will collect this chunk, counted from the start of the call
+        // that formed it (ChunkDeadline, D15): stamped in Core::pre_process ahead of the chunk's
+        // dispatch for a chunk the inference threads may run, under worker execution by the
+        // rule of HardStream::m_deadline_rule, under hybrid execution the call's own share, which
+        // its offered chunks carry; 0 for an inline chunk, which its call runs, and for a warm-up
+        // pass's. The run list adds the call's start (ChunkRef::m_deadline_ns). Plain field: a
+        // worker's or a stateful session's job owns its struct until DONE, so the ring's push and
+        // pop sync it like the stamps above; a hybrid chunk's only after a successful claim
+        // (CompletionWord::claim_for_pool), since the driver thread may form another chunk in the
+        // struct while an offer is still on its ring: the offer carries the deadline itself
+        // (ChunkRef::m_deadline_ns).
+        std::chrono::nanoseconds m_deadline_after_call{0};
         // The plan this chunk runs on: the dense index into SessionElement::m_plans,
         // stamped in Core::pre_process from SessionElement::m_current_plan with one load
         // (SessionElement::stamp_plan, which stamps the plan's slot and its copies below with
         // it). The hooks, the engine call and post_process all use what was stamped and never
         // read the session's atomic or its table again, so a plan switch that lands while the
-        // chunk is queued or in flight cannot split it across two plans (or run two engines, or
-        // none, for it). The index and not the backend: two plans may run on one backend (two
-        // variants of a model, two providers of an engine), and only the index tells them apart.
-        // Plain field: written on the driver thread at dispatch, stable for the dispatch's
-        // lifetime, synced by the queue handoffs like the two stamps above.
+        // chunk waits on its ring or is in flight cannot split it across two plans (or run two
+        // engines, or none, for it). The index and not the backend: two plans may run on one
+        // backend (two variants of a model, two providers of an engine), and only the index tells
+        // them apart. Plain field: written on the driver thread at dispatch, stable for the
+        // dispatch's lifetime, synced by the ring's push and pop like the two stamps above.
         uint32_t m_plan{0};
         // The slot of that plan, for the worker side alone: the chunk counts on it from the
         // stamp (PlanSlot::active_chunks) until whoever finishes the chunk's worker side took
@@ -500,7 +509,7 @@ public:
         // inference (post_process, the collection, the miss path) have the copies below and
         // never a slot, which nothing keeps alive for them. Plain field: written by the thread
         // that holds the chunk (the stamp; the taker, ahead of the chunk's done signal or of
-        // its return to the free pool), synced by the queue handoffs like the stamps above.
+        // its return to the free pool), synced by the ring's push and pop like the stamps above.
         PlanSlot* m_slot = nullptr;
         // What the chunk's plan reports, copied off its slot at the stamp: the variant and the
         // backend every phase's processor context names (PlanSlot::m_variant, m_engine,
@@ -517,12 +526,22 @@ public:
         const char* m_engine_id = nullptr;
         const char* m_provider_id = nullptr;
         bool m_state_alias = false;
+        // Whether no call can deliver the chunk's samples any more: a call missed the block they
+        // stand for, and the stream's catch-up discards each of them as it arrives
+        // (InferenceManager::mark_undeliverable, on the driver thread, for the sessions it names).
+        // An inference thread that takes the chunk after the store passes it over: zeros, unrun,
+        // nothing recorded beyond the miss (InferenceThread::run_taken); one that took it before
+        // runs it, and the catch-up discards its result as before.
+        // Core::pre_process clears it ahead of the chunk's push, which carries the clear to the
+        // thread that pops the chunk.
+        std::atomic<bool> m_undeliverable{false};
         // Whether the chunk completed as zeros: dropped (SessionElement::complete_with_zeros:
-        // a full queue, a failed pre_process, a stale or unclaimable task) or failed on the
+        // a full ring, a failed pre_process, a stale or wrapped chunk), passed over (its block
+        // already missed, m_undeliverable) or failed on the
         // inference thread (a throw, a failed before_inference or after_inference), its output
         // buffers zeroed. Core::pre_process resets it. The processor runner reads it in
         // post_process: such a chunk does not overwrite the handler's Static output store.
-        // Plain field, synced by the queue handoffs like the stamps above (written before the
+        // Plain field, synced by the ring's push and pop like the stamps above (written before the
         // done signal, read after it).
         bool m_completed_as_zeros{false};
         // Whether the chunk's inference is timed: set by a warm-up pass for its chunk
@@ -530,10 +549,10 @@ public:
         // chunk reads the clock (Core::run_inference, the processor runner's two inference
         // hooks) and writes the three times below; a stream's chunk reads none and leaves them
         // as they were, since nothing reads a stream chunk's times. Plain field, synced by the
-        // queue handoffs like the stamps above.
+        // ring's push and pop like the stamps above.
         bool m_timed{false};
         // The hops dropped while this chunk was the youngest one not yet collected: no slot
-        // was free for them (SessionElement::owe_fills). Their fill follows this chunk's
+        // was free for them (HardStream::owe_fills). Their fill follows this chunk's
         // output into the receive rings, ahead of every later chunk. Driver thread only (set
         // by the submission, moved out by Core::post_process); Core::pre_process resets it.
         size_t m_fills_after{0};
@@ -560,20 +579,49 @@ public:
         // The struct's position in SessionElement::m_struct_pool: the chunk's entry
         // (anira_engine_ctx::entry, anira_processor_ctx::entry), set by prepare with the pool.
         uint32_t m_entry{0};
+        // The chunk's continuity (D32; anira_engine_ctx::sequence, ANIRA_ENGINE_CALL_DISCONTINUITY,
+        // anira_processor_continuity): its index in its stream (a Hard session's chunks since its
+        // prepare or reset; an Async job's window in its stream) and whether a break comes ahead
+        // of it. Plain fields of the thread that forms the chunk (the driver thread; an Async
+        // window's runner), read by its engine call and its processor's phases, which follow on
+        // the same thread or behind the push that hands the chunk over.
+        uint32_t m_sequence{0};
+        bool m_discontinuity{false};
+        // The ticket of the job the chunk runs (anira_engine_ctx::ticket,
+        // anira_processor_ctx::ticket): an Async job's, set by its run (scheduler::JobTable);
+        // ANIRA_TICKET_INVALID for a Hard stream's chunk. Plain field of the thread that holds
+        // the chunk.
+        anira_ticket m_ticket{ANIRA_TICKET_INVALID};
+        // The anchor hop the chunk runs (D22): the anchor elements its inference advances the
+        // stream by, a legal anchor hop (capi::CallAnchorHops); every Streamed slot's hop and
+        // window in the chunk follow from it (SessionElement::input_hop_at, shape_chunk). Set where
+        // the chunk is formed (Core::pre_process, on the driver thread) or timed (Core::
+        // warm_up_inference, at the window length its pass measures) by
+        // SessionElement::shape_chunk. Plain field of the thread that holds the chunk where it
+        // forms or times it (the driver thread, a prepare's control thread), read there and in the
+        // collection and post_process of the driver thread: no inference thread reads it. What it
+        // shapes, the descriptors' Time extents, reaches an inference thread with the chunk by the
+        // ring's push and pop, like the stamps above.
+        int64_t m_anchor_hop{0};
         // One descriptor per slot of either side over the chunk's storage (built by the
         // constructor; a State slot's bound by the processor runner per inference): the engine
         // call's anira_engine_ctx names these arrays, a processor context copies one for a
-        // slot. Written by the thread that holds the struct, synced by the queue handoffs like
+        // slot. Written by the thread that holds the struct, synced by the ring's push and pop like
         // the fields above.
         std::vector<anira_tensor> m_input_tensors;
         std::vector<anira_tensor> m_output_tensors;
-        // The chunk's links while its job waits for a free instance of its plan's loaded model
-        // (an inference thread dequeued it while every instance was busy and put it on the
-        // model's InstanceWaitList, PlanSlot::m_waiting): the session the job belongs to, kept
-        // alive while it waits, and the next waiting struct. Written and read by the list alone,
-        // under its lock; empty and null otherwise.
-        std::shared_ptr<SessionElement> m_waiting_session;
-        ThreadSafeStruct* m_waiting_next = nullptr;
+        // An Async chunk's views of the window it runs (#346): one per slot of either side, sized
+        // at the session's prepare (empty for a session without a job table), filled by the job's
+        // run (scheduler::JobTable::run) ahead of the phases that read them. Fields of the thread
+        // that holds the chunk.
+        std::vector<scheduler::JobView> m_input_views;
+        std::vector<scheduler::JobView> m_output_views;
+        // The window of a job of several windows the chunk runs, as its pick claimed it: the
+        // ticket << 32 | the window, k_no_job_window while none. Stored by the pick ahead of its
+        // claim and cleared by the run behind the window's end, so that anira_handler_ticket_info
+        // reads every window claimed and not ended in some chunk of the pool (the done prefix).
+        static constexpr uint64_t k_no_job_window = UINT64_MAX;
+        std::atomic<uint64_t> m_job_window{k_no_job_window};
 
     private:
         /// The one block of the chunk's buffers, from its storage, on the chunk's alignment.
@@ -583,19 +631,29 @@ public:
         std::vector<std::span<std::byte>> m_output_bytes;
     };
 
-    /// The session's chunks, built by prepare: m_num_structs of them (twice the steady-state
-    /// bound, see prepare), each a chunk's storage and descriptors, free or held by one chunk
-    /// from its submission to its collection. An index into it is the chunk's entry
-    /// (ThreadSafeStruct::m_entry). What the inference queue carries is a pointer to one of
-    /// them, so a session never has more jobs in the queue than this pool has structs.
-    std::vector<std::shared_ptr<ThreadSafeStruct>> m_struct_pool;
+    /**
+     * @brief Shapes a chunk for the anchor hop it runs (D22)
+     *
+     * Sets the chunk's anchor hop (ThreadSafeStruct::m_anchor_hop) and, where the calls of the
+     * session vary in length (the Hard stream's capi::CallAnchorHops::varies), the Time extent of
+     * every Streamed slot's descriptor to that slot's window there (capi::window_at_anchor_hop):
+     * the chunk's buffers, built at the largest window a call runs, carry a packed prefix of
+     * that window, channel c's at c times it, which the processor's phases and the engine call
+     * read through the descriptor. Where they do not vary the descriptors keep the extents they
+     * were built with. The caller holds the chunk. No allocation, no lock: the driver thread's.
+     *
+     * @param chunk The chunk, the caller's
+     * @param anchor_hop A legal anchor hop at or below the largest a call runs
+     */
+    void shape_chunk(ThreadSafeStruct& chunk, int64_t anchor_hop) const noexcept ANIRA_NONBLOCKING;
 
-    /// The chunks one call of a session on the driver thread formed, in the order it formed them:
-    /// what the batch runner runs behind the call's formation loop (Core::run_batch). One entry per
-    /// struct of the pool, made by prepare (a call forms one chunk per free struct at most), so a
-    /// call writes it without allocating; empty for a session on the inference threads. Driver
-    /// thread only, inside one call; the entries do not own.
-    std::vector<ThreadSafeStruct*> m_batch;
+    /// The session's chunks, built by prepare: m_num_structs of them (the Hard stream's count,
+    /// twice its steady-state bound; else one per instance, see prepare), each a chunk's storage
+    /// and descriptors, free or held by one chunk from its submission to its collection. An index
+    /// into it is the chunk's entry (ThreadSafeStruct::m_entry). What the session's ring on the
+    /// run list carries is that entry, so the ring never holds more chunks than this pool has
+    /// structs.
+    std::vector<std::shared_ptr<ThreadSafeStruct>> m_struct_pool;
 
     /// No chunk carries this dispatch stamp: what a plan's m_engine_generation holds after
     /// prepare, so that the plan's first inference of the session is its first of a new stream.
@@ -620,15 +678,14 @@ public:
         /// back by Core::release_session after the session's in-flight inferences drained,
         /// before the loaded model is released. Declared after m_loaded, so it dies first.
         std::unique_ptr<engine::Prepared> m_prepared;
-        /// The jobs that wait for a free shared instance of m_loaded: the pool entry's list,
-        /// shared like the loaded model with every session on it (Core::acquire_loaded_locked);
-        /// null for a plan whose loaded model is this session's own (a 2.x custom backend, the
-        /// roundtrip), which claims no instance. An inference thread that dequeues a job of the
-        /// plan while every instance is busy puts it here instead of waiting with it.
-        std::shared_ptr<InstanceWaitList> m_waiting;
         /// A registered engine's plan: its Prepared is the C handler's to make, with the
         /// record of its prepare; null until then.
         bool m_registered = false;
+
+        /// The loaded model whose shared instance a chunk of this plan claims before an inference
+        /// thread takes it (the plan's handle claims one: engine::Prepared::claims_instance()),
+        /// or null: a plan that runs on its own executor alone, or one not prepared yet.
+        engine::Loaded* shared_model() const noexcept;
 
         // Defined in SessionElement.cpp, where the two engine-room types are complete: a
         // unique_ptr over a forward-declared type needs its deleter there, not here.
@@ -663,11 +720,27 @@ public:
         /// RealtimeSanitizer's scope (the exemption Core::call_engine opens). Set by
         /// Core::create_session.
         bool m_realtime_safe = false;
+        /// An Async session's plan (scheduler::JobTable), per slot of either side: whether the
+        /// plan's engine binds the slot's memory in place (its edge ANIRA_EDGE_ZERO_COPY, moved by
+        /// nobody), the plan's half of D10's rule under which a job's conforming tensor is bound
+        /// in place; and the boundary its engine needs a bound buffer on
+        /// (engine::Loaded::buffer_alignment). Set by the C handler's Async prepare before the
+        /// session is on the run list, read by a submit through the plan table.
+        std::vector<uint8_t> m_in_place_inputs;
+        std::vector<uint8_t> m_in_place_outputs;
+        size_t m_buffer_alignment = 0;
+        /// An Async session's plan under a contract deadline (D17, #355): its figure, one window's
+        /// inference as the prepare's warm-up pass measured it (or the model's figure an earlier
+        /// prepare measured), which a submit copies into its job for admission
+        /// (scheduler::JobRecord::m_figure_ms); negative for none (no contract deadline, a dynamic
+        /// plan). Set by the C handler's Async prepare before the handler takes jobs, read by a
+        /// submit through the plan table.
+        double m_figure_ms = -1.0;
         /**
          * @brief The dispatch stamp this plan's engine last ran under: the plan's reset boundary
          *
          * A stateful session only, whose inferences run one at a time and in order (the
-         * dispatch gate, or the driver thread of an inline session): Core::run_inference
+         * run list's hold, or the driver thread of an inline session): Core::run_inference
          * compares the chunk's dispatch stamp
          * with it, and a difference is this plan's first inference of a new stream (after
          * prepare, after a reset), so the plan's adapter resets its engine's own state right
@@ -675,7 +748,7 @@ public:
          * runs its own executor: after a reset each plan is reset at its own first inference
          * of the new stream, whichever plan ran first, and a plan switch alone is no boundary.
          * Read and written by the one thread that runs the session's inferences: an inference
-         * thread between the gate's acquire and release, the driver thread inside its call
+         * thread while it holds the session on the run list, the driver thread inside its call
          * under inline execution, prepare's thread in a warm-up pass of such a session; set to
          * k_no_generation by prepare, at quiescence. A shared (pooled) adapter
          * is never reset: only a stateful session gets here.
@@ -694,12 +767,13 @@ public:
          *
          * A chunk counts from its stamp (SessionElement::stamp_plan) until nothing on the
          * worker side touches it or the slot any more: an inference thread finished its job
-         * (run, failed, skipped as stale or given up; after the thread took the next waiting job
-         * of the slot's model or gave its instance back), or the chunk was dropped, discarded
-         * or completed as zeros without one (ThreadSafeStruct::leave_slot). While it waits in an
-         * gated session's pending queue, in the inference queue or on the model's wait
-         * list, it counts. An inference thread that put a chunk on the wait list counts once
-         * more until it is done with the slot's model and list. The count does not wait for the
+         * (run, failed or skipped as stale; after the thread gave its instance back), or the
+         * chunk was dropped, discarded or completed as zeros without one
+         * (ThreadSafeStruct::leave_slot). While it waits on its session's ring of the run list,
+         * it counts. A ring's entry names the slot's model too, read by the inference threads'
+         * picks: a slot taken out of the table is freed behind Core::wait_until_unused, which
+         * waits for this count and then for the picks (scheduler::RunList::synchronize). The
+         * count does not wait for the
          * driver thread: a chunk whose inference finished and that nobody collected does not
          * count. Zero therefore means that no inference thread reads the slot and none will
          * unless a new chunk is stamped with it.
@@ -738,12 +812,6 @@ public:
      */
     std::vector<std::shared_ptr<PlanSlot>> m_plans;
 
-    /// The claim sequence of the next chunk a session on the driver thread forms
-    /// (CompletionWord::form_unclaimed): one more per chunk, wrapping, so that a hybrid ticket
-    /// names its chunk's formation and finds nothing to claim once its struct holds another
-    /// (CompletionWord::claim_for_pool). Driver thread only (Core::pre_process).
-    uint32_t m_claim_sequence = 0;
-
     /**
      * @brief The plan table as the driver thread reads it: one published version
      *
@@ -756,6 +824,13 @@ public:
     struct PlanTable {
         std::vector<PlanSlot*> m_slots;
     };
+
+    /// The stamp of a chunk whose count on `slot` its caller already holds (an Async job's,
+    /// taken at its submit): the plan's index and what the slot reports, as stamp_slot() copies
+    /// them, no count. The caller holds the chunk.
+    static void stamp_counted_slot(ThreadSafeStruct& chunk,
+                                   uint32_t plan,
+                                   PlanSlot* slot) noexcept ANIRA_NONBLOCKING;
 
     /// A read lease on the published plan table: the version of the claim, for the lease's
     /// life (RcuReaderSlot::Lease).
@@ -981,33 +1056,18 @@ public:
     /// nothing and cannot fail.
     void adopt_ids(StagedIds&& ids) noexcept;
 
-    unsigned long m_current_queue = 0;         ///< The time stamp of the next submitted chunk
-    std::vector<unsigned long> m_time_stamps;  ///< Vector of timestamps for performance monitoring
-    size_t m_pending_pull_samples = 0;  ///< Generator sessions only (!m_input_driven): samples of
-                                        ///< the reference output the driver thread has demanded
-                                        ///< that no submitted inference covers yet. Plain field,
-                                        ///< written and read only on the session's driver thread
-                                        ///< (like m_time_stamps).
-    size_t m_pending_fills = 0;  ///< Hops of fill the receive rings owe behind the last chunk
-                                 ///< collected and ahead of every later one (owe_fills,
-                                 ///< place_pending_fills). Driver thread only; a reset clears
-                                 ///< it.
-    DroppedHops* m_dropped_hops = nullptr;  ///< What fills a dropped hop: the manager of the
-                                            ///< session, set by its prepare and cleared before it
-                                            ///< releases the session; nullptr: silence
-
     const int m_session_id;  ///< Unique identifier for this session (immutable)
 
     std::atomic<bool> m_initialized{false};  ///< Atomic flag indicating if the session is fully
                                              ///< initialized
-    /// The session's jobs outside the free pool, counted from before their enqueue into the
-    /// global queue (the driver thread's dispatch, a gated chain's continuation) until the
-    /// inference thread finished the job or a drain completed it as zeros: what
-    /// Core::drain_inference_queue waits down to zero, so that no job is invisible to it,
-    /// however late its worker is. On a heap object of its own, which a worker holds beside the
-    /// session: its decrement is the last thing the worker does for the job, after it dropped
-    /// its reference to the session, so a session dies on the control thread that released it,
-    /// never on an inference thread.
+    /// The session's chunks an inference thread took: counted by the pick inside its read
+    /// section of the run list, before it pops the chunk's reference (scheduler::RunList::take),
+    /// and given back last by the thread that ran it (InferenceThread::run_taken), nothing of the
+    /// session touched behind the decrement. What Core::quiesce_session waits down to zero
+    /// behind the session's removal from the list (whose grace period covers the picks that
+    /// could still count), so that no taken chunk is invisible to it, however late its thread
+    /// is; a session dies on the control thread that released it, never on an inference
+    /// thread.
     const std::shared_ptr<std::atomic<int>> m_active_inferences =
         std::make_shared<std::atomic<int>>(0);
 
@@ -1020,124 +1080,53 @@ public:
     // does. 64-bit: wrap-around (ABA) is unreachable even at per-block reset rates.
     std::atomic<uint64_t> m_generation{0};
 
-    // This session's explicit producer token for the global inference queue.
-    // Pinning one token per session keeps enqueue allocation-free on the audio
-    // thread (no implicit-producer registration) and gives the token RAII
-    // lifetime: the underlying producer slot, its blocks with it, is recycled by the
-    // next session's token when the session is destroyed. Its blocks are reserved at
-    // prepare (Core::reserve_inference_capacity, queue_capacity() of them), so the
-    // try_enqueue through it neither allocates nor runs out of room. A ProducerToken must
-    // never be used by two threads at once —
-    // this holds here because all enqueues of a session are serialized: the
-    // non-stateful path enqueues only from the session's single driver thread,
-    // and the stateful path enqueues only while holding the
-    // m_stateful_dispatch_gate (whose acquire/release ordering also makes
-    // the token's state visible when ownership migrates between threads); the
-    // reservation runs on the control thread while nothing of the session is queued.
-    moodycamel::ProducerToken m_producer_token;  ///< Per-session producer token for the global
-                                                 ///< inference queue
+    /// The session on the run list (D15): its ring of chunk references and its hold, prepared
+    /// with the session (Core::prepare_session) and read by the inference threads' picks
+    /// (scheduler::RunList::take).
+    scheduler::Actor m_actor;
 
-    // --- Stateful in-order dispatch ---
-    // For stateful models, only ONE of this session's tasks may be in the global
-    // inference queue (and therefore running) at a time. Prepared tasks wait here
-    // in submission order and are released one at a time as each completes, which
-    // guarantees in-order, mutually-exclusive execution without spinning. Other
-    // sessions are unaffected and keep using the shared thread pool in parallel.
-    //
-    // Gate word layout: bit 0 = busy (a task of this session is queued or
-    // running), bits 63..1 = dispatch epoch. The epoch tells the eras of the gate
-    // apart, not its holders: force_reset_dispatch_chain() (quiescent contexts only)
-    // opens a new epoch on a free gate, and release_dispatch() is an epoch-checked
-    // CAS — so any release still carrying a pre-reset token is inert, whatever the
-    // interleaving with the new era. A safety invariant, not a specific-scenario
-    // patch: it holds for every release path (worker tail, stale skip, dispatch
-    // failure, drain). Within one epoch every holder carries the same token: a
-    // second release by a holder that released already would free the gate under
-    // the holder that acquired since. So each holder releases exactly once (a job's
-    // last resort is guarded by the flag of its done signal), and the token protects
-    // nothing beyond the epoch.
-    static constexpr uint64_t k_dispatch_busy = 1;
-    // The wait-free reset()/dispatch guarantees assume these 64-bit atomics are
-    // implemented lock-free; a target where they are not would silently reintroduce
-    // locks into [[clang::nonblocking]] paths — fail the build loudly instead.
-    static_assert(std::atomic<uint64_t>::is_always_lock_free,
-                  "anira's wait-free reset/dispatch requires lock-free 64-bit atomics");
-    std::atomic<uint64_t> m_stateful_dispatch_gate{0};  ///< {epoch, busy} dispatch gate; busy while
-                                                        ///< a stateful task of this session is
-                                                        ///< queued or running
-    // Built with no blocks and reserved at prepare for the struct pool
-    // (reserve_pending_dispatch) — a pending entry is always a distinct
-    // ThreadSafeStruct, so the depth is at most m_num_structs — and fed exclusively
-    // through m_dispatch_producer_token, so enqueues never allocate: neither on the
-    // audio thread (real-time safety) nor, on WebAssembly, from a non-main WASM
-    // instance (which must not touch the shared allocator).
-    moodycamel::ConcurrentQueue<std::shared_ptr<ThreadSafeStruct>>
-        m_dispatch_pending;  ///< Prepared-but-not-yet-dispatched stateful
-                             ///< tasks, in submission order
-    // Same single-producer discipline as m_producer_token above: only the
-    // session's driver thread enqueues pending dispatches.
-    moodycamel::ProducerToken m_dispatch_producer_token;  ///< Explicit producer for
-                                                          ///< m_dispatch_pending
+    /// The session's priority on its run list (D15): the C handler's resolved scheduling value
+    /// (anira_handler_get_scheduling), set by the handler before the session's prepare; AUTO's
+    /// value for a Hard handler (capi::k_auto_hard_priority) for a session built without one (a
+    /// 2.x session, a test's). Read by Core::prepare_session alone, which hands it to the actor.
+    int32_t m_priority;
 
-    /** @brief Queue a prepared stateful task awaiting dispatch (called in submission order on the
-     * session's driver thread; allocation-free). If the pending queue rejects the task — which
-     * the reservation for the struct pool makes unreachable — it is completed with zeroed output
-     * instead. */
-    void enqueue_pending_dispatch(std::shared_ptr<ThreadSafeStruct> thread_safe_struct);
-    /** @brief prepare's step for a gated session, after force_reset_dispatch_chain(): gives
-     * m_dispatch_producer_token the blocks for every struct of the pool at once (one allocating
-     * enqueue_bulk of placeholders, QueueCapacity.h), then takes the placeholders back. Holds
-     * the gate meanwhile: the gate holder is the pending queue's only consumer, so nobody else
-     * pops a placeholder (an empty struct pointer) or reuses a block before the ring holds
-     * them all. Blocking (would wait out a gate holder in 50us steps) and allocating —
-     * control thread only.
-     * @throws std::bad_alloc when the blocks cannot be allocated */
-    void reserve_pending_dispatch() ANIRA_BLOCKING;
-    /** @brief Claim the next stateful task to dispatch, or nullptr if one is already in flight or
-     * none are pending. Pending entries whose dispatch generation is stale (a wait-free reset
-     * bumped m_generation after they were prepared) are returned straight to the free pool and
-     * skipped: they were never handed to a worker, so the gate-holder owns them exclusively. The
-     * returned struct carries the gate token in m_dispatch_epoch, which the holder must pass back
-     * to release_dispatch(). */
-    std::shared_ptr<ThreadSafeStruct> try_acquire_next_dispatch();
-    /** @brief Mark the in-flight stateful task finished, allowing the next to be dispatched.
-     * Epoch-checked: a token from before a force_reset_dispatch_chain() fails silently. While
-     * the session runs, the caller owes the pending queue a look behind this call (a call of
-     * try_acquire_next_dispatch(), repeated until a task is dispatched or none is pending):
-     * the invariant is spelled out there, with the releases that owe none. */
-    void release_dispatch(uint64_t token);
-    /** @brief Wait-free reset kick for the stateful dispatch chain (driver thread only, called
-     * right after the generation bump): if no task is in flight, acquires the gate, returns every
-     * pending entry to the free pool (all are stale — same driver thread, so nothing fresh can
-     * have been prepared since the bump) and releases. Never enqueues, so the reset path stays
-     * free of queue/semaphore/logging syscalls. If a task is in flight, does nothing: the worker
-     * filters the stale prefix at its next task boundary. */
-    void discard_pending_dispatches();
-    /** @brief Quiescent-only (a drain has run; no task of this session is queued or running,
-     * and nothing holds the gate: the drain counts every job from before its enqueue, so no
-     * worker is left that it did not see): opens a new dispatch epoch on a free gate (so any
-     * release carrying a pre-reset token is inert, whatever the interleaving), waiting out a
-     * holder should there be one, then flushes the pending queue. Blocking (sleeps in 50us
-     * steps while the gate is held) — called only from prepare(), never from a real-time
-     * path. */
-    void force_reset_dispatch_chain() ANIRA_BLOCKING;
+    /// The session's scheduling class (D15): ANIRA_THREAD_REALTIME (every Hard session, an Async
+    /// REALTIME handler's) on the REALTIME run list, ANIRA_THREAD_NORMAL (an Async NORMAL
+    /// handler's) on the NORMAL list. Set by Core::create_session before the lock that registers
+    /// the session publishes it, and never again: the plain reads of push_job (any thread, an
+    /// audio thread included), the inference threads, release_session and the reserve's Warning
+    /// rely on that.
+    uint32_t m_work_class = ANIRA_THREAD_REALTIME;
+    /// A NORMAL session's nice value, its fair-share weight's (Actor::weight_of_nice): set by the
+    /// handler before the session's prepare, read by Core::prepare_session.
+    int32_t m_nice = 0;
+
+    /// Whether the session's prepare ran its part on the inference threads (Core::prepare_session
+    /// sets it under the lifecycle lock, before the groups' start re-reads the reserve's Warning,
+    /// and nothing clears it: the release unregisters the session in the same critical section):
+    /// the reserve's facts read an Async session from then on
+    /// (Core::async_on_realtime_threads_locked). Under the lifecycle lock.
+    bool m_prepared_on_threads = false;
+
     /** @brief Complete a task without running inference: zero its output tensors and signal
-     * completion. Used when the global queue rejects a task, so the dropped inference still
-     * yields (silent) output at its correct stream position and the struct is freed normally.
+     * completion. Used when a chunk is dropped (its ring had no room, its session is being
+     * released, a reset made it stale) or passed over (ThreadSafeStruct::m_undeliverable: its
+     * block already missed), so the chunk still yields (silent) output at its correct stream
+     * position and the struct is freed normally.
      * The chunk stops counting on its plan slot ahead of the signal
      * (ThreadSafeStruct::leave_slot), unless an inference thread's job took the slot off it
      * before (a session momentarily uninitialized, the last resort): that job gives the count
-     * back at its end. Does not throw, so the release of the dispatch gate that follows a
-     * dropped task always runs. */
+     * back at its end. Does not throw. */
     void complete_with_zeros(const std::shared_ptr<ThreadSafeStruct>& thread_safe_struct) noexcept;
 
     /**
-     * @brief The struct a hybrid ticket names, while it holds the ticket's formation unclaimed:
-     * what an inference thread may claim for the ticket (InferenceThread::serve_ticket)
+     * @brief The struct a hybrid call's offer names, while it holds the offer's formation
+     * unclaimed: what an inference thread may claim for the offer (scheduler::RunList::take)
      *
      * The struct at `entry` of the pool, when the session runs (m_initialized: its pool stays as
-     * it is while the ticket counts on the session, since a prepare rebuilds the pool only behind
-     * a drain that waits for the count) and its completion word is UNCLAIMED with the claim
+     * it is while the session is on the run list, since a prepare rebuilds the pool only after it
+     * took the session out of the list) and its completion word is UNCLAIMED with the claim
      * sequence `sequence` (CompletionWord::unclaimed). Reads the word alone, nothing else of the
      * struct, which may be the driver thread's.
      *
@@ -1146,47 +1135,51 @@ public:
      * @return The struct, or nullptr: the session does not run, or the struct holds no unclaimed
      * chunk of that formation (claimed already, collected, or formed anew)
      */
-    ThreadSafeStruct* ticket_chunk(uint32_t entry, uint32_t sequence) const noexcept;
+    ThreadSafeStruct* offer_chunk(uint32_t entry, uint32_t sequence) const noexcept;
 
+    /// What an inference thread's claim of an offered chunk came to (claim_offer()).
+    enum class OfferClaim : uint8_t {
+        Lost,     ///< the chunk is claimed already, or its struct holds another formation
+        Claimed,  ///< the chunk is the inference threads' to run on the offer's model
+        Wrapped,  ///< claimed, but of a later formation on another plan: completed as zeros
+    };
+
+    /**
+     * @brief An inference thread claims the chunk the offer at `entry` names, for the model
+     * whose instance its pick claimed
+     *
+     * One compare-and-swap of the struct's completion word from the formation's UNCLAIMED word
+     * (CompletionWord::claim_for_pool), whose acquire makes the formation's stamps the claimer's
+     * to read. The claim names the formation by its 24-bit sequence alone, which wraps: a chunk
+     * of a later formation whose plan's shared model is not `model` is not run on it. It is a
+     * dropped hop (ANIRA_ERROR_CAPACITY on the handler's latch) and completes as zeros at its
+     * stream position here, inside the pick, while `model` is still protected by the pick's read
+     * section of the run list. Inference thread, inside a pick.
+     *
+     * @param entry The struct's index in the pool
+     * @param sequence The formation's claim sequence the offer carries
+     * @param model The model whose shared instance the pick claimed for the offer
+     */
+    OfferClaim claim_offer(uint32_t entry, uint32_t sequence, const engine::Loaded* model) noexcept;
+
+    /// The C handler the session is made for (its playing session, or the session an add builds
+    /// for its variant), nullptr for a session built without one (a test's): what a control
+    /// entry of a handler compares the sessions of the calling thread's chunks with
+    /// (ChunkMark::runs_chunk_of). Never dereferenced by the session.
+    const anira_handler* const m_handler;
     capi::ProcessorRunner& m_processor;  ///< The handler's processor runner: the four phases of
                                          ///< every chunk, and the port vectors of the rings
     /// The model's own latency of every output, in samples of its stream: the largest over the
     /// handler's variants (VariantBounds::m_internal_latency), one entry per output tensor.
     const std::vector<size_t> m_internal_latency;
-    const capi::Derived& m_derived;    ///< The form of the stream: what the validator derived
-                                       ///< for the handler's variants under the contract
-    const capi::HardContract& m_hard;  ///< The Hard half of the contract of the prepare
+    const capi::Derived& m_derived;  ///< The form of the stream: what the validator derived
+                                     ///< for the handler's variants under the contract
     /// The instance count (Core::create_session: 1 for a stateful session and for an inline one,
     /// k = 1 + the count the variants declare for a hybrid one, the driver thread's executor
     /// beside the shared slots, else the count the variants declare; ANIRA_INSTANCES_AUTO
     /// resolved and the declared count clamped to the pool): the count the session is sized for
-    /// (LatencyCalculator's n), and the pending dispatch queue of a gated session is sized by
-    /// it.
+    /// (LatencyCalculator's n under a Hard contract, the chunk pool's size without one).
     const uint32_t m_num_instances;
-    /// The inference time the next prepare() sizes the session for, in ms (LatencyCalculator's
-    /// T): the contract's explicit budget from the construction on; a 3.x handler sets it before
-    /// each prepare (one clock step for its warm-up pass under a MEASURED budget, then the
-    /// slowest plan's figure). The contract keeps what the user set. Control thread only, while
-    /// no chunk of the session exists.
-    double m_budget_ms;
-    /// The wait strategy of the pool when the session was created, the one m_pickup_margin_ms was
-    /// taken for (Core::create_session, scheduler::InferenceThread::worst_pickup): the core's, or
-    /// the creating context's for the core's first user. Recorded for every session, an inline
-    /// one too, whose margin is 0 whatever the strategy; the margins of the two strategies are
-    /// equal on most platforms, so this is what tells them apart. Control thread only, as
-    /// m_budget_ms.
-    anira_wait_strategy m_pickup_wait = ANIRA_WAIT_SPIN_BACKOFF;
-    /// The pickup margin prepare() sizes the session for beside m_budget_ms, in ms
-    /// (Core::create_session): for a session whose inferences the inference threads run (worker,
-    /// a stateful one included, and hybrid; capi::uses_inference_threads) the longest an idle
-    /// inference thread takes to pick up a job or a ticket under the pool's wait strategy
-    /// (m_pickup_wait, scheduler::InferenceThread::worst_pickup), the same where the host lends the
-    /// pool its threads; 0 for an inline session. A delay of a job's start, not part of its
-    /// inference time: the latency counts it once per call (LatencyCalculator's pickup, beside its
-    /// T, m_budget_ms), since an inference thread that picks up from idle starts its job the margin
-    /// late and one that is busy starts its next at once, and it moves no real-time verdict of the
-    /// stream and no feasibility. Control thread only, as m_budget_ms.
-    double m_pickup_margin_ms = 0.0;
 
     RtLatch m_rt_own;  ///< The session's own real-time latch: what m_rt points at when the
                        ///< constructor received no latch (a 2.x session); nothing reads its
@@ -1196,53 +1189,17 @@ public:
                        ///< thread): the 3.x handler's own (anira_handler_rt_error reads it),
                        ///< else &m_rt_own. Set by the constructor and published by the
                        ///< lifecycle lock that registers the session; never null
-    // What every ring of this session points at (anira_ring::owner), set by prepare(): m_rt,
-    // and the name of the processor a 3.x handler's chain is running on the driver thread.
-    RingOwner m_ring_owner;
 
-#if defined(_WIN32)
-    /// Windows: the timer a driver_wait ANIRA_WAIT_SPIN_BACKOFF wait of this session sleeps on
-    /// (Core::wait_for_chunk makes it the waiting thread's for the wait,
-    /// src/utils/HighResolutionTimer.h), so that its sleeps end close to their time instead of
-    /// on the system's 15.6 ms tick. Made with the session, off every call path: the driver
-    /// thread is the host's, which anira cannot give a timer at its start. One waiter per
-    /// session at a time, by contract: the driver entries exclude each other, the warm-up pass
-    /// runs inside the prepare, and an add warms up on a build session of its own, with its own
-    /// timer.
-    detail::HighResolutionTimer m_driver_timer;
-#endif
+    size_t m_num_structs = 0;  ///< Number of allocated thread-safe structures: the Hard stream's
+                               ///< count (HardStream::prepare: twice the steady-state bound of
+                               ///< LatencyCalculator::get_num_structs(), so that the inferences a
+                               ///< wait-free reset() strands until their workers finish never
+                               ///< starve the fresh schedule), else m_num_instances (for testing
+                               ///< access)
 
-    // Written by InferenceManager::set_non_realtime() -- typically from a control/UI
-    // thread, e.g. a host toggling offline bounce/render mode -- and read on the
-    // driver thread inside Core::collect_next(). A plain bool would be a
-    // data race between those two threads, so this needs real synchronization.
-    std::atomic<bool> m_is_non_real_time{false};  ///< True forces every collection to
-                                                  ///< block until each pending inference
-                                                  ///< completes, ignoring the driver ratio
-                                                  ///< and any deadline, trading real-time
-                                                  ///< safety for complete, deterministic
-                                                  ///< output (see Core::collect_next).
-
-    std::vector<unsigned int> m_latency;  ///< Calculated latency values for each output tensor in
-                                          ///< samples, index-aligned with the output tensor list;
-                                          ///< 0 for non-streamable outputs
-    LatencyCalculator::Rational m_block_hops;  ///< The host block in hops, rho = host_block_max / R
-                                               ///< (LatencyCalculator::get_block_hops), set by
-                                               ///< prepare(): what a host block may carry on a
-                                               ///< Streamed slot (LatencyCalculator::
-                                               ///< block_samples)
-    bool m_input_driven = true;  ///< True if any input tensor is streamable: inference is
-                                 ///< triggered by arriving input samples. False for a generator
-                                 ///< (no streamable input), whose inference is triggered by
-                                 ///< output demand (see m_pending_pull_samples).
-    size_t m_num_structs = 0;    ///< Number of allocated thread-safe structures: twice the
-                                 ///< steady-state bound of LatencyCalculator::get_num_structs(), so
-                                 ///< that the inferences a wait-free reset() strands until their
-                                 ///< workers finish never starve the fresh schedule (for testing
-                                 ///< access)
-    std::vector<size_t> m_send_buffer_size;     ///< Calculated send ring sizes (for testing access)
-    std::vector<size_t> m_receive_buffer_size;  ///< Calculated receive ring sizes (for testing
-                                                ///< access)
+    /// The model's own latency of an output, in samples of its stream (the spec's latency, the
+    /// largest over the variants: m_internal_latency).
+    size_t output_model_latency(size_t slot) const noexcept;
 
 private:
     /// The id strings of intern_id(): node-based, so a stored string never moves.
@@ -1258,6 +1215,8 @@ private:
     /// The entries of the table published last (its indices, the empty ones included): what
     /// select_plan checks an index against, from any thread. Stored by publish_plans().
     std::atomic<uint32_t> m_num_published_plans{0};
+    /// The free chunks of an Async session's pool (claim_job_chunk()).
+    std::atomic<uint32_t> m_free_job_chunks{0};
 
     /// The stamp itself: the index and, for a slot, the count and the copies of what the slot
     /// reports; no slot, variant 0 and no backend for NULL. The caller holds the chunk.
@@ -1265,96 +1224,19 @@ private:
                            uint32_t plan,
                            PlanSlot* slot) noexcept ANIRA_NONBLOCKING;
 
-    /**
-     * @brief Whether any input tensor is streamable
-     *
-     * @return True if at least one input has a non-zero preprocess_input_size
-     */
-    bool has_streamable_input() const;
-
-    /// The model's own latency of an output, in samples of its stream (the spec's latency, the
-    /// largest over the variants: m_internal_latency).
-    size_t output_model_latency(size_t slot) const noexcept;
+    /// The session's Hard stream (HardStream): made by the constructor when it is given a Hard
+    /// half, null for a session built without one. Owned here; the stream refers back to the
+    /// session.
+    std::unique_ptr<HardStream> m_hard_stream;
+    /// The session's job table (install_jobs()), null for a session that is no Async one.
+    /// Declared behind the plan table, whose reader slots for submits it holds.
+    std::unique_ptr<scheduler::JobTable> m_jobs;
 
 #if DOXYGEN
     // Since Doxygen does not find classes structures nested in std::shared_ptr
     ThreadSafeStruct* __doxygen_force_0;  ///< Placeholder for Doxygen documentation
 #endif
 };
-
-/**
- * @brief Data structure for passing inference requests between threads
- *
- * The InferenceData struct encapsulates all information needed to perform
- * an inference operation, including the session context and the specific
- * thread-safe data structure containing the input/output buffers.
- *
- * This structure is designed for efficient passing through lock-free
- * concurrent queues and enables decoupled processing between audio
- * threads and inference threads.
- *
- * Three kinds travel through the queue (m_kind, which its producer names): a job (a chunk,
- * m_thread_safe_struct), a placeholder of a session's reservation (neither a chunk nor a ticket:
- * Core::reserve_inference_capacity), and a hybrid session's ticket (m_ticket: Core::run_batch),
- * which names a chunk by its entry and claim sequence without holding it, so that nothing reads
- * the chunk before an inference thread's claim made it its own (CompletionWord::claim_for_pool).
- *
- * @note This struct uses shared pointers to ensure safe memory management
- *       across multiple threads and to avoid data copying overhead.
- */
-struct InferenceData {
-    /// What an item of the inference queue is: what its producer enqueued it as.
-    enum class Kind : uint8_t {
-        Placeholder,  ///< a slot of a session's reservation: nothing to run, a count to give back
-        Job,          ///< a chunk to run (m_thread_safe_struct)
-        Ticket,       ///< a hybrid session's ticket (m_ticket): a chunk named, not held
-    };
-
-    /**
-     * @brief What a hybrid session's ticket names: one chunk of a call that the driver thread
-     * shares with the inference threads (Core::run_batch)
-     *
-     * A ticket holds no chunk: an inference thread that dequeues it claims the chunk through the
-     * claim sequence (CompletionWord::claim_for_pool) and reads it only then. It carries the
-     * chunk's plan slot, on which it counts from its enqueue until it is served or dropped
-     * (PlanSlot::retain_chunk, release_chunk), so that the slot's model and wait list may be
-     * read before the claim (whether a shared slot is free) and a removal of the plan waits for
-     * the ticket; and, like every job, a count on its session's active inferences.
-     */
-    struct Ticket {
-        SessionElement::PlanSlot* m_slot = nullptr;  ///< the chunk's plan slot
-        uint32_t m_entry = 0;     ///< the chunk's struct (ThreadSafeStruct::m_entry)
-        uint32_t m_sequence = 0;  ///< its formation's claim sequence
-    };
-
-    std::shared_ptr<SessionElement> m_session;  ///< Shared pointer to the session that owns this
-                                                ///< inference request
-    std::shared_ptr<SessionElement::ThreadSafeStruct> m_thread_safe_struct;  ///< Shared pointer to
-                                                                             ///< the thread-safe
-                                                                             ///< data structure
-                                                                             ///< containing buffers
-                                                                             ///< and
-                                                                             ///< synchronization
-    Ticket m_ticket;                  ///< A ticket's chunk (Kind::Ticket alone)
-    Kind m_kind = Kind::Placeholder;  ///< What this item is
-};
-
-/**
- * @brief Queue type used for passing InferenceData to the inference threads
- *
- * A moodycamel::ConcurrentQueue whose jobs a detail::NativeSemaphore counts natively
- * (detail::JobQueue, #302), so that an idle inference thread under ANIRA_WAIT_BLOCKING sleeps
- * on the semaphore until a job comes, after the backoff schedule's spin (detail::spin_then_block).
- * Every enqueue adds one unit per job at once, and a call that enqueues wakes once for all of its
- * jobs: an atomic add and a load while no thread sleeps there, which under
- * ANIRA_WAIT_SPIN_BACKOFF none ever does; one wake, a system call on the producer's thread (on
- * Apple platforms one semaphore_signal per thread woken), when one sleeps.
- *
- * On WebAssembly the queue has no count: the pool's threads are Wasm Workers on the module's
- * shared memory, and an idle Worker parks on the core's wake word (memory.atomic.wait32,
- * notified by every enqueue) instead of a semaphore, under either wait strategy.
- */
-using InferenceQueue = detail::JobQueue<InferenceData>;
 
 }  // namespace anira
 

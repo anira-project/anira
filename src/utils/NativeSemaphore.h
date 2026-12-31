@@ -50,7 +50,7 @@
  * Apple platforms one semaphore_signal per sleeper), and only when a waiter is registered:
  * without one it is an atomic add and a load, no lock and no system call. A producer of several
  * units in a row adds each at once and owes one wake for all of them (add(), then wake()): the
- * job queue's driver thread, which forms several jobs in one call. Nothing spins on another
+ * driver thread on the run list, which pushes several chunks in one call. Nothing spins on another
  * thread's progress: a waiter that gives up at its deadline leaves without waiting for a release
  * in flight.
  *
@@ -64,9 +64,9 @@
  * which on Windows is one for every waiter. Linux keeps either deadline alike.
  *
  * The wake is a system call on the releasing thread, inside RealtimeSanitizer's scope here: the
- * one release a real-time thread makes to a sleeper (the driver thread posting jobs for an
- * inference thread asleep on the job queue, under the pool's ANIRA_WAIT_BLOCKING) leaves the
- * scope around that wake alone, in the job queue (JobQueue.h).
+ * one release a real-time thread makes to a sleeper (the driver thread posting chunks for an
+ * inference thread asleep on the run list, under the pool's ANIRA_WAIT_BLOCKING) leaves the
+ * scope around that wake alone, in the run list (scheduler::RunList::wake).
  *
  * Why no wake is lost: the release's add to the count and its later load of m_waiters, and the
  * waiter's add to m_waiters and its load of the count, are sequentially consistent, so of the
@@ -98,7 +98,7 @@
  * Lifetime: release() reads m_waiters, and may wake a sleeper, after it published the count, so
  * the releasing thread keeps the semaphore alive until release() returns, as for
  * std::counting_semaphore. A chunk's completer does: its job holds the session, and with it the
- * chunk's struct. So does the job queue's producer: the queue lives as long as the core.
+ * chunk's struct. So does the run list's poster: the list lives as long as the core.
  */
 #ifndef ANIRA_UTILS_NATIVESEMAPHORE_H
 #define ANIRA_UTILS_NATIVESEMAPHORE_H
@@ -270,7 +270,7 @@ private:
     void* m_semaphore = nullptr;  ///< the kernel semaphore (a HANDLE)
     /// The timer of the tight timed sleeps. One per semaphore: the semaphore of a chunk has one
     /// waiter, its session's driver thread; several waiters stay correct, each sleeping again
-    /// after a return its own deadline did not cause. The job queue's waiters, many, wait loose
+    /// after a return its own deadline did not cause. The run list's waiters, many, wait loose
     /// and never arm it.
     HighResolutionTimer m_timer;
 };
@@ -385,6 +385,22 @@ public:
     /// one asleep sleeps on until the wake() the caller owes for its adds.
     void add(uint32_t count) noexcept { m_count.fetch_add(count, std::memory_order::seq_cst); }
 
+    /// add() of one unit unless the count holds `cap` already (a compare-and-swap loop,
+    /// sequentially consistent as add()): whether it added one. A refusal stores nothing: the
+    /// units counted are taken by sequentially consistent takes behind its load (take()).
+    [[nodiscard]] bool add_one_below(uint32_t cap) noexcept {
+        uint32_t count = m_count.load(std::memory_order::seq_cst);
+        while (count < cap) {
+            if (m_count.compare_exchange_weak(count,
+                                              count + 1,
+                                              std::memory_order::seq_cst,
+                                              std::memory_order::seq_cst)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     /// The wake owed for `count` units added (add()) since the caller's last wake: as many
     /// sleeping waiters as that, at most as many as are registered, in one call into the kernel
     /// (on Apple platforms one semaphore_signal per sleeper woken), and none without a
@@ -418,6 +434,10 @@ public:
         return wait_for_unit(&until, accuracy);
     }
 
+    /// How many units are counted now, posted and not taken (a test seam).
+    [[nodiscard]] uint32_t count() const noexcept {
+        return m_count.load(std::memory_order::seq_cst);
+    }
     /// How many waiters are registered (a test seam).
     [[nodiscard]] uint32_t waiters() const noexcept {
         return m_waiters.load(std::memory_order::seq_cst);
@@ -434,9 +454,16 @@ private:
     bool take(std::memory_order load_order) noexcept {
         uint32_t count = m_count.load(load_order);
         while (count != 0) {
+            // Sequentially consistent: a post refused at its cap (add_one_below()) stores
+            // nothing, so the taker does not synchronize with it. A take whose write comes
+            // behind the refuser's load of the count in the count's order (one of the units that
+            // load counted, or a later one) follows that load in the single total order, and so
+            // do the taker's loads behind it: they see what the refuser's look saw, as long as
+            // the release before the look and every load of the look and of the taker's scan are
+            // sequentially consistent too (the run list's units, RunList.h: the pairs).
             if (m_count.compare_exchange_weak(count,
                                               count - 1,
-                                              std::memory_order::acquire,
+                                              std::memory_order::seq_cst,
                                               std::memory_order::relaxed)) {
                 return true;
             }

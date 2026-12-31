@@ -371,7 +371,7 @@ export const anira_engine_ctx = {
     num_outputs: { offset: 12, size: 4 },
     ticket: { offset: 16, size: 4 },
     flags: { offset: 20, size: 4 },
-    reserved0: { offset: 24, size: 4 },
+    sequence: { offset: 24, size: 4 },
     reserved1: { offset: 28, size: 4 },
     inputs: { offset: 32, size: 8, ptr: true },
     outputs: { offset: 40, size: 8, ptr: true },

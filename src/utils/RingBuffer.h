@@ -21,7 +21,7 @@ struct RtLatch;
  *
  * The C ring accessors of `abi/processor.h` receive an `anira_ring*` and nothing else, yet a
  * refused call has to land in `anira_handler_rt_error`. Every ring of a prepared session
- * therefore points at the session's one RingOwner (SessionElement::m_ring_owner). A ring built
+ * therefore points at the session's one RingOwner (HardStream::m_ring_owner). A ring built
  * outside a session has none and records nothing.
  */
 struct RingOwner {
@@ -149,8 +149,8 @@ public:
             m_storage);
     }
 
-    // ---- What a session tells its rings (SessionElement::prepare); a ring built elsewhere has
-    // a hop of 0 and no owner. ------------------------------------------------------------------
+    // ---- What a session's Hard stream tells its rings (HardStream::prepare); a ring built
+    // elsewhere has a hop of 0 and no owner. ----------------------------------------------------
 
     /// Sets the hop (the elements per channel one inference consumes from, or produces into,
     /// this ring) and the owning session's RingOwner.
@@ -159,9 +159,15 @@ public:
         m_owner = owner;
     }
 
+    /// Sets the hop of the chunk whose phase moves this ring next: the processor runner, ahead of
+    /// each pre_process (input rings) and post_process (output rings), the slot's hop under the
+    /// chunk's anchor hop (D22, SessionElement::input_hop_at). Driver thread only.
+    void set_hop(size_t hop) noexcept { m_hop = hop; }
+
     /// Elements per channel one inference moves through this ring: what the default processor
-    /// bodies pop or push, and what the processor runner's count check expects. 0 outside a
-    /// session.
+    /// bodies pop or push, and what the processor runner's count check expects; the hop of the
+    /// chunk whose phase moves the ring (set_hop), the one prepare set until a chunk's. 0 outside
+    /// a session.
     [[nodiscard]] size_t hop() const noexcept { return m_hop; }
 
     /// The owning session's RingOwner, nullptr outside a session.

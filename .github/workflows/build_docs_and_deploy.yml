@@ -45,6 +45,19 @@ jobs:
           BUILD_TYPE: Release
           CMAKE_BUILD_ARGS: "-DBUILD_SHARED_LIBS=ON -DANIRA_WITH_DOCS=ON"
           TARGETS: "sphinx-docs"
+      # Every docs warning fails the job but one: anira_memory_handle's duplicate `buffer` (two
+      # lines), which Doxygen's flattening of the union's anonymous arms gives until the arms are
+      # named (left for M4, #392).
+      - name: no docs warnings but the known one
+        run: |
+          log=build/docs/sphinx/warnings.log
+          test -f "$log" || { echo "::error::$log is missing"; exit 1; }
+          known='api/union/unionanira__memory__handle.rst:4: WARNING: Duplicate C++ declaration, also defined at api/union/unionanira__memory__handle:4.'
+          known_detail="Declaration is '.. cpp:member:: void * buffer'. [duplicate_declaration.cpp]"
+          if grep -v -F -e "$known" -e "$known_detail" "$log" | grep .; then
+            echo "::error::the docs build warns (above)"
+            exit 1
+          fi
       - name: upload docs
         uses: actions/upload-pages-artifact@v3
         with:

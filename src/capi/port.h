@@ -55,8 +55,9 @@
  *   the driving thread from running. On the driving thread (the Hard entries and the chain
  *   run there) nothing retries.
  *
- * The State value has no latch: only the inference thread touches its two buffers, under the
- * session's dispatch gate (a pair makes the session exclusive), except at prepare, which zeroes
+ * The State value has no latch: only the inference thread touches its two buffers, one chunk at
+ * a time under the run list's hold of the session (a pair makes the session exclusive), except
+ * at prepare, which zeroes
  * them while no chunk exists, and a white-box reader at quiescence. An engine binds them as
  * plain memory: the read buffer is the model's State input of an inference and the write
  * buffer its State output, and a successful inference flips the two, so the state moves by
@@ -509,7 +510,7 @@ struct StreamPort {
     /// sized for. 0 before prepare.
     size_t m_max_samples = 0;
     /// The slot's ring: the port's for the handler's life, sized and re-initialised in place by
-    /// every session prepare (SessionElement::prepare), so its address never changes; empty
+    /// every session prepare (HardStream::prepare), so its address never changes; empty
     /// (no channel) before the first prepare. Mutable: the stream moves through it while the
     /// port itself (its arm, its fields) stays what prepare made it, so a const view of the
     /// ports (a processor frame's) still hands out the ring.
@@ -650,8 +651,8 @@ private:
 /// over at zeros). The OUTPUT half holds no value: its `m_partner`
 /// names the input slot whose write buffer it is bound to. On both halves `m_partner` is the
 /// slot of the other half, on the other side. Constructed in place (the ports name the
-/// buffers). The value and the generation are the inference thread's, under the session's
-/// dispatch gate (a pair makes the session exclusive), except at prepare, which zeroes them
+/// buffers). The value and the generation are the inference thread's, under the run list's hold
+/// of the session (a pair makes the session exclusive), except at prepare, which zeroes them
 /// while no chunk exists, and a white-box reader at quiescence.
 struct StatePort {
     /// The input half: the two buffers, all-zero bits, in `shape` and `dtype` (the spec's).
@@ -666,7 +667,7 @@ struct StatePort {
     std::optional<StateSlot> m_value;  ///< engaged on the input half only
     uint32_t m_partner = 0;            ///< the slot of the other half, on the other side
     /// The generation the value was last bound under; k_no_generation after prepare. Plain
-    /// field: the inference thread's, under the dispatch gate, like the value.
+    /// field: the inference thread's, under the run list's hold, like the value.
     uint64_t m_generation = k_no_generation;
     /// The state epoch the value was last bound under (SessionElement::m_state_epoch as the
     /// chunk carried it), adopted with the generation. The inference thread's, like it.
@@ -685,7 +686,7 @@ using Port = std::variant<StreamPort, StaticPort, StatePort, BufferPort>;
 /// list of that side. Made once, with its count, by anira_handler_create (which then sets each
 /// arm by the spec's role), and never resized, copied or moved: no port moves for the handler's
 /// life, so neither does the ring of a stream port or the value of a static or a state port,
-/// whose addresses the session (SessionElement::send_ring / receive_ring), the processor runner
+/// whose addresses the session (HardStream::send_ring / receive_ring), the processor runner
 /// and every processor frame hold across calls. The guarantee is the type's: nothing here
 /// resizes.
 class Ports {

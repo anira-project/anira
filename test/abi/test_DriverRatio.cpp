@@ -33,6 +33,7 @@
 #include "../support/log_record_collector.h"
 #include "float_face.h"
 #include "handler_support.h"
+#include "scheduler/HardStream.h"
 #include "scheduler/InferenceManager.h"
 #include "scheduler/SessionElement.h"
 #include "utils/Logger.h"
@@ -205,7 +206,7 @@ TEST(AbiDriverRatio, PrepareResolvesAutoToZeroUnderWorker) {
 }
 
 TEST(AbiDriverRatio, TheCxxHandlerAnswersTheResolvedRatio) {
-    anira::Context context(anira::ContextConfig{}.threads(2).log_level(ANIRA_LOG_ERROR));
+    anira::Context context(anira::ContextConfig{}.realtime_threads(2).log_level(ANIRA_LOG_ERROR));
     const anira::ModelConfig model = mono_stream_model();
     anira::Pipeline pipe;
     anira_test::add_passthrough(pipe.native());
@@ -520,7 +521,7 @@ TEST(AbiDriverRatio, ACallThatRequestsNoStreamedOutputNeverWaits) {
     EXPECT_LT(Clock::now() - start, std::chrono::seconds(5)) << "none of them waited";
     EXPECT_EQ(semaphore_waits(session), 0U);
     EXPECT_EQ(rig.ratio_waits(), 0U) << "none took the ratio's wait";
-    EXPECT_EQ(session.m_time_stamps.size(), 2U) << "both chunks still in flight";
+    EXPECT_EQ(session.hard_stream().m_time_stamps.size(), 2U) << "both chunks still in flight";
     rig.m_gate.m_open.store(true);
     ASSERT_TRUE(settle(session));
     // The pop that requests the stream collects them, in order: the latency is 0.
@@ -681,11 +682,15 @@ TEST(AbiDriverRatio, AnInputDrivenPopWaitsTheShareOfTheLastPushedBlock) {
 TEST(AbiDriverRatio, TheOrdinaryEntryWaitsForAHostThreadLentThroughExecute) {
     const RatioRig rig(k_slow_rate, 5.0, 1.0, /*threads=*/0);
     ASSERT_NE(rig.m_session, nullptr);
-    ASSERT_EQ(anira_num_inference_threads(), 0U);
+    ASSERT_EQ(anira_num_realtime_threads(), 0U);
     ASSERT_EQ(anira_handler_get_latency(rig.h(), 0), 0U);
     anira_inference_thread* thread = nullptr;
     anira_error err = ANIRA_ERROR_INIT;
-    ASSERT_EQ(anira_inference_thread_create(rig.m_context.m_context, &thread, &err), ANIRA_OK)
+    ASSERT_EQ(anira_inference_thread_create(rig.m_context.m_context,
+                                            ANIRA_THREAD_REALTIME,
+                                            &thread,
+                                            &err),
+              ANIRA_OK)
         << err.message;
     std::atomic<bool> pumping{true};
     std::thread pump([&] {
@@ -718,7 +723,7 @@ TEST(AbiDriverRatio, WithoutAnyInferenceThreadTheOrdinaryEntryMissesAtItsDeadlin
                        0.5,
                        /*threads=*/0);
     ASSERT_NE(rig.m_session, nullptr);
-    ASSERT_EQ(anira_num_inference_threads(), 0U);
+    ASSERT_EQ(anira_num_realtime_threads(), 0U);
     ASSERT_EQ(anira_handler_get_latency(rig.h(), 0), 0U) << "the ratio covers the budget";
     const auto start = Clock::now();
     EXPECT_EQ(process(rig.h(), ramp(1)).m_status, ANIRA_MISSED) << "nothing runs the chunk";
@@ -788,7 +793,7 @@ TEST(AbiDriverRatio, ATwinRefusesANegativeTimeoutOtherThanForever) {
                   ANIRA_ERROR_INVALID_ARGUMENT);
         EXPECT_EQ(anira_handler_pop_data_multi_wait(rig.h(), &tensor, 1, &delivered, timeout_ms),
                   ANIRA_ERROR_INVALID_ARGUMENT);
-        EXPECT_TRUE(rig.m_session->m_time_stamps.empty()) << "nothing moved";
+        EXPECT_TRUE(rig.m_session->hard_stream().m_time_stamps.empty()) << "nothing moved";
     }
     anira_handler_reset(rig.h());
     size_t delivered = 0;

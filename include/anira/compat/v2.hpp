@@ -313,7 +313,9 @@ struct LogConfig {
  * anira::ContextConfig when a handler is built (to_context_config). The default thread count is
  * k_threads_auto, the sentinel anira resolves (half the hardware threads, at least 1, on
  * WebAssembly too) where 2.x stored the resolved count: a host that read m_num_threads back to
- * learn the count reads the sentinel.
+ * learn the count reads the sentinel. 2.x's one pool is 3.x's realtime threads: the count and the
+ * wait strategy are theirs (anira_context_config_set_realtime_threads, _set_realtime_idle_wait),
+ * and the normal threads keep their default (they run no 2.x work).
  */
 struct ContextConfig {
     static constexpr unsigned k_threads_auto = ANIRA_THREADS_AUTO;
@@ -325,18 +327,18 @@ struct ContextConfig {
         m_log.m_level = log_level;
     }
 
-    /// The values a loaded context config holds (anira_context_config_threads and
-    /// anira_context_config_log), e.g. one ContextConfig::from_json read from a 2.x document. A
-    /// field the document left out reads anira's default: ANIRA_THREADS_AUTO threads, and the
+    /// The values a loaded context config holds (anira_context_config_realtime_threads,
+    /// anira_context_config_realtime_idle_wait and anira_context_config_log), e.g. one
+    /// ContextConfig::from_json read from a 2.x document. A field the document left out reads
+    /// anira's default: ANIRA_THREADS_AUTO threads, and the
     /// Warning level where 2.x took default_log_level(). The wait strategy a 2.x document leaves
     /// out stays 2.x's SpinBackoff (the upgrade keeps it); a version 3 file that leaves it out
     /// reads the platform's, Blocking natively.
     /// @throws Error{ANIRA_ERROR_INVALID_ARGUMENT} on an empty handle.
     explicit ContextConfig(const anira::ContextConfig& loaded) {
-        uint32_t num_threads = 0;
-        anira_wait_strategy wait = ANIRA_WAIT_SPIN_BACKOFF;
-        anira::detail::check(anira_context_config_threads(loaded.native(), &num_threads, &wait),
-                             "anira_context_config_threads");
+        // A NULL handle answers 0 and FORCE32 here, and the log's read below throws for it.
+        const uint32_t num_threads = anira_context_config_realtime_threads(loaded.native());
+        const anira_wait_strategy wait = anira_context_config_realtime_idle_wait(loaded.native());
         anira_log_desc log = ANIRA_LOG_DESC_INIT;
         anira::detail::check(anira_context_config_log(loaded.native(), &log),
                              "anira_context_config_log");
@@ -358,13 +360,15 @@ struct ContextConfig {
     WaitStrategy m_wait_strategy = WaitStrategy::SpinBackoff;
     LogConfig m_log;
 
-    /// The anira::ContextConfig of these values: the threads with the wait strategy, the log
-    /// level, the drain with its interval and the queue capacity; no sink, no flags, no device.
+    /// The anira::ContextConfig of these values: the realtime threads with the wait strategy as
+    /// their idle wait, the log level, the drain with its interval and the queue capacity; no
+    /// sink, no flags, no device.
     anira::ContextConfig to_context_config() const {
         anira::ContextConfig config;
-        config.threads(m_num_threads,
-                       m_wait_strategy == WaitStrategy::Blocking ? ANIRA_WAIT_BLOCKING
-                                                                 : ANIRA_WAIT_SPIN_BACKOFF);
+        config.realtime_threads(m_num_threads)
+            .realtime_idle_wait(m_wait_strategy == WaitStrategy::Blocking
+                                    ? ANIRA_WAIT_BLOCKING
+                                    : ANIRA_WAIT_SPIN_BACKOFF);
         anira_log_level level = ANIRA_LOG_WARNING;
         switch (m_log.m_level) {
             case LogLevel::Debug: level = ANIRA_LOG_DEBUG; break;
@@ -672,9 +676,9 @@ public:
         static constexpr bool k_session_exclusive_processor = false;
         static constexpr float k_blocking_ratio = 0.F;
         /// Half the hardware threads, at least 1: the count 2.x wrote, and what the shim reads
-        /// back for a model that leaves the count to the pool (the constructors' default,
-        /// ANIRA_INSTANCES_AUTO; the library's default pool has as many threads). A function
-        /// where 2.x had a static member: a header has no out-of-line definition, and an
+        /// back for a model that leaves the count to the realtime threads (the constructors'
+        /// default, ANIRA_INSTANCES_AUTO; the library's default realtime threads are as many). A
+        /// function where 2.x had a static member: a header has no out-of-line definition, and an
         /// inline variable would be bound STB_GNU_UNIQUE by GCC, which pins a plugin in memory.
         static unsigned num_parallel_processors() noexcept {
             const unsigned hardware = std::thread::hardware_concurrency();
@@ -685,6 +689,11 @@ public:
     /// An empty configuration: every getter answers empty, model_config() throws
     /// ANIRA_ERROR_INVALID_STATE.
     InferenceConfig() = default;
+    /// A blocking_ratio above 0 makes process() wait on the audio thread for a block that only
+    /// an inference thread, at a lower priority than the audio thread, can complete: a priority
+    /// inversion by construction (a semaphore or a futex has no owner to inherit the priority),
+    /// bounded by the ratio's share of the block alone. The troubleshooting page's ordering
+    /// rule says where the inference threads run.
     /// @throws Error with the status of the normalisation or of ModelConfig::from_json.
     InferenceConfig(std::vector<ModelData> model_data,
                     std::vector<TensorShape> tensor_shape,
@@ -1972,9 +1981,10 @@ struct Context {
     /// anira_release_core_if_idle: true when the core was freed.
     static bool release_core_if_idle() noexcept { return anira_release_core_if_idle() != 0U; }
     static bool has_core() noexcept { return anira_has_core() != 0U; }
-    /// The size of the core's inference thread pool: 0 until the first handler is prepared
-    /// (the core builds the pool then); the host's own threads are not counted.
-    static unsigned get_num_inference_threads() noexcept { return anira_num_inference_threads(); }
+    /// The size of the core's inference thread pool, 3.x's realtime threads: 0 until the first
+    /// handler is prepared (the core builds the pool then); the host's own threads are not
+    /// counted.
+    static unsigned get_num_inference_threads() noexcept { return anira_num_realtime_threads(); }
     /// anira_drain_log: delivers the queued real-time records to the sinks.
     static size_t drain_log() noexcept { return anira_drain_log(); }
 };
@@ -1998,13 +2008,15 @@ struct Context {
  * do; process under a blocking ratio and pop_data with a deadline wait for their own block alone,
  * from the start of the call (2.x waited for every inference in flight, from after the submit):
  * an inference the block does not need is collected by a later call, its Static output with it,
- * unless it is done by then; every wait spins through the backoff schedule's immediate and paused
+ * unless it is done by then (over a range whose calls collect what they submit, which
+ * allow_smaller_buffers can make, they also wait for the inferences in flight, to the same
+ * deadline); every wait spins through the backoff schedule's immediate and paused
  * looks and then sleeps on the inference's semaphore, the contract's driver_wait default (polling
  * with a backoff on WebAssembly), where 2.x polled without a blocking ratio; set_non_realtime still
  * waits for every inference, and is never refused (a wait without an inference loop fails the call
  * instead, which rt_error() reports); set_inference_backend of a backend without a plan keeps the
- * selection and logs; get_num_inference_threads is the pool size, 0 until the first prepare in the
- * process; every failure is an anira::Error.
+ * selection and logs; get_num_inference_threads is the pool size (the realtime threads), 0 until
+ * the first prepare in the process; every failure is an anira::Error.
  *
  * Real time: reset, get_latency, get_available_samples, set_inference_backend,
  * get_inference_backend and rt_error never wait and carry ANIRA_NONBLOCKING; the process, push and
@@ -2076,15 +2088,16 @@ public:
     }
 
     /// Prepares for the host's stream: the configuration's legacy contract with the host
-    /// blocks (host_block_max m_buffer_size, a fractional one included; host_block_min 1 when
-    /// smaller blocks come, half the block when it is one sample or less), the reference tensor as
-    /// the model's anchor. The settings of the last successful prepare only reset the stream (the
-    /// models stay loaded); other host blocks prepare again and load the models again; another
-    /// reference tensor rebuilds the C handler. The selected backend is applied again. @throws
-    /// Error: ANIRA_ERROR_CONFIG for a block size or rate that is not finite and above 0,
-    /// ANIRA_ERROR_INVALID_ARGUMENT for a reference tensor out of range or not streamable, else the
-    /// status of anira_handler_prepare (a model that does not load, a rule of the configuration);
-    /// the handler is then unprepared.
+    /// blocks (host_block_max m_buffer_size, a fractional one included; when smaller blocks come,
+    /// host_block_min and host_block_quantum one sample of the finest stream, 2.x's grid, or the
+    /// block itself where that is no larger: one sample where the reference is the finest
+    /// stream), the reference tensor as the model's anchor. The settings of the last successful
+    /// prepare only reset the stream (the models stay loaded); other host blocks prepare again and
+    /// load the models again; another reference tensor rebuilds the C handler. The selected backend
+    /// is applied again. @throws Error: ANIRA_ERROR_CONFIG for a block size or rate that is not
+    /// finite and above 0, ANIRA_ERROR_INVALID_ARGUMENT for a reference tensor out of range or not
+    /// streamable, else the status of anira_handler_prepare (a model that does not load, a rule of
+    /// the configuration); the handler is then unprepared.
     void prepare(HostConfig new_audio_config) { prepare_with(new_audio_config, {}); }
     /// prepare() with the stream latency of one output declared (the 2.x custom latency): what
     /// get_latency reports for it and what its receive ring is primed with, in place of the
@@ -2210,7 +2223,9 @@ public:
     /// without a blocking ratio, where 2.x neither waited nor collected; by the contract's
     /// driver_wait natively the backoff schedule's immediate and paused looks, then asleep on the
     /// inference's semaphore): for this block alone,
-    /// not for later inferences in flight (2.x waited for each of them); under set_non_realtime
+    /// not for later inferences in flight (2.x waited for each of them), but over a range whose
+    /// calls collect what they submit also for the inferences in flight, at most until
+    /// wait_until (anira_handler_pop_data_multi_wait); under set_non_realtime
     /// without limit and for every inference, as in 2.x.
     size_t pop_data(float* const* output_data,
                     size_t num_output_samples,
@@ -2293,8 +2308,9 @@ public:
     }
     /// anira_drain_log: delivers the queued real-time records to the sinks.
     size_t drain_log() noexcept { return anira_drain_log(); }
-    /// The size of the core's inference thread pool: 0 until the first handler is prepared.
-    static unsigned get_num_inference_threads() noexcept { return anira_num_inference_threads(); }
+    /// The size of the core's inference thread pool, 3.x's realtime threads: 0 until the first
+    /// handler is prepared.
+    static unsigned get_num_inference_threads() noexcept { return anira_num_realtime_threads(); }
     /// Restarts the stream: the rings, the declared state and rt_error() (anira_handler_reset).
     void reset() noexcept ANIRA_NONBLOCKING { anira_handler_reset(m_handler); }
 
@@ -2454,6 +2470,31 @@ private:
         return std::string(spec.name());
     }
 
+    /// One sample of the finest stream (the largest hop of the processing spec) in elements of the
+    /// reference tensor (`host`'s, else the 2.x default: the first streamable input, else the
+    /// first streamable output): the reference's hop over the largest, 1 where the reference is
+    /// the finest stream.
+    double finest_sample_of(const HostConfig& host) const {
+        const std::vector<size_t>& inputs = m_config.get_preprocess_input_size();
+        const std::vector<size_t>& outputs = m_config.get_postprocess_output_size();
+        size_t finest = 0;
+        for (const size_t hop : inputs) { finest = std::max(finest, hop); }
+        for (const size_t hop : outputs) { finest = std::max(finest, hop); }
+        size_t reference = 0;
+        if (host.m_tensor_index != HostConfig::k_first_streamable) {
+            const std::vector<size_t>& side = host.m_tensor_is_input ? inputs : outputs;
+            if (host.m_tensor_index < side.size()) { reference = side[host.m_tensor_index]; }
+        } else {
+            for (const std::vector<size_t>* side : {&inputs, &outputs}) {
+                for (const size_t hop : *side) {
+                    if (reference == 0 && hop > 0) { reference = hop; }
+                }
+            }
+        }
+        if (reference == 0 || finest == 0) { return 1.0; }
+        return static_cast<double>(reference) / static_cast<double>(finest);
+    }
+
     /// The declared latency of one Streamed output, raised to the model's internal latency with
     /// the 2.x Warning.
     void declare_latency(std::map<std::string, uint32_t>& latencies,
@@ -2511,12 +2552,14 @@ private:
         }
         anira::Hard hard = m_config.hard();
         // The float as it is: the host blocks are doubles, and the latency calculation recovers
-        // the rational the host meant from either. The translation reads only whether
-        // host_block_min is below host_block_max, so a block of one sample or less says that
-        // smaller blocks come with half of itself.
+        // the rational the host meant from either. 2.x's smaller blocks were every whole sample
+        // of the finest stream up to the buffer size, the grid its latency walked from one: that
+        // sample in elements of the reference tensor is both the smallest block and the quantum
+        // of the range, whose blocks every latency figure counts.
         const auto frames = static_cast<double>(block);
         if (host.m_allow_smaller_buffers) {
-            hard.host_block_min = frames > 1.0 ? 1.0 : frames / 2.0;
+            hard.host_block_min = std::min(finest_sample_of(host), frames);
+            hard.host_block_quantum = hard.host_block_min;
         } else {
             hard.host_block_min = frames;
         }

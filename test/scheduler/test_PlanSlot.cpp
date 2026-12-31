@@ -39,8 +39,9 @@
 
 #include "../abi/handler_support.h"
 #include "gtest/gtest.h"
+#include "scheduler/Actor.h"
+#include "scheduler/Core.h"
 #include "scheduler/InferenceManager.h"
-#include "scheduler/InstanceWaitList.h"
 #include "scheduler/SessionElement.h"
 
 using namespace anira;
@@ -245,14 +246,16 @@ struct JoinedBehind {
 };
 
 /// A free chunk of the session's pool taken, stamped with `plan` and the session's generation,
-/// as Core::pre_process forms one, and parked in the exclusive session's pending queue without
-/// a dispatch: the dispatch gate stays free, which a stream reaches only through a race.
-std::shared_ptr<Chunk> park_without_dispatch(SessionElement& session, uint32_t plan) {
+/// as Core::pre_process forms one, and pushed on the session's ring of the run list without a
+/// unit: no thread is woken for it, which a stream reaches only through a race.
+std::shared_ptr<Chunk> push_without_unit(SessionElement& session, uint32_t plan) {
     for (const std::shared_ptr<Chunk>& chunk : session.m_struct_pool) {
         if (!chunk->m_free.exchange(false)) { continue; }
         session.stamp_plan(*chunk, plan);
         chunk->m_dispatch_generation = session.m_generation.load();
-        session.enqueue_pending_dispatch(chunk);
+        if (!session.m_actor.push(scheduler::ChunkRef{.m_entry = chunk->m_entry})) {
+            return nullptr;
+        }
         return chunk;
     }
     return nullptr;
@@ -390,7 +393,7 @@ TEST(PlanSlot, TheCountIsZeroWhileNoChunkIsOut) {
     EXPECT_TRUE(no_chunk_carries_a_slot(*session));
 }
 
-// What a stamped chunk carries, read off a chunk that waits in the inference queue behind the
+// What a stamped chunk carries, read off a chunk that waits on its session's ring behind the
 // one inside the engine (one thread, so nothing touches it): the table's own slot object, and
 // the slot's backend as copies. The chunk inside the engine has no slot any more: its job took
 // it at its start.
@@ -405,11 +408,11 @@ TEST(PlanSlot, AStampedChunkCarriesTheTablesSlotAndACopyOfWhatItReports) {
     rig.process_block();
     ASSERT_TRUE(eventually([&] { return rig.m_a.m_entered.load() == 1; }));
     rig.process_block();
-    EXPECT_EQ(slot->active_chunks(), 2U) << "one inside the engine, one queued";
+    EXPECT_EQ(slot->active_chunks(), 2U) << "one inside the engine, one on the ring";
 
     const OutChunks out = out_chunks(*session);
     EXPECT_EQ(out.m_taken, 1U) << "the job inside the engine took its chunk's slot";
-    ASSERT_EQ(out.m_with_slot.size(), 1U) << "the queued chunk still carries its slot";
+    ASSERT_EQ(out.m_with_slot.size(), 1U) << "the chunk on the ring still carries its slot";
     const Chunk& queued = *out.m_with_slot[0];
     EXPECT_EQ(queued.m_plan, 0U);
     EXPECT_EQ(queued.m_slot, slot.get()) << "the table's slot object, not a copy of it";
@@ -479,38 +482,34 @@ TEST(PlanSlot, ASwitchLeavesTheCountOnTheSlotTheChunkWasStampedWith) {
     EXPECT_EQ(rig.m_b.m_calls.load(), 1);
 }
 
-// A chunk whose model has no free instance waits on the model's wait list: it counts while it
-// waits, until the thread that holds the instance took it and ran it.
-TEST(PlanSlot, AChunkWaitingForAnInstanceCountsUntilItRan) {
+// A chunk whose model has no free instance stays on its session's ring (a thread takes a chunk
+// only with an instance claimed): it counts while it waits there, until the instance is given
+// back and a thread took it and ran it.
+TEST(PlanSlot, AChunkWhoseModelIsBusyCountsOnItsRingUntilItRan) {
     SlotRig rig({.m_instances = 1});
     const std::shared_ptr<SessionElement> session = rig.session();
     ASSERT_NE(session, nullptr);
     ASSERT_GE(session->m_struct_pool.size(), 3U);
     const std::shared_ptr<Slot> slot = rig.slot(0);
-    ASSERT_NE(slot->m_waiting, nullptr);
-    const InstanceWaitList& waiting = *slot->m_waiting;
 
     rig.m_a.m_open.store(false);
     for (int block = 0; block < 3; ++block) { rig.process_block(); }
-    // The chunk that holds the instance enters the engine first: the thread that claimed the
-    // instance may reach process only after the two chunks behind it are parked on the list.
+    // The chunk that holds the instance enters the engine; the two behind it stay on the ring.
     ASSERT_TRUE(eventually([&] { return rig.m_a.m_entered.load() == 1; }));
-    // Settled: one chunk inside the engine and two on the wait list. A thread that parks a chunk
-    // counts once more until it is done with the list, so the count may read high for a moment.
     ASSERT_TRUE(
-        eventually([&] { return waiting.num_waiting() == 2U && slot->active_chunks() == 3U; }));
+        eventually([&] { return session->m_actor.size() == 2U && slot->active_chunks() == 3U; }));
     EXPECT_EQ(rig.m_a.m_entered.load(), 1) << "the closed gate let no second chunk in";
 
     rig.m_a.m_open.store(true);
     ASSERT_TRUE(eventually([&] { return slot->active_chunks() == 0U; }));
-    EXPECT_EQ(rig.m_a.m_calls.load(), 3) << "the waiting chunks ran";
-    EXPECT_EQ(waiting.num_waiting(), 0U);
+    EXPECT_EQ(rig.m_a.m_calls.load(), 3) << "the chunks behind the busy model ran";
+    EXPECT_EQ(session->m_actor.size(), 0U);
 }
 
 // A reset while a chunk is held inside the engine makes the chunks behind it stale: the
 // inference thread skips them without an engine call, and each gives its count back there.
-// Once with the chunks behind it on the model's wait list (two threads, one instance), once in
-// the inference queue (one thread).
+// With two threads and with one: either way the chunks behind wait on the session's ring (one
+// instance).
 TEST(PlanSlot, AStaleChunkAnInferenceThreadSkipsGivesItsCountBack) {
     for (const uint32_t threads : {2U, 1U}) {
         SCOPED_TRACE("threads " + std::to_string(threads));
@@ -525,14 +524,9 @@ TEST(PlanSlot, AStaleChunkAnInferenceThreadSkipsGivesItsCountBack) {
         ASSERT_TRUE(eventually([&] { return rig.m_a.m_entered.load() == 1; }));
         rig.process_block();
         rig.process_block();
-        if (threads > 1) {
-            ASSERT_NE(slot->m_waiting, nullptr);
-            const InstanceWaitList& waiting = *slot->m_waiting;
-            ASSERT_TRUE(eventually(
-                [&] { return waiting.num_waiting() == 2U && slot->active_chunks() == 3U; }));
-        } else {
-            EXPECT_EQ(slot->active_chunks(), 3U) << "one inside the engine, two queued";
-        }
+        ASSERT_TRUE(eventually([&] {
+            return session->m_actor.size() == 2U && slot->active_chunks() == 3U;
+        })) << "one inside the engine, two on the ring";
 
         anira_handler_reset(rig.handler());
         EXPECT_EQ(slot->active_chunks(), 3U) << "a reset waits for nobody and frees no slot";
@@ -582,43 +576,43 @@ TEST(PlanSlot, AFailingEngineGivesTheCountBack) {
     EXPECT_EQ(anira_handler_rt_error(rig.handler()), ANIRA_ERROR_ENGINE);
 }
 
-// An exclusive session parks its chunks in its pending queue behind the one in flight: they
-// count there. A reset while the dispatch gate is held leaves them to the inference thread,
-// which filters the stale ones out at its next task boundary and gives their counts back.
-TEST(PlanSlot, PendingChunksFilteredAsStaleGiveTheirCountsBack) {
+// A stateful session's chunks wait on its ring behind the one in flight: they count there. A
+// reset while a thread holds the session leaves them to the inference threads, which skip the
+// stale ones once the holder lets go and give their counts back.
+TEST(PlanSlot, ChunksBehindAHeldOneSkippedAsStaleGiveTheirCountsBack) {
     SlotRig rig({.m_instances = 1, .m_stateful = true});
     const std::shared_ptr<SessionElement> session = rig.session();
     ASSERT_NE(session, nullptr);
-    ASSERT_TRUE(session->has_dispatch_gate());
+    ASSERT_TRUE(session->one_chunk_at_a_time());
     ASSERT_GE(session->m_struct_pool.size(), 3U);
     const std::shared_ptr<Slot> slot = rig.slot(0);
 
     rig.m_a.m_open.store(false);
     for (int block = 0; block < 3; ++block) { rig.process_block(); }
     ASSERT_TRUE(eventually([&] { return rig.m_a.m_entered.load() == 1; }));
-    EXPECT_EQ(slot->active_chunks(), 3U) << "one inside the engine, two pending";
+    EXPECT_EQ(slot->active_chunks(), 3U) << "one inside the engine, two on the ring";
     EXPECT_EQ(out_chunks(*session).m_with_slot.size(), 2U);
 
     anira_handler_reset(rig.handler());
-    EXPECT_EQ(slot->active_chunks(), 3U) << "the gate is held: the reset leaves the queue alone";
+    EXPECT_EQ(slot->active_chunks(), 3U) << "the session is held: the reset leaves the ring";
 
     rig.m_a.m_open.store(true);
     ASSERT_TRUE(eventually([&] { return slot->active_chunks() == 0U; }));
-    EXPECT_EQ(rig.m_a.m_entered.load(), 1) << "a stale pending chunk reached the engine";
+    EXPECT_EQ(rig.m_a.m_entered.load(), 1) << "a stale chunk on the ring reached the engine";
     EXPECT_TRUE(no_chunk_carries_a_slot(*session));
 }
 
-// The reset's own discard, which runs when no chunk is in flight (the gate is free): every
-// pending chunk goes back to the free pool on the driving thread, its count with it.
-TEST(PlanSlot, PendingChunksDiscardedByAResetGiveTheirCountsBack) {
+// The reset's own discard, which runs when no thread holds the stateful session: every chunk on
+// its ring goes back to the free pool on the driving thread, its count with it.
+TEST(PlanSlot, ChunksOnTheRingDiscardedByAResetGiveTheirCountsBack) {
     const SlotRig rig({.m_instances = 1, .m_stateful = true});
     const std::shared_ptr<SessionElement> session = rig.session();
     ASSERT_NE(session, nullptr);
     ASSERT_GE(session->m_struct_pool.size(), 2U);
     const std::shared_ptr<Slot> slot = rig.slot(0);
 
-    const std::shared_ptr<Chunk> first = park_without_dispatch(*session, 0);
-    const std::shared_ptr<Chunk> second = park_without_dispatch(*session, 0);
+    const std::shared_ptr<Chunk> first = push_without_unit(*session, 0);
+    const std::shared_ptr<Chunk> second = push_without_unit(*session, 0);
     ASSERT_NE(first, nullptr);
     ASSERT_NE(second, nullptr);
     EXPECT_EQ(slot->active_chunks(), 2U);
@@ -632,34 +626,32 @@ TEST(PlanSlot, PendingChunksDiscardedByAResetGiveTheirCountsBack) {
     EXPECT_EQ(rig.m_a.m_entered.load(), 0);
 }
 
-// A prepare flushes what is left in the pending queue before it rebuilds the chunks; the slots
-// stay, so each flushed chunk gives its count back.
-TEST(PlanSlot, PendingChunksFlushedForAPrepareGiveTheirCountsBack) {
+// A prepare empties what is left on the session's ring before it rebuilds the chunks (its
+// quiesce); the slots stay, so each emptied chunk gives its count back.
+TEST(PlanSlot, ChunksOnTheRingEmptiedForAPrepareGiveTheirCountsBack) {
     const SlotRig rig({.m_instances = 1, .m_stateful = true});
     const std::shared_ptr<SessionElement> session = rig.session();
     ASSERT_NE(session, nullptr);
     const std::shared_ptr<Slot> slot = rig.slot(0);
 
-    const std::shared_ptr<Chunk> parked = park_without_dispatch(*session, 0);
+    const std::shared_ptr<Chunk> parked = push_without_unit(*session, 0);
     ASSERT_NE(parked, nullptr);
     EXPECT_EQ(slot->active_chunks(), 1U);
 
-    session->force_reset_dispatch_chain();
+    Core::prepare_session(session);
     EXPECT_EQ(slot->active_chunks(), 0U);
-    EXPECT_EQ(parked->m_slot, nullptr);
-    // The flush leaves the struct to the rebuild a prepare does next: back to the pool by hand.
-    parked->m_free.store(true);
+    EXPECT_EQ(parked->m_slot, nullptr) << "the chunk completed as zeros, its slot left";
 }
 
-// A session released while an exclusive chunk still waits for its turn: nothing dispatches it
-// any more, and the release leaves no count on a slot that outlives the session.
-TEST(PlanSlot, AReleaseLeavesNoCountOfAPendingChunk) {
+// A session released while a stateful chunk still waits on its ring: nothing runs it any more,
+// and the release leaves no count on a slot that outlives the session.
+TEST(PlanSlot, AReleaseLeavesNoCountOfAChunkOnTheRing) {
     SlotRig rig({.m_instances = 1, .m_stateful = true});
     const std::shared_ptr<Slot> slot = rig.slot(0);
     {
         const std::shared_ptr<SessionElement> session = rig.session();
         ASSERT_NE(session, nullptr);
-        ASSERT_NE(park_without_dispatch(*session, 0), nullptr);
+        ASSERT_NE(push_without_unit(*session, 0), nullptr);
     }
     EXPECT_EQ(slot->active_chunks(), 1U);
 
@@ -668,10 +660,10 @@ TEST(PlanSlot, AReleaseLeavesNoCountOfAPendingChunk) {
     EXPECT_EQ(rig.m_a.m_entered.load(), 0);
 }
 
-// A session released with jobs in the inference queue: the release's drain completes them as
-// zeros without an inference thread, their counts go back there, and the drain then waits for
-// the one inside the engine.
-TEST(PlanSlot, AReleaseWithJobsQueuedGivesTheirCountsBack) {
+// A session released with chunks on its ring: the release's quiesce completes them as zeros
+// without an inference thread, their counts go back there, and it then waits for the one inside
+// the engine.
+TEST(PlanSlot, AReleaseWithChunksOnTheRingGivesTheirCountsBack) {
     SlotRig rig({.m_instances = 1, .m_threads = 1});
     const std::shared_ptr<Slot> slot = rig.slot(0);
     {
@@ -685,18 +677,18 @@ TEST(PlanSlot, AReleaseWithJobsQueuedGivesTheirCountsBack) {
     ASSERT_TRUE(eventually([&] { return rig.m_a.m_entered.load() == 1; }));
     rig.process_block();
     rig.process_block();
-    ASSERT_EQ(slot->active_chunks(), 3U) << "one inside the engine, two queued";
+    ASSERT_EQ(slot->active_chunks(), 3U) << "one inside the engine, two on the ring";
 
     {
         JoinedBehind release(std::thread([&rig] { rig.destroy_handler_behind_the_gates(); }),
                              rig.m_a);
-        // The drain took the two queued jobs; the one inside the engine still counts.
+        // The quiesce took the two chunks on the ring; the one inside the engine still counts.
         EXPECT_TRUE(eventually([&] { return slot->active_chunks() == 1U; }));
         EXPECT_EQ(rig.m_a.m_calls.load(), 0) << "the engine is still held";
         release.join();
     }
     EXPECT_EQ(slot->active_chunks(), 0U);
-    EXPECT_EQ(rig.m_a.m_entered.load(), 1) << "a drained job reached the engine";
+    EXPECT_EQ(rig.m_a.m_entered.load(), 1) << "a chunk the quiesce took reached the engine";
 }
 
 // The warm-up forms a chunk of its own (Core::warm_up_inference) and stamps it like the
@@ -726,7 +718,7 @@ TEST(PlanSlot, AWarmUpChunkCountsUntilItsInferenceEnded) {
 // session's: both still hold when the chunk's inference finished long ago and its slot no longer
 // says what it said (here rewritten by hand while nothing counts on it, as a slot that left the
 // table might be). The engine holds the chunk until the process call returned, so that the call
-// cannot collect it: an inference thread asleep on the job queue (ANIRA_WAIT_BLOCKING, the
+// cannot collect it: an inference thread asleep on the run list (ANIRA_WAIT_BLOCKING, the
 // native default) wakes at the call's submit and may finish an open engine's inference before
 // the call collects.
 TEST(PlanSlot, APostProcessReportsTheBackendOfTheStampWhateverBecameOfTheSlot) {

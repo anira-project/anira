@@ -1,8 +1,8 @@
 import { AniraBindings, type AbiModule, heap } from './abi/bindings'
-import { anira_phase, anira_status } from './abi/enums'
+import { ANIRA_ENGINE_CALL_DISCONTINUITY, anira_phase, anira_status } from './abi/enums'
 import { anira_engine_ctx, anira_log_record, anira_tensor } from './abi/layout'
 import { errorText } from './errorText'
-import { consoleLogSink } from './log'
+import { consoleLogSink, logRtError } from './log'
 import { type TypedArray, typedView } from './dtype'
 
 /**
@@ -28,8 +28,14 @@ export type ScopeEnv = {
  * `unprepare` and `release`. The pointers are into the shared memory: `ctx`
  * an `anira_processor_ctx` (`layout`), `prepared` what this handler's `prepare` stored in its
  * `outPrepared` slot. A method returns an `anira_status` (nothing is `ANIRA_OK`); one that throws
- * fails its call (the C trampoline catches it and reports it on the console). A processor without
- * `preProcess` / `postProcess` runs anira's default body there.
+ * fails its call (the C trampoline catches it and reports it on the console). So does a method
+ * that answers with a status (all but `reset`, `unprepare` and `release`) and returns a Promise
+ * (an `async` method, also one that never awaits: anira cannot tell the two apart), with
+ * `ANIRA_ERROR_UNKNOWN`, the status of a throw, and one Error record in anira's log naming the
+ * processor and the method, the first time in each scope: asynchronous JavaScript callbacks are
+ * not supported until M4. `reset`, `unprepare` and `release` return nothing, so a Promise of
+ * theirs is not read. A processor without `preProcess` / `postProcess` runs anira's default body
+ * there.
  */
 export interface Processor {
   preProcess?(ctx: number, prepared: number): number | void
@@ -136,7 +142,12 @@ export declare namespace Engine {
    * - **No `edge`:** the main thread states the edges per direction (`Pipeline.addEngine`).
    */
   interface Loaded {
-    /** One inference; returns an `anira_status` (nothing is `ANIRA_OK`). */
+    /**
+     * One inference; returns an `anira_status` (nothing is `ANIRA_OK`). Synchronous: one that
+     * returns a Promise (an `async` method, also one that never awaits) fails its inference
+     * with `ANIRA_ERROR_ENGINE`, as one that throws does, and logs one Error record naming the
+     * engine, the first time in each Worker: asynchronous engines are not supported until M4.
+     */
     process(ctx: number): number | void
     /** A new stream begins with the inference that follows on this Worker (see above). */
     reset?(ctx: number): void
@@ -179,6 +190,11 @@ type Entry<F, T> = {
   name: string
   factory: F
   instance: T | null
+  /**
+   * The phases (`1 << anira_phase`) whose method's Promise this scope logged already: one
+   * record each for the scope's life.
+   */
+  promiseLogged: number
 }
 
 /** An engine's entry, which also keeps what its init threw in this scope's boot (null: none). */
@@ -206,7 +222,28 @@ const initFailed = (entry: FailedEngineEntry, at: 'boot' | 'load'): Error => {
   )
 }
 
-const status = (result: number | void): number => (result ?? anira_status.ANIRA_OK) | 0
+// What a call fails with when its method returned a Promise: the status the C trampoline
+// returns for one that throws (src/platform/emscripten/em_hooks.cpp, k_processor_thrown and
+// k_engine_thrown), so the chunk, the phase or the prepare fails as it does then.
+const PROMISE_FAILS_PROCESSOR = anira_status.ANIRA_ERROR_UNKNOWN
+const PROMISE_FAILS_ENGINE = anira_status.ANIRA_ERROR_ENGINE
+
+// A Promise, or any object a `then` makes one (the result of an `async` method).
+const isPromise = (result: unknown): result is PromiseLike<unknown> =>
+  typeof result === 'object' &&
+  result !== null &&
+  typeof (result as { then?: unknown }).then === 'function'
+
+// The method each phase calls, which the record of a Promise names.
+const METHOD_OF_PHASE: Readonly<Record<number, string>> = {
+  [anira_phase.ANIRA_PHASE_PRE_PROCESS]: 'preProcess',
+  [anira_phase.ANIRA_PHASE_POST_PROCESS]: 'postProcess',
+  [anira_phase.ANIRA_PHASE_BEFORE_INFERENCE]: 'beforeInference',
+  [anira_phase.ANIRA_PHASE_INFERENCE]: 'process',
+  [anira_phase.ANIRA_PHASE_AFTER_INFERENCE]: 'afterInference',
+  [anira_phase.ANIRA_PHASE_PREPARE]: 'prepare',
+  [anira_phase.ANIRA_PHASE_INIT]: 'init',
+}
 
 /**
  * The registry of one scope, `globalThis[Symbol.for('anira.registry')]`: the processors and engines
@@ -230,7 +267,12 @@ export class Registry {
   logSink: ((record: LogRecord) => void) | null = consoleLogSink
 
   defineProcessor(name: string, factory: ProcessorFactory): number {
-    return this.define(this.processors, { name, factory, instance: null })
+    return this.define(this.processors, {
+      name,
+      factory,
+      instance: null,
+      promiseLogged: 0,
+    })
   }
 
   defineEngine(id: string, factory: EngineFactory): number {
@@ -238,6 +280,7 @@ export class Registry {
       name: id,
       factory,
       instance: null,
+      promiseLogged: 0,
       initFailure: null,
     })
   }
@@ -268,7 +311,9 @@ export class Registry {
 
   /**
    * Bind the scope to its module instance and build and initialise every engine defined so
-   * far: what an inference Worker awaits before it enters its loop. Every engine's init runs to
+   * far: what an inference Worker awaits before it enters its loop. An engine's `init` may
+   * return a Promise, since it is awaited here, before the loop; an engine's `process` and a
+   * processor's phases return through `status`, which fails one. Every engine's init runs to
    * its end, also beside one that fails; then the boot rejects with the first failure in
    * definition order, an Error naming that engine's id whose `cause` is what its factory or init
    * threw. The entry keeps the failure: the engine's `load` in this scope throws it from then on.
@@ -326,30 +371,80 @@ export class Registry {
     switch (phase) {
       case p.ANIRA_PHASE_PRE_PROCESS:
         return processor.preProcess
-          ? status(processor.preProcess(a, b))
+          ? this.status(module, 'processor', key, phase, processor.preProcess(a, b))
           : module._anira_processor_default_pre_process(a)
       case p.ANIRA_PHASE_POST_PROCESS:
         return processor.postProcess
-          ? status(processor.postProcess(a, b))
+          ? this.status(module, 'processor', key, phase, processor.postProcess(a, b))
           : module._anira_processor_default_post_process(a)
       case p.ANIRA_PHASE_BEFORE_INFERENCE:
-        return status(processor.beforeInference?.(a, b))
+        return this.status(
+          module,
+          'processor',
+          key,
+          phase,
+          processor.beforeInference?.(a, b)
+        )
       case p.ANIRA_PHASE_AFTER_INFERENCE:
-        return status(processor.afterInference?.(a, b))
+        return this.status(
+          module,
+          'processor',
+          key,
+          phase,
+          processor.afterInference?.(a, b)
+        )
       case p.ANIRA_PHASE_RESET:
         processor.reset?.(a, b)
         return anira_status.ANIRA_OK
       case p.ANIRA_PHASE_PREPARE:
-        return status(processor.prepare?.(a, b))
+        return this.status(module, 'processor', key, phase, processor.prepare?.(a, b))
       case p.ANIRA_PHASE_UNPREPARE:
         processor.unprepare?.(a)
         return anira_status.ANIRA_OK
       case p.ANIRA_PHASE_INIT:
-        return status(processor.init?.(a))
+        return this.status(module, 'processor', key, phase, processor.init?.(a))
     }
     throw new Error(
       `JavaScript processor ${key}: phase ${phase} is not a processor phase`
     )
+  }
+
+  /**
+   * @hidden The status of a processor's phase or an engine's `process`, which every such call
+   * returns through: nothing is `ANIRA_OK`, a number is itself. A Promise (an `async` method)
+   * fails the call with the status of a throw: anira cannot wait for it, since the C call
+   * returns before it settles and a Worker's event loop does not run, and an `async` method
+   * that never awaits returns one too. The first Promise of a method in this scope logs one
+   * Error record naming the processor or the engine, once for the scope's life (the scope sees
+   * no prepare to re-arm at); later ones fail like any failing status, which the C side records
+   * on the handler's latch with a record of its own. The record goes through the real-time
+   * queue (`logRtError`, in the web group), which every scope may write and the main thread
+   * drains, so it reaches the page's sink from a Worker and the worklet as well. The reason
+   * comes first and the user's name after it, so a long name cuts only the record's tail.
+   */
+  private status(
+    module: AbiModule,
+    callee: 'processor' | 'engine',
+    key: number,
+    phase: number,
+    result: unknown
+  ): number {
+    if (!isPromise(result))
+      return ((result as number | void) ?? anira_status.ANIRA_OK) | 0
+    const failure = callee === 'engine' ? PROMISE_FAILS_ENGINE : PROMISE_FAILS_PROCESSOR
+    const entry = (callee === 'engine' ? this.engines : this.processors).get(key)
+    if (entry !== undefined && (entry.promiseLogged & (1 << phase)) === 0) {
+      entry.promiseLogged |= 1 << phase
+      logRtError(
+        this.envOf(module).abi,
+        'asynchronous JavaScript callbacks are not supported until M4, so a Promise fails ' +
+          `its call (remove the async): the JavaScript ${callee} '${entry.name}', its ` +
+          `${METHOD_OF_PHASE[phase]}; phase, status`,
+        phase,
+        failure
+      )
+    }
+    return failure
   }
 
   /**
@@ -372,7 +467,13 @@ export class Registry {
     const p = anira_phase
     switch (phase) {
       case p.ANIRA_PHASE_INFERENCE:
-        return status(this.loadedOf(heap(module), key, idPtr, b).process(a))
+        return this.status(
+          module,
+          'engine',
+          key,
+          phase,
+          this.loadedOf(heap(module), key, idPtr, b).process(a)
+        )
       case p.ANIRA_PHASE_RESET:
         this.loadedOf(heap(module), key, idPtr, b).reset?.(a)
         return anira_status.ANIRA_OK
@@ -535,6 +636,32 @@ export const engineTensors = (
       heap(m).HEAPU32[(ctx + f.outputs.offset) >>> 2],
       heap(m).HEAPU32[(ctx + f.num_outputs.offset) >>> 2]
     ),
+  }
+}
+
+/**
+ * A chunk's place in its stream (D32; `anira::Continuity`): its index in its stream, modulo 2^32,
+ * and whether a break comes ahead of it.
+ */
+export type Continuity = {
+  sequence: number
+  discontinuity: boolean
+}
+
+/**
+ * The continuity of an engine call's chunk (D32; `anira_engine_ctx.sequence` and the
+ * `ANIRA_ENGINE_CALL_DISCONTINUITY` bit of its flags; `anira::EngineContext::continuity()`): its
+ * index in its stream, modulo 2^32, and whether a break comes ahead of it, chunks of its stream
+ * that did not run (hops a Hard session dropped under overload, a Hard chunk completed as zeros,
+ * the windows of a continued Async job that was cancelled or failed).
+ */
+export const engineContinuity = (env: ScopeEnv, ctx: number): Continuity => {
+  const f = anira_engine_ctx.fields
+  const words = heap(env.module).HEAPU32
+  return {
+    sequence: words[(ctx + f.sequence.offset) >>> 2],
+    discontinuity:
+      (words[(ctx + f.flags.offset) >>> 2] & ANIRA_ENGINE_CALL_DISCONTINUITY) !== 0,
   }
 }
 

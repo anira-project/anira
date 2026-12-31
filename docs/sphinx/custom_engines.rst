@@ -193,8 +193,10 @@ naming the engine (``the engine 'com.example.myengine' refused load: it returned
        query the context's capabilities, never call an entry that takes that lock (context create and
        destroy, handler create, destroy and prepare, ``anira_inference_thread_create``,
        ``anira_shutdown``, ``anira_release_core_if_idle``). Its ``anira_init_info``: ``log_level``
-       (the core's, the most verbose of its contexts'), ``num_threads`` (the pool's size; 0 when the
-       context brought its own threads or on a target without threads), ``context`` (that handler's,
+       (the core's, the most verbose of its contexts'), ``realtime_threads`` and ``normal_threads``
+       (the two thread groups' sizes once the prepare is done; 0 for a group whose threads the host
+       brings, that is ``ANIRA_THREADS_SHARED``, that runs no work yet, or on a target without
+       threads), ``context`` (that handler's,
        its capabilities legal to query, never kept). A refusal leaves the object uninitialised and
        the next prepare calls ``init`` again.
    * - ``load(info, user_data, &loaded)``
@@ -232,8 +234,17 @@ naming the engine (``the engine 'com.example.myengine' refused load: it returned
        handler's own that its ``prepare`` built (``ANIRA_PREPARE_OWN_EXECUTOR``; every call of an
        inline handler, and every call a hybrid handler's driver thread runs); the two kinds of one
        handler run at once under hybrid execution, the driver thread's own call beside the
-       inference threads' shared ones of the same call. It may block, never allocate per call; on
-       the driver thread its time is the host's callback's.
+       inference threads' shared ones of the same call. The context's ``sequence`` is the chunk's
+       index in its stream, and ``ANIRA_ENGINE_CALL_DISCONTINUITY`` in its ``flags`` marks a
+       break ahead of it, chunks of its stream that did not run (hops a Hard session dropped
+       under overload, a Hard chunk completed as zeros, the windows of a continued Async job that
+       was cancelled or failed, :ref:`usage-async-continued`): an engine that keeps state across
+       calls may start it over there. The declared State pairs carry on across a break as the
+       chunks that ran left them; the bit is the cue for what the engine keeps itself.
+       It may block, never allocate per call; on
+       the driver thread its time is the host's callback's. A control entry of the handler called
+       from inside it is refused, wherever it runs (``prepare``, ``add_variant``,
+       ``remove_variant``: ``ANIRA_ERROR_INVALID_STATE``; ``destroy`` does nothing).
    * - ``reset(ctx, prepared, user_data)``
      - Re-initialises what an **exclusive** handler keeps per stream (a hidden state the model does
        not declare, a variable tensor, a filter's history): at the first inference of a new stream
@@ -284,7 +295,9 @@ it keeps):
   ``_output`` and the ``anira_tensor_spec`` getters).
 - ``inputs`` / ``outputs`` (with their counts): one template per slot, State tensors included, in
   slot order: the **engine side** of every tensor, the spec's dtype and the extents in the engine's
-  order (the entry's ``tensors`` layout applied) at the pinned window, all-zero strides,
+  order (the entry's ``tensors`` layout applied) at the largest window a call runs (a flexible
+  window's Time extent varies per call below it, under
+  ``ANIRA_ENGINE_FLAG_DYNAMIC_TIME``), all-zero strides,
   ``ANIRA_DOMAIN_HOST``, no memory. What ``process`` will be handed, minus the data.
 - ``input_names`` / ``output_names``: the name each slot binds to, the entry's ``tensors`` record's,
   else the canonical name (:ref:`usage-tensor-records`). An engine whose side has names binds each
@@ -298,10 +311,10 @@ it keeps):
   ``"context:provider_options"``; ``NULL`` and 0 otherwise and when none are set. Part of the
   loaded model: two contexts with different options load twice.
 - ``instances``: the **shared call slots**, the ``process`` calls that may run at once, each on its
-  ``ctx->instance`` below this count: a stateless model's ``max_instances`` (``ANIRA_INSTANCES_AUTO``
-  resolved to the pool's size, at least 1), clamped to the pool's size; 0 for a model declared
-  ``ANIRA_MODEL_STATEFUL`` or with a State pair, whose handlers are all **exclusive**, each on an
-  executor of its own.
+  ``ctx->instance`` below this count: a stateless model's ``max_instances``
+  (``ANIRA_INSTANCES_AUTO`` resolved to the size of the thread group that runs the handler's work,
+  at least 1), clamped to that group's size; 0 for a model declared ``ANIRA_MODEL_STATEFUL`` or with
+  a State pair, whose handlers are all **exclusive**, each on an executor of its own.
 
 **The warm-up** is no part of the record: the contract's pass runs at ``anira_handler_prepare``
 through the handler's session and reaches the engine as ordinary ``process`` calls, which it times
@@ -318,7 +331,7 @@ engines do over every executor they make.
 **The prepare record**, ``anira_prepare_info`` (Tier 2; the handler pointer and the report stay valid
 while the handler stays prepared, the arrays for the call): ``handler``, ``report``,
 ``num_entries`` (the chunks in flight at once; ``ctx->entry`` stays below it), one template per slot
-of the **model end** as the processor sees it (the spec's dtype and shape at the pinned window, the
+of the **model end** as the processor sees it (the spec's dtype and shape at the window in use, the
 slot's host domain, no memory), the canonical names and ``flags``:
 
 - ``ANIRA_PREPARE_EXCLUSIVE`` when the handler's inferences run one at a time and in order (a
@@ -414,8 +427,9 @@ the tensor accessors are ``ANIRA_NONBLOCKING``, so a body made of them keeps it.
 Flags and the engine in the report
 ----------------------------------
 
-The flags are reported in ``anira_plan_info.engine_flags`` of every plan of the engine (0 for a
-built-in one); a bit the header does not define is ``ANIRA_ERROR_INVALID_ARGUMENT`` at create.
+The flags are reported in ``anira_plan_info.engine_flags`` of every plan of the engine (a
+built-in one's are its own, below); a bit the header does not define is
+``ANIRA_ERROR_INVALID_ARGUMENT`` at create.
 
 - ``ANIRA_ENGINE_FLAG_NEEDS_NO_MODEL``: an entry may have no source, neither path nor bytes
   (``ModelConfig::add_model(id)``, a NULL path in C, a JSON entry without ``"path"``); the load reads
@@ -428,17 +442,59 @@ built-in one); a bit the header does not define is ``ANIRA_ERROR_INVALID_ARGUMEN
   runs the engine's calls on the driver thread: an engine without the flag runs there all the
   same when the contract forces the execution,
   with a Warning at prepare and at an ``anira_handler_add_variant`` that adds such plans, and its
-  ``reset`` and ``process`` run outside RealtimeSanitizer's scope; an engine with it runs inside
+  ``reset`` and ``process`` run outside RealtimeSanitizer's scope (a plan of a flexible window is
+  dropped or refused instead, :ref:`usage-flexible-windows`); an engine with it runs inside
   the scope, as every call of anira around it does. The flag is what ``ANIRA_EXECUTION_AUTO``
   asks of every plan's engine before it chooses inline (where the plan's figure fits too,
   :ref:`usage-execution`); a handler with a plan on an engine without it runs worker. Which
   engines anira ships promise it: :ref:`engines-realtime`.
 - ``ANIRA_ENGINE_FLAG_DYNAMIC_TIME``: ``process`` accepts a Time extent that varies per call at or
-  below the template's. Reported.
+  below the template's: it reads each call's extents from that call's tensors, as the engine rule
+  says. Every plan of a model with a flexible window needs it (:ref:`usage-flexible-windows`).
+  Alone it promises nothing in real time: a call at a length the engine has not run yet may
+  allocate, which worker execution allows. With ``ANIRA_ENGINE_FLAG_REALTIME_SAFE`` beside it the
+  engine promises that a call at any legal length allocates nothing, takes no lock and makes no
+  system call after prepare. Prepare's warm-up pass, where it runs, calls the largest window a
+  call runs first, then the smallest and one between; where none runs (a reused figure, no
+  warm-up), the engine makes room for the largest itself at load or prepare, whose templates
+  carry it. Inline and hybrid execution of a flexible window need both bits.
+  Reported.
 - ``ANIRA_ENGINE_FLAG_STATE_ALIAS``: the engine keeps its own aliasing of a State pair: one stable
   buffer as both halves, never flipped (:ref:`engines-state`). Honoured per plan.
 
-No built-in engine sets any of them. ``ANIRA_PREPARE_EXCLUSIVE``, ``ANIRA_PREPARE_OWN_EXECUTOR``
+Every built-in engine sets ``ANIRA_ENGINE_FLAG_DYNAMIC_TIME`` on the CPU path of a native build,
+not on another provider nor under WebAssembly, where no probe ran them; none sets another. Each
+call runs at its own extents, every slot bound as at a fixed extent: in place on ONNX Runtime,
+TensorFlow Lite and LiteRT (on their boundaries; a LiteRT output the runtime sizes only in the
+run, a dynamic one, is copied out of the template's buffer for a call below the template),
+LibTorch's outputs copied once, ExecuTorch's inputs in place where the memory plan leaves them
+out, an unplanned output in place where the call's memory holds the export's bound (a kernel
+resizes its output within that bound alone), and the rest copied. ONNX Runtime, LibTorch and
+ExecuTorch (a portable export, the one the probe ran) ask for no more allocations at a new length
+than at a steady one once an executor warmed up; TensorFlow Lite and
+LiteRT plan the call's shape again at every change of length, so they never pair the flag with
+``ANIRA_ENGINE_FLAG_REALTIME_SAFE``. Every built-in engine refuses at load a template without a
+bound (``ANIRA_ERROR_NOT_SUPPORTED``: it runs every call at or below its template), and every
+executor of a record whose calls vary in length warms up at the smallest extents too, so a model
+that cannot run them (a static export) fails the load. A call whose output descriptor does not
+carry what the model makes at its input's extents is ``ANIRA_ERROR_ENGINE`` and writes nothing
+past the output. ExecuTorch runs at or below the bound its export planned (a template above it is
+``ANIRA_ERROR_CONFIG``); TensorFlow Lite refuses a record whose calls vary in length over a model
+with variable tensors (``ANIRA_ERROR_NOT_SUPPORTED``), whose state it zeroes whenever it plans a
+new length; state a model keeps in resource variables carries across a change of length.
+
+An output axis the model decides (``ANIRA_DATA_DEPENDENT``, :ref:`usage-tensor-specs`) is returned
+by ONNX Runtime and LibTorch: the runtime allocates the output, and the adapter copies the produced
+elements into the front of the destination, whose extent on that axis is the capacity (every other
+axis exact), packed in the produced shape and the rest untouched, and writes the produced extent
+into the destination's descriptor. The plan row's slot reads ``ANIRA_EDGE_COPY`` with
+``ANIRA_MOVER_ANIRA`` and a reason that says so (ONNX Runtime's beside its provider's readback off
+the host path). A result past the capacity is ``ANIRA_ERROR_CAPACITY``, the needed extent in the
+message, and nothing is copied into that output. TensorFlow Lite, LiteRT, ExecuTorch and a
+registered engine refuse the marker at load (``ANIRA_ERROR_NOT_SUPPORTED``, naming the engine):
+``process`` has no way yet to state the extent it produced.
+
+``ANIRA_PREPARE_EXCLUSIVE``, ``ANIRA_PREPARE_OWN_EXECUTOR``
 and ``ANIRA_ENGINE_CALL_OWN_EXECUTOR`` are anira's, not the engine's: they say what the handler is and
 where a call runs. Wherever the engine appears, the
 pair is ``ANIRA_ENGINE_CUSTOM`` with the id and the plan's provider beside it (``ANIRA_PROVIDER_CUSTOM``
@@ -477,7 +533,8 @@ As measured, no built-in engine qualifies: each one's call allocates inside the 
      - no
      - ``Ort::Value::CreateTensor`` per slot and call (an ``OrtValue`` over the chunk's memory);
        ``Session::Run`` allocates its execution frame and its feed names, and locks the session's
-       memory-pattern mutex and the CPU arena's.
+       memory-pattern mutex and the CPU arena's; an output whose extent the model decides
+       (``ANIRA_DATA_DEPENDENT``) is the runtime's own allocation on every call.
      - `#273 <https://github.com/anira-project/anira/issues/273>`_
    * - LibTorch 2.12.0
      - no
@@ -526,17 +583,16 @@ pointers, split as the C levels are:
   ``prepare(const PrepareInfo&)`` returns a ``std::unique_ptr<Engine::Prepared>``, the handler's,
   whose ``process(EngineContext&)`` and ``reset(EngineContext&)`` are ``noexcept`` (the base
   ``reset`` does nothing).
-- **The records are views:** :cpp:class:`anira::InitInfo` (``log_level()``, ``num_threads()``,
-  ``context()``), :cpp:class:`anira::EngineLoadInfo` (``row()``, ``model()``, ``model_path(i)``,
-  ``model_bytes(i)``, ``model_engine(i)`` (an :cpp:struct:`anira::EngineRef`), ``inputs()`` /
-  ``outputs()`` as ``std::span<const Tensor>``, ``input_names()`` / ``output_names()``,
-  ``instances()``, ``provider()`` (an :cpp:struct:`anira::ProviderRef`),
+- **The records are views:** :cpp:class:`anira::InitInfo` (``log_level()``, ``realtime_threads()``,
+  ``normal_threads()``, ``context()``), :cpp:class:`anira::EngineLoadInfo` (``row()``, ``model()``,
+  ``model_path(i)``, ``model_bytes(i)``, ``model_engine(i)`` (an :cpp:struct:`anira::EngineRef`),
+  ``inputs()`` / ``outputs()`` as ``std::span<const Tensor>``, ``input_names()`` /
+  ``output_names()``, ``instances()``, ``provider()`` (an :cpp:struct:`anira::ProviderRef`),
   ``option_keys()`` / ``option_values()``), :cpp:class:`anira::PrepareInfo` (``handler()``,
   ``report()``, ``num_entries()``, ``inputs()`` / ``outputs()``, the names, ``flags()``,
   ``exclusive()``, ``own_executor()``) and :cpp:class:`anira::EngineContext` (``instance()``,
-  ``entry()``, ``ticket()``,
-  ``flags()``, ``own_executor()``, ``loaded()``, ``inputs()`` and the writable ``outputs()``; every
-  method a ``noexcept`` field read).
+  ``entry()``, ``ticket()``, ``flags()``, ``own_executor()``, ``loaded()``, ``inputs()`` and the
+  writable ``outputs()``; every method a ``noexcept`` field read).
 - ``init``, ``load`` and ``prepare`` may throw: an ``anira::Error`` fails the prepare with its status,
   ``std::bad_alloc`` with ``ANIRA_ERROR_OUT_OF_MEMORY``, anything else (and a null return from
   ``load`` or ``prepare``) with ``ANIRA_ERROR_INTERNAL``, ``what()`` going to the log; a throw never

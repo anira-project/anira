@@ -9,6 +9,7 @@
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -253,6 +254,53 @@ TEST(AbiJsonModel, AWindowIsWrittenBackExactlyWhenDeclared) {
     EXPECT_EQ(model_text(second.m_config), once);
 }
 
+// What one inference accepts, in a model file (D3, D4): a Buffer tensor's window on a dynamic
+// Time axis, a window quantum, and a data-dependent output axis by its word. Each is read into the
+// spec, written back as it was declared and reads back the same.
+TEST(AbiJsonModel, TheDeclarationsOfOneInferenceRoundTrip) {
+    constexpr const char* k_text = R"({
+        "models": [{"engine": "onnxruntime", "path": "detector.onnx"}],
+        "inputs": [
+            {"name": "tokens", "dtype": "int64", "role": "buffer",
+             "axes": [["batch", 1], ["time", "dynamic"]], "window": {"min": 1, "max": 512},
+             "window_quantum": 8},
+            {"name": "audio", "dtype": "float32", "role": "streamed",
+             "axes": [["time", "dynamic"]], "window_quantum": 128}
+        ],
+        "outputs": [
+            {"name": "boxes", "dtype": "float32", "role": "buffer",
+             "axes": [["batch", 1], ["any", "data_dependent"], ["feature", 6]]}
+        ],
+        "anchor": "tokens"
+    })";
+    const Loaded first(k_text);
+    ASSERT_EQ(first.m_status, ANIRA_OK) << first.m_err.message;
+    const anira_model_config& cfg = *first.m_config;
+    EXPECT_TRUE(cfg.m_inputs[0].window_declared());
+    EXPECT_EQ(cfg.m_inputs[0].m_window_max, 512);
+    EXPECT_EQ(anira_tensor_spec_window_quantum(&cfg.m_inputs[0]), 8);
+    EXPECT_FALSE(cfg.m_inputs[1].window_declared());
+    EXPECT_EQ(anira_tensor_spec_window_quantum(&cfg.m_inputs[1]), 128);
+    EXPECT_EQ(cfg.m_outputs[0].m_axes[1].m_extent, ANIRA_DATA_DEPENDENT);
+
+    const std::string once = model_text(first.m_config);
+    EXPECT_NE(once.find("\"window_quantum\": 8"), std::string::npos) << once;
+    EXPECT_NE(once.find("\"window_quantum\": 128"), std::string::npos) << once;
+    EXPECT_NE(once.find("\"data_dependent\""), std::string::npos) << once;
+    EXPECT_NE(once.find("\"max\": 512"), std::string::npos) << "the Buffer's window:\n" << once;
+    const Loaded second(once.c_str());
+    ASSERT_EQ(second.m_status, ANIRA_OK) << second.m_err.message;
+    EXPECT_EQ(model_text(second.m_config), once);
+
+    // A Buffer's overlap without a window, which validation refuses, is kept as it was read.
+    const Loaded overlapped(R"({"inputs": [{"name": "clip", "role": "buffer",
+                                           "axes": [["time", 64]], "overlap": 16}]})");
+    ASSERT_EQ(overlapped.m_status, ANIRA_OK) << overlapped.m_err.message;
+    const std::string kept = model_text(overlapped.m_config);
+    EXPECT_NE(kept.find("\"overlap\": 16"), std::string::npos) << kept;
+    EXPECT_EQ(kept.find("\"window\""), std::string::npos) << kept;
+}
+
 TEST(AbiJsonModel, StateSourceRejectionsNameTheKeyPath) {
     // The pairing is stated on the input: the key on an output spec is refused where it stands.
     EXPECT_EQ(load_fails(R"({"outputs": [{"name": "h_out", "role": "state",
@@ -342,6 +390,19 @@ TEST(AbiJsonModel, RejectionsNameTheKeyPath) {
         ANIRA_ERROR_JSON);
     EXPECT_EQ(load_fails(R"({"inputs": [{"name": "a", "axes": [["sideways", 1]]}]})",
                          "inputs[0].axes[0][0]"),
+              ANIRA_ERROR_JSON);
+    EXPECT_EQ(load_fails(R"({"outputs": [{"name": "a", "axes": [["any", "data-dependent"]]}]})",
+                         R"(an extent is a positive integer, "dynamic" or "data_dependent")"),
+              ANIRA_ERROR_JSON);
+    EXPECT_EQ(load_fails(R"({"outputs": [{"name": "a", "axes": [["any", -2]]}]})",
+                         "outputs[0].axes[0][1]"),
+              ANIRA_ERROR_JSON)
+        << "the markers are words, never the C values";
+    EXPECT_EQ(load_fails(R"({"inputs": [{"name": "a", "window_quantum": -1}]})",
+                         "inputs[0].window_quantum"),
+              ANIRA_ERROR_JSON);
+    EXPECT_EQ(load_fails(R"({"inputs": [{"name": "a", "window_quantum": 1.5}]})",
+                         "inputs[0].window_quantum"),
               ANIRA_ERROR_JSON);
     EXPECT_EQ(load_fails(R"({"inputs": [{"name": "a", "latency": 3}]})", "inputs[0].latency"),
               ANIRA_ERROR_JSON);
@@ -442,8 +503,10 @@ TEST(AbiJsonContext, LoadsTheDocumentExampleAndRoundTrips) {
                                              &err),
               ANIRA_OK)
         << err.message;
-    EXPECT_EQ(context_config->m_num_threads, 0u) << "0 = bring your own threads";
-    EXPECT_EQ(context_config->m_wait, ANIRA_WAIT_SPIN_BACKOFF);
+    EXPECT_EQ(context_config->m_realtime_threads, 0u) << "0 = bring your own threads";
+    EXPECT_EQ(context_config->m_realtime_idle_wait, ANIRA_WAIT_SPIN_BACKOFF);
+    EXPECT_EQ(context_config->m_normal_threads, ANIRA_THREADS_SHARED) << "the word \"shared\"";
+    EXPECT_FALSE(context_config->m_normal_idle_wait.has_value()) << "unset";
     EXPECT_EQ(context_config->m_log_level, ANIRA_LOG_WARNING);
     EXPECT_EQ(context_config->m_log_drain, ANIRA_LOG_DRAIN_THREAD);
     EXPECT_EQ(context_config->m_queue_capacity, 512u);
@@ -498,8 +561,12 @@ TEST(AbiJsonContext, Rejections) {
         {R"({"log_level": "warning"})", "version 2"},
         {R"({"log": {"colour": "blue"}})", "log.colour"},
         {R"({"cuda": {"foo": 1}})", "cuda.foo"},
-        {R"({"wait_strategy": "nap"})", "wait_strategy"},
-        {R"({"num_threads": -1})", "num_threads"},
+        {R"({"realtime_idle_wait": "nap"})", "realtime_idle_wait"},
+        {R"({"normal_idle_wait": "nap"})", "normal_idle_wait"},
+        {R"({"realtime_threads": -1})", "realtime_threads"},
+        {R"({"normal_threads": "all"})", "normal_threads"},
+        {R"({"num_threads": 2})", R"("num_threads" is now "realtime_threads")"},
+        {R"({"wait_strategy": "blocking"})", R"("wait_strategy" is now "realtime_idle_wait")"},
         {R"({"gl": {"threads": "many"}})", "gl.threads"},
     };
     for (const auto& [text, fragment] : cases) {
@@ -519,6 +586,210 @@ TEST(AbiJsonContext, Rejections) {
     EXPECT_NE(context_config->m_ext.find("npu"), nullptr)
         << "unknown keys are extensions that fail prepare by name";
     anira_context_config_destroy(context_config);
+}
+
+// The four keys of the two thread groups round-trip: a count, 0 or "shared" for a group, an idle
+// wait for a group that has threads; ANIRA_THREADS_AUTO and an idle wait never set are the keys
+// left out, so the text reads back as the config it came from.
+TEST(AbiJsonContext, TheThreadGroupsRoundTrip) {
+    for (const char* text : {
+             R"({"realtime_threads": 3, "realtime_idle_wait": "spin_backoff", "normal_threads": 2,
+                 "normal_idle_wait": "blocking"})",
+             R"({"realtime_threads": "shared", "normal_threads": 4,
+                 "normal_idle_wait": "spin_backoff"})",
+             R"({"realtime_threads": 0, "realtime_idle_wait": "blocking",
+                 "normal_threads": "shared"})",
+             R"({"normal_threads": 0})",
+             R"({})",
+         }) {
+        SCOPED_TRACE(text);
+        anira_context_config* config = nullptr;
+        anira_error err = ANIRA_ERROR_INIT;
+        ASSERT_EQ(anira_context_config_from_json(text, std::strlen(text), &config, &err), ANIRA_OK)
+            << err.message;
+        const std::string once = context_text(config);
+        anira_context_config* again = nullptr;
+        ASSERT_EQ(anira_context_config_from_json(once.c_str(), once.size(), &again, &err), ANIRA_OK)
+            << err.message;
+        EXPECT_EQ(context_text(again), once);
+        EXPECT_EQ(again->m_realtime_threads, config->m_realtime_threads);
+        EXPECT_EQ(again->m_normal_threads, config->m_normal_threads);
+        EXPECT_EQ(again->m_realtime_idle_wait, config->m_realtime_idle_wait);
+        EXPECT_EQ(again->m_normal_idle_wait, config->m_normal_idle_wait);
+        const bool shared = config->m_realtime_threads == ANIRA_THREADS_SHARED ||
+                            config->m_normal_threads == ANIRA_THREADS_SHARED;
+        EXPECT_EQ(once.find("\"shared\"") != std::string::npos, shared) << once;
+        EXPECT_EQ(once.find("realtime_threads") != std::string::npos,
+                  config->m_realtime_threads != ANIRA_THREADS_AUTO)
+            << once;
+        anira_context_config_destroy(again);
+        anira_context_config_destroy(config);
+    }
+    // The values themselves.
+    const char* text = R"({"realtime_threads": "shared", "normal_threads": 4,
+                           "normal_idle_wait": "spin_backoff"})";
+    anira_context_config* config = nullptr;
+    anira_error err = ANIRA_ERROR_INIT;
+    ASSERT_EQ(anira_context_config_from_json(text, std::strlen(text), &config, &err), ANIRA_OK)
+        << err.message;
+    EXPECT_EQ(anira_context_config_realtime_threads(config), ANIRA_THREADS_SHARED);
+    EXPECT_EQ(anira_context_config_normal_threads(config), 4U);
+    EXPECT_EQ(anira_context_config_normal_idle_wait(config), ANIRA_WAIT_SPIN_BACKOFF);
+    anira_context_config_destroy(config);
+}
+
+// The context file refuses what anira_context_create refuses, with ANIRA_ERROR_CONFIG naming the
+// settings: both groups "shared", and an idle wait beside a "shared" group.
+TEST(AbiJsonContext, TheThreadGroupsThatCannotRunAreRefused) {
+    for (const auto& [text, fragment] : std::vector<std::pair<const char*, const char*>>{
+             {R"({"realtime_threads": "shared", "normal_threads": "shared"})", "both"},
+             {R"({"realtime_threads": "shared", "realtime_idle_wait": "blocking"})",
+              "realtime_idle_wait is set"},
+             {R"({"normal_idle_wait": "spin_backoff", "normal_threads": "shared"})",
+              "normal_idle_wait is set"},
+         }) {
+        SCOPED_TRACE(text);
+        anira_context_config* config = nullptr;
+        anira_error err = ANIRA_ERROR_INIT;
+        EXPECT_EQ(anira_context_config_from_json(text, std::strlen(text), &config, &err),
+                  ANIRA_ERROR_CONFIG);
+        EXPECT_EQ(config, nullptr);
+        EXPECT_NE(std::strstr(err.message, fragment), nullptr) << err.message;
+    }
+}
+
+// The two thread policies round-trip: "priority" by word, the "linux" and "apple" blocks, every
+// key left out AUTO; the writer writes what was set alone, so the text reads back as the config it
+// came from, and a policy left AUTO writes no key.
+TEST(AbiJsonContext, TheThreadPoliciesRoundTrip) {
+    for (const char* text : {
+             R"({"realtime_thread_policy": {"priority": "realtime", "linux": {"fifo_priority": 4,
+                 "nice": -10}, "apple": {"computation_ms": 2.5, "constraint_ms": 5,
+                 "period_ms": 10}}, "normal_thread_policy": {"priority": "low",
+                 "apple": {"relative_priority": -3}}})",
+             R"({"realtime_thread_policy": {"priority": "very_high"},
+                 "normal_thread_policy": {"priority": "background", "linux": {"nice": 19}}})",
+             R"({"realtime_thread_policy": {"priority": "high"}})",
+             R"({"normal_thread_policy": {"linux": {"nice": 0}}})",
+             R"({"realtime_thread_policy": {}})",
+         }) {
+        SCOPED_TRACE(text);
+        anira_context_config* config = nullptr;
+        anira_error err = ANIRA_ERROR_INIT;
+        ASSERT_EQ(anira_context_config_from_json(text, std::strlen(text), &config, &err), ANIRA_OK)
+            << err.message;
+        const std::string once = context_text(config);
+        anira_context_config* again = nullptr;
+        ASSERT_EQ(anira_context_config_from_json(once.c_str(), once.size(), &again, &err), ANIRA_OK)
+            << err.message;
+        EXPECT_EQ(context_text(again), once);
+        for (const auto& [first_set, second_set] :
+             {std::pair{&config->m_realtime_thread_policy, &again->m_realtime_thread_policy},
+              std::pair{&config->m_normal_thread_policy, &again->m_normal_thread_policy}}) {
+            ASSERT_EQ(first_set->has_value(), second_set->has_value());
+            if (!first_set->has_value() || !second_set->has_value()) { continue; }
+            const anira_thread_policy* first = &**first_set;
+            const anira_thread_policy* second = &**second_set;
+            EXPECT_EQ(first->priority, second->priority);
+            EXPECT_EQ(first->linux_fifo_priority, second->linux_fifo_priority);
+            EXPECT_EQ(first->linux_nice, second->linux_nice);
+            EXPECT_EQ(first->apple_computation_ms, second->apple_computation_ms);
+            EXPECT_EQ(first->apple_constraint_ms, second->apple_constraint_ms);
+            EXPECT_EQ(first->apple_period_ms, second->apple_period_ms);
+            EXPECT_EQ(first->apple_relative_priority, second->apple_relative_priority);
+        }
+        anira_context_config_destroy(again);
+        anira_context_config_destroy(config);
+    }
+    // The values themselves, and the empty object as a policy set with every field AUTO (written
+    // back as one, as an idle wait set to its default is).
+    const char* text = R"({"realtime_thread_policy": {"priority": "realtime", "linux":
+                           {"fifo_priority": 9, "nice": -4}, "apple": {"computation_ms": 2.5,
+                           "constraint_ms": 5, "period_ms": 10}},
+                           "normal_thread_policy": {"priority": "low", "apple":
+                           {"relative_priority": -3}}})";
+    anira_context_config* config = nullptr;
+    anira_error err = ANIRA_ERROR_INIT;
+    ASSERT_EQ(anira_context_config_from_json(text, std::strlen(text), &config, &err), ANIRA_OK)
+        << err.message;
+    anira_thread_policy realtime = ANIRA_THREAD_POLICY_INIT;
+    ASSERT_EQ(anira_context_config_realtime_thread_policy(config, &realtime), ANIRA_OK);
+    EXPECT_EQ(realtime.priority, static_cast<uint32_t>(ANIRA_THREAD_PRIORITY_REALTIME));
+    EXPECT_EQ(realtime.linux_fifo_priority, 9);
+    EXPECT_EQ(realtime.linux_nice, -4);
+    EXPECT_EQ(realtime.apple_computation_ms, 2.5);
+    EXPECT_EQ(realtime.apple_constraint_ms, 5.0);
+    EXPECT_EQ(realtime.apple_period_ms, 10.0);
+    EXPECT_EQ(realtime.apple_relative_priority, 0);
+    anira_thread_policy normal = ANIRA_THREAD_POLICY_INIT;
+    ASSERT_EQ(anira_context_config_normal_thread_policy(config, &normal), ANIRA_OK);
+    EXPECT_EQ(normal.priority, static_cast<uint32_t>(ANIRA_THREAD_PRIORITY_LOW));
+    EXPECT_EQ(normal.linux_nice, ANIRA_NICE_AUTO);
+    EXPECT_EQ(normal.apple_relative_priority, -3);
+    anira_context_config_destroy(config);
+    const char* empty = R"({"realtime_thread_policy": {}})";
+    ASSERT_EQ(anira_context_config_from_json(empty, std::strlen(empty), &config, &err), ANIRA_OK)
+        << err.message;
+    ASSERT_TRUE(config->m_realtime_thread_policy.has_value());
+    EXPECT_NE(context_text(config).find("realtime_thread_policy"), std::string::npos);
+    EXPECT_EQ(context_text(config).find("normal_thread_policy"), std::string::npos) << "never set";
+    anira_context_config_destroy(config);
+}
+
+// The context file refuses what anira_context_create refuses in a thread policy, with
+// ANIRA_ERROR_CONFIG naming the field (anira_context_create's own text), and a policy that is no
+// policy with ANIRA_ERROR_JSON naming the key.
+TEST(AbiJsonContext, TheThreadPoliciesThatCannotApplyAreRefused) {
+    for (const auto& [text, status, fragment] :
+         std::vector<std::tuple<const char*, anira_status, const char*>>{
+             {R"({"realtime_thread_policy": {"linux": {"fifo_priority": 100}}})",
+              ANIRA_ERROR_CONFIG,
+              "realtime_thread_policy.linux_fifo_priority 100 is outside 1 to 99"},
+             {R"({"normal_thread_policy": {"linux": {"fifo_priority": 2}}})",
+              ANIRA_ERROR_CONFIG,
+              "normal_thread_policy.linux_fifo_priority 2 is read by the realtime level only"},
+             {R"({"realtime_thread_policy": {"priority": "low"}})",
+              ANIRA_ERROR_CONFIG,
+              "realtime_thread_policy.priority low is not above normal_thread_policy.priority "
+              "normal"},
+             {R"({"realtime_threads": "shared", "realtime_thread_policy": {"priority": "low"}})",
+              ANIRA_ERROR_CONFIG,
+              "realtime_thread_policy is set for realtime_threads ANIRA_THREADS_SHARED"},
+             {R"({"normal_threads": "shared", "normal_thread_policy": {}})",
+              ANIRA_ERROR_CONFIG,
+              "normal_thread_policy is set for normal_threads ANIRA_THREADS_SHARED"},
+             {R"({"realtime_thread_policy": {"apple": {"constraint_ms": 5000}}})",
+              ANIRA_ERROR_CONFIG,
+              "apple_constraint_ms 5000 ms is above 4294 ms"},
+             {R"({"realtime_thread_policy": {"apple": {"computation_ms": 60}}})",
+              ANIRA_ERROR_CONFIG,
+              "apple_computation_ms 60 is outside 0.05 to 50 ms"},
+             {R"({"realtime_thread_policy": {"priority": "auto"}})",
+              ANIRA_ERROR_JSON,
+              R"("auto" is not one of)"},
+             {R"({"realtime_thread_policy": {"level": "low"}})",
+              ANIRA_ERROR_JSON,
+              "realtime_thread_policy.level: unknown thread policy key"},
+             {R"({"normal_thread_policy": {"linux": {"rtprio": 4}}})",
+              ANIRA_ERROR_JSON,
+              "normal_thread_policy.linux.rtprio: unknown linux key"},
+             {R"({"normal_thread_policy": {"apple": {"qos": 1}}})",
+              ANIRA_ERROR_JSON,
+              "normal_thread_policy.apple.qos: unknown apple key"},
+             {R"({"normal_thread_policy": {"linux": {"nice": 4294967296}}})",
+              ANIRA_ERROR_JSON,
+              "normal_thread_policy.linux.nice: a 32-bit integer is required"},
+             {R"({"normal_thread_policy": "low"})",
+              ANIRA_ERROR_JSON,
+              "normal_thread_policy: an object is required"},
+         }) {
+        SCOPED_TRACE(text);
+        anira_context_config* config = nullptr;
+        anira_error err = ANIRA_ERROR_INIT;
+        EXPECT_EQ(anira_context_config_from_json(text, std::strlen(text), &config, &err), status);
+        EXPECT_EQ(config, nullptr);
+        EXPECT_NE(std::strstr(err.message, fragment), nullptr) << err.message;
+    }
 }
 
 // ---- contract file ---------------------------------------------------------------------------
@@ -550,8 +821,36 @@ TEST(AbiJsonContract, HardAndAsyncFiles) {
     EXPECT_EQ(anira_contract_get_kind(async_contract), ANIRA_CONTRACT_ASYNC);
     EXPECT_DOUBLE_EQ(async_contract->asynchronous()->m_deadline_ms, 33.3);
     EXPECT_EQ(async_contract->asynchronous()->m_on_late, ANIRA_LATE_DROP);
+    EXPECT_EQ(async_contract->asynchronous()->m_parallel, 2u);
+    EXPECT_EQ(async_contract->asynchronous()->m_max_tickets, 3u);
+    EXPECT_EQ(async_contract->asynchronous()->m_window_max, 48000);
     EXPECT_EQ(async_contract->m_edge_cost, ANIRA_EDGE_ZERO_COPY);
     anira_contract_destroy(async_contract);
+
+    // The bound itself is taken.
+    const char* bound_text = R"({"async": {"window_max": 9007199254740991}})";
+    ASSERT_EQ(anira_contract_from_json(bound_text, std::strlen(bound_text), &async_contract, &err),
+              ANIRA_OK)
+        << err.message;
+    EXPECT_EQ(async_contract->asynchronous()->m_window_max, (int64_t{1} << 53) - 1);
+    anira_contract_destroy(async_contract);
+
+    // The host's block maximum: a positive count; absent, none.
+    const char* block_text = R"({"async": {"host_block_max": 1024}})";
+    ASSERT_EQ(anira_contract_from_json(block_text, std::strlen(block_text), &async_contract, &err),
+              ANIRA_OK)
+        << err.message;
+    EXPECT_EQ(async_contract->asynchronous()->m_host_block_max, 1024);
+    anira_contract_destroy(async_contract);
+
+    // The host's limit spells no limit as a spec window's maximum does; absent, none.
+    for (const char* text : {R"({"async": {"window_max": "unbounded"}})", R"({"async": {}})"}) {
+        ASSERT_EQ(anira_contract_from_json(text, std::strlen(text), &async_contract, &err),
+                  ANIRA_OK)
+            << err.message;
+        EXPECT_EQ(async_contract->asynchronous()->m_window_max, ANIRA_UNBOUNDED) << text;
+        anira_contract_destroy(async_contract);
+    }
 
     const char* explicit_text =
         R"({"hard": {"budget": {"ms": 1.8}, "warmup": {"fixed": 200}, "on_miss": "zeros"}})";
@@ -585,6 +884,91 @@ TEST(AbiJsonContract, TheEdgeCostWordsNameTheFourClasses) {
             << err.message;
         EXPECT_EQ(anira_contract_edge_cost(contract), edge_class) << word;
         anira_contract_destroy(contract);
+    }
+}
+
+// A contract file's top-level "scheduling" (anira_contract_set_scheduling): a class and the one
+// value key it takes, read back as stored; no key is AUTO. Malformed or out of range is the file's
+// fault (ANIRA_ERROR_JSON); NORMAL under a Hard contract is the setter's refusal,
+// ANIRA_ERROR_CONFIG.
+TEST(AbiJsonContract, TheSchedulingKeyNamesAClassAndItsValue) {
+    struct Case {
+        const char* m_text;
+        anira_scheduling m_policy;
+        int32_t m_value;
+    };
+    const std::vector<Case> accepted{
+        {.m_text = R"({"hard": {}})", .m_policy = ANIRA_SCHEDULING_AUTO, .m_value = 0},
+        {.m_text = R"({"hard": {}, "scheduling": {"policy": "auto"}})",
+         .m_policy = ANIRA_SCHEDULING_AUTO,
+         .m_value = 0},
+        {.m_text = R"({"hard": {}, "scheduling": {"policy": "realtime", "priority": 60}})",
+         .m_policy = ANIRA_SCHEDULING_REALTIME,
+         .m_value = 60},
+        {.m_text = R"({"scheduling": {"priority": 99, "policy": "realtime"}, "hard": {}})",
+         .m_policy = ANIRA_SCHEDULING_REALTIME,
+         .m_value = 99},
+        {.m_text = R"({"async": {}, "scheduling": {"policy": "normal", "nice": -20}})",
+         .m_policy = ANIRA_SCHEDULING_NORMAL,
+         .m_value = -20},
+        {.m_text = R"({"async": {}, "scheduling": {"policy": "realtime", "priority": 1}})",
+         .m_policy = ANIRA_SCHEDULING_REALTIME,
+         .m_value = 1},
+    };
+    for (const Case& c : accepted) {
+        anira_contract* contract = nullptr;
+        anira_error err = ANIRA_ERROR_INIT;
+        ASSERT_EQ(anira_contract_from_json(c.m_text, std::strlen(c.m_text), &contract, &err),
+                  ANIRA_OK)
+            << c.m_text << ": " << err.message;
+        anira_scheduling policy = ANIRA_SCHEDULING_FORCE32;
+        int32_t value = -1;
+        ASSERT_EQ(anira_contract_scheduling(contract, &policy, &value), ANIRA_OK);
+        EXPECT_EQ(policy, c.m_policy) << c.m_text;
+        EXPECT_EQ(value, c.m_value) << c.m_text;
+        anira_contract_destroy(contract);
+    }
+
+    const std::vector<std::pair<const char*, const char*>> malformed{
+        {R"({"hard": {}, "scheduling": "realtime"})", "scheduling"},
+        {R"({"hard": {}, "scheduling": {"priority": 80}})", "scheduling is {"},
+        {R"({"hard": {}, "scheduling": {"policy": "fifo", "priority": 80}})",
+         R"("fifo" is not one of "realtime", "normal", "auto")"},
+        {R"({"hard": {}, "scheduling": {"policy": "realtime"}})", "scheduling is {"},
+        {R"({"hard": {}, "scheduling": {"policy": "realtime", "nice": 0}})", "scheduling.nice"},
+        {R"({"hard": {}, "scheduling": {"policy": "auto", "priority": 80}})",
+         "scheduling.priority"},
+        {R"({"hard": {}, "scheduling": {"policy": "realtime", "priority": 0}})",
+         "a priority from 1 to 99, got 0"},
+        {R"({"hard": {}, "scheduling": {"policy": "realtime", "priority": 100}})",
+         "a priority from 1 to 99, got 100"},
+        {R"({"async": {}, "scheduling": {"policy": "normal", "nice": 20}})",
+         "a nice value from -20 to 19, got 20"},
+        {R"({"async": {}, "scheduling": {"policy": "normal", "nice": 1.5}})", "scheduling.nice"},
+    };
+    for (const auto& [text, fragment] : malformed) {
+        anira_contract* contract = nullptr;
+        anira_error err = ANIRA_ERROR_INIT;
+        EXPECT_EQ(anira_contract_from_json(text, std::strlen(text), &contract, &err),
+                  ANIRA_ERROR_JSON)
+            << text;
+        EXPECT_EQ(contract, nullptr);
+        EXPECT_NE(std::strstr(err.message, fragment), nullptr) << text << ": " << err.message;
+    }
+
+    // A Hard handler is always REALTIME, whichever key the file names first, and whatever the nice
+    // value: the class is refused ahead of its range, as the setter refuses it.
+    for (const char* text : {R"({"hard": {}, "scheduling": {"policy": "normal", "nice": 0}})",
+                             R"({"scheduling": {"policy": "normal", "nice": 0}, "hard": {}})",
+                             R"({"hard": {}, "scheduling": {"policy": "normal", "nice": 50}})"}) {
+        anira_contract* contract = nullptr;
+        anira_error err = ANIRA_ERROR_INIT;
+        EXPECT_EQ(anira_contract_from_json(text, std::strlen(text), &contract, &err),
+                  ANIRA_ERROR_CONFIG)
+            << text;
+        EXPECT_EQ(contract, nullptr);
+        EXPECT_NE(std::strstr(err.message, "a Hard handler is always realtime"), nullptr)
+            << err.message;
     }
 }
 
@@ -763,34 +1147,41 @@ TEST(AbiJsonContract, FractionalHostBlocks) {
     anira_contract_destroy(contract);
 }
 
-// "host_block_step": the step between two blocks of the range, read back as stored; absent, none
-// (0). Without host blocks in the file only its own rule applies (finite and > 0): the host patches
-// the blocks in later, and prepare checks the pair.
-TEST(AbiJsonContract, TheHostBlockStepKey) {
-    const auto step_of = [](const char* text) {
+// "host_block_quantum": the quantum of the range, read back as stored; absent, none (0). Its own
+// rule alone applies (finite and > 0), whatever the file's host blocks: a quantum wider than the
+// range, a fixed contract's one block and blocks the host patches in later take any.
+TEST(AbiJsonContract, TheHostBlockQuantumKey) {
+    const auto quantum_of = [](const char* text) {
         anira_contract* contract = nullptr;
         anira_error err = ANIRA_ERROR_INIT;
         EXPECT_EQ(anira_contract_from_json(text, std::strlen(text), &contract, &err), ANIRA_OK)
             << err.message;
-        double step = -1.0;
-        EXPECT_EQ(anira_contract_hard_host_block_step(contract, &step), ANIRA_OK);
+        double quantum = -1.0;
+        EXPECT_EQ(anira_contract_hard_host_block_quantum(contract, &quantum), ANIRA_OK);
         anira_contract_destroy(contract);
-        return step;
+        return quantum;
     };
-    EXPECT_EQ(step_of(R"({"hard": {}})"), 0.0);
+    EXPECT_EQ(quantum_of(R"({"hard": {}})"), 0.0);
     EXPECT_EQ(
-        step_of(
-            R"({"hard": {"host_block_min": 0.00048828125, "host_block_max": 0.25, "host_block_step": 0.00048828125}})"),
+        quantum_of(
+            R"({"hard": {"host_block_min": 0.00048828125, "host_block_max": 0.25, "host_block_quantum": 0.00048828125}})"),
         1.0 / 2048.0);
-    EXPECT_EQ(step_of(R"({"hard": {"host_block_step": 4}})"), 4.0) << "the blocks come later";
+    EXPECT_EQ(quantum_of(R"({"hard": {"host_block_quantum": 4}})"), 4.0) << "the blocks come later";
     EXPECT_EQ(
-        step_of(R"({"hard": {"host_block_min": 1, "host_block_max": 512, "host_block_step": 0}})"),
+        quantum_of(
+            R"({"hard": {"host_block_min": 1, "host_block_max": 512, "host_block_quantum": 0}})"),
         0.0)
         << "0 declares none";
     EXPECT_EQ(
-        step_of(R"({"hard": {"host_block_min": 2, "host_block_max": 2, "host_block_step": 64}})"),
+        quantum_of(
+            R"({"hard": {"host_block_min": 32, "host_block_max": 64, "host_block_quantum": 64}})"),
         64.0)
-        << "a fixed contract's one block takes any step";
+        << "as wide as the range: its two ends";
+    EXPECT_EQ(
+        quantum_of(
+            R"({"hard": {"host_block_min": 2, "host_block_max": 2, "host_block_quantum": 64}})"),
+        64.0)
+        << "a fixed contract's one block takes any quantum";
 }
 
 TEST(AbiJsonContract, Rejections) {
@@ -812,11 +1203,35 @@ TEST(AbiJsonContract, Rejections) {
          "host_block_min -1 must be finite and > 0"},
         {R"({"hard": {"host_block_max": 0.25}})", "host_block_min 0 must be finite and > 0"},
         {R"({"hard": {"host_block_min": "1/4", "host_block_max": 1}})", "hard.host_block_min"},
-        {R"({"hard": {"host_block_min": 1, "host_block_max": 512, "host_block_step": 512}})",
-         "host_block_step 512 exceeds the width of the range 1 to 512"},
-        {R"({"hard": {"host_block_step": -1}})", "host_block_step -1 must be finite and > 0"},
-        {R"({"hard": {"host_block_step": "1/2048"}})", "hard.host_block_step"},
-        {R"({"async": {"lanes": "two"}})", "async.lanes"},
+        {R"({"hard": {"host_block_quantum": -1}})", "host_block_quantum -1 must be finite and > 0"},
+        {R"({"hard": {"host_block_quantum": "1/2048"}})", "hard.host_block_quantum"},
+        // The key of 0.4, renamed with the multiples rule.
+        {R"({"hard": {"host_block_step": 1}})", R"("host_block_step" is now "host_block_quantum")"},
+        {R"({"async": {"parallel": "two"}})", "async.parallel"},
+        {R"({"async": {"max_tickets": -1}})", "async.max_tickets"},
+        {R"({"async": {"deadline_ms": "soon"}})", "async.deadline_ms"},
+        {R"({"async": {"deadline_ms": 1e13}})", "a deadline of at most 9223372036854 ms"},
+        // A number that overflows a double is the text's fault, never an infinite deadline.
+        {R"({"async": {"deadline_ms": 1e999}})", "number overflow"},
+        // The setter's rule: a positive count of anchor elements up to 2^53 - 1, or "unbounded"
+        // (-1, the C value, is no word of the file).
+        {R"({"async": {"window_max": 0}})", "a window_max is a positive integer of at most"},
+        {R"({"async": {"window_max": -1}})", "a window_max is a positive integer of at most"},
+        {R"({"async": {"window_max": 9007199254740992}})",
+         "a window_max is a positive integer of at most 9007199254740991 (2^53 - 1)"},
+        {R"({"async": {"window_max": "none"}})", "a window_max is a positive integer of at most"},
+        {R"({"async": {"window_max": 1.5}})", "async.window_max"},
+        // Leaving the key out is the one spelling of no block maximum.
+        {R"({"async": {"host_block_max": 0}})", "a host_block_max is a positive integer"},
+        {R"({"async": {"host_block_max": -4}})", "a host_block_max is a positive integer"},
+        {R"({"async": {"host_block_max": 9007199254740992}})",
+         "a host_block_max is a positive integer of at most 9007199254740991"},
+        {R"({"async": {"host_block_max": "1024"}})", "async.host_block_max"},
+        // The names before the decided ones are unknown keys.
+        {R"({"async": {"lanes": 2}})", "async.lanes"},
+        {R"({"async": {"max_in_flight": 2}})", "async.max_in_flight"},
+        {R"({"async": {"priority": "auto"}})", "async.priority"},
+        {R"({"async": {"delivery": "polled"}})", "async.delivery"},
         {R"({"async": {"deadline_ms": 1, "colour": 2}})", "async.colour"},
     };
     for (const auto& [text, fragment] : cases) {

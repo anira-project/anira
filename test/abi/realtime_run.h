@@ -98,7 +98,7 @@ public:
     /// The next call on a handler's own executor (ANIRA_ENGINE_CALL_OWN_EXECUTOR) waits until a
     /// call on a shared slot has entered since, at most k_wait_s (m_own_timeouts counts a wait that
     /// ran out): a hybrid call's first chunk, on the driver thread, then still runs while an
-    /// inference thread serves a ticket of the same call, so the ticket is served by order and not
+    /// inference thread serves an offer of the same call, so the offer is served by order and not
     /// by how soon an idle inference thread wakes. The wait sleeps outside RealtimeSanitizer's
     /// scope. Off until armed.
     void arm_own_wait() const noexcept {
@@ -502,8 +502,12 @@ struct CountingMeter {
     uint64_t (*m_read)() noexcept = nullptr;
     uint64_t m_entered = 0;
     uint64_t m_count = 0;
+    uint64_t m_calls = 0;  ///< the calls metered
 
-    void enter() noexcept { m_entered = m_read(); }
+    void enter() noexcept {
+        ++m_calls;
+        m_entered = m_read();
+    }
     void leave() noexcept { m_count += m_read() - m_entered; }
 };
 

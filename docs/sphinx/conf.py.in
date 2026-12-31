@@ -125,6 +125,32 @@ def _patch_sphinx_js_drop_exported_from():
 _patch_sphinx_js_drop_exported_from()
 
 
+def _typedoc_data() -> object | None:
+    """The TypeDoc JSON the typedoc-json target writes, or None where it is missing or unreadable.
+
+    The sphinx-js patches below read it beside sphinx-js's own IR; without it they leave
+    sphinx-js's rendering as it is.
+    """
+    import json
+    from pathlib import Path
+
+    typedoc_json = Path('@CMAKE_CURRENT_BINARY_DIR@/typedoc/typedoc.json')
+    try:
+        return json.loads(typedoc_json.read_text())
+    except (OSError, json.JSONDecodeError):
+        return None
+
+
+def _member_path(obj: object) -> list[str]:
+    """The segments of a sphinx-js IR object's path without their separators.
+
+    A method's path ends in its class's name and its own (``['ContractHandle', 'async']``).
+    """
+    path = getattr(obj, 'path', None)
+    segments = list(getattr(path, 'segments', None) or [])
+    return [s.rstrip('.#') for s in segments if s.rstrip('.#')]
+
+
 def _patch_sphinx_js_render_overloads():
     """Render TypeScript overload signatures in the docs.
 
@@ -140,16 +166,8 @@ def _patch_sphinx_js_render_overloads():
     ``:type X:`` / ``:returns:`` field list, so every overload shows its own
     Arguments / Returns sections in the rendered HTML.
     """
-    import json
-    from pathlib import Path
-
-    typedoc_json = Path('@CMAKE_CURRENT_BINARY_DIR@/typedoc/typedoc.json')
-    if not typedoc_json.exists():
-        return
-
-    try:
-        data = json.loads(typedoc_json.read_text())
-    except Exception:
+    data = _typedoc_data()
+    if data is None:
         return
 
     # ---- Type rendering helpers ----
@@ -309,9 +327,7 @@ def _patch_sphinx_js_render_overloads():
         if not isinstance(obj, Function):
             return result
 
-        path = getattr(obj, 'path', None)
-        segments = list(getattr(path, 'segments', None) or [])
-        clean = [s.rstrip('.#') for s in segments if s.rstrip('.#')]
+        clean = _member_path(obj)
         candidates = []
         if len(clean) >= 2:
             candidates.append(f'{clean[-2]}.{clean[-1]}')
@@ -337,8 +353,84 @@ def _patch_sphinx_js_render_overloads():
 _patch_sphinx_js_render_overloads()
 
 
+def _patch_sphinx_js_no_index_instance_twins():
+    """Index only the static member where a class has a static and an instance member of one name.
+
+    The JavaScript domain names an object by its dotted path alone, so a static member and an
+    instance member of one name (``ContractHandle.async(anira, options)``, which builds an Async
+    contract, and a handle's ``async()``, which reads it back) both register
+    ``ContractHandle.async``, and the second is a duplicate description. The instance member
+    renders with ``:no-index:``, its overload blocks too: both stay on the class's page, and the
+    name's cross-reference target is the static member. Methods only: no class pairs a static
+    method with an instance property of one name.
+    """
+    data = _typedoc_data()
+    if data is None:
+        return
+
+    # "ClassName.memberName" for every name a class carries both as a static and as an instance
+    # member.
+    twins: set[str] = set()
+
+    def walk(node: object) -> None:
+        if isinstance(node, list):
+            for child in node:
+                walk(child)
+            return
+        if not isinstance(node, dict):
+            return
+        if node.get('kind') == 128:  # Class
+            static_flags: dict[str, set[bool]] = {}
+            for child in node.get('children') or []:
+                is_static = bool((child.get('flags') or {}).get('isStatic'))
+                static_flags.setdefault(child.get('name'), set()).add(is_static)
+            twins.update(f"{node.get('name')}.{name}"
+                         for name, flags in static_flags.items() if len(flags) == 2)
+        walk(node.get('children') or [])
+
+    walk(data)
+
+    if not twins:
+        return
+
+    from sphinx_js import renderers
+    from sphinx_js.ir import Function
+
+    _orig_rst = renderers.JsRenderer.rst
+
+    def rst(self: object, partial_path: list[str], obj: object, use_short_name: bool = False) -> str:
+        result = _orig_rst(self, partial_path, obj, use_short_name)
+        if not isinstance(obj, Function) or obj.is_static:
+            return result
+
+        clean = _member_path(obj)
+        if len(clean) < 2 or f'{clean[-2]}.{clean[-1]}' not in twins:
+            return result
+
+        # The option goes right below each directive line: the member's own and those of the
+        # overload blocks the patch above appends.
+        lines: list[str] = []
+        for line in result.split('\n'):
+            lines.append(line)
+            if line.startswith('.. js:function::'):
+                lines.append('   :no-index:')
+        return '\n'.join(lines)
+
+    renderers.JsRenderer.rst = rst
+
+_patch_sphinx_js_no_index_instance_twins()
+
+
 templates_path = ['@SPHINX_SOURCE_DIR@/_templates']
 exclude_patterns = ['_build', 'Thumbs.db', '.DS_Store', 'venv']
+
+# index.rst and getting_started.rst include README.md in pieces through the MyST parser, and the
+# include parses each piece as a document of its own. A piece starts where its README section
+# does, at ``##`` or ``###``, and its sections land under the including page's section, which is
+# the nesting the pages want; MyST's check that a document's headings start at H1 does not fit a
+# piece. The check has one type for that and for a skipped heading level, so the suppression also
+# mutes a skipped level in every Markdown source the docs read (README.md and CHANGELOG.md today).
+suppress_warnings = ['myst.header']
 
 # -- Options for HTML output -------------------------------------------------
 # https://www.sphinx-doc.org/en/master/usage/configuration.html#options-for-html-output

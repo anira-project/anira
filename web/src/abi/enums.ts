@@ -20,7 +20,7 @@ export const anira_status = {
   ANIRA_ERROR_EXTENSION_UNCONSUMED: -10,
   ANIRA_ERROR_EXTENSION_UNKNOWN: -11,
   ANIRA_ERROR_EDGE_UNREACHABLE: -12,
-  ANIRA_ERROR_BUDGET: -13,
+  ANIRA_ERROR_DEADLINE: -13,
   ANIRA_ERROR_CAPACITY: -14,
   ANIRA_ERROR_TICKET_STALE: -15,
   ANIRA_ERROR_WRONG_CONTRACT: -16,
@@ -259,20 +259,13 @@ export const anira_late_policy = {
 /** @internal */
 export type anira_late_policy = (typeof anira_late_policy)[keyof typeof anira_late_policy]
 
-export const anira_priority = {
-  ANIRA_PRIORITY_AUTO: 0,
-  ANIRA_PRIORITY_INTERACTIVE: 1,
-  ANIRA_PRIORITY_BATCH: 2,
+export const anira_scheduling = {
+  ANIRA_SCHEDULING_AUTO: 0,
+  ANIRA_SCHEDULING_REALTIME: 1,
+  ANIRA_SCHEDULING_NORMAL: 2,
 } as const
 /** @internal */
-export type anira_priority = (typeof anira_priority)[keyof typeof anira_priority]
-
-export const anira_delivery = {
-  ANIRA_DELIVERY_POLLED: 0,
-  ANIRA_DELIVERY_IMMEDIATE: 1,
-} as const
-/** @internal */
-export type anira_delivery = (typeof anira_delivery)[keyof typeof anira_delivery]
+export type anira_scheduling = (typeof anira_scheduling)[keyof typeof anira_scheduling]
 
 export const anira_ownership = {
   ANIRA_OWNERSHIP_BORROWED: 0,
@@ -301,6 +294,18 @@ export const anira_wait_strategy = {
 } as const
 /** @internal */
 export type anira_wait_strategy = (typeof anira_wait_strategy)[keyof typeof anira_wait_strategy]
+
+export const anira_thread_priority = {
+  ANIRA_THREAD_PRIORITY_AUTO: 0,
+  ANIRA_THREAD_PRIORITY_BACKGROUND: 1,
+  ANIRA_THREAD_PRIORITY_LOW: 2,
+  ANIRA_THREAD_PRIORITY_NORMAL: 3,
+  ANIRA_THREAD_PRIORITY_HIGH: 4,
+  ANIRA_THREAD_PRIORITY_VERY_HIGH: 5,
+  ANIRA_THREAD_PRIORITY_REALTIME: 6,
+} as const
+/** @internal */
+export type anira_thread_priority = (typeof anira_thread_priority)[keyof typeof anira_thread_priority]
 
 export const anira_log_level = {
   ANIRA_LOG_DEBUG: 0,
@@ -368,9 +373,9 @@ export type anira_bytes_ownership = (typeof anira_bytes_ownership)[keyof typeof 
 
 export const anira_ticket_status = {
   ANIRA_TICKET_PENDING: 0,
-  ANIRA_TICKET_MET: 1,
+  ANIRA_TICKET_DONE: 1,
   ANIRA_TICKET_LATE: 2,
-  ANIRA_TICKET_DROPPED: 3,
+  ANIRA_TICKET_CANCELLED: 3,
   ANIRA_TICKET_FAILED: 4,
 } as const
 /** @internal */
@@ -382,6 +387,13 @@ export const anira_pad_policy = {
 } as const
 /** @internal */
 export type anira_pad_policy = (typeof anira_pad_policy)[keyof typeof anira_pad_policy]
+
+export const anira_job_stream = {
+  ANIRA_JOB_STREAM_NEW: 0,
+  ANIRA_JOB_STREAM_CONTINUE: 1,
+} as const
+/** @internal */
+export type anira_job_stream = (typeof anira_job_stream)[keyof typeof anira_job_stream]
 
 export const anira_engine = {
   ANIRA_ENGINE_NONE: 0,
@@ -457,10 +469,13 @@ export const ANIRA_DTYPE_I64 = 0x00014000
 export const ANIRA_DTYPE_BOOL8 = 0x00010806
 export const ANIRA_MAX_RANK = 8
 export const ANIRA_DYNAMIC: bigint = -1n
+export const ANIRA_DATA_DEPENDENT: bigint = -2n
 export const ANIRA_UNBOUNDED: bigint = -1n
 export const ANIRA_FOURCC = (a: number, b: number, c: number, d: number): number => (a | (b << 8) | (c << 16) | (d << 24)) >>> 0
 export const ANIRA_DRIVER_RATIO_AUTO = -1
 export const ANIRA_THREADS_AUTO = 4294967295
+export const ANIRA_THREADS_SHARED = 4294967294
+export const ANIRA_NICE_AUTO = 2147483647
 export const ANIRA_INSTANCES_AUTO = 4294967295
 export const ANIRA_LOG_FLAG_DISABLE_PLATFORM_SINK = 1
 export const ANIRA_LOG_FLAG_TRACE_FAILURES = 2
@@ -474,9 +489,12 @@ export const ANIRA_ENGINE_FLAG_STATE_ALIAS = 8
 export const ANIRA_PREPARE_EXCLUSIVE = 1
 export const ANIRA_PREPARE_LIVE = 2
 export const ANIRA_PREPARE_OWN_EXECUTOR = 4
+export const ANIRA_ENGINE_CALL_DISCONTINUITY = 2
 export const ANIRA_ENGINE_CALL_OWN_EXECUTOR = 1
 export const ANIRA_LOG_RECORD_REALTIME = 1
 export const ANIRA_LOG_RECORD_CONTRACT_VIOLATION = 2
+export const ANIRA_THREAD_REALTIME = 1
+export const ANIRA_THREAD_NORMAL = 2
 export const ANIRA_VARIANT_ANY = 4294967295
 export const ANIRA_EM_HOOKS_VERSION = 2
 export const ANIRA_EM_PROCESSOR_HOOK_PRE = 1

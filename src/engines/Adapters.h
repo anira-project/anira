@@ -58,6 +58,10 @@ struct PlanRequest {
     /// Registered only: the context of the handler asking, what the engine's init record names
     /// (anira_init_info.context) when the object is initialised by this request.
     const anira_context* m_context = nullptr;
+    /// The plan is an Async handler's (D26): the pool keeps the loads of Async handlers apart
+    /// from those of Hard handlers, so a Hard and an Async handler of one model hold two loads,
+    /// and Async handlers of one model share one whatever their class.
+    bool m_async = false;
 };
 
 /// The engine object of a built-in engine of this build (BuiltinEngine, uninitialised): what
@@ -80,8 +84,9 @@ std::vector<ProviderInfo> builtin_providers(anira_engine engine);
 /// The promises (ANIRA_ENGINE_FLAG_*) of a built-in engine's adapter on a provider, per engine
 /// and provider and never per model: what every loaded model of it answers (ExecutorLoaded::
 /// flags) and what a prepare reads before anything loads (ANIRA_EXECUTION_AUTO's promise
-/// check). 0 for every engine of this build: none earns ANIRA_ENGINE_FLAG_REALTIME_SAFE (#269;
-/// issues #273 to #277).
+/// check). None earns ANIRA_ENGINE_FLAG_REALTIME_SAFE (#269; issues #273 to #277); every one
+/// sets ANIRA_ENGINE_FLAG_DYNAMIC_TIME on the CPU path of a native build (not on another
+/// provider, nor under WebAssembly, where no probe ran them).
 uint32_t builtin_flags(anira_engine engine, anira_provider provider) noexcept;
 
 /// The built-in adapters, one engine-object factory and one loaded-model factory each, each

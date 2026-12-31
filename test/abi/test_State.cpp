@@ -63,6 +63,7 @@
 #include "float_face.h"
 #include "handler_support.h"
 #include "scheduler/Core.h"
+#include "scheduler/HardStream.h"
 #include "scheduler/SessionElement.h"
 
 namespace {
@@ -664,8 +665,8 @@ TEST(AbiState, OneSlotSpacePerSide) {
     ASSERT_NE(data, nullptr);
     ASSERT_NE(processed, nullptr);
     EXPECT_EQ(data->m_ring_dtype, static_cast<anira_dtype>(ANIRA_DTYPE_F32));
-    EXPECT_EQ(&data->m_ring, &h->m_manager->session().send_ring(2));
-    EXPECT_EQ(&processed->m_ring, &h->m_manager->session().receive_ring(1));
+    EXPECT_EQ(&data->m_ring, &h->m_manager->session().hard_stream().send_ring(2));
+    EXPECT_EQ(&processed->m_ring, &h->m_manager->session().hard_stream().receive_ring(1));
     EXPECT_EQ(anira::capi::stream_port(h->m_input_ports, 0), nullptr);
     EXPECT_EQ(anira::capi::stream_port(h->m_input_ports, 3), nullptr) << "beyond the side's count";
 
@@ -676,7 +677,7 @@ TEST(AbiState, OneSlotSpacePerSide) {
     std::array<uint32_t, 3> latencies{77, 77, 77};
     ASSERT_EQ(anira_handler_get_latencies(h, &count, latencies.data()), ANIRA_OK);
     EXPECT_EQ(latencies[0], 0U) << "output 0 is the State tensor";
-    EXPECT_EQ(latencies[1], static_cast<uint32_t>(rig.session().m_latency[1]))
+    EXPECT_EQ(latencies[1], static_cast<uint32_t>(rig.session().hard_stream().m_latency[1]))
         << "output 1 is the stream";
     EXPECT_GT(latencies[1], 0U);
     EXPECT_EQ(latencies[2], 0U) << "output 2 is the Static tensor";
@@ -896,7 +897,8 @@ TEST(AbiState, AStatePositionInAMultiArrayMustBeEmpty) {
     EXPECT_EQ(delivered, (std::vector<size_t>{0, 0, 0}));
     EXPECT_EQ(anira_handler_rt_error(h), ANIRA_ERROR_INVALID_ARGUMENT);
     EXPECT_EQ(stored_input(), (std::array<float, 3>{})) << "a refused call set nothing";
-    EXPECT_EQ(rig.session().send_ring(2).available(0), 0U) << "a refused call pushed samples";
+    EXPECT_EQ(rig.session().hard_stream().send_ring(2).available(0), 0U)
+        << "a refused call pushed samples";
     EXPECT_EQ(anira_handler_push_data_multi(h, inputs.data(), 3), ANIRA_ERROR_INVALID_ARGUMENT);
     // A zeroed record is rank 0: not the empty tensor.
     inputs[1] = anira_tensor{};
@@ -923,7 +925,7 @@ TEST(AbiState, AStatePositionInAMultiArrayMustBeEmpty) {
               ANIRA_ERROR_INVALID_ARGUMENT);
     EXPECT_EQ(anira_handler_pop_data_multi_wait(h, outputs.data(), 3, nullptr, 0.0),
               ANIRA_ERROR_INVALID_ARGUMENT);
-    EXPECT_EQ(rig.session().send_ring(2).available(0), 0U);
+    EXPECT_EQ(rig.session().hard_stream().send_ring(2).available(0), 0U);
     EXPECT_EQ(state, (std::array<float, static_cast<size_t>(k_channels) * k_state_width>{}))
         << "the memory a State element names is never touched";
     anira_drain_log();
@@ -1217,7 +1219,7 @@ TEST(AbiState, FailedInferenceKeepsState) {
 
 // A model that calls itself stateless, with a pair: the session is session-exclusive, and
 // several inferences submitted at once run one at a time and in order (anira_plan_info has no
-// lanes field to read this from). Out of order, or overlapping, the closed form would break.
+// field that says so). Out of order, or overlapping, the closed form would break.
 TEST(AbiState, StatePairForcesStateful) {
     ModelConfig model = accumulator_model();
     model.state(ANIRA_MODEL_STATELESS);

@@ -54,6 +54,7 @@ anira::ModelConfig model_of(const InferenceManagerTestParams& params) {
 
 anira::ContractHandle contract_of(const InferenceManagerTestParams& params) {
     return anira_test::sizing_contract(params.m_host_blocks,
+                                       model_of(params),
                                        params.m_budget_ms,
                                        params.m_driver_ratio);
 }
@@ -76,7 +77,10 @@ InferenceManagerTestParams single_tensor_param() {
         .m_inputs = {{.m_elements = 2048}},
         .m_outputs = {{.m_elements = 2048}},
         .m_budget_ms = 1.0,
-        .m_expected_latency = {4095}};
+        // A burst of 2048 after a hop that its first sample completes (#330): 2047 + 2048 and the
+        // inference with the pickup, 4147 (4166 under Windows' margin); every block held from
+        // call to call needs 4095.
+        .m_expected_latency = {by_pickup(k_default_wait, 4147U, 4166U)}};
 }
 
 InferenceManagerTestParams multi_tensor_param() {
@@ -229,14 +233,14 @@ TEST(InferenceManagerCustomLatency, RefusesAFigureBelowTheInternalModelLatency) 
                                                               {k_internal_latency});
     const SizingHostBlocks blocks = anira_test::sizing_host_blocks(2048, 48000, true);
     {
-        anira::ContractHandle contract = anira_test::sizing_contract(blocks, 1.0, 0.0);
+        anira::ContractHandle contract = anira_test::sizing_contract(blocks, model, 1.0, 0.0);
         contract.hard_latency("out0", 10);
         const SizingSession session(model, contract);
         EXPECT_EQ(session.prepared(), ANIRA_ERROR_CONFIG)
             << "a custom latency below the internal model latency is refused";
     }
     {
-        anira::ContractHandle contract = anira_test::sizing_contract(blocks, 1.0, 0.0);
+        anira::ContractHandle contract = anira_test::sizing_contract(blocks, model, 1.0, 0.0);
         contract.hard_latency("out0", static_cast<uint32_t>(k_internal_latency));
         const SizingSession session(model, contract);
         ASSERT_EQ(session.prepared(), ANIRA_OK) << session.message();
@@ -245,7 +249,7 @@ TEST(InferenceManagerCustomLatency, RefusesAFigureBelowTheInternalModelLatency) 
             << "the internal model latency itself is a figure the contract may declare";
     }
     {
-        anira::ContractHandle contract = anira_test::sizing_contract(blocks, 1.0, 0.0);
+        anira::ContractHandle contract = anira_test::sizing_contract(blocks, model, 1.0, 0.0);
         contract.hard_latency("out0", 500);
         const SizingSession session(model, contract);
         ASSERT_EQ(session.prepared(), ANIRA_OK) << session.message();
@@ -265,19 +269,24 @@ INSTANTIATE_TEST_SUITE_P(
     InferenceManagerTest,
     ::testing::Values(
         single_tensor_param(),
-        hop_160_param(3.0, 0.5, 2, by_pickup(k_default_wait, 2U, 3U)),
-        // 7.05 hops of the smaller blocks (6.99 without the pickup)
-        hop_160_param(5.0, 0.5, 2, 7),
+        // Blocks up to 2048 over a hop of 160 (#330): a call of a later period may need a hop
+        // its own period completed, so the latency holds that period, 159 + 2048 samples, and the
+        // inference beyond it, 14.72 hops at 3 ms (every block held from call to call: 2.85, 3.09
+        // under Windows' margin), 15.32 at 5 ms (7.05)
+        hop_160_param(3.0, 0.5, 2, 14),
+        hop_160_param(5.0, 0.5, 2, 15),
         // 1.47 hop periods of work per hop on one processor: infeasible, sized for one host
         // block on an idle pool
         hop_160_param(4.9, 0.5, 1, 14),
-        hop_160_param(4.0, 0.0, 2, 13),
-        // 5895/2048 hops (5885 without the pickup; Windows: 5933)
+        // 15.02 hops (13.79 for every block held from call to call)
+        hop_160_param(4.0, 0.0, 2, 15),
+        // 6019/2048 hops (Windows: 6038), over a sequence of blocks (#330); every block held from
+        // call to call needs 5895/2048 (Windows: 5933)
         mono_param(anira_test::sizing_host_blocks(1, 48000.0 / 2048, true),
                    1,
                    2048,
                    40.0,
-                   by_pickup(k_default_wait, 5895U, 5933U)),
+                   by_pickup(k_default_wait, 6019U, 6038U)),
         mono_param(anira_test::sizing_host_blocks(2048, 48000.0, true), 2048, 1, 40.0, 2),
         mono_param(anira_test::sizing_host_blocks(2048, 48000.0, false), 2048, 1, 39.0, 1),
         mono_param(anira_test::sizing_host_blocks(1, 48000.0 / 2048), 1, 2048, 50.0, 4096),
@@ -304,9 +313,10 @@ INSTANTIATE_TEST_SUITE_P(
             .m_inputs = {{.m_elements = 16, .m_channels = 16}},
             .m_outputs = {{.m_elements = 2048}, {.m_elements = 512, .m_channels = 2}},
             .m_budget_ms = 40.0,
-            // 5895/2048 hops: 5895 and 736, met on the grid of 1/256 hops (hops 2048 and 256);
-            // Windows: 5933/2048 hops, 5933 and 741, met at 5936 and 742
-            .m_expected_latency = by_pickup<Latencies>(k_default_wait, {5896, 737}, {5936, 742})},
+            // 6019/2048 hops over a sequence of blocks (#330): 6019 and 752, met on the grid of
+            // 1/256 hops (hops 2048 and 256) at 6024 and 753; Windows: 6038/2048 hops, 6038 and
+            // 754, met at 6040 and 755 (every block held from call to call: 5896 and 737)
+            .m_expected_latency = by_pickup<Latencies>(k_default_wait, {6024, 753}, {6040, 755})},
         InferenceManagerTestParams{
             .m_host_blocks = anira_test::sizing_host_blocks(256.,
                                                             48000. / 8,
@@ -324,9 +334,10 @@ INSTANTIATE_TEST_SUITE_P(
                          {.m_elements = 512, .m_channels = 2}},
             .m_outputs = {{.m_elements = 2048}, {.m_elements = 384, .m_channels = 3}},
             .m_budget_ms = 40.0,
-            // 4933/2048 hops: 4933 and 308, met on the grid of 1/128 hops (hops 2048 and 128);
-            // Windows: 4960/2048 hops, 4960 and 310, on the grid already
-            .m_expected_latency = by_pickup<Latencies>(k_default_wait, {4944, 309}, {4960, 310})},
+            // 4995/2048 hops over a sequence of blocks (#330): 4995 and 312, met on the grid of
+            // 1/128 hops (hops 2048 and 128) at 5008 and 313; Windows: 5014/2048 hops, met at 5024
+            // and 314 (every block held from call to call: 4944 and 309)
+            .m_expected_latency = by_pickup<Latencies>(k_default_wait, {5008, 313}, {5024, 314})},
         InferenceManagerTestParams{
             .m_host_blocks =
                 anira_test::sizing_host_blocks(128., 48000. / 8, true, anira_test::input_anchor(1)),
@@ -334,7 +345,8 @@ INSTANTIATE_TEST_SUITE_P(
                          {.m_elements = 512, .m_channels = 2}},
             .m_outputs = {{.m_elements = 4096, .m_channels = 2}},
             .m_budget_ms = 40.0,
-            .m_expected_latency = {by_pickup(k_default_wait, 4933U, 4960U)}},
+            // Over a sequence of blocks (#330); every block held from call to call: 4933 (4960)
+            .m_expected_latency = {by_pickup(k_default_wait, 4995U, 5014U)}},
         // Non-power-of-two buffer size tests
         mono_param(anira_test::sizing_host_blocks(100, 48000), 2048, 2048, 13.0, 2744),
         mono_param(anira_test::sizing_host_blocks(300, 44100), 1024, 1024, 40.0, 2820),
@@ -349,7 +361,8 @@ INSTANTIATE_TEST_SUITE_P(
             .m_inputs = {{.m_elements = 8, .m_channels = 8}},
             .m_outputs = {{.m_elements = 1024}},
             .m_budget_ms = 13.0,
-            .m_expected_latency = {3583}},
+            // 3.81 hops over a sequence of blocks (#330, Windows 3906); every block held: 3.50
+            .m_expected_latency = {by_pickup(k_default_wait, 3897U, 3906U)}},
         multi_tensor_param(),
         InferenceManagerTestParams{
             .m_host_blocks = anira_test::sizing_host_blocks(1500,
@@ -382,13 +395,14 @@ INSTANTIATE_TEST_SUITE_P(CustomLatency,
 
 TEST(InferenceManagerOneSided, GeneratorLatencyEqualsTwoSidedTwin) {
     const SizingHostBlocks blocks = anira_test::sizing_host_blocks(512, 48000, true);
-    const anira::ContractHandle contract = anira_test::sizing_contract(blocks, 10.0, 0.0);
-    const SizingSession generator(
-        anira_test::sizing_model({{.m_elements = 4, .m_hop = 0}}, {{.m_elements = 2048}}, 2),
-        contract);
-    const SizingSession twin(
-        anira_test::sizing_model({{.m_elements = 2048}}, {{.m_elements = 2048}}, 2),
-        contract);
+    const anira::ModelConfig generator_model =
+        anira_test::sizing_model({{.m_elements = 4, .m_hop = 0}}, {{.m_elements = 2048}}, 2);
+    const anira::ModelConfig twin_model =
+        anira_test::sizing_model({{.m_elements = 2048}}, {{.m_elements = 2048}}, 2);
+    const SizingSession generator(generator_model,
+                                  anira_test::sizing_contract(blocks, generator_model, 10.0, 0.0));
+    const SizingSession twin(twin_model,
+                             anira_test::sizing_contract(blocks, twin_model, 10.0, 0.0));
     ASSERT_EQ(generator.prepared(), ANIRA_OK) << generator.message();
     ASSERT_EQ(twin.prepared(), ANIRA_OK) << twin.message();
 
@@ -396,11 +410,16 @@ TEST(InferenceManagerOneSided, GeneratorLatencyEqualsTwoSidedTwin) {
 }
 
 TEST(InferenceManagerOneSided, AnalyserLatencyIsZero) {
-    const SizingSession analyser(
+    const anira::ModelConfig model =
         anira_test::sizing_model({{.m_elements = 2048}, {.m_elements = 1, .m_hop = 0}},
                                  {{.m_elements = 1, .m_hop = 0}},
-                                 2),
-        anira_test::sizing_contract(anira_test::sizing_host_blocks(512, 48000, true), 10.0, 0.0));
+                                 2);
+    const SizingSession analyser(
+        model,
+        anira_test::sizing_contract(anira_test::sizing_host_blocks(512, 48000, true),
+                                    model,
+                                    10.0,
+                                    0.0));
     ASSERT_EQ(analyser.prepared(), ANIRA_OK) << analyser.message();
 
     EXPECT_EQ(latencies_of(analyser, 1), std::vector<unsigned int>{0});

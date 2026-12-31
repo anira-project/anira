@@ -104,7 +104,9 @@ Writing a registry entry
   becomes the ``@par Thread contract`` line.
 
   - The generator refuses an entry without a tag, and a nonblocking entry with a 64-bit argument
-    or an ``anira_error*``.
+    or an ``anira_error*`` named ``err`` (the failure channel of a blocking entry). An
+    ``anira_error*`` under another name is a record the entry fills, as
+    ``anira_handler_ticket_error``'s ``out``.
   - The dual tag ``driver-thread | inference-thread`` (a processor callback, the six context
     accessors, the two default bodies) requires ``nonblocking: true`` on an entry, as
     ``driver-thread`` does, but no attribute on the callback typedef ``anira_processor_fn``: whether
@@ -171,9 +173,9 @@ The gates
        every name on static and shared legs, and the wasm link exports
        ``web/src/abi/exports_wasm.txt``.
    * - ``anira_exports``, ``anira_abi_namespaces``
-     - No engine runtime and no private dependency (``thl``, ``moodycamel``, ``nlohmann``) in the
-       library's or a plugin-shaped module's export table; no ``thl`` symbol outside ``thl::anira``
-       and no ``moodycamel`` one anywhere in the library (``cmake/abi-namespaces.cmake``).
+     - No engine runtime and no private dependency (``thl``, ``nlohmann``) in the library's or a
+       plugin-shaped module's export table; no ``thl`` symbol outside ``thl::anira`` anywhere in
+       the library (``cmake/abi-namespaces.cmake``).
    * - ``anira_abi_layout``
      - Every Tier-1 ``sizeof`` / ``offsetof`` and enum width, natively and under node, against
        ``abi/layout-0.txt``.
@@ -196,31 +198,29 @@ The gates
        ``anira_header_c11``, ``anira_abi_link``, ``consumer_c``) and on ``anira_header_cxx20`` /
        ``anira_header_compat``, where the compiler has the analysis (upstream clang 20 or later).
    * - ``anira_abi_wasm_gates``
-     - Under node, on the ``wasm-abi`` preset:
-       ``anira_abi_layout`` (the wasm32 column of the layout), ``anira_em_smoke`` (a JavaScript
-       processor and engine through ``anira_em.h``), ``anira_em_smoke_thread`` (a host-driven loop
-       on a Wasm Worker), ``anira_em_mutex`` (two threads building and tearing down handlers),
-       ``anira_em_pool`` (a context of two Worker threads with a worker module),
-       ``anira_em_console`` (one warning reaches ``console.warn`` once), ``anira_em_runtime`` (a
-       library module keeps its runtime alive), ``anira_em_oom`` (a full heap refuses a handler
-       with ``ANIRA_ERROR_OUT_OF_MEMORY``), ``anira_em_driver_wait`` (the module's default
-       ``driver_wait`` is ``ANIRA_WAIT_SPIN_BACKOFF``, a ``BLOCKING`` that is set resolves to it
-       with one Info record, and a ``_wait`` twin and a worker handler's ordinary entry under a
-       driver ratio spin, through the library's counted polls), ``anira_em_backoff`` (the backoff
-       of the library's polling loops waits on a Wasm Worker, which is no pthread) and
-       ``anira_em_inline`` (a C engine of the module that promises real-time safety runs inline
-       on a context without a pool, its stream against its worker stream, and ``auto``'s choice
-       with and without the promise). The gates link with Emscripten's
-       assertions, and each one that runs threads links ``test/abi/em_gate.pre.js``: an abort on
-       any of its threads, and an error no code of a Worker catches, ends the process with a
-       failure (a Worker's would otherwise end that Worker alone and leave the verdict to the main
-       thread). The gates' sources lie in ``test/abi/``, except the C++ ones that the Emscripten
-       toolchain alone compiles (``anira_em_backoff``'s ``em_backoff.cpp``,
-       ``anira_em_driver_wait``'s ``em_driver_wait.cpp``), which lie in
-       ``test/emscripten/``: clang-tidy checks every ``.cpp`` under the directories of ``SOURCES``
-       (``.github/workflows/clang_tidy.yml``, ``test/abi/`` among them) against the native compile
-       database, which has no command for such a file. ``build_web`` then checks that
-       ``web/wasm/AniraWeb.d.ts`` exports exactly the three symbol lists plus ``_malloc`` and
-       ``_free``.
+     - Under node, on the ``wasm-abi`` preset: ``anira_abi_layout`` (the wasm32 column of the
+       layout), ``anira_em_smoke`` (a JavaScript processor and engine through ``anira_em.h``),
+       ``anira_em_smoke_thread`` (a host-driven loop on a Wasm Worker), ``anira_em_mutex`` (two
+       threads building and tearing down handlers), ``anira_em_pool`` (a context of two Worker
+       threads with a worker module), ``anira_em_console`` (one warning reaches ``console.warn``
+       once), ``anira_em_runtime`` (a library module keeps its runtime alive), ``anira_em_oom`` (a
+       full heap refuses a handler with ``ANIRA_ERROR_OUT_OF_MEMORY``), ``anira_em_driver_wait``
+       (the module's default ``driver_wait`` is ``ANIRA_WAIT_SPIN_BACKOFF``, a ``BLOCKING`` that is
+       set resolves to it with one Info record, and a ``_wait`` twin and a worker handler's ordinary
+       entry under a driver ratio spin, through the library's counted polls), ``anira_em_backoff``
+       (the backoff of the library's polling loops waits on a Wasm Worker, which is no pthread) and
+       ``anira_em_inline`` (a C engine of the module that promises real-time safety runs inline on a
+       context without inference threads of its own, its stream against its worker stream, and
+       ``auto``'s choice with and without the promise). The gates link with Emscripten's assertions,
+       and each one that runs threads links ``test/abi/em_gate.pre.js``: an abort on any of its
+       threads, and an error no code of a Worker catches, ends the process with a failure (a
+       Worker's would otherwise end that Worker alone and leave the verdict to the main thread). The
+       gates' sources lie in ``test/abi/``, except the C++ ones that the Emscripten toolchain alone
+       compiles (``anira_em_backoff``'s ``em_backoff.cpp``, ``anira_em_driver_wait``'s
+       ``em_driver_wait.cpp``), which lie in ``test/emscripten/``: clang-tidy checks every ``.cpp``
+       under the directories of ``SOURCES`` (``.github/workflows/clang_tidy.yml``, ``test/abi/``
+       among them) against the native compile database, which has no command for such a file.
+       ``build_web`` then checks that ``web/wasm/AniraWeb.d.ts`` exports exactly the three symbol
+       lists plus ``_malloc`` and ``_free``.
 
 An ``abidiff`` against the last tag joins the gates at the v3.0.0 freeze.

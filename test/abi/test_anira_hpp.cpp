@@ -12,6 +12,7 @@
 #include <anira/abi/handler.h>
 #include <anira/abi/status.h>
 #include <anira/abi/tensor.h>
+#include <anira/abi/thread.h>
 #include <gtest/gtest.h>
 
 #include <algorithm>
@@ -48,6 +49,7 @@
 #include "handler_support.h"
 #include "memory_support.h"
 #include "platform/memory_probe.h"
+#include "scheduler/HardStream.h"
 #include "scheduler/SessionElement.h"
 #include "utils/RingBuffer.h"
 
@@ -172,7 +174,7 @@ TEST(AbiCxx, MoveCarriesTheUpgradedFlagAndTheHandleContents) {
     ContextConfig target;
     target = ContextConfig::from_json(anira_test::k_rave_v2);
     EXPECT_TRUE(target.upgraded());
-    EXPECT_EQ(target.native()->m_num_threads, 2u);
+    EXPECT_EQ(target.native()->m_realtime_threads, 2u);
     ContractHandle contract = ContractHandle::from_json(anira_test::k_simple_gain_v2);
     EXPECT_TRUE(contract.upgraded());
     contract = ContractHandle(anira::Async{});
@@ -227,9 +229,9 @@ TEST(AbiCxx, LoaderFailuresCarryTheParsersMessage) {
     EXPECT_NE(key_path.m_what.find("models[0].engine"), std::string::npos) << key_path.m_what;
 
     const Thrown context =
-        thrown_by([] { ContextConfig::from_json(R"({"wait_strategy": "nap"})"); });
+        thrown_by([] { ContextConfig::from_json(R"({"realtime_idle_wait": "nap"})"); });
     EXPECT_EQ(context.m_status, ANIRA_ERROR_JSON);
-    EXPECT_NE(context.m_what.find("wait_strategy"), std::string::npos) << context.m_what;
+    EXPECT_NE(context.m_what.find("realtime_idle_wait"), std::string::npos) << context.m_what;
 
     const Thrown contract =
         thrown_by([] { ContractHandle::from_json(R"({"hard": {}, "async": {}})"); });
@@ -454,57 +456,70 @@ TEST(AbiCxx, ContractHandleMintsAHardAggregate) {
     EXPECT_EQ(from_file.hard().variant_state, ANIRA_VARIANT_STATE_KEEP);
 }
 
-// The step between two blocks of the range: 0 (none) on the aggregate and read back so; the
-// aggregate's field, the four-argument hard_host_blocks and hard_host_block_step set it, and hard()
-// reads it back as stored; a step wider than the range throws INVALID_ARGUMENT and leaves the
-// stored one.
-TEST(AbiCxx, TheHostBlockStepRoundTrips) {
+// The quantum of the range: 0 (none) on the aggregate and read back so; the aggregate's field, the
+// four-argument hard_host_blocks and hard_host_block_quantum set it, and hard() reads it back as
+// stored, a quantum wider than the range included; one that is not finite or below 0 throws
+// INVALID_ARGUMENT and leaves the stored one.
+TEST(AbiCxx, TheHostBlockQuantumRoundTrips) {
     const double sample = 1.0 / 2048.0;
-    EXPECT_EQ(anira::Hard{}.host_block_step, 0.0);
-    EXPECT_EQ(ContractHandle(anira::Hard{}).hard().host_block_step, 0.0) << "none declared";
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    EXPECT_EQ(anira::Hard{}.host_block_quantum, 0.0);
+    EXPECT_EQ(ContractHandle(anira::Hard{}).hard().host_block_quantum, 0.0) << "none declared";
     const anira::Hard control{.host_block_min = sample,
                               .host_block_max = 512 * sample,
-                              .host_block_step = sample,
+                              .host_block_quantum = sample,
                               .host_rate = 48000.0 / 2048.0};
     ContractHandle handle(control);
-    EXPECT_EQ(handle.hard().host_block_step, sample);
+    EXPECT_EQ(handle.hard().host_block_quantum, sample);
     EXPECT_EQ(&handle.hard_host_blocks(64 * sample, 256 * sample, 48000.0 / 2048.0, 2 * sample),
               &handle)
         << "the four-argument form chains";
     const anira::Hard patched = handle.hard();
     EXPECT_EQ(patched.host_block_min, 64 * sample);
     EXPECT_EQ(patched.host_block_max, 256 * sample);
-    EXPECT_EQ(patched.host_block_step, 2 * sample);
-    const Thrown wide = thrown_by([&] { handle.hard_host_block_step(0.5); });
-    EXPECT_TRUE(wide.m_thrown);
-    EXPECT_EQ(wide.m_status, ANIRA_ERROR_INVALID_ARGUMENT);
-    EXPECT_EQ(handle.hard().host_block_step, 2 * sample) << "the refused step left the stored one";
-    // The four-argument form is atomic: a step wider than the new range is refused and leaves
-    // the blocks and the step as they were, as a refused patch of the blocks does.
-    const Thrown wide_patch = thrown_by([&] { handle.hard_host_blocks(1, 2, 44100.0, 4); });
-    EXPECT_TRUE(wide_patch.m_thrown);
-    EXPECT_EQ(wide_patch.m_status, ANIRA_ERROR_INVALID_ARGUMENT);
+    EXPECT_EQ(patched.host_block_quantum, 2 * sample);
+    const Thrown negative = thrown_by([&] { handle.hard_host_block_quantum(-0.5); });
+    EXPECT_TRUE(negative.m_thrown);
+    EXPECT_EQ(negative.m_status, ANIRA_ERROR_INVALID_ARGUMENT);
+    EXPECT_EQ(handle.hard().host_block_quantum, 2 * sample)
+        << "the refused quantum left the stored one";
+    EXPECT_EQ(handle.hard_host_block_quantum(0.5).hard().host_block_quantum, 0.5)
+        << "above the largest block: its two ends";
+    // The four-argument form is atomic: a refused quantum leaves the blocks and the quantum as
+    // they were, as a refused patch of the blocks does.
+    const Thrown nan_patch = thrown_by([&] { handle.hard_host_blocks(1, 2, 44100.0, nan); });
+    EXPECT_TRUE(nan_patch.m_thrown);
+    EXPECT_EQ(nan_patch.m_status, ANIRA_ERROR_INVALID_ARGUMENT);
     const anira::Hard kept = handle.hard();
     EXPECT_EQ(kept.host_block_min, 64 * sample);
     EXPECT_EQ(kept.host_block_max, 256 * sample);
     EXPECT_EQ(kept.host_rate, 48000.0 / 2048.0);
-    EXPECT_EQ(kept.host_block_step, 2 * sample);
-    const Thrown bad_blocks = thrown_by([&] { handle.hard_host_blocks(2, 1, 44100.0, 0.5); });
+    EXPECT_EQ(kept.host_block_quantum, 0.5);
+    const Thrown bad_blocks = thrown_by([&] { handle.hard_host_blocks(2, 1, 44100.0, 0.25); });
     EXPECT_EQ(bad_blocks.m_status, ANIRA_ERROR_INVALID_ARGUMENT);
     EXPECT_EQ(handle.hard().host_block_min, 64 * sample) << "refused blocks change nothing";
-    EXPECT_EQ(handle.hard().host_block_step, 2 * sample);
-    EXPECT_EQ(handle.hard_host_block_step(0.0).hard().host_block_step, 0.0) << "none again";
-    const Thrown minted_wide = thrown_by([&] {
+    EXPECT_EQ(handle.hard().host_block_quantum, 0.5);
+    EXPECT_EQ(handle.hard_host_block_quantum(0.0).hard().host_block_quantum, 0.0) << "none again";
+    const Thrown minted_negative = thrown_by([&] {
         const ContractHandle refused(anira::Hard{.host_block_min = 1,
                                                  .host_block_max = 2,
-                                                 .host_block_step = 4,
+                                                 .host_block_quantum = -4,
                                                  .host_rate = 48000});
     });
-    EXPECT_TRUE(minted_wide.m_thrown);
-    EXPECT_EQ(minted_wide.m_status, ANIRA_ERROR_INVALID_ARGUMENT);
-    EXPECT_EQ(
-        ContractHandle::from_json(R"({"hard": {"host_block_step": 0.25}})").hard().host_block_step,
-        0.25);
+    EXPECT_TRUE(minted_negative.m_thrown);
+    EXPECT_EQ(minted_negative.m_status, ANIRA_ERROR_INVALID_ARGUMENT);
+    EXPECT_EQ(ContractHandle(anira::Hard{.host_block_min = 1,
+                                         .host_block_max = 2,
+                                         .host_block_quantum = 4,
+                                         .host_rate = 48000})
+                  .hard()
+                  .host_block_quantum,
+              4.0)
+        << "a quantum wider than the minted range";
+    EXPECT_EQ(ContractHandle::from_json(R"({"hard": {"host_block_quantum": 0.25}})")
+                  .hard()
+                  .host_block_quantum,
+              0.25);
 }
 
 // The edge cost of anira.hpp is an optional: std::nullopt, the aggregates' default, is no limit
@@ -543,10 +558,8 @@ TEST(AbiCxx, ContractHandleMintsAnAsyncAggregate) {
     const anira::Async with_deadline{
         .deadline = std::chrono::milliseconds{5},
         .on_late = ANIRA_LATE_DROP,
-        .priority = ANIRA_PRIORITY_INTERACTIVE,
-        .lanes = 2,
-        .max_in_flight = 4,
-        .delivery = ANIRA_DELIVERY_IMMEDIATE,
+        .parallel = 2,
+        .max_tickets = 4,
         .edge_cost = ANIRA_EDGE_ZERO_COPY,
     };
     const ContractHandle handle(with_deadline);
@@ -555,10 +568,8 @@ TEST(AbiCxx, ContractHandleMintsAnAsyncAggregate) {
     ASSERT_NE(fields, nullptr);
     EXPECT_DOUBLE_EQ(fields->m_deadline_ms, 5.0);
     EXPECT_EQ(fields->m_on_late, ANIRA_LATE_DROP);
-    EXPECT_EQ(fields->m_priority, ANIRA_PRIORITY_INTERACTIVE);
-    EXPECT_EQ(fields->m_lanes, 2u);
-    EXPECT_EQ(fields->m_max_in_flight, 4u);
-    EXPECT_EQ(fields->m_delivery, ANIRA_DELIVERY_IMMEDIATE);
+    EXPECT_EQ(fields->m_parallel, 2u);
+    EXPECT_EQ(fields->m_max_tickets, 4u);
     EXPECT_EQ(handle.native()->m_edge_cost, ANIRA_EDGE_ZERO_COPY);
 
     const ContractHandle offline{anira::Async{}};
@@ -567,8 +578,8 @@ TEST(AbiCxx, ContractHandleMintsAnAsyncAggregate) {
     ASSERT_NE(none, nullptr);
     EXPECT_DOUBLE_EQ(none->m_deadline_ms, -1.0) << "no deadline: the offline posture";
     EXPECT_EQ(none->m_on_late, ANIRA_LATE_FINISH);
-    EXPECT_EQ(none->m_priority, ANIRA_PRIORITY_AUTO);
-    EXPECT_EQ(none->m_delivery, ANIRA_DELIVERY_POLLED);
+    EXPECT_EQ(none->m_parallel, 0u) << "auto";
+    EXPECT_EQ(none->m_max_tickets, 0u) << "auto";
 
     const ContractHandle variant{
         anira::Contract{anira::Async{.deadline = std::chrono::microseconds{33300}}}};
@@ -609,41 +620,105 @@ TEST(AbiCxx, ContractHandleFromJsonReportsAnUpgrade) {
 
 // ---- context config --------------------------------------------------------------------------
 
+// anira::ThreadPolicy lands in the handle field by field, the nice's empty optional as
+// ANIRA_NICE_AUTO; a default ThreadPolicy is every field AUTO; and the Context refuses what
+// anira_context_create refuses, as anira::Error with ANIRA_ERROR_CONFIG.
+TEST(AbiCxx, ContextConfigThreadPoliciesLandInTheHandle) {
+    ContextConfig context;
+    context
+        .realtime_thread_policy({.priority = ANIRA_THREAD_PRIORITY_REALTIME,
+                                 .linux_fifo_priority = 6,
+                                 .linux_nice = -8,
+                                 .apple_computation_ms = 3.0,
+                                 .apple_constraint_ms = 6.0,
+                                 .apple_period_ms = 2.0})
+        .normal_thread_policy(
+            {.priority = ANIRA_THREAD_PRIORITY_LOW, .apple_relative_priority = -4});
+    const std::optional<anira_thread_policy>& realtime_set =
+        context.native()->m_realtime_thread_policy;
+    const std::optional<anira_thread_policy>& normal_set = context.native()->m_normal_thread_policy;
+    if (!realtime_set.has_value() || !normal_set.has_value()) { FAIL() << "both policies are set"; }
+    const anira_thread_policy& realtime = *realtime_set;
+    EXPECT_EQ(realtime.priority, static_cast<uint32_t>(ANIRA_THREAD_PRIORITY_REALTIME));
+    EXPECT_EQ(realtime.linux_fifo_priority, 6);
+    EXPECT_EQ(realtime.linux_nice, -8);
+    EXPECT_EQ(realtime.apple_computation_ms, 3.0);
+    EXPECT_EQ(realtime.apple_constraint_ms, 6.0);
+    EXPECT_EQ(realtime.apple_period_ms, 2.0);
+    const anira_thread_policy& normal = *normal_set;
+    EXPECT_EQ(normal.priority, static_cast<uint32_t>(ANIRA_THREAD_PRIORITY_LOW));
+    EXPECT_EQ(normal.linux_nice, ANIRA_NICE_AUTO) << "an empty optional";
+    EXPECT_EQ(normal.apple_relative_priority, -4);
+    const anira::Context accepted(context);
+    EXPECT_NE(accepted.native(), nullptr);
+
+    context.realtime_thread_policy({});
+    const std::optional<anira_thread_policy>& reset_set =
+        context.native()->m_realtime_thread_policy;
+    if (!reset_set.has_value()) { FAIL() << "set, every field AUTO"; }
+    const anira_thread_policy& reset = *reset_set;
+    EXPECT_EQ(reset.priority, static_cast<uint32_t>(ANIRA_THREAD_PRIORITY_AUTO));
+    EXPECT_EQ(reset.linux_fifo_priority, 0);
+    EXPECT_EQ(reset.linux_nice, ANIRA_NICE_AUTO);
+    EXPECT_EQ(reset.apple_computation_ms, 0.0);
+    EXPECT_EQ(reset.apple_constraint_ms, 0.0);
+    EXPECT_EQ(reset.apple_period_ms, 0.0);
+    EXPECT_EQ(reset.apple_relative_priority, 0);
+
+    context.realtime_thread_policy({.priority = ANIRA_THREAD_PRIORITY_HIGH})
+        .normal_thread_policy({.priority = ANIRA_THREAD_PRIORITY_VERY_HIGH});
+    const Thrown refused = thrown_by([&context] { const anira::Context created(context); });
+    EXPECT_EQ(refused.m_status, ANIRA_ERROR_CONFIG) << refused.m_what;
+    EXPECT_NE(refused.m_what.find("realtime_thread_policy.priority high is not above"),
+              std::string::npos)
+        << refused.m_what;
+}
+
 TEST(AbiCxx, ContextConfigSettersLandInTheHandle) {
     ContextConfig context;
     const anira_context_config& defaults = *context.native();
-    EXPECT_EQ(defaults.m_num_threads, ANIRA_THREADS_AUTO);
-    EXPECT_EQ(defaults.m_wait, ANIRA_WAIT_BLOCKING) << "the native default (#302)";
+    EXPECT_EQ(defaults.m_realtime_threads, ANIRA_THREADS_AUTO);
+    EXPECT_EQ(defaults.m_normal_threads, ANIRA_THREADS_AUTO);
+    EXPECT_FALSE(defaults.m_realtime_idle_wait.has_value()) << "the platform's default";
+    EXPECT_FALSE(defaults.m_normal_idle_wait.has_value()) << "the platform's default";
     EXPECT_EQ(defaults.m_log_level, ANIRA_LOG_WARNING);
     EXPECT_FALSE(context.upgraded());
 
-    // threads() without a strategy sets the platform's default, BLOCKING natively.
-    context.threads(4, ANIRA_WAIT_SPIN_BACKOFF);
-    EXPECT_EQ(context.native()->m_wait, ANIRA_WAIT_SPIN_BACKOFF);
-    context.threads(3);
-    EXPECT_EQ(context.native()->m_num_threads, 3u);
-    EXPECT_EQ(context.native()->m_wait, ANIRA_WAIT_BLOCKING) << "the default argument";
+    // A setter per fact: a count alone leaves the idle wait as it was.
+    context.realtime_threads(4).realtime_idle_wait(ANIRA_WAIT_SPIN_BACKOFF);
+    EXPECT_EQ(context.native()->m_realtime_idle_wait, ANIRA_WAIT_SPIN_BACKOFF);
+    context.realtime_threads(3);
+    EXPECT_EQ(context.native()->m_realtime_threads, 3u);
+    EXPECT_EQ(context.native()->m_realtime_idle_wait, ANIRA_WAIT_SPIN_BACKOFF) << "kept";
+    context.normal_threads(ANIRA_THREADS_SHARED).normal_idle_wait(ANIRA_WAIT_BLOCKING);
+    EXPECT_EQ(context.native()->m_normal_threads, ANIRA_THREADS_SHARED);
+    EXPECT_EQ(context.native()->m_normal_idle_wait, ANIRA_WAIT_BLOCKING);
+    context.normal_threads(1);
 
-    context.threads(2, ANIRA_WAIT_SPIN_BACKOFF)
+    context.realtime_threads(2)
+        .realtime_idle_wait(ANIRA_WAIT_SPIN_BACKOFF)
         .log_level(ANIRA_LOG_ERROR)
         .log_drain(ANIRA_LOG_DRAIN_MANUAL, 25)
         .log_queue_capacity(1024);
     const anira_context_config& fields = *context.native();
-    EXPECT_EQ(fields.m_num_threads, 2u);
-    EXPECT_EQ(fields.m_wait, ANIRA_WAIT_SPIN_BACKOFF);
+    EXPECT_EQ(fields.m_realtime_threads, 2u);
+    EXPECT_EQ(fields.m_realtime_idle_wait, ANIRA_WAIT_SPIN_BACKOFF);
     EXPECT_EQ(fields.m_log_level, ANIRA_LOG_ERROR);
     EXPECT_EQ(fields.m_log_drain, ANIRA_LOG_DRAIN_MANUAL);
     EXPECT_EQ(fields.m_drain_interval_ms, 25u);
     EXPECT_EQ(fields.m_queue_capacity, 1024u);
     const std::string text = context.to_json();
-    EXPECT_NE(text.find("\"num_threads\": 2"), std::string::npos) << text;
+    EXPECT_NE(text.find("\"realtime_threads\": 2"), std::string::npos) << text;
+    EXPECT_NE(text.find("\"realtime_idle_wait\": \"spin_backoff\""), std::string::npos) << text;
+    EXPECT_NE(text.find("\"normal_threads\": 1"), std::string::npos) << text;
+    EXPECT_NE(text.find("\"normal_idle_wait\": \"blocking\""), std::string::npos) << text;
     EXPECT_NE(text.find("\"drain\": \"manual\""), std::string::npos) << text;
 }
 
 TEST(AbiCxx, ContextConfigFromJsonRoundTripsByteStably) {
     const ContextConfig context = ContextConfig::from_json(anira_test::k_context_v3);
     EXPECT_FALSE(context.upgraded());
-    EXPECT_EQ(context.native()->m_num_threads, 0u) << "0 = bring your own threads";
+    EXPECT_EQ(context.native()->m_realtime_threads, 0u) << "0 = bring your own threads";
     EXPECT_EQ(context.native()->m_queue_capacity, 512u);
     EXPECT_TRUE(context.native()->m_cuda.has_value());
     EXPECT_TRUE(context.native()->m_vulkan.has_value());
@@ -661,15 +736,15 @@ TEST(AbiCxx, ContextConfigFromJsonRoundTripsByteStably) {
 TEST(AbiCxx, JobOptionsHandleLandsTheAggregate) {
     const JobOptionsHandle defaults;
     EXPECT_TRUE(defaults.native()->m_head_trim.empty());
-    EXPECT_TRUE(defaults.native()->m_tail_flush);
-    EXPECT_EQ(defaults.native()->m_below_min, ANIRA_PAD_REJECT);
+    EXPECT_FALSE(defaults.native()->m_tail_flush.has_value()) << "left to the job's stream";
+    EXPECT_EQ(defaults.native()->m_pad, ANIRA_PAD_REJECT);
 
     const JobOptionsHandle options(
-        anira::JobOptions{.head_trim = {1, 2}, .tail_flush = false, .below_min = ANIRA_PAD_ZEROS});
+        anira::JobOptions{.head_trim = {1, 2}, .tail_flush = false, .pad = ANIRA_PAD_ZEROS});
     const anira_job_options& fields = *options.native();
     EXPECT_EQ(fields.m_head_trim, (std::vector<int64_t>{1, 2}));
-    EXPECT_FALSE(fields.m_tail_flush);
-    EXPECT_EQ(fields.m_below_min, ANIRA_PAD_ZEROS);
+    EXPECT_EQ(fields.m_tail_flush, std::optional<bool>(false));
+    EXPECT_EQ(fields.m_pad, ANIRA_PAD_ZEROS);
     EXPECT_TRUE(fields.m_borrowed_ext.empty());
 
     const Thrown below = thrown_by([] { JobOptionsHandle(anira::JobOptions{.head_trim = {-2}}); });
@@ -685,18 +760,18 @@ TEST(AbiCxx, JobOptionsHandleKeepsTheExtensionRecordAlive) {
     const anira_job_options& fields = *options.native();
     ASSERT_EQ(fields.m_borrowed_ext.size(), 1u);
     // The C entry borrows the record; the handle owns it, so it is still readable here.
-    const anira_ext_header* borrowed = fields.m_borrowed_ext[0];
+    const anira_ext_header* borrowed = fields.m_borrowed_ext[0].m_header;
     ASSERT_NE(borrowed, nullptr);
     EXPECT_EQ(std::string_view(borrowed->kind), "entry");
     EXPECT_EQ(borrowed->version, 1u);
     EXPECT_EQ(borrowed->struct_size, sizeof(anira_ext_entry));
     options.ext(anira::ext::Entry{"y"});
     EXPECT_EQ(fields.m_borrowed_ext.size(), 1u) << "a second set of the kind replaces the slot";
-    EXPECT_NE(fields.m_borrowed_ext[0], borrowed) << "with the new record";
+    EXPECT_NE(fields.m_borrowed_ext[0].m_header, borrowed) << "with the new record";
 
     JobOptionsHandle moved(std::move(options));
     EXPECT_EQ(moved.native()->m_borrowed_ext.size(), 1u) << "the kept records move along";
-    EXPECT_EQ(std::string_view(moved.native()->m_borrowed_ext[0]->kind), "entry");
+    EXPECT_EQ(std::string_view(moved.native()->m_borrowed_ext[0].m_header->kind), "entry");
 }
 
 // ---- files -----------------------------------------------------------------------------------
@@ -808,11 +883,12 @@ TEST(AbiCxx, JobOptionsExtensionKeepsTheValueItPointsInto) {
     ASSERT_EQ(fields.m_borrowed_ext.size(), 1u);
     // The borrowed record's name pointer must point into storage the handle owns.
     // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast) the record starts with its header
-    const auto* entry = reinterpret_cast<const anira_ext_entry*>(fields.m_borrowed_ext[0]);
+    const auto* entry = reinterpret_cast<const anira_ext_entry*>(fields.m_borrowed_ext[0].m_header);
     EXPECT_STREQ(entry->name, "decode");
     const JobOptionsHandle moved(std::move(options));
     // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
-    const auto* after = reinterpret_cast<const anira_ext_entry*>(moved.native()->m_borrowed_ext[0]);
+    const auto* after =
+        reinterpret_cast<const anira_ext_entry*>(moved.native()->m_borrowed_ext[0].m_header);
     EXPECT_STREQ(after->name, "decode") << "the kept value moves with the handle";
 }
 
@@ -903,21 +979,35 @@ TEST(AbiCxx, ContractSettersPatchALoadedContract) {
     EXPECT_EQ(fields->m_budget, ANIRA_BUDGET_MEASURED);
 
     ContractHandle async(anira::Async{});
-    async.async_deadline(std::chrono::milliseconds(3))
-        .async_policy(ANIRA_LATE_DROP, ANIRA_PRIORITY_BATCH, 2, 4, ANIRA_DELIVERY_IMMEDIATE);
+    async.async_deadline(std::chrono::milliseconds(3)).async_policy(ANIRA_LATE_DROP, 2, 4);
     const anira::capi::AsyncContract* async_fields = async.native()->asynchronous();
     ASSERT_NE(async_fields, nullptr);
     EXPECT_DOUBLE_EQ(async_fields->m_deadline_ms, 3.0);
     EXPECT_EQ(async_fields->m_on_late, ANIRA_LATE_DROP);
-    EXPECT_EQ(async_fields->m_priority, ANIRA_PRIORITY_BATCH);
-    EXPECT_EQ(async_fields->m_lanes, 2u);
-    EXPECT_EQ(async_fields->m_max_in_flight, 4u);
-    EXPECT_EQ(async_fields->m_delivery, ANIRA_DELIVERY_IMMEDIATE);
+    EXPECT_EQ(async_fields->m_parallel, 2u);
+    EXPECT_EQ(async_fields->m_max_tickets, 4u);
     async.async_deadline(std::nullopt);
     EXPECT_DOUBLE_EQ(async_fields->m_deadline_ms, -1.0);
+    // An on_late the enum does not name is INVALID_ARGUMENT and leaves the policy.
+    const Thrown unnamed = thrown_by([&] {
+        // NOLINTNEXTLINE(clang-analyzer-optin.core.EnumCastOutOfRange): the value past the last
+        async.async_policy(static_cast<anira_late_policy>(2), 1, 1);
+    });
+    EXPECT_TRUE(unnamed.m_thrown);
+    EXPECT_EQ(unnamed.m_status, ANIRA_ERROR_INVALID_ARGUMENT);
+    EXPECT_EQ(async_fields->m_parallel, 2u) << "the refusal left the policy";
     const Thrown wrong = thrown_by([&] { async.hard_warmup(ANIRA_WARMUP_NONE); });
     EXPECT_TRUE(wrong.m_thrown);
     EXPECT_EQ(wrong.m_status, ANIRA_ERROR_WRONG_CONTRACT);
+    // The Async setters on a Hard handle are the reverse.
+    const Thrown wrong_policy = thrown_by([&] { hard.async_policy(ANIRA_LATE_FINISH, 0, 0); });
+    EXPECT_TRUE(wrong_policy.m_thrown);
+    EXPECT_EQ(wrong_policy.m_status, ANIRA_ERROR_WRONG_CONTRACT);
+    EXPECT_NE(wrong_policy.m_what.find("anira_contract_async_set_policy"), std::string::npos)
+        << wrong_policy.m_what;
+    const Thrown wrong_deadline =
+        thrown_by([&] { hard.async_deadline(std::chrono::milliseconds(3)); });
+    EXPECT_EQ(wrong_deadline.m_status, ANIRA_ERROR_WRONG_CONTRACT);
 }
 
 TEST(AbiCxx, HardRingDtypeLandsInTheHandle) {
@@ -981,7 +1071,7 @@ TEST(AbiCxx, RegisteredExtKindsListsEntry) {
 // the custom row: each returns the C status, moves one axis of the selection and keeps the
 // other; a pair without a plan is ANIRA_ERROR_NOT_FOUND with the selection as it was.
 TEST(AbiCxx, SetModelAndSetBackendMoveOneAxisOfTheSelection) {
-    anira::Context context(anira::ContextConfig{}.threads(2).log_level(ANIRA_LOG_ERROR));
+    anira::Context context(anira::ContextConfig{}.realtime_threads(2).log_level(ANIRA_LOG_ERROR));
     const anira::ModelConfig model = anira_test::gain_with_custom(false);
     anira::Pipeline pipe;
     anira_test::add_passthrough(pipe.native());
@@ -1025,7 +1115,7 @@ TEST(AbiCxx, SetModelAndSetBackendMoveOneAxisOfTheSelection) {
 // ANIRA_PLAN_REMOVED, and find and the selection entries pass over them; a refusal is an
 // anira::Error with the C status and its message, and changes nothing.
 TEST(AbiCxx, AddVariantAndRemoveVariantChangeTheVariantsOfAHandler) {
-    anira::Context context(anira::ContextConfig{}.threads(2).log_level(ANIRA_LOG_ERROR));
+    anira::Context context(anira::ContextConfig{}.realtime_threads(2).log_level(ANIRA_LOG_ERROR));
     const anira::ModelConfig model = anira_test::gain_with_custom(false);
     anira::Pipeline pipe;
     anira_test::add_passthrough(pipe.native());
@@ -1157,7 +1247,8 @@ TEST(AbiCxx, PipelineIsMoveOnlyAndHoldsOneInferenceStage) {
     // Several variants are one inference stage; that they have one form is the handler's
     // question at create (ANIRA_ERROR_CONFIG naming the variant and the property).
     {
-        anira::Context context(anira::ContextConfig{}.threads(2).log_level(ANIRA_LOG_ERROR));
+        anira::Context context(
+            anira::ContextConfig{}.realtime_threads(2).log_level(ANIRA_LOG_ERROR));
         anira::Pipeline two;
         anira_test::add_passthrough(two.native());
         two.add_inference({std::cref(model), std::cref(model)}, {});
@@ -1255,7 +1346,7 @@ TEST(AbiCxx, PlanReportRoundTripsOverAPreparedHandler) {
 // report on it (nullopt for an engine without a row); a provider alone; the variant; a query
 // that breaks the pair rule is nullopt; a null report finds nothing.
 TEST(AbiCxx, PlanReportFindIsTheFirstRowWithTheQuerysProperties) {
-    anira::Context context(anira::ContextConfig{}.threads(2).log_level(ANIRA_LOG_ERROR));
+    anira::Context context(anira::ContextConfig{}.realtime_threads(2).log_level(ANIRA_LOG_ERROR));
     const anira::ModelConfig model = anira_test::gain_with_custom(false);
     anira::Pipeline pipe;
     anira_test::add_passthrough(pipe.native());
@@ -1345,7 +1436,7 @@ enum class PrepareMode : uint8_t {
     ThrowRuntimeError,
     ThrowInt,
     ThrowBadAlloc,
-    ThrowBudget,
+    ThrowDeadline,
     ReturnNull
 };
 
@@ -1369,6 +1460,10 @@ struct PreparedCounts {
     std::atomic<bool> m_deleted{false};
     /// One float per entry, this handler's own: the first sample pre_process saw there last.
     std::vector<float> m_scratch;
+    /// What ProcessorContext::continuity() answered: in the first pre_process calls, by their
+    /// order (the driver thread's), and in the latest reset.
+    std::array<anira::Continuity, 8> m_pre_continuity{};
+    anira::Continuity m_reset_continuity{.sequence = 7, .discontinuity = true};
 };
 
 /// The Prepared of one handler: every phase counts itself and notes whether the context answered
@@ -1387,7 +1482,10 @@ public:
     CountingPrepared& operator=(CountingPrepared&&) = delete;
 
     anira_status pre_process(anira::ProcessorContext& ctx) noexcept override {
-        m_counts->m_pre.fetch_add(1);
+        const auto call = static_cast<size_t>(m_counts->m_pre.fetch_add(1));
+        if (call < m_counts->m_pre_continuity.size()) {
+            m_counts->m_pre_continuity.at(call) = ctx.continuity();
+        }
         anira::Role in_role = ANIRA_ROLE_FORCE32;
         anira::Role out_role = ANIRA_ROLE_FORCE32;
         anira::RingView ring;
@@ -1448,6 +1546,7 @@ public:
     }
     void reset(anira::ProcessorContext& ctx) noexcept override {
         m_counts->m_resets.fetch_add(1);
+        m_counts->m_reset_continuity = ctx.continuity();
         // The role answers in RESET; a ring or a tensor would be refused, and recorded.
         anira::Role role = ANIRA_ROLE_FORCE32;
         const bool as_promised =
@@ -1475,7 +1574,7 @@ public:
     void init(const anira::InitInfo& info) override {
         ++m_inited;
         m_init_log_level = info.log_level();
-        m_init_num_threads = info.num_threads();
+        m_init_realtime_threads = info.realtime_threads();
         m_init_context = info.context();
         if (m_init_throws) {
             throw anira::Error(ANIRA_ERROR_NOT_SUPPORTED, "the processor refuses");
@@ -1506,7 +1605,8 @@ public:
             case PrepareMode::ThrowInt:
                 throw 7;  // no std::exception: what the trampoline must survive too
             case PrepareMode::ThrowBadAlloc: throw std::bad_alloc();
-            case PrepareMode::ThrowBudget: throw anira::Error(ANIRA_ERROR_BUDGET, "over budget");
+            case PrepareMode::ThrowDeadline:
+                throw anira::Error(ANIRA_ERROR_DEADLINE, "past the deadline");
             case PrepareMode::ReturnNull: return nullptr;
             case PrepareMode::Ok: break;
         }
@@ -1534,7 +1634,7 @@ public:
     int m_inited = 0;
     int m_prepared = 0;
     anira_log_level m_init_log_level = ANIRA_LOG_DEBUG;
-    uint32_t m_init_num_threads = 0;
+    uint32_t m_init_realtime_threads = 0;
     const anira_context* m_init_context = nullptr;
     std::vector<std::shared_ptr<PreparedCounts>> m_counts;  ///< one per prepare, in order
 };
@@ -1664,6 +1764,14 @@ TEST(AbiCxx, AProcessorSubclassRunsItsPhasesThroughACHandler) {
     EXPECT_EQ(counts->m_post.load(), 3);
     EXPECT_EQ(counts->m_resets.load(), 1) << "the first chunk of the stream";
     EXPECT_EQ(counts->m_broken.load(), 0) << "a phase saw another context than its phase promises";
+    // ProcessorContext::continuity(): the chunks count from 0 without a break; the reset, on no
+    // chunk, reads 0 and none.
+    for (uint32_t k = 0; k < 3; ++k) {
+        EXPECT_EQ(counts->m_pre_continuity.at(k).sequence, k);
+        EXPECT_FALSE(counts->m_pre_continuity.at(k).discontinuity) << "chunk " << k;
+    }
+    EXPECT_EQ(counts->m_reset_continuity.sequence, 0U);
+    EXPECT_FALSE(counts->m_reset_continuity.discontinuity);
     expect_scaled_passthrough(handler.m_handler, in, out, 0.5F);
     EXPECT_FALSE(counts->m_deleted.load());
 
@@ -1854,8 +1962,8 @@ TEST(AbiCxx, AThrowingProcessorPrepareFailsTheHandlersPrepare) {
     EXPECT_EQ(handler.prepare(contract), ANIRA_ERROR_INTERNAL);
     processor->m_mode = PrepareMode::ThrowInt;
     EXPECT_EQ(handler.prepare(contract), ANIRA_ERROR_INTERNAL);
-    processor->m_mode = PrepareMode::ThrowBudget;
-    EXPECT_EQ(handler.prepare(contract), ANIRA_ERROR_BUDGET);
+    processor->m_mode = PrepareMode::ThrowDeadline;
+    EXPECT_EQ(handler.prepare(contract), ANIRA_ERROR_DEADLINE);
     processor->m_mode = PrepareMode::ReturnNull;
     EXPECT_EQ(handler.prepare(contract), ANIRA_ERROR_INTERNAL);
     EXPECT_NE(std::string_view(handler.m_err.message).find("the processor refused prepare"),
@@ -2299,6 +2407,8 @@ struct EnginePreparedCounts {
     std::atomic<const anira_engine_ctx*> m_pending_reset{nullptr};
     std::atomic<int> m_process_after_reset_same_ctx{0};
     std::atomic<int> m_process_after_reset_other_ctx{0};
+    /// What EngineContext::continuity() answered in the first calls, by the order they counted.
+    std::array<anira::Continuity, 8> m_continuity{};
 };
 
 /// Whether `tensor` is `expected` in dtype, rank and extents.
@@ -2330,7 +2440,10 @@ public:
     GainPrepared& operator=(GainPrepared&&) = delete;
 
     anira_status process(anira::EngineContext& ctx) noexcept override {
-        m_counts->m_processed.fetch_add(1);
+        const auto call = static_cast<size_t>(m_counts->m_processed.fetch_add(1));
+        if (call < m_counts->m_continuity.size()) {
+            m_counts->m_continuity.at(call) = ctx.continuity();
+        }
         if (const anira_engine_ctx* reset_ctx = m_counts->m_pending_reset.exchange(nullptr)) {
             if (reset_ctx == ctx.native()) {
                 m_counts->m_process_after_reset_same_ctx.fetch_add(1);
@@ -2438,7 +2551,7 @@ public:
     void init(const anira::InitInfo& info) override {
         ++m_inited;
         m_init_log_level = info.log_level();
-        m_init_num_threads = info.num_threads();
+        m_init_realtime_threads = info.realtime_threads();
         m_init_context = info.context();
         if (m_init_throws) { throw anira::Error(ANIRA_ERROR_NOT_SUPPORTED, "the engine refuses"); }
     }
@@ -2475,7 +2588,8 @@ public:
             case PrepareMode::ThrowInt:
                 throw 7;  // no std::exception: what the trampoline must survive too
             case PrepareMode::ThrowBadAlloc: throw std::bad_alloc();
-            case PrepareMode::ThrowBudget: throw anira::Error(ANIRA_ERROR_BUDGET, "over budget");
+            case PrepareMode::ThrowDeadline:
+                throw anira::Error(ANIRA_ERROR_DEADLINE, "past the deadline");
             case PrepareMode::ReturnNull: return true;
             case PrepareMode::Ok: break;
         }
@@ -2511,7 +2625,7 @@ public:
     int m_loaded = 0;
     int m_prepared = 0;
     anira_log_level m_init_log_level = ANIRA_LOG_DEBUG;
-    uint32_t m_init_num_threads = 0;
+    uint32_t m_init_realtime_threads = 0;
     const anira_context* m_init_context = nullptr;
     std::vector<std::shared_ptr<EngineLoadCounts>> m_loads;       ///< one per load, in order
     std::vector<std::shared_ptr<EnginePreparedCounts>> m_counts;  ///< one per prepare, in order
@@ -2669,7 +2783,7 @@ TEST(AbiCxx, AnEngineSubclassRunsThroughACHandler) {
     EXPECT_EQ(engine->m_inited, 1);
     EXPECT_EQ(engine->m_loaded, 1);
     EXPECT_EQ(engine->m_prepared, 1);
-    EXPECT_EQ(engine->m_init_num_threads, 2U) << "the pool of the context";
+    EXPECT_EQ(engine->m_init_realtime_threads, 2U) << "the pool of the context";
     EXPECT_EQ(engine->m_init_context, context.m_context);
     ASSERT_EQ(engine->m_loads.size(), 1U);
     ASSERT_EQ(engine->m_counts.size(), 1U);
@@ -2728,6 +2842,12 @@ TEST(AbiCxx, AnEngineSubclassRunsThroughACHandler) {
     EXPECT_EQ(counts->m_resets.load(), 0) << "a shared handle is never reset";
     EXPECT_EQ(counts->m_broken.load(), 0) << "process saw another context than the records promise";
     EXPECT_EQ(counts->m_max_instance.load(), 0U);
+    // EngineContext::continuity(): the calls, one per block in lockstep, count from 0 without a
+    // break.
+    for (uint32_t k = 0; k < 3; ++k) {
+        EXPECT_EQ(counts->m_continuity.at(k).sequence, k);
+        EXPECT_FALSE(counts->m_continuity.at(k).discontinuity) << "call " << k;
+    }
     expect_scaled_passthrough(handler.m_handler, in, out, 0.5F);
     EXPECT_FALSE(counts->m_deleted.load());
     EXPECT_FALSE(loaded->m_unloaded.load());
@@ -2774,8 +2894,8 @@ TEST(AbiCxx, AThrowingEngineLoadOrPrepareFailsTheHandlersPrepare) {
         EXPECT_EQ(handler.prepare(contract), ANIRA_ERROR_INTERNAL);
         engine->m_mode = PrepareMode::ThrowBadAlloc;
         EXPECT_EQ(handler.prepare(contract), ANIRA_ERROR_OUT_OF_MEMORY);
-        engine->m_mode = PrepareMode::ThrowBudget;
-        EXPECT_EQ(handler.prepare(contract), ANIRA_ERROR_BUDGET);
+        engine->m_mode = PrepareMode::ThrowDeadline;
+        EXPECT_EQ(handler.prepare(contract), ANIRA_ERROR_DEADLINE);
         engine->m_mode = PrepareMode::ReturnNull;
         EXPECT_EQ(handler.prepare(contract), ANIRA_ERROR_INTERNAL);
         EXPECT_NE(std::string_view(handler.m_err.message).find(refused), std::string_view::npos)
@@ -2881,10 +3001,10 @@ TEST(AbiCxx, InitRunsOncePerRegistrationAndAThrowFailsThePrepare) {
         EXPECT_EQ(processor->m_inited, 2) << "once per add";
         // The facts: the pool of the context and the context of the handler whose prepare
         // reached the registrations.
-        EXPECT_EQ(engine->m_init_num_threads, 2U);
+        EXPECT_EQ(engine->m_init_realtime_threads, 2U);
         EXPECT_EQ(engine->m_init_context, context.m_context);
         EXPECT_EQ(engine->m_init_log_level, ANIRA_LOG_ERROR) << "the context's level";
-        EXPECT_EQ(processor->m_init_num_threads, 2U);
+        EXPECT_EQ(processor->m_init_realtime_threads, 2U);
         EXPECT_EQ(processor->m_init_context, context.m_context);
         EXPECT_EQ(processor->m_init_log_level, ANIRA_LOG_ERROR);
         std::vector<float> in;
@@ -3570,7 +3690,8 @@ namespace {
 /// An anira.hpp context: MANUAL drain, as anira_test::Context, and `threads` pool threads.
 anira::ContextConfig hpp_context_config(uint32_t threads = 2) {
     anira::ContextConfig config;
-    config.threads(threads, ANIRA_WAIT_SPIN_BACKOFF)
+    config.realtime_threads(threads)
+        .realtime_idle_wait(ANIRA_WAIT_SPIN_BACKOFF)
         .log_level(ANIRA_LOG_ERROR)
         .log_drain(ANIRA_LOG_DRAIN_MANUAL);
     return config;
@@ -3675,9 +3796,11 @@ TEST(AbiCxx, TheHandlerIsMoveOnlyAndPreparesFromEveryContractForm) {
     EXPECT_EQ(latencies[1], 0U) << "the Static output has no latency";
     EXPECT_EQ(handler.get_plan(), 0U);
 
-    const Thrown async = thrown_by([&] { static_cast<void>(handler.prepare(anira::Async{})); });
+    // A window_max below the Streamed anchor's window leaves a job no window (#346).
+    const Thrown async =
+        thrown_by([&] { static_cast<void>(handler.prepare(anira::Async{.window_max = 1})); });
     EXPECT_TRUE(async.m_thrown);
-    EXPECT_EQ(async.m_status, ANIRA_ERROR_NOT_SUPPORTED) << async.m_what;
+    EXPECT_EQ(async.m_status, ANIRA_ERROR_CONFIG) << async.m_what;
 
     anira::Pipeline no_engine;
     no_engine.add_inference(anira_test::stereo_gain_with_custom(), {custom_row()});
@@ -3707,7 +3830,7 @@ TEST(AbiCxx, AHardWithItsHostBlocksAlonePreparesWithTheDefaults) {
     }
     const std::shared_ptr<anira::SessionElement> session = anira_test::session_of(handler.native());
     ASSERT_NE(session, nullptr);
-    EXPECT_DOUBLE_EQ(session->m_budget_ms, slowest);
+    EXPECT_DOUBLE_EQ(session->hard_stream().m_budget.peak(), slowest);
 }
 
 // The Hard entries over one slot and over every slot, the push/pop pair and the _wait twins
@@ -3859,8 +3982,9 @@ TEST(AbiCxx, AnInferenceThreadRunsTheHandlersInferences) {
     ASSERT_EQ(handler.prepare(anira_test::explicit_contract()).num_plans(), 1U);
     const size_t latency = handler.get_latency(0);
     StereoStream stream;
-    expect_move_semantics(anira::InferenceThread(context), anira::InferenceThread(context));
-    anira::InferenceThread thread(context);
+    expect_move_semantics(anira::InferenceThread(context, ANIRA_THREAD_REALTIME),
+                          anira::InferenceThread(context, ANIRA_THREAD_NORMAL));
+    anira::InferenceThread thread(context, ANIRA_THREAD_REALTIME);
     EXPECT_FALSE(thread.is_running());
     EXPECT_FALSE(thread.has_exited());
     EXPECT_FALSE(thread.should_exit());

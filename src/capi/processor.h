@@ -115,8 +115,18 @@ struct ProcessorFrame {
     /// The other side stays NULL, and its tensor accessor answers ANIRA_ERROR_INVALID_STATE.
     const std::vector<anira_tensor>* m_input_tensors = nullptr;
     const std::vector<anira_tensor>* m_output_tensors = nullptr;
+    /// An Async job's views of the window on the side the phase moves (scheduler::JobView, one per
+    /// slot, the chunk's): the inputs' in pre_process, the outputs' in post_process (#346). NULL
+    /// in every other phase and under a Hard contract, whose host ends are rings: a frame with
+    /// views has no ring to hand out, and the default bodies move the views instead.
+    const std::vector<anira::scheduler::JobView>* m_input_views = nullptr;
+    const std::vector<anira::scheduler::JobView>* m_output_views = nullptr;
     /// The latch a refused accessor records into (the session's); NULL records nothing.
     anira::RtLatch* m_rt = nullptr;
+    /// The chunk's continuity (anira_processor_continuity, D32): its index in its stream and
+    /// whether a break comes ahead of it; 0 and false in a reset, which runs on no chunk.
+    uint32_t m_sequence = 0;
+    bool m_discontinuity = false;
 };
 
 /// The processor the session of a C-created handler runs every chunk on: per phase it fills an
@@ -181,8 +191,16 @@ public:
         return m_session != nullptr ? static_cast<uint32_t>(m_session->m_struct_pool.size()) : 0U;
     }
 
+    /// Whether the processor fills a phase that sees a chunk after its pre_process
+    /// (before_inference, after_inference, post_process): what such a phase keeps of one chunk
+    /// (an overlap buffer, a filter's history) reaches the next, so every chunk of its session
+    /// runs (InferenceManager::mark_undeliverable).
+    bool fills_a_phase_after_pre_process() const noexcept {
+        return m_fills_before || m_fills_after || m_fills_post;
+    }
+
     /// The handler's ports, indexed by slot; the session reads the rings of its Streamed slots
-    /// through them (SessionElement::send_ring / receive_ring).
+    /// through them (HardStream::send_ring / receive_ring).
     Ports& input_ports() noexcept { return m_input_ports; }
     Ports& output_ports() noexcept { return m_output_ports; }
 
@@ -190,7 +208,7 @@ public:
 
     /// The four phases of a chunk, each returning its status (ANIRA_OK, or the status of the
     /// callback or the default body that failed, recorded): pre_process on the driver thread,
-    /// whose failure completes the chunk as zeros without enqueueing it (Core::pre_process);
+    /// whose failure completes the chunk as zeros without pushing it (Core::pre_process);
     /// before_inference and after_inference on the thread that runs the chunk's inference,
     /// whose failure skips the rest and zeroes the outputs (Core::run_inference); post_process
     /// on the driver thread, which every chunk reaches (the rings stay aligned whatever it
@@ -199,6 +217,18 @@ public:
     /// m_after_inference_ns), which the pass reads; a stream's chunk and a hook the processor
     /// does not fill read no clock.
     anira_status pre_process(Chunk& chunk) noexcept;
+    /// The processor's reset boundary of an Async job, on the inference thread that runs it,
+    /// for a session whose jobs run one at a time (every job is a stream of its own: the
+    /// processor's reset runs ahead of the job's first window, when filled; the windows of one job
+    /// share its stamp).
+    void begin_job(const Chunk& chunk) noexcept ANIRA_NONBLOCKING { reset_if_new_stream(chunk); }
+    /// The two host-end phases of an Async job's window (#346), on the inference thread that runs
+    /// it, over a frame that names the window's views (Chunk::m_input_views, m_output_views):
+    /// the processor's filled slot, or the default body, which moves each staged view into its
+    /// model end (pre_process) or each staged model end into its view (post_process). The status
+    /// of the phase, a failure recorded as for a Hard chunk's.
+    anira_status pre_process_job(Chunk& chunk) noexcept;
+    anira_status post_process_job(Chunk& chunk) noexcept;
     anira_status before_inference(Chunk& chunk) noexcept;
     anira_status after_inference(Chunk& chunk) noexcept;
     anira_status post_process(Chunk& chunk) noexcept;
@@ -260,6 +290,11 @@ private:
     /// Whether the chunk's plan keeps its own aliasing of the State pairs (the chunk's copy of
     /// its plan slot's flag, taken at the stamp).
     bool aliases_state(const Chunk& chunk) const noexcept ANIRA_NONBLOCKING;
+    /// Gives every ring of one side the chunk's hop of its slot (anira_ring::set_hop), ahead of
+    /// the phase that moves it: the slot's hop under the chunk's anchor hop (D22,
+    /// SessionElement::input_hop_at, output_hop_at), what the default bodies move and the count
+    /// check expects.
+    void set_hops(Ports& ports, bool input, const Chunk& chunk) noexcept ANIRA_NONBLOCKING;
     /// The count check around the two ring-moving phases, over the stream ports of one side:
     /// snapshot() reads available() of every channel ahead of the phase; the check behind it
     /// repairs a shortfall (an input ring discards to its hop, an output ring is topped up with

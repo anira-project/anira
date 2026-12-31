@@ -235,7 +235,7 @@ registerProcessor('anira-test-load', class extends AudioWorkletProcessor {
 // the quanta of `measureS` seconds, from `settleS` seconds after the call on, and the silent ones
 // among them.
 const stream = async (anira, audio, geometry, { load = false, stallMs = 0 } = {}) => {
-  const context = Context.create(anira, { threads: 1 })
+  const context = Context.create(anira, { realtimeThreads: 1 })
   const model = await ModelConfig.fromUrl(
     anira,
     new URL(`${MODELS}gain.model.json`, import.meta.url)

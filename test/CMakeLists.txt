@@ -150,6 +150,7 @@ endif()
 # the private headers.
 
 anira_add_test_binary(test_scheduler WHITE_BOX
+	scheduler/test_ChunkDeadline.cpp
 	scheduler/test_PlanSwitch.cpp
 	scheduler/test_PlanSlot.cpp
 	scheduler/test_ConcurrentLifecycle.cpp
@@ -160,9 +161,15 @@ anira_add_test_binary(test_scheduler WHITE_BOX
 	scheduler/test_CreateSessionFailure.cpp
 	scheduler/test_FallbackPaths.cpp
 	scheduler/test_InferenceManager.cpp
-	scheduler/test_InferenceQueue.cpp
+	scheduler/test_RunListSessions.cpp
 	scheduler/test_InferenceThread.cpp
-	scheduler/test_JobQueue.cpp
+	scheduler/test_Actor.cpp
+	scheduler/test_HardShares.cpp
+	scheduler/test_JobStream.cpp
+	scheduler/test_JobTable.cpp
+	scheduler/test_Reserve.cpp
+	scheduler/test_RunList.cpp
+	scheduler/test_RunLists.cpp
 	scheduler/test_LatencyCalculator.cpp
 	scheduler/test_OneSidedStreamingInternals.cpp
 	scheduler/test_Overload.cpp
@@ -170,6 +177,9 @@ anira_add_test_binary(test_scheduler WHITE_BOX
 	scheduler/test_SessionElement.cpp
 	scheduler/test_StatefulOrdering.cpp
 	scheduler/test_TensorStems.cpp
+	scheduler/test_TensorRun.cpp
+	scheduler/test_TimeEstimate.cpp
+	scheduler/test_UnitProtocol.cpp
 	scheduler/test_Wait.cpp
 	scheduler/test_Warmup.cpp
 )
@@ -189,18 +199,30 @@ if(NOT TANH_OPERATING_SYSTEM MATCHES "^(Android|iOS|Emscripten)$")
     if (TARGET anira_test_runtime_dlls)
         add_dependencies(anira_backoff_probe anira_test_runtime_dlls)
     endif ()
+    # The real-time harness (scheduler/realtime_harness.cpp): how many blocks a host paced at its
+    # device period misses, and how long its calls take, through the public API alone (it builds
+    # against 3.0.0-alpha.5 too, for #338's comparison). A measurement as the probe is, no ctest
+    # entry: contributing/testing.rst says how to run it.
+    add_executable(anira_realtime_harness scheduler/realtime_harness.cpp)
+    target_link_libraries(anira_realtime_harness anira::anira)
+    if (TARGET anira_test_runtime_dlls)
+        add_dependencies(anira_realtime_harness anira_test_runtime_dlls)
+    endif ()
 endif()
 
 anira_add_test_binary(test_platform WHITE_BOX
+	platform/test_MemoryOrder.cpp
 	platform/test_MemoryProbe.cpp
 )
-# The unified-memory probe (src/platform/memory_probe.h) on the machine the suite runs on.
+# The unified-memory probe (src/platform/memory_probe.h) on the machine the suite runs on, and
+# whether that machine keeps the C++ memory model for the binary's code (test_MemoryOrder.cpp).
 
 anira_add_test_binary(test_engines WHITE_BOX
 	engines/test_Adapter.cpp
 	engines/test_ExecuTorchModelFunction.cpp
 	engines/test_AdapterExecuTorch.cpp
 	engines/test_AdapterLibTorch.cpp
+	engines/test_DescriptorAdapter.cpp
 )
 # The engine room (src/engines/Adapter.h and the adapters) for test_Adapter.
 # test_AdapterLibTorch looks OpenBLAS up with dlsym; glibc before 2.34 keeps it in libdl
@@ -246,6 +268,7 @@ anira_add_test_binary(test_abi WHITE_BOX
 	abi/test_HandlerWait.cpp
 	abi/test_DriverRatio.cpp
 	abi/test_Execution.cpp
+	abi/test_Scheduling.cpp
 	abi/test_Hybrid.cpp
 	abi/test_DriverWait.cpp
 	abi/test_InstanceDispatch.cpp
@@ -254,6 +277,8 @@ anira_add_test_binary(test_abi WHITE_BOX
 	abi/test_RtError.cpp
 	abi/test_Processor.cpp
 	abi/test_Engine.cpp
+	abi/test_CallWindows.cpp
+	abi/test_Estimate.cpp
 	abi/test_EngineRealtime.cpp
 	abi/test_MemoryKind.cpp
 	abi/test_State.cpp
@@ -262,14 +287,26 @@ anira_add_test_binary(test_abi WHITE_BOX
 	abi/test_Dtypes.cpp
 	abi/test_Tensor.cpp
 	abi/test_Compat.cpp
+	abi/test_Jobs.cpp
+	abi/test_JobDeadlines.cpp
+	abi/test_JobAdmission.cpp
+	abi/test_JobAccounting.cpp
+	abi/test_JobWindows.cpp
+	abi/test_OfflineOracle.cpp
+	abi/test_JobSelection.cpp
+	abi/test_JobVariantChange.cpp
+	abi/test_anira_hpp_jobs.cpp
 )
 # capi_internal.h (the firewall probe), the generated tables under src/capi/ and the C handler's
 # body (handler_support.h).
 add_subdirectory(abi)
 
 # What a call allocates and what an allocation that fails does to it: a control entry's
-# (anira_handler_add_variant, anira_handler_remove_variant) and the scheduler's drain
-# (Core::drain_inference_queue). An executable of its own: support/allocation_probe.cpp replaces
+# (anira_handler_add_variant, anira_handler_remove_variant), a Hard entry's (none) and the run
+# list's add and removal (scheduler/test_RunListAllocation.cpp), the Hard reserve's re-prepare and
+# a host thread's destroy that warns (abi/test_ReserveAllocation.cpp), and a log record's dispatch
+# to the sinks (utils/test_LogSinkAllocation.cpp). An
+# executable of its own: support/allocation_probe.cpp replaces
 # the global operator new and operator delete, to count the requests of a call and to make the
 # n-th one fail, which no other test should run under.
 # White-box, so the library's objects are part of the executable and their allocations go
@@ -289,7 +326,9 @@ if(TANH_OPERATING_SYSTEM MATCHES "^(Linux|macOS)$" AND NOT ANIRA_WITH_TSAN AND N
     anira_add_test_binary(test_allocation WHITE_BOX
         abi/test_VariantSetAllocation.cpp
         abi/test_HardEntryAllocation.cpp
-        scheduler/test_DrainAllocation.cpp
+        abi/test_ReserveAllocation.cpp
+        scheduler/test_RunListAllocation.cpp
+        utils/test_LogSinkAllocation.cpp
         support/allocation_probe.cpp
     )
 endif()
@@ -314,6 +353,43 @@ if(TANH_OPERATING_SYSTEM STREQUAL "Linux" AND NOT ANIRA_WITH_ASAN AND NOT ANIRA_
     )
     set_target_properties(test_clock PROPERTIES ENABLE_EXPORTS ON)
     target_link_libraries(test_clock ${CMAKE_DL_LIBS})
+endif()
+
+# What each built-in engine's runtime does with a Time extent that changes per call and with an
+# output whose extent the model decides (engines/extent_probe.h, #322), and what anira's adapter
+# over it adds where the adapter sets ANIRA_ENGINE_FLAG_DYNAMIC_TIME (#323): an executable of its own,
+# because support/malloc_probe.cpp defines the C library's allocation entries (malloc and its
+# siblings), which count every request of the process while a probe counts and forward to glibc's
+# own allocator; ELF symbol interposition binds every runtime's shared library to them
+# (ENABLE_EXPORTS puts them into the dynamic symbol table). The probes ask the runtimes themselves
+# through their own APIs, so the binary links every engine's anira::<engine> target for its headers,
+# as a consumer whose own code calls an engine does (anira_link_backends' list), beside the
+# library's objects (WHITE_BOX: the same closure of engine libraries as test_engines). Built:
+#   - on Linux alone: the interposition is ELF's and the forwarding glibc's (__libc_malloc);
+#   - not under AddressSanitizer, ThreadSanitizer, LeakSanitizer or RealtimeSanitizer, whose
+#     runtimes define the allocation entries themselves (and their trees carry no engine or not
+#     all of them).
+if(TANH_OPERATING_SYSTEM STREQUAL "Linux" AND NOT ANIRA_WITH_ASAN AND NOT ANIRA_WITH_TSAN
+   AND NOT ANIRA_WITH_LSAN AND NOT ANIRA_WITH_RTSAN)
+    anira_add_test_binary(test_engine_extents WHITE_BOX
+        engines/test_ExtentsOnnxRuntime.cpp
+        engines/test_ExtentsLibTorch.cpp
+        engines/test_ExtentsLiteRt.cpp
+        engines/test_ExtentsTFLite.cpp
+        engines/test_ExtentsExecuTorch.cpp
+        support/malloc_probe.cpp
+        support/test_MallocProbe.cpp
+    )
+    set_target_properties(test_engine_extents PROPERTIES ENABLE_EXPORTS ON)
+    # anira_link_backends' engines, in the plain signature anira_add_test_binary links with.
+    foreach(_anira_engine onnxruntime tflite litert executorch libtorch)
+        string(TOUPPER "${_anira_engine}" _anira_engine_upper)
+        if(ANIRA_WITH_${_anira_engine_upper})
+            target_link_libraries(test_engine_extents anira::${_anira_engine})
+        endif()
+    endforeach()
+    unset(_anira_engine)
+    unset(_anira_engine_upper)
 endif()
 
 # Host-shaped library-unload test: a plugin-like module embedding anira is dlopen'ed,

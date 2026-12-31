@@ -47,7 +47,10 @@ const geometry = await measureRenderGeometry(audioContext) // the render quantum
 const contract = (
   await ContractHandle.fromUrl(anira, '/models/gain.contract.json')
 ).hardHostBlocks(geometry.quantum, geometry.burst, audioContext.sampleRate)
-const handler = InferenceHandler.create(context, Pipeline.create(anira).addInference(model))
+const handler = InferenceHandler.create(
+  context,
+  Pipeline.create(anira).addInference(model)
+)
 await context.ready() // the prepare's warm-up runs on the Workers: wait until they run
 const report = handler.prepare(contract) // measured budget, UNTIL_STABLE: the contract's defaults
 const row = report.plans()[handler.getPlan()]
@@ -86,7 +89,7 @@ defineEngine('org.example.double', (env) => ({
 // main.ts
 import workerModule from './double-engine.ts?worker&url'
 
-const context = Context.create(anira, { threads: 2, workerModule })
+const context = Context.create(anira, { realtimeThreads: 2, workerModule })
 const pipeline = Pipeline.create(anira)
   .addInference(model)
   .addEngine('org.example.double', { flags: ANIRA_ENGINE_FLAG_NEEDS_NO_MODEL })

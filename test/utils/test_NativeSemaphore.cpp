@@ -126,6 +126,26 @@ void until_waiters_sleep(const Semaphore& sem, uint32_t count) {
 
 }  // namespace
 
+// An add below a cap (an inference thread's post on the run list, InferenceThread::owe_unit) adds
+// one unit while the count holds less than the cap, and nothing once it holds that many or more;
+// it wakes nobody.
+TEST(NativeSemaphoreTest, AnAddBelowACapStopsAtTheCap) {
+    CountingSemaphore sem{0};
+    EXPECT_FALSE(sem.add_one_below(0)) << "a cap of none";
+    EXPECT_TRUE(sem.add_one_below(2));
+    EXPECT_TRUE(sem.add_one_below(2));
+    EXPECT_FALSE(sem.add_one_below(2)) << "at the cap";
+    EXPECT_TRUE(sem.try_acquire());
+    EXPECT_TRUE(sem.add_one_below(2)) << "below the cap again";
+    EXPECT_TRUE(sem.try_acquire());
+    EXPECT_TRUE(sem.try_acquire());
+    EXPECT_FALSE(sem.try_acquire());
+    CountingSemaphore above{5};
+    EXPECT_FALSE(above.add_one_below(3)) << "above the cap";
+    EXPECT_EQ(sem.kernel().wakes(), 0U);
+    EXPECT_EQ(above.kernel().wakes(), 0U);
+}
+
 // Nobody waits: a release is an add, no wake's system call.
 TEST(NativeSemaphoreTest, AReleaseWithoutAWaiterMakesNoSystemCall) {
     CountingSemaphore sem{0};
@@ -237,10 +257,10 @@ TEST(NativeSemaphoreTest, TwoWaitersTakeTwoReleases) {
 }
 
 // A release of several units adds them at once and wakes one sleeper per unit, no more than are
-// registered, in one call into the kernel (#302: the job queue's bulk enqueue releases its count
-// once): three waiters asleep without a deadline, a release of 2 wakes two of them with one
-// system call, a release of 5 the third with one more, and four units stay for later acquires.
-// A release of 0 does nothing.
+// registered, in one call into the kernel (#302: a call that pushes several chunks on the run list
+// releases its count once): three waiters asleep without a deadline, a release of 2 wakes two of
+// them with one system call, a release of 5 the third with one more, and four units stay for later
+// acquires. A release of 0 does nothing.
 TEST(NativeSemaphoreTest, AReleaseOfSeveralUnitsWakesOneSleeperPerUnit) {
     CountingSemaphore sem{0};
     std::atomic<int> acquired{0};

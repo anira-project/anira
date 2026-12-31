@@ -40,6 +40,14 @@ template anira::ContextConfig& anira::ContextConfig::ext<anira::ext::Entry>(
     const anira::ext::Entry&);
 template anira::JobOptionsHandle& anira::JobOptionsHandle::ext<anira::ext::Entry>(
     const anira::ext::Entry&);
+// The two kinds of a job's options its submit consumes itself (#358).
+template anira::JobOptionsHandle& anira::JobOptionsHandle::ext<anira::ext::JobVariant>(
+    const anira::ext::JobVariant&);
+template anira::JobOptionsHandle& anira::JobOptionsHandle::ext<anira::ext::JobBackend>(
+    const anira::ext::JobBackend&);
+// A minted job_backend record points into its own copies of the ids: it moves, it never copies.
+static_assert(!std::is_copy_constructible_v<anira::detail::JobBackendNative>);
+static_assert(std::is_nothrow_move_constructible_v<anira::detail::JobBackendNative>);
 // The typed RingView calls, instantiated for an int16 ring and, where a call only reads its
 // span, for a span of const elements.
 template std::size_t anira::RingView::pop_block<int16_t>(uint32_t, std::span<int16_t>) noexcept;
@@ -112,12 +120,17 @@ static_assert(std::is_trivially_copyable_v<anira::InitInfo> &&
               !std::is_default_constructible_v<anira::InitInfo>);
 static_assert(
     std::is_same_v<decltype(std::declval<const anira::InitInfo&>().log_level()), anira_log_level> &&
-    std::is_same_v<decltype(std::declval<const anira::InitInfo&>().num_threads()), uint32_t> &&
+    std::is_same_v<decltype(std::declval<const anira::InitInfo&>().realtime_threads()), uint32_t> &&
     std::is_same_v<decltype(std::declval<const anira::InitInfo&>().context()),
                    const anira_context*> &&
     noexcept(std::declval<const anira::InitInfo&>().log_level()) &&
-    noexcept(std::declval<const anira::InitInfo&>().num_threads()) &&
+    noexcept(std::declval<const anira::InitInfo&>().realtime_threads()) &&
     noexcept(std::declval<const anira::InitInfo&>().context()));
+static_assert(
+    std::is_same_v<decltype(std::declval<const anira::InitInfo&>().normal_threads()), uint32_t>,
+    "the normal threads' count");
+static_assert(noexcept(std::declval<const anira::InitInfo&>().normal_threads()),
+              "the normal threads' count is noexcept");
 static_assert(std::is_trivially_copyable_v<anira::PrepareInfo> &&
               !std::is_default_constructible_v<anira::PrepareInfo>);
 static_assert(
@@ -155,19 +168,24 @@ static_assert(noexcept(std::declval<const anira::RingView&>().dtype()) &&
               noexcept(std::declval<anira::RingView&>().discard(0, 0)) &&
               noexcept(std::declval<anira::RingView&>().pop_block(0, std::span<float>{})) &&
               noexcept(std::declval<anira::RingView&>().push_fill(0, 0.0F, 0)));
-static_assert(noexcept(std::declval<const anira::ProcessorContext&>().phase()) &&
-              noexcept(std::declval<const anira::ProcessorContext&>().engine()) &&
-              noexcept(std::declval<const anira::ProcessorContext&>().provider()) &&
-              noexcept(std::declval<const anira::ProcessorContext&>()
-                           .input_role(0, std::declval<anira::Role&>())) &&
-              noexcept(std::declval<const anira::ProcessorContext&>()
-                           .input_ring(0, std::declval<anira::RingView&>())) &&
-              noexcept(std::declval<const anira::ProcessorContext&>()
-                           .output_ring(0, std::declval<anira::RingView&>())) &&
-              noexcept(std::declval<const anira::ProcessorContext&>()
-                           .input_tensor(0, std::declval<anira::Tensor&>())) &&
-              noexcept(std::declval<const anira::ProcessorContext&>()
-                           .output_tensor(0, std::declval<anira::Tensor&>())));
+static_assert(
+    noexcept(std::declval<const anira::ProcessorContext&>().phase()) &&
+    noexcept(std::declval<const anira::ProcessorContext&>().engine()) &&
+    noexcept(std::declval<const anira::ProcessorContext&>().provider()) &&
+    noexcept(std::declval<const anira::ProcessorContext&>()
+                 .input_role(0, std::declval<anira::Role&>())) &&
+    noexcept(std::declval<const anira::ProcessorContext&>()
+                 .input_ring(0, std::declval<anira::RingView&>())) &&
+    noexcept(std::declval<const anira::ProcessorContext&>()
+                 .output_ring(0, std::declval<anira::RingView&>())) &&
+    noexcept(std::declval<const anira::ProcessorContext&>()
+                 .input_tensor(0, std::declval<anira::Tensor&>())) &&
+    noexcept(std::declval<const anira::ProcessorContext&>()
+                 .output_tensor(0, std::declval<anira::Tensor&>())) &&
+    noexcept(std::declval<const anira::ProcessorContext&>()
+                 .input_view(0, std::declval<anira::Tensor&>(), std::declval<int64_t&>())) &&
+    noexcept(std::declval<const anira::ProcessorContext&>()
+                 .output_view(0, std::declval<anira::Tensor&>(), std::declval<int64_t&>())));
 // Every context accessor returns the C status and fills an out-parameter; the view is
 // copy-assignable, so a refused ring leaves a view of no ring.
 static_assert(std::is_same_v<decltype(std::declval<const anira::ProcessorContext&>()
@@ -280,6 +298,13 @@ static_assert(
     noexcept(std::declval<const anira::EngineContext&>().own_executor()) &&
     noexcept(std::declval<const anira::EngineContext&>().inputs()) &&
     noexcept(std::declval<const anira::EngineContext&>().outputs()));
+// The chunk's continuity (D32), one typed record from either context.
+static_assert(std::is_same_v<decltype(std::declval<const anira::EngineContext&>().continuity()),
+                             anira::Continuity>);
+static_assert(std::is_same_v<decltype(std::declval<const anira::ProcessorContext&>().continuity()),
+                             anira::Continuity>);
+static_assert(noexcept(std::declval<const anira::EngineContext&>().continuity()));
+static_assert(noexcept(std::declval<const anira::ProcessorContext&>().continuity()));
 // Every per-inference virtual of the Prepared is noexcept; init and load of the registration
 // and prepare of the Loaded are not.
 static_assert(
@@ -451,7 +476,7 @@ public:
         if (info.context() == nullptr || info.log_level() > ANIRA_LOG_ERROR) {
             throw anira::Error(ANIRA_ERROR_CONFIG, "nothing to init");
         }
-        m_num_threads = info.num_threads();
+        m_num_threads = info.realtime_threads() + info.normal_threads();
     }
 
     std::unique_ptr<anira::Processor::Prepared> prepare(const anira::PrepareInfo& info) override {
@@ -516,7 +541,7 @@ public:
     uint32_t flags() const noexcept override { return ANIRA_ENGINE_FLAG_REALTIME_SAFE; }
     // The query: every declared provider but the first is usable here.
     std::uint64_t query(const anira::InitInfo& info) const override {
-        return info.num_threads() > 0 ? ~std::uint64_t{1} : 0;
+        return info.realtime_threads() > 0 ? ~std::uint64_t{1} : 0;
     }
 
     void init(const anira::InitInfo& info) override {
@@ -641,6 +666,45 @@ std::optional<uint32_t> find_probe(const anira::PlanReport& report) noexcept ANI
     return engine.has_value() ? engine : provider;
 }
 
+// The Async half from a nonblocking function: a Ticket's look and its accessors, cancel, the list
+// of ended tickets and the counts are the C entries' nonblocking calls. Under
+// -Werror=function-effects a forwarder without ANIRA_NONBLOCKING fails here.
+anira_status job_entries_probe(const anira::InferenceHandler& handler,
+                               anira::Ticket& ticket) noexcept ANIRA_NONBLOCKING {
+    anira_ticket_info info{};
+    anira_error error{};
+    void* user_data = nullptr;
+    anira::SyncToken token{};
+    size_t extent = 0;
+    anira_status status = ticket.info(info);
+    status = ANIRA_FAILED(status) ? status : ticket.error(error);
+    status = ANIRA_FAILED(status) ? status : ticket.user_data(user_data);
+    status = ANIRA_FAILED(status) ? status : ticket.input_released(0, token);
+    status = ANIRA_FAILED(status) ? status : ticket.output_ready(0, token);
+    status = ANIRA_FAILED(status) ? status : ticket.output_extent(0, extent);
+    status = ANIRA_FAILED(status) ? status : ticket.cancel();
+    std::array<anira_ticket, 4> ended{};
+    uint32_t count = 0;
+    status = ANIRA_FAILED(status) ? status : handler.ended(ended, count);
+    const anira_job_counts counts = handler.job_counts();
+    return ticket.status() == ANIRA_TICKET_PENDING || counts.open > 0 ? status : ANIRA_OK;
+}
+
+// A Ticket is move-only and closes in its destructor (never cancels, never waits); submit returns
+// the C status and writes the Ticket; the waits and close are no part of the nonblocking set.
+static_assert(!std::is_copy_constructible_v<anira::Ticket> &&
+              std::is_nothrow_move_constructible_v<anira::Ticket> &&
+              std::is_nothrow_move_assignable_v<anira::Ticket> &&
+              std::is_nothrow_default_constructible_v<anira::Ticket>);
+static_assert(std::is_same_v<decltype(std::declval<anira::InferenceHandler&>().submit(
+                                 std::span<const anira::Tensor>{},
+                                 std::span<const anira::Tensor>{},
+                                 std::declval<anira::Ticket&>())),
+                             anira_status>);
+static_assert(
+    std::is_same_v<decltype(std::declval<anira::Ticket&>().wait()), anira_ticket_status> &&
+    std::is_same_v<decltype(std::declval<anira::InferenceHandler&>().wait_ended()), anira_status>);
+
 // The budget of a Hard aggregate is measured by default, as the C contract's: a Hard needs no
 // budget, a duration is an explicit one, Budget{} and Budget::measured() the measured one.
 static_assert(std::is_default_constructible_v<anira::Hard>);
@@ -657,7 +721,7 @@ int anira_header_cxx20_probe() {
     // The aggregates as a consumer spells them; the defaults stand for what is not named.
     const anira::Hard hard{.host_block_min = 64,
                            .host_block_max = 2048,
-                           .host_block_step = 64,
+                           .host_block_quantum = 64,
                            .host_rate = 48000.0,
                            .budget = std::chrono::milliseconds(5)};
     // The two maps in their place between driver_ratio and edge_cost.
@@ -668,7 +732,11 @@ int anira_header_cxx20_probe() {
                             .edge_cost = ANIRA_EDGE_ZERO_COPY};
     const anira::Async async{.deadline = std::chrono::milliseconds(20), .on_late = ANIRA_LATE_DROP};
     const anira::Contract contract = hard;
-    const anira::JobOptions options{.head_trim = {0, 0}, .tail_flush = false};
+    const anira::JobOptions options{.head_trim = {0, 0},
+                                    .tail_flush = false,
+                                    .stream = ANIRA_JOB_STREAM_CONTINUE,
+                                    .on_end = nullptr,
+                                    .on_end_user_data = nullptr};
     int checks = 0;
     checks += std::holds_alternative<anira::Hard>(contract) ? 1 : 0;
     checks += async.deadline.has_value() ? 1 : 0;
@@ -689,6 +757,9 @@ int anira_header_cxx20_probe() {
         loaded.hard_on_miss(ANIRA_MISS_CALLBACK).hard_miss_fn(nullptr, nullptr);
         loaded.host_domain("x", ANIRA_DOMAIN_HOST);
         job.ext(anira::ext::Entry{.name = "forward"});
+        job.ext(anira::ext::JobVariant{.variant = 1})
+            .ext(anira::ext::JobBackend{
+                .backend = {.engine = ANIRA_ENGINE_ONNXRUNTIME, .provider = ANIRA_PROVIDER_CPU}});
         const anira::ContractHandle minted(contract);
         checks += model.upgraded() || context.upgraded() || loaded.upgraded() ? 1 : 0;
         checks += minted.native() != nullptr ? 1 : 0;
@@ -781,7 +852,21 @@ int anira_header_cxx20_probe() {
         checks += handler.pop_data_wait(waited_block, 0, 10.0) == ANIRA_OK ? 1 : 0;
         checks += handler.pop_data_wait(waited_slots, 10.0, &waited) == ANIRA_OK ? 1 : 0;
         checks += handler.native() != nullptr ? 1 : 0;
-        anira::InferenceThread thread(running);
+        // The Async half: a job submitted, its Ticket read from a nonblocking function, waited
+        // for and visited, anira's own tensors.
+        const std::array<anira::Tensor, 1> job_slots{handler.allocate_input(0)};
+        anira::Ticket ticket;
+        checks +=
+            handler.submit(job_slots, job_slots, ticket, &job, -1.0, nullptr) == ANIRA_OK ? 1 : 0;
+        checks += job_entries_probe(handler, ticket) == ANIRA_OK ? 1 : 0;
+        checks += ticket.wait(10.0) == ANIRA_TICKET_DONE ? 1 : 0;
+        checks += handler.wait_ended(0.0) == ANIRA_OK ? 1 : 0;
+        checks += static_cast<int>(handler.for_each_ended(
+            [](anira::Ticket& visited) { static_cast<void>(visited.native()); }));
+        anira::Tensor own = handler.allocate_output(0, ANIRA_DOMAIN_HOST, {});
+        checks += handler.free_tensor(own) == ANIRA_OK ? 1 : 0;
+        checks += ticket.close() == ANIRA_ERROR_TICKET_STALE ? 1 : 0;  // the visit closed it
+        anira::InferenceThread thread(running, ANIRA_THREAD_REALTIME | ANIRA_THREAD_NORMAL);
         thread.start();
         thread.stop();
         thread.run_loop();
@@ -806,7 +891,8 @@ int anira_header_cxx20_probe() {
         const std::size_t rows = capabilities.domains().size() + capabilities.ext_kinds().size() +
                                  capabilities.edges().size() + anira::enabled_engines().size() +
                                  anira::drain_log();
-        const uint64_t numbers = anira::num_inference_threads() + edge.available + back.available +
+        const uint64_t numbers = anira::num_realtime_threads() + anira::num_normal_threads() +
+                                 edge.available + back.available +
                                  running.byte_image_bytes(1, ANIRA_DTYPE_F32) + anira::now_ns();
         checks += rows > 0 ? 1 : 0;
         checks += numbers > 0 ? 1 : 0;

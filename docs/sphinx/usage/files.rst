@@ -68,15 +68,19 @@ The model file
    * - ``inputs[]``, ``outputs[]``
      - The specs: ``name``, ``dtype`` (the words of :ref:`usage-dtypes`, default ``float32``),
        ``role`` (``streamed``, the default; ``static``, ``state``, ``buffer``), ``axes`` (``[tag, extent]``, an
-       extent or ``"dynamic"``), ``window`` (``min``, ``max`` or ``"unbounded"``; optional on a
-       Streamed tensor and written back only where declared), ``overlap`` (needs a ``window``),
-       ``latency`` (outputs), ``time_ratio``, ``state_source`` (the input half of a State pair)
+       extent, ``"dynamic"`` (``ANIRA_DYNAMIC``) or ``"data_dependent"``
+       (``ANIRA_DATA_DEPENDENT``)), ``window`` (``min``, ``max`` or ``"unbounded"``; optional on a
+       Streamed tensor or a Buffer tensor with a Time axis, and written back only where declared),
+       ``window_quantum`` (an integer, 0 or no key: none; :ref:`usage-windows`), ``overlap``
+       (needs a ``window``; 0 on a Buffer), ``latency`` (outputs), ``time_ratio``,
+       ``state_source`` (the input half of a State pair)
    * - ``default_engine``, ``default_provider``
      - The plan the handler starts on, spelled as an entry's ``engine`` and ``provider``; absent:
        plan 0
    * - ``state``, ``max_instances``, ``anchor``
      - ``"stateless"`` / ``"stateful"``; the instance ceiling (absent: ``ANIRA_INSTANCES_AUTO``); the
-       anchor's canonical name (absent: the first Streamed input, else output)
+       anchor's canonical name (absent: the first Streamed input, else output, else the first
+       Buffer input with a Time axis)
 
 A model file describes one model. The variants of an inference stage are one model file each,
 loaded into one ``ModelConfig`` each and handed to ``add_inference`` as a list
@@ -86,7 +90,8 @@ variants spell the same ``max_instances``, or all leave it out (:ref:`usage-vari
 The contract file
 -----------------
 
-One root, ``"hard"`` or ``"async"``; ``edge_cost`` and ``host_domains`` stand beside either. The
+One root, ``"hard"`` or ``"async"``; ``edge_cost``, ``scheduling`` and ``host_domains`` stand beside
+either. The
 defaults, spelled out (the bundled files spell the budget and the warm-up; the RAVE encoder and
 decoder files add ``"on_miss": "zeros"``):
 
@@ -110,9 +115,9 @@ decoder files add ``"on_miss": "zeros"``):
    * - ``host_block_min``, ``host_block_max``, ``host_rate``
      - Optional, any number (a fractional block included): the blocks in anchor elements, the rate
        in anchor elements per second; a host patches them in with ``hard_host_blocks``
-   * - ``host_block_step``
-     - Optional, a number above 0 and at most the range's width, or 0 (none, also without the
-       key): the step between two blocks of the range, in anchor elements
+   * - ``host_block_quantum``
+     - Optional, a number above 0, or 0 (none, also without the key): the quantum of the range,
+       whose multiples between the two ends are its blocks, in anchor elements
        (:ref:`usage-fractional-blocks`)
    * - ``budget``
      - ``"measured"`` or ``{ "ms": 1.8 }``
@@ -126,28 +131,41 @@ decoder files add ``"on_miss": "zeros"``):
        inference stage (:ref:`usage-variant-state`)
    * - ``execution``
      - ``"worker"``, ``"inline"``, ``"hybrid"`` or ``"auto"`` (the default, also without the
-       key): where the handler's inferences run (:ref:`usage-execution`, :ref:`usage-hybrid`)
+       key): where the handler's inferences run (:ref:`usage-execution`,
+       :ref:`hybrid execution <usage-hybrid>`)
    * - ``driver_ratio``
      - A number from 0 to 1, or ``"auto"`` (the default, also without the key): the share of a
        host block the driver thread may spend on inference (:ref:`usage-contract-options`); the
        alpha's ``"wait_ratio"`` is refused, naming this key
    * - ``driver_wait``
-     - ``"blocking"`` or ``"spin_backoff"`` (the words of the context's ``wait_strategy``): how the
+     - ``"blocking"`` or ``"spin_backoff"`` (the words of the context's idle waits): how the
        driver thread waits for a result (:ref:`usage-driver-wait`, which lists the limits of a
        timed ``"blocking"`` wait); without the key the platform's default,
        ``"blocking"`` natively and ``"spin_backoff"`` on WebAssembly
    * - ``ring_dtypes``, ``latencies``
      - ``{ "audio_in": "int16" }``, ``{ "audio_out": 4096 }``, by canonical name
    * - ``async``
-     - ``deadline_ms``, ``on_late``, ``priority``, ``lanes``, ``max_in_flight``, ``delivery``
+     - The root of an Async contract (:ref:`usage-async`): ``deadline_ms`` (a number, milliseconds
+       from a job's submit, at most 9223372036854; a negative one or no key: none), ``on_late``
+       (``"finish"`` or ``"drop"``), ``parallel`` and ``max_tickets`` (counts; 0 or no key: auto),
+       ``window_max`` (an integer from 1 to 9007199254740991 in anchor elements, or
+       ``"unbounded"``, also without the key), ``host_block_max`` (the longest continued job, an
+       integer from 1 to 9007199254740991 in anchor elements; no key: none).
+       ``ContractHandle::async()`` reads it back.
    * - ``edge_cost``
      - ``"zero_copy"``, ``"copy"``, ``"unified_transfer"`` or ``"dedicated_transfer"``; no key: no
        limit
+   * - ``scheduling``
+     - ``{ "policy": "realtime", "priority": 60 }`` (a priority from 1 to 99),
+       ``{ "policy": "normal", "nice": 0 }`` (a nice value from -20 to 19; an Async contract's
+       only: beside ``"hard"`` it is ``ANIRA_ERROR_CONFIG``) or ``{ "policy": "auto" }`` (the
+       default, also without the key): the handler's scheduling class and value
+       (:ref:`usage-contract-options`)
    * - ``host_domains``
      - ``{ "audio_in": "host" }``, the lower-case words of ``anira_domain``
 
-The contract has no writer: write a ``{"hard": ...}`` file by hand from what
-``ContractHandle::hard()`` reads back.
+The contract has no writer: write a ``{"hard": ...}`` or ``{"async": ...}`` file by hand from what
+``ContractHandle::hard()`` or ``ContractHandle::async()`` reads back.
 
 The context file
 ----------------
@@ -155,19 +173,30 @@ The context file
 .. code-block:: json
 
     {
-      "num_threads": 4,
-      "wait_strategy": "blocking",
+      "realtime_threads": 4,
+      "realtime_idle_wait": "blocking",
+      "realtime_thread_policy": { "priority": "realtime", "linux": { "fifo_priority": 4 } },
+      "normal_threads": "shared",
       "log": { "level": "warning", "drain": "thread", "queue_capacity": 512, "drain_interval_ms": 10 },
       "provider_options": { "sets": [
         { "engine": "onnxruntime", "provider": "cuda", "options": { "device_id": "0" } }
       ] }
     }
 
-``num_threads`` (absent: ``ANIRA_THREADS_AUTO``; ``0``: the host brings its own threads),
-``wait_strategy`` (absent: the platform's default, ``"blocking"`` natively and ``"spin_backoff"``
-on WebAssembly; :ref:`usage-context`), the ``log`` block, the device blocks ``cuda``, ``gl``,
-``vulkan``, ``metal``, ``d3d12`` and ``webgpu`` (which imply a device anira owns; a borrowed handle
-is set in code, with the device setter after loading), and the ``provider_options`` extension
+The two thread groups (:ref:`usage-thread-groups`): ``realtime_threads`` and ``normal_threads`` (a
+number, or ``"shared"`` for ``ANIRA_THREADS_SHARED``; absent: ``ANIRA_THREADS_AUTO``; ``0``: the
+host brings its own threads) and ``realtime_idle_wait`` and ``normal_idle_wait`` (``"blocking"`` or
+``"spin_backoff"``; absent: the platform's default, ``"blocking"`` natively and ``"spin_backoff"``
+on WebAssembly), and ``realtime_thread_policy`` and ``normal_thread_policy``
+(:ref:`usage-thread-scheduling`): ``"priority"`` (``"background"``, ``"low"``, ``"normal"``,
+``"high"``, ``"very_high"`` or ``"realtime"``), ``"linux": {"fifo_priority", "nice"}`` and
+``"apple": {"computation_ms", "constraint_ms", "period_ms", "relative_priority"}``, every key
+left out AUTO; the writer writes the fields set alone. Both groups ``"shared"``, an idle wait or a
+thread policy beside a ``"shared"`` group, and a policy ``anira_context_create`` refuses are
+``ANIRA_ERROR_CONFIG``; the 3.0 alpha keys ``num_threads`` and ``wait_strategy`` are
+``ANIRA_ERROR_JSON`` naming the new ones. Then the ``log`` block, the device blocks ``cuda``,
+``gl``, ``vulkan``, ``metal``, ``d3d12`` and ``webgpu`` (which imply a device anira owns; a borrowed
+handle is set in code, with the device setter after loading), and the ``provider_options`` extension
 (:ref:`usage-context`). The 2.x top-level ``log_level`` is refused: write ``log.level``.
 
 In C

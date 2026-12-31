@@ -27,7 +27,6 @@
 #include <span>
 #include <string>
 #include <string_view>
-#include <utility>
 #include <vector>
 
 #include "../../extras/models/model_files.h"
@@ -38,6 +37,7 @@
 #include "engines/Adapters.h"
 #include "handler_support.h"
 #include "platform/memory_probe.h"
+#include "scheduler/HardStream.h"
 #include "scheduler/SessionElement.h"
 
 namespace {
@@ -79,15 +79,13 @@ void put(std::byte* at, anira_dtype dtype, size_t i) {
     }
 }
 
-size_t size_of(anira_dtype dtype) {
-    return static_cast<size_t>(ANIRA_DTYPE_BITS(dtype)) * ANIRA_DTYPE_LANES(dtype) / 8;
-}
+using anira_test::dtype_bytes;
 
 /// Block `k` of the typed stream.
 std::vector<std::byte> block_of(anira_dtype dtype, size_t k) {
-    std::vector<std::byte> bytes(k_block * size_of(dtype));
+    std::vector<std::byte> bytes(k_block * dtype_bytes(dtype));
     for (size_t n = 0; n < k_block; ++n) {
-        put(&bytes[n * size_of(dtype)], dtype, (k * k_block) + n);
+        put(&bytes[n * dtype_bytes(dtype)], dtype, (k * k_block) + n);
     }
     return bytes;
 }
@@ -135,7 +133,7 @@ anira_plan_slot slot_row(const anira_handler* h, bool inputs) {
 
 /// The input stream delayed by `latency` samples, zeros first: what a pass-through delivers.
 std::vector<std::byte> delayed(anira_dtype dtype, size_t latency) {
-    const size_t element = size_of(dtype);
+    const size_t element = dtype_bytes(dtype);
     std::vector<std::byte> in;
     for (size_t k = 0; k < k_blocks; ++k) {
         const std::vector<std::byte> block = block_of(dtype, k);
@@ -177,8 +175,9 @@ TEST(AbiDtypes, AModelOfEveryDtypeStreamsWithoutARingSetting) {
             << handler.m_err.message;
         anira_handler* h = handler.m_handler;
         const anira::SessionElement& session = *anira_test::session_of(h);
-        EXPECT_EQ(session.send_ring(0).dtype(), dtype) << "the ring streams the spec's dtype";
-        EXPECT_EQ(session.receive_ring(0).dtype(), dtype);
+        EXPECT_EQ(session.hard_stream().send_ring(0).dtype(), dtype)
+            << "the ring streams the spec's dtype";
+        EXPECT_EQ(session.hard_stream().receive_ring(0).dtype(), dtype);
         // The report names both dtypes; a registered engine is handed the chunk's buffer.
         for (const bool inputs : {true, false}) {
             const anira_plan_slot row = slot_row(h, inputs);
@@ -302,7 +301,8 @@ TEST(AbiDtypes, AHostTensorOfAnotherDtypeIsRefusedPerCallAndLeavesTheStream) {
     EXPECT_EQ(anira_handler_pop_data(refused.m_handler, &float_sink, 0, nullptr),
               ANIRA_ERROR_CONFIG);
     EXPECT_EQ(anira_handler_rt_error(refused.m_handler), ANIRA_ERROR_CONFIG);
-    EXPECT_EQ(anira_test::session_of(refused.m_handler)->send_ring(0).available(0), 0U);
+    EXPECT_EQ(anira_test::session_of(refused.m_handler)->hard_stream().send_ring(0).available(0),
+              0U);
 
     EXPECT_EQ(run_stream(refused.m_handler, ANIRA_DTYPE_I16),
               run_stream(twin.m_handler, ANIRA_DTYPE_I16));
@@ -317,38 +317,8 @@ TEST(AbiDtypes, AHostTensorOfAnotherDtypeIsRefusedPerCallAndLeavesTheStream) {
 
 namespace {
 
-/// float32 to float16 (round to nearest, ties to even; finite inputs whose half is normal), the
-/// processor's own helper: anira converts nothing.
-uint16_t to_half(float value) {
-    uint32_t bits = 0;
-    std::memcpy(&bits, &value, sizeof(bits));
-    const uint32_t sign = (bits >> 16) & 0x8000U;
-    const uint32_t magnitude = bits & 0x7fffffffU;
-    if (magnitude == 0) { return static_cast<uint16_t>(sign); }
-    const int exponent = static_cast<int>(magnitude >> 23) - 127 + 15;
-    uint32_t mantissa = (magnitude & 0x7fffffU) | 0x800000U;
-    // 24 bits of mantissa to 11: round the 13 dropped bits to nearest, ties to even.
-    const uint32_t dropped = mantissa & 0x1fffU;
-    mantissa >>= 13;
-    if (dropped > 0x1000U || (dropped == 0x1000U && (mantissa & 1U) != 0)) { ++mantissa; }
-    auto half_exponent = static_cast<uint32_t>(exponent);
-    if (mantissa == 0x800U) {
-        mantissa >>= 1;
-        ++half_exponent;
-    }
-    return static_cast<uint16_t>(sign | (half_exponent << 10) | (mantissa & 0x3ffU));
-}
-
-float from_half(uint16_t half) {
-    const uint32_t sign = static_cast<uint32_t>(half & 0x8000U) << 16;
-    const uint32_t exponent = (half >> 10) & 0x1fU;
-    const uint32_t mantissa = half & 0x3ffU;
-    uint32_t bits = sign;
-    if (exponent != 0) { bits |= ((exponent - 15 + 127) << 23) | (mantissa << 13); }
-    float value = 0;
-    std::memcpy(&value, &bits, sizeof(value));
-    return value;
-}
+using anira_test::from_half;
+using anira_test::to_half;
 
 /// What a host's converting processor does between its float32 rings and a model of another
 /// dtype, with its own scaling: float16 (a value conversion), int8 (x * 127, rounded and
@@ -538,58 +508,14 @@ std::vector<anira_backend_id> one_engine(anira_engine engine) {
                              .engine_id = nullptr}};
 }
 
-/// A small integer as an element of `dtype` (exact in every dtype anira names; bool: nonzero).
-void store_value(std::byte* at, anira_dtype dtype, float value) {
-    const auto store = [at](const auto element) { std::memcpy(at, &element, sizeof(element)); };
-    switch (dtype) {
-        case ANIRA_DTYPE_F32: store(value); break;
-        case ANIRA_DTYPE_F64: store(static_cast<double>(value)); break;
-        case ANIRA_DTYPE_F16: store(to_half(value)); break;
-        case ANIRA_DTYPE_BF16: {
-            uint32_t bits = 0;
-            std::memcpy(&bits, &value, sizeof(bits));
-            store(static_cast<uint16_t>(bits >> 16));
-        } break;
-        case ANIRA_DTYPE_I8: store(static_cast<int8_t>(value)); break;
-        case ANIRA_DTYPE_U8: store(static_cast<uint8_t>(value)); break;
-        case ANIRA_DTYPE_I16: store(static_cast<int16_t>(value)); break;
-        case ANIRA_DTYPE_I32: store(static_cast<int32_t>(value)); break;
-        case ANIRA_DTYPE_I64: store(static_cast<int64_t>(value)); break;
-        case ANIRA_DTYPE_BOOL8: store(static_cast<uint8_t>(value != 0.0F ? 1 : 0)); break;
-        default: FAIL() << "no store for dtype " << dtype;
-    }
-}
-
-float load_value(const std::byte* at, anira_dtype dtype) {
-    const auto load = [at](auto element) {
-        std::memcpy(&element, at, sizeof(element));
-        return element;
-    };
-    switch (dtype) {
-        case ANIRA_DTYPE_F32: return load(0.0F);
-        case ANIRA_DTYPE_F64: return static_cast<float>(load(0.0));
-        case ANIRA_DTYPE_F16: return from_half(load(uint16_t{0}));
-        case ANIRA_DTYPE_BF16: {
-            const uint32_t bits = static_cast<uint32_t>(load(uint16_t{0})) << 16;
-            float value = 0;
-            std::memcpy(&value, &bits, sizeof(value));
-            return value;
-        }
-        case ANIRA_DTYPE_I8: return load(int8_t{0});
-        case ANIRA_DTYPE_U8: return load(uint8_t{0});
-        case ANIRA_DTYPE_I16: return load(int16_t{0});
-        case ANIRA_DTYPE_I32: return static_cast<float>(load(int32_t{0}));
-        case ANIRA_DTYPE_I64: return static_cast<float>(load(int64_t{0}));
-        case ANIRA_DTYPE_BOOL8: return load(uint8_t{0}) != 0 ? 1.0F : 0.0F;
-        default: ADD_FAILURE() << "no load for dtype " << dtype; return 0.0F;
-    }
-}
+using anira_test::load_value;
+using anira_test::store_value;
 
 /// Streams `k_blocks` blocks of `values(k, n)` (a small integer per sample) in `dtype` through a
 /// prepared handler, each waited for, and returns the output stream as floats.
 template <class Values>
 std::vector<float> run_values(anira_handler* h, anira_dtype dtype, const Values& values) {
-    const size_t element = size_of(dtype);
+    const size_t element = dtype_bytes(dtype);
     const std::array<int64_t, 2> extents{1, static_cast<int64_t>(k_block)};
     std::vector<float> out_stream;
     for (size_t k = 0; k < k_blocks; ++k) {
@@ -683,12 +609,7 @@ std::vector<float> run_counted(anira_handler* h, anira_dtype dtype) {
 void expect_typed_fixtures(const anira_test::Context& context,
                            const std::vector<anira_backend_id>& candidates,
                            std::optional<anira_test::SlotEdge> edge = std::nullopt) {
-    const std::array<std::pair<const char*, anira_dtype>, 3> sets{{
-        {k_typed_gain_int16_model_json, ANIRA_DTYPE_I16},
-        {k_typed_gain_int8_model_json, ANIRA_DTYPE_I8},
-        {k_typed_gain_float16_model_json, ANIRA_DTYPE_F16},
-    }};
-    for (const auto& [model_json, dtype] : sets) {
+    for (const auto& [model_json, dtype] : anira_test::k_typed_gain_models) {
         SCOPED_TRACE(anira::capi::dtype_word(dtype));
         const ModelConfig model = ModelConfig::from_file(model_json);
         anira_test::Handler handler(context, model, candidates);

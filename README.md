@@ -21,7 +21,7 @@ An extensive documentation of anira can be found at [https://anira-project.githu
 ## Features
 
 - **Real-time Safe Execution**: Ensures deterministic runtimes suitable for real-time audio applications
-- **Thread Pool Management**: One inference thread pool per process, shared by every handler, avoids oversubscription and runs inferences in parallel
+- **Thread Group Management**: Two groups of inference threads per process (the realtime threads and the normal threads), shared by every handler, avoid oversubscription and run inferences in parallel
 - **Minimal Latency**: Designed to minimize latency while maintaining real-time safety
 - **Built-in Benchmarking**: Includes tools for evaluating the real-time performance of neural networks
 - **Comprehensive Inference Engine Support**: Integrates ONNX Runtime, LibTorch, LiteRT, TensorFlow Lite and ExecuTorch, and runs engines you register yourself
@@ -53,7 +53,7 @@ The basic usage of anira is as follows:
 anira::ModelConfig model_config = anira::ModelConfig::from_file("path/to/model.json");
 anira::ContractHandle contract = anira::ContractHandle::from_file("path/to/contract.json");
 
-// The context (the inference thread pool) and the handler over the model's inference stage,
+// The context (the inference threads) and the handler over the model's inference stage,
 // on every engine of this build the model file names
 anira::Context context{anira::ContextConfig{}};
 anira::Pipeline pipeline;
@@ -286,7 +286,7 @@ A debug preset is also available via `cmake --preset wasm-debug` / `cmake --buil
 - [Simple JUCE Audio Plugin](https://github.com/anira-project/anira/tree/main/examples/juce-audio-plugin/): Demonstrates how to use anira in a real-time JUCE / VST3 plugin, with a "Try nonetheless" button for a backend too slow for the machine.
 - [CLAP Plugin Example](https://github.com/anira-project/anira/tree/main/examples/clap-audio-plugin/): Demonstrates how to use anira in a real-time CLAP plugin, with a "Try nonetheless" parameter.
 - [Benchmark](https://github.com/anira-project/anira/tree/main/examples/benchmark/): Demonstrates how to use anira for benchmarking of different neural network models, backends and audio configurations, with the Google Benchmark fixture of `examples/benchmark/fixture/` to copy into a project of your own.
-- [Minimal Inference](https://github.com/anira-project/anira/tree/main/examples/minimal-inference/): Demonstrates how minimal inference applications can be implemented in every engine.
+- [Minimal Inference](https://github.com/anira-project/anira/tree/main/examples/minimal-inference/): Demonstrates how minimal inference applications can be implemented in every engine, and per-call windows through the anira runtime, run inline with no added latency.
 - [Web examples](https://github.com/anira-project/anira/tree/main/web/examples/): A model file in the browser, and a processor and an engine written in TypeScript.
 
 ### Other examples

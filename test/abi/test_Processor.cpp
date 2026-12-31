@@ -45,6 +45,7 @@
 #include "capi/words.h"
 #include "float_face.h"
 #include "handler_support.h"
+#include "scheduler/HardStream.h"
 #include "scheduler/SessionElement.h"
 #include "utils/RingBuffer.h"
 #include "utils/RtLatch.h"
@@ -343,7 +344,8 @@ struct Lifetime {
     anira_status m_init_return = ANIRA_OK;
     uint32_t m_init_struct_size = 0;
     uint32_t m_init_log_level = 0;
-    uint32_t m_init_num_threads = 0;
+    uint32_t m_init_realtime_threads = 0;
+    uint32_t m_init_normal_threads = ~0U;
     const anira_context* m_init_context = nullptr;
     uint32_t m_flags = 0;
     anira_handler* m_handler = nullptr;
@@ -368,7 +370,8 @@ anira_status ANIRA_CALL on_init(const anira_init_info* info, void* user_data) {
     if (lifetime->m_init_return != ANIRA_OK) { return lifetime->m_init_return; }
     lifetime->m_init_struct_size = info->struct_size;
     lifetime->m_init_log_level = info->log_level;
-    lifetime->m_init_num_threads = info->num_threads;
+    lifetime->m_init_realtime_threads = info->realtime_threads;
+    lifetime->m_init_normal_threads = info->normal_threads;
     lifetime->m_init_context = info->context;
     return ANIRA_OK;
 }
@@ -685,7 +688,8 @@ TEST(AbiProcessor, PrepareSeesTheReportReleaseFiresOnce) {
     EXPECT_EQ(lifetime.m_init_struct_size, sizeof(anira_init_info));
     EXPECT_EQ(lifetime.m_init_log_level, static_cast<uint32_t>(ANIRA_LOG_ERROR))
         << "the context's level, the one in effect";
-    EXPECT_EQ(lifetime.m_init_num_threads, 2U) << "the pool of the context";
+    EXPECT_EQ(lifetime.m_init_realtime_threads, 2U) << "the realtime threads of the context";
+    EXPECT_EQ(lifetime.m_init_normal_threads, 0U) << "no NORMAL work: no normal threads";
     EXPECT_EQ(lifetime.m_init_context, context.m_context);
     EXPECT_EQ(lifetime.m_prepared, 1);
     EXPECT_EQ(lifetime.m_handler, first);
@@ -697,7 +701,7 @@ TEST(AbiProcessor, PrepareSeesTheReportReleaseFiresOnce) {
         << "the handler counts as prepared while the processor prepares";
     // The rest of the record: the library's struct_size, the entry count, the two lists
     // with their canonical names, and a template of the model end of every slot (the
-    // spec's dtype and shape at the pinned window, the slot's host domain, all-zero strides,
+    // spec's dtype and shape at the window in use, the slot's host domain, all-zero strides,
     // no memory).
     EXPECT_EQ(lifetime.m_struct_size, sizeof(anira_prepare_info));
     EXPECT_EQ(lifetime.m_num_entries, anira_handler_num_entries(first));
@@ -1256,9 +1260,11 @@ TEST(AbiProcessor, CtxPerPhase) {
         const bool post = phase == ANIRA_PHASE_POST_PROCESS;
         const bool inputs = pre || phase == ANIRA_PHASE_BEFORE_INFERENCE;
         EXPECT_EQ(probe.m_input_ring_status.at(phase).at(0), pre ? ANIRA_OK : k_not_asked);
-        EXPECT_EQ(probe.m_input_rings.at(phase).at(0), pre ? &session->send_ring(0) : nullptr);
+        EXPECT_EQ(probe.m_input_rings.at(phase).at(0),
+                  pre ? &session->hard_stream().send_ring(0) : nullptr);
         EXPECT_EQ(probe.m_output_ring_status.at(phase).at(0), post ? ANIRA_OK : k_not_asked);
-        EXPECT_EQ(probe.m_output_rings.at(phase).at(0), post ? &session->receive_ring(0) : nullptr);
+        EXPECT_EQ(probe.m_output_rings.at(phase).at(0),
+                  post ? &session->hard_stream().receive_ring(0) : nullptr);
         EXPECT_EQ(probe.m_input_ring_status.at(phase).at(1), k_not_asked);
         EXPECT_EQ(probe.m_output_ring_status.at(phase).at(1), k_not_asked);
         EXPECT_EQ(probe.m_input_rings.at(phase).at(1), nullptr);
@@ -2254,7 +2260,7 @@ TEST(AbiProcessor, APreProcessThatPopsNothingIsRepairedAndRecorded) {
     const std::shared_ptr<anira::SessionElement> session =
         anira_test::session_of(handler.m_handler);
     ASSERT_NE(session, nullptr);
-    EXPECT_EQ(session->send_ring(0).available(0), 0U) << "every hop was given up";
+    EXPECT_EQ(session->hard_stream().send_ring(0).available(0), 0U) << "every hop was given up";
     expect_same_stream(stream.m_out, std::vector<float>(stream.m_in.size(), 0.0F));
     anira_drain_log();
 #ifdef ENABLE_LOGGING
@@ -2703,7 +2709,11 @@ TEST(AbiProcessor, TheEntryIsStableWithinAChunkAndDistinctAcrossChunksInFlight) 
     ProcessorHandler handler(context, stream_model(), {processor}, {}, gate.engine());
     ASSERT_EQ(handler.m_create_status, ANIRA_OK) << handler.m_err.message;
     EXPECT_EQ(anira_handler_num_entries(handler.m_handler), 0U) << "unprepared";
-    ASSERT_EQ(handler.prepare(zeros_contract()), ANIRA_OK) << handler.m_err.message;
+    // A latency of four blocks: the calls below deliver its zeros and miss no block, so every
+    // chunk runs all four phases (a missed block's chunk would be passed over).
+    anira::ContractHandle contract = zeros_contract();
+    contract.hard_latency("out", static_cast<uint32_t>(4 * k_hop));
+    ASSERT_EQ(handler.prepare(contract), ANIRA_OK) << handler.m_err.message;
     anira_handler* h = handler.m_handler;
     const uint32_t num_entries = anira_handler_num_entries(h);
     ASSERT_GE(num_entries, 2U);
@@ -2712,8 +2722,7 @@ TEST(AbiProcessor, TheEntryIsStableWithinAChunkAndDistinctAcrossChunksInFlight) 
 
     gate.m_open.store(false);
     // One block per chunk while nothing completes: every chunk in flight has its own entry.
-    // The call is ANIRA_OK while the latency's zeros last and ANIRA_MISSED after (the policy
-    // fills zeros), a success either way.
+    // Every call delivers the latency's zeros.
     const uint32_t in_flight = std::min(num_entries, 4U);
     anira_test::FloatFace face(h);
     for (uint32_t k = 0; k < in_flight; ++k) {

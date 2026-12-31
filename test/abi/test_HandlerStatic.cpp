@@ -43,6 +43,7 @@
 #include "capi/port.h"
 #include "float_face.h"
 #include "handler_support.h"
+#include "scheduler/HardStream.h"
 #include "scheduler/SessionElement.h"
 
 namespace {
@@ -256,7 +257,7 @@ TEST(AbiHandlerStatic, AvailableSamplesOnAStaticSlotCollectsFirst) {
     // Let the inference finish without any call that collects: the gate opens, and the test
     // waits on the session's own completion words until every submitted struct is done.
     const anira::SessionElement& session = rig.session();
-    ASSERT_FALSE(session.m_time_stamps.empty()) << "the block submitted an inference";
+    ASSERT_FALSE(session.hard_stream().m_time_stamps.empty()) << "the block submitted an inference";
     rig.gate().m_open.store(true);
     const auto start = std::chrono::steady_clock::now();
     const auto done = [&session] {
@@ -270,13 +271,13 @@ TEST(AbiHandlerStatic, AvailableSamplesOnAStaticSlotCollectsFirst) {
             << "the inference did not finish";
         std::this_thread::sleep_for(std::chrono::microseconds(10));
     }
-    EXPECT_FALSE(session.m_time_stamps.empty()) << "finished, not collected yet";
+    EXPECT_FALSE(session.hard_stream().m_time_stamps.empty()) << "finished, not collected yet";
     EXPECT_EQ(stored_output(handler), zeros) << "nothing collected the value yet";
 
     size_t available = k_unset;
     EXPECT_EQ(anira_handler_get_available_samples(handler, 1, 0, &available), ANIRA_OK);
     EXPECT_EQ(available, 0U) << "a Static slot has no ring";
-    EXPECT_TRUE(session.m_time_stamps.empty()) << "the call collected";
+    EXPECT_TRUE(session.hard_stream().m_time_stamps.empty()) << "the call collected";
     EXPECT_EQ(stored_output(handler), values_of(30.0F)) << "the new value is visible";
 
     available = k_unset;
@@ -349,6 +350,44 @@ TEST(AbiHandlerStatic, ABufferSpecUnderAHardContractIsRefusedAtPrepare) {
     const anira_tensor block = whole_f32(samples.data(), {2, k_hop});
     EXPECT_EQ(anira_handler_process(h, &block, 0, &block, 0, nullptr), ANIRA_ERROR_NOT_PREPARED);
     EXPECT_EQ(anira_handler_get_latency(h, 0), 0U);
+}
+
+// A model of Buffer tensors alone (an image model, a whole-clip model on a dynamic Time axis) is
+// the Async contract's: create takes it (its anchor, if any, is a Buffer input with a Time axis),
+// and prepare under a Hard contract refuses it with the Buffer rule's NOT_SUPPORTED, naming the
+// tensor, ahead of the Hard rules such a model breaks too (no Streamed anchor).
+TEST(AbiHandlerStatic, AModelOfBufferTensorsAloneIsCreatedAndRefusedUnderAHardContract) {
+    const anira_test::Context context;
+    const std::vector<anira_backend_id> candidates{{.struct_size = sizeof(anira_backend_id),
+                                                    .engine = ANIRA_ENGINE_CUSTOM,
+                                                    .provider = ANIRA_PROVIDER_CPU,
+                                                    .engine_id = anira_test::k_custom}};
+    anira::ModelConfig image;
+    image.add_model_path(anira_test::k_custom, "model.custom");
+    image.input(TensorSpec("frame", ANIRA_DTYPE_F32, ANIRA_ROLE_BUFFER)
+                    .axis(0, ANIRA_AXIS_HEIGHT, 8)
+                    .axis(1, ANIRA_AXIS_WIDTH, 8));
+    image.output(
+        TensorSpec("classes", ANIRA_DTYPE_F32, ANIRA_ROLE_BUFFER).axis(0, ANIRA_AXIS_FEATURE, 10));
+    anira::ModelConfig clip;
+    clip.add_model_path(anira_test::k_custom, "model.custom");
+    clip.input(TensorSpec("audio", ANIRA_DTYPE_F32, ANIRA_ROLE_BUFFER)
+                   .axis(0, ANIRA_AXIS_TIME, ANIRA_DYNAMIC)
+                   .window(1, 48000, 0)
+                   .window_quantum(128));
+    clip.output(TensorSpec("stems", ANIRA_DTYPE_F32, ANIRA_ROLE_BUFFER)
+                    .axis(0, ANIRA_AXIS_TIME, ANIRA_DYNAMIC));
+    for (const anira::ModelConfig* model : {&image, &clip}) {
+        anira_test::Handler handler(context, *model, candidates);
+        ASSERT_NE(handler.m_handler, nullptr) << handler.m_err.message;
+        const anira::ContractHandle contract =
+            anira_test::explicit_contract(k_hop, k_rate, ANIRA_MISS_ZEROS, 0.0, 1.0);
+        EXPECT_EQ(handler.prepare(contract), ANIRA_ERROR_NOT_SUPPORTED);
+        const std::string message = handler.m_err.message;
+        EXPECT_NE(message.find(model == &image ? "'frame'" : "'audio'"), std::string::npos)
+            << message;
+        EXPECT_NE(message.find("Async contract"), std::string::npos) << message;
+    }
 }
 
 TEST(AbiHandlerStatic, ValuesSetBeforePrepareSurviveAndTheOutputSurvivesResetAndPrepare) {

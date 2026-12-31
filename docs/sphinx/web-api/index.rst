@@ -29,6 +29,7 @@ This section is a mix of hand-written guides and an auto-generated API reference
    basic_usage
    architecture
    audio_nodes
+   jobs
    custom_pre_post_processing
    custom_inference_backends
    reference/index

@@ -268,16 +268,19 @@ The driver ratio's wait
 
 The contract's ``driver_ratio`` (:ref:`usage-contract-options`) is the share of each host block's
 period the driver thread may spend waiting for inference. At 0, what ``ANIRA_DRIVER_RATIO_AUTO``
-resolves to under worker execution, the block entries never wait and read no clock: a block whose
-inference is not done is a miss. An inline handler (``ANIRA_EXECUTION_INLINE``,
-:ref:`usage-execution`) never waits whatever its ratio: its call runs the inferences it completes
-itself, before it collects, so its block is never late, and its ``_wait`` twins wait for nothing
-either. A hybrid handler (``ANIRA_EXECUTION_HYBRID``, :ref:`usage-hybrid`) waits by the same rule
-for the chunks the inference threads took, and only when a wait can come (a chunk of an earlier
-call is in flight, or the call shared its chunks): a call that runs everything itself reads no
-clock; its ``_wait`` twins wait by their timeout instead of the ratio. Above 0, a worker handler's
-``process`` and ``pop_data`` (both forms) wait for the call's block when the call requests a
-Streamed output:
+resolves to under worker execution, the block entries never wait: a block whose inference is not
+done is a miss. A call reads the monotonic clock once, when it pushes its first chunk to the
+inference threads, to date the chunks' deadlines (:ref:`latency-deadline`); a call that hands them
+none reads none. An inline handler (``ANIRA_EXECUTION_INLINE``, :ref:`usage-execution`) never
+waits whatever its ratio: its call runs the inferences it completes itself, before it collects, so
+its block is never late, and its ``_wait`` twins wait for nothing either. A hybrid handler
+(``ANIRA_EXECUTION_HYBRID``, :ref:`its contract option <usage-hybrid>`) waits by the same rule for
+the chunks the inference threads took, and only when a wait can come (a chunk of an earlier call is
+in flight, or the call shared its chunks): a call that runs everything itself and has nothing in
+flight reads no clock; its ``_wait`` twins wait by their timeout instead of the ratio. Above 0, a
+worker handler's ``process`` and ``pop_data`` (both forms) wait for the call's block when the call
+requests a Streamed output, and the one clock read of the call is at its start, which the deadlines
+of its chunks count from too:
 
 - the deadline counts from the call's start: the ratio times the period of the call's own block, the
   ``shape[1]`` of the anchored tensor at ``host_rate``; a call that does not carry the anchored slot
@@ -285,8 +288,9 @@ Streamed output:
   that carried it moved, capped at ``host_block_max``. A host of 64-sample callbacks under a range up
   to 1024 waits a share of 64 samples, as the latency counts it;
 - the wait ends as soon as the block is deliverable, by the rule of a ``_wait`` twin with a finite
-  timeout (:ref:`usage-wait`); a block not done at the deadline is ``ANIRA_MISSED``, not recorded,
-  and the next call discards its late samples;
+  timeout (:ref:`usage-wait`), and over a range whose calls collect what they submit (below) once
+  the call's own inferences are collected too; a block not done at the deadline is
+  ``ANIRA_MISSED``, not recorded, and the next call discards its late samples;
 - the latency is sized for that wait (:doc:`../latency`), so a block the inference completes within
   it is delivered, where at 0 the latency holds a block more;
 - a call that requests no Streamed output (a push, a sink's ``process``, a ``_multi`` form that pops
@@ -302,16 +306,19 @@ wait of that share of every block on its thread. The wait follows the contract's
 (:ref:`usage-driver-wait`; on WebAssembly it polls the completion word in a busy loop, without a
 CPU pause hint: the audio worklet and the main thread may not block), and the wait itself runs
 outside RealtimeSanitizer's scope. So does one more step, at any ratio: under the context's
-``ANIRA_WAIT_BLOCKING`` (the default natively, :ref:`usage-context`) a call that submits
-inferences to the inference threads wakes the threads asleep on the job queue once, a system call
-on the driver thread (on Apple platforms one ``semaphore_signal`` per thread woken), outside the
-scope (the wake alone); under ``ANIRA_WAIT_SPIN_BACKOFF`` the
-submit makes no system call. Everything else of the call stays checked. The non-real-time
+``ANIRA_WAIT_BLOCKING`` (the default natively, :ref:`usage-context`) a call that pushes chunks to
+the run list wakes the inference threads asleep on their group's semaphore once, a system call on
+the driver thread made only while one sleeps there (on Apple platforms one ``semaphore_signal``
+per thread woken), outside the scope (the wake alone); under ``ANIRA_WAIT_SPIN_BACKOFF`` the
+push makes no system call. Everything else of the call stays checked. The non-real-time
 mode (``set_non_realtime``) is not this wait: there every collection waits for every inference,
 and RealtimeSanitizer reports it inside a nonblocking entry. Each handler's ratio is its own:
 several handlers on one driver thread may each spend their share of every block, and together
 more than one period. The 2.x ``blocking_ratio`` is this ratio: the 2.x class's blocking
-``process`` is the ordinary entry.
+``process`` is the ordinary entry. On an audio thread such a wait is a priority inversion by
+construction: the audio thread waits for an inference that only an inference thread, at a lower
+priority (:ref:`troubleshooting-thread-order`), can complete, and a semaphore or a futex has no
+owner to inherit the priority; only the ratio's share of the block bounds it.
 
 .. _usage-wait:
 
@@ -334,6 +341,16 @@ What a twin waits for depends on its timeout:
   for later inferences in flight: one done by the time the block is ready is collected by this
   call, one not done yet by a later call, and a Static output it captures arrives with the call
   that collects it.
+- **A range whose calls collect what they submit**: where every call's inferences, run from idle
+  inference threads, end inside the call's own wait at every block of the range, the latency and
+  the inference slots count on each call collecting the inferences it submitted
+  (:ref:`latency-sequences`). There a call with a finite timeout, and the ordinary entries under a
+  driver ratio, also wait until those are collected, at most to the same deadline; a block
+  deliverable when it passes is no miss; a pop after a push waits for what the push submitted. One
+  that returned with its block would leave them to the next call, which under a burst host can
+  start at once and need them within its own, shorter wait. Such a call spends some of its share on
+  every call, not only on a late block. A call that requests no Streamed output still never waits
+  in the ordinary entries.
 - **A call that requests no Streamed output** (a sink's ``process``, a ``_multi`` form that pops
   nothing) has no block: with a finite timeout its twin waits until the inferences the call itself
   submitted are collected, so their Static outputs arrive with it. The ordinary entries never wait
@@ -346,10 +363,12 @@ A twin waits for each inference on its completion word, by the contract's ``driv
 a semaphore.
 
 They are ``[any-thread, blocking]``, not ``ANIRA_NONBLOCKING``: a wait on the real-time thread is
-the host's decision, trading
-real-time safety for a smaller latency (on WebAssembly every wait spins). A block not completed at
+the host's decision, trading real-time safety for a smaller latency (on WebAssembly every wait
+spins), and a priority inversion by construction: the audio thread waits for an inference only a
+lower-priority inference thread can complete, which no priority inheritance helps (a semaphore or
+a futex has no owner), so only the timeout bounds the wait. A block not completed at
 the timeout is ``ANIRA_MISSED``; the next call discards its late samples before it delivers its own
-block. Without an inference thread inside its loop (the pool, or a host
+block. Without an inference thread inside its loop (anira's, or a host
 thread in ``anira_inference_thread_run_loop``; a host pumping ``execute`` does not count) a twin
 does what the nonblocking entry does and returns ``ANIRA_ERROR_INVALID_STATE`` with the counts that
 delivered. A push never waits.
@@ -380,8 +399,9 @@ twins, the 2.x class's ``set_non_realtime`` and deadline ``pop_data``, and the w
 
 A call that does not wait (a driver ratio of 0, a push, a call that requests no Streamed output)
 reads the completion words alone and touches no semaphore, under either. ``driver_wait`` and the
-context's strategy are independent: the context's (``threads(n, wait)``, :doc:`context`) is how an
-idle inference thread waits for work, and nothing else, so all four combinations work. Each slot
+context's idle waits are independent: a thread group's idle wait (``realtime_idle_wait(wait)``,
+``normal_idle_wait(wait)``, :ref:`usage-thread-groups`) is how an idle inference thread waits for
+work, and nothing else, so all four combinations work. Each slot
 row of the plan report (``wait_strategy``, the plan line's ``wait``) says the handler's
 ``driver_wait`` as the prepare resolved it.
 
@@ -420,7 +440,9 @@ Resetting the stream
 
 ``reset()`` (``anira_handler_reset``) re-anchors the stream on a transport jump or a restart: it
 clears the rings, re-seeds the latency's zeros, and invalidates every inference dispatched so far
-(their results are discarded and their structures reclaimed when they complete). It is wait-free,
+(their results are discarded and their structures reclaimed when they complete; a chunk still on
+the session's ring of the run list is skipped by the thread that takes it, and a stateful
+handler's go back to the pool at once while no thread holds the session). It is wait-free,
 ``ANIRA_NONBLOCKING`` for every configuration, a stateful one included, and clears ``rt_error()``.
 Call it from the thread that drives the handler, never concurrently with ``prepare`` or destruction.
 At the first chunk of the new stream, keyed on its generation:
@@ -437,3 +459,47 @@ At the first chunk of the new stream, keyed on its generation:
 engine included, after it returns. ``prepare`` drains them, for code that needs that guarantee. Until
 they finish (at most one inference duration) their structures stay captive; fresh data that exhausts the rest (likely on a stateful
 handler, whose pool is small) drops hops under the miss policy, and the stream recovers by itself.
+
+.. _usage-processing-jobs:
+
+Whole buffers: jobs
+-------------------
+
+A host that holds its data whole, an audio file to render or an image, does not stream it in
+blocks: under an Async contract it hands anira the whole buffer as one **job** and collects it by
+its ticket (:doc:`jobs`). Two examples show the two kinds of job in full, each the plain API in the
+order a reader follows (:ref:`examples-benchmarks`).
+
+**An offline render** (``examples/minimal-inference/async-offline/``): a whole buffer through a
+streaming model, RAVE funk drum, as one job. Its tensors have the spec's rank, ``[1, 1, samples]``,
+the destination as long as the input. anira cuts the job into the model's 2048-sample windows and
+writes each window's output into the destination. The job holds the whole stream, so no buffering
+latency is added; the head trim ``-1`` drops the model's own (the 2048 samples by which RAVE's
+output lags its input), so output sample n answers input sample n, and the tail flush runs the
+stream 2048 samples past the input's end, on zeros, so the destination's last 2048 samples are
+rendered instead of left zeros (:ref:`usage-async-windows`). The host reads the progress from the
+ticket while it waits:
+
+.. code-block:: cpp
+
+    handler.prepare(anira::Async{});
+    const std::array<int64_t, 3> shape{1, 1, num_samples};
+    const std::array<anira::Tensor, 1> inputs{
+        anira::Tensor::from_host(input.data(), ANIRA_DTYPE_F32, shape)};
+    const std::array<anira::Tensor, 1> outputs{
+        anira::Tensor::from_host(output.data(), ANIRA_DTYPE_F32, shape)};
+    const anira::JobOptionsHandle options(anira::JobOptions{.head_trim = {-1}, .tail_flush = true});
+
+    anira::Ticket ticket;
+    handler.submit(inputs, outputs, ticket, &options);
+    anira_ticket_info info{};
+    while (ticket.wait(50.0) == ANIRA_TICKET_PENDING) {
+        ticket.info(info);   // the windows: chunks, chunks_done, chunks_in_order (final up to it)
+        std::cout << "rendered " << info.chunks_in_order << " of " << info.chunks << " windows\n";
+    }
+
+**An image job** (``examples/minimal-inference/async-image/``): one image through an image model,
+TinyImageNetwork (an RGB image ``[1, 3, 32, 32]`` in, its luma ``[1, 1, 16, 16]`` out), as one Buffer
+job: one inference, its destination of the model's output shape. Its tensors come from
+``allocate_input`` and ``allocate_output``, in the spec's shapes and bound in place, so the ticket
+counts no copy (:ref:`usage-edges-jobs`).

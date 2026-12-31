@@ -180,9 +180,9 @@ typedef struct anira_cuda_desc {
 
 /**
  * @brief The OpenGL block of a context config; GL is always borrowed. CALLER_THREAD: anira
- * touches GL only inside allocate_*, submit and bind_output, on the calling thread where
- * the user's context is current. SHARED_CONTEXT (additive): a second context of the same
- * share group that anira's worker makes current.
+ * touches GL only inside allocate_* and submit, on the calling thread where the user's
+ * context is current. SHARED_CONTEXT (additive): a second context of the same share
+ * group that anira's worker makes current.
  */
 typedef struct anira_gl_desc {
     uint32_t struct_size;  /**< sizeof(anira_gl_desc) of the caller's header. */
@@ -299,13 +299,17 @@ ANIRA_API anira_status ANIRA_CALL anira_tensor_spec_create(const char* name,
 
 /**
  * @brief Sets one axis; axis index order is model memory order (NCHW vs NHWC is just axis
- * order).
+ * order). Which axis and role a marker may stand on is checked when the model is
+ * validated (anira_handler_create, anira_handler_prepare), ANIRA_ERROR_CONFIG naming the
+ * tensor.
  * @param spec The spec.
  * @param i Axis index in model memory order; i < ANIRA_MAX_RANK; ndim becomes max(i + 1).
  * @param tag The axis' meaning.
- * @param extent Extent > 0, or ANIRA_DYNAMIC on the Time axis of a Streamed or Buffer spec.
+ * @param extent Extent > 0; ANIRA_DYNAMIC (set by the job) on the Time axis of a Streamed or
+ *        Buffer spec; ANIRA_DATA_DEPENDENT (decided by the model) on one axis of a
+ *        Buffer output.
  * @return ANIRA_OK, or ANIRA_ERROR_INVALID_ARGUMENT for i >= ANIRA_MAX_RANK, an unknown tag, or
- *         an extent that is neither positive nor ANIRA_DYNAMIC.
+ *         an extent that is neither positive nor ANIRA_DYNAMIC nor ANIRA_DATA_DEPENDENT.
  * @par Thread contract
  * [main-thread]
  * @since ABI 0.1
@@ -316,12 +320,31 @@ ANIRA_API anira_status ANIRA_CALL anira_tensor_spec_set_axis(anira_tensor_spec* 
                                                              int64_t extent) ANIRA_NOEXCEPT;
 
 /**
- * @brief The window of a Streamed spec, in elements along the Time axis; the fixed case is
- * window_min == window_max. Optional: a Streamed spec without a window (this setter
- * never called, or called with (0, 0)) has one derived at validation, the fixed window
- * of its Time extent, or, on a dynamic Time axis, the flexible window [1,
- * ANIRA_UNBOUNDED] that the anchor hop pins like any flexible window; the overlap is 0
- * then. A declared window always wins. The derivation never writes into the spec:
+ * @brief The window of a Streamed or Buffer spec: the Time extents one inference accepts, in
+ * elements along the Time axis; the fixed case is window_min == window_max, and a window
+ * quantum (anira_tensor_spec_set_window_quantum) narrows it to its multiples. Beyond
+ * window_max the role decides: a Streamed job is cut into windows advancing by the hop,
+ * a Buffer job (one inference, never cut) is refused at submit. A Buffer's overlap is 0
+ * (one object has no previous window): any other is ANIRA_ERROR_CONFIG, naming the
+ * tensor. Optional: a Streamed spec, or a Buffer spec with a Time axis, without a window
+ * (this setter never called, or called with (0, 0)) has one derived at validation, the
+ * fixed window of its Time extent, or, on a dynamic Time axis, the flexible window [1,
+ * ANIRA_UNBOUNDED], which for a Streamed spec follows the anchor hops like any flexible
+ * window; the overlap is 0 then. A flexible window on the dynamic Time axis of a
+ * Streamed spec (a flexible window on a fixed Time extent is ANIRA_ERROR_CONFIG, naming
+ * the tensor) is a promise that the model runs any legal length per call (no host block
+ * pins one): every plan's engine sets ANIRA_ENGINE_FLAG_DYNAMIC_TIME, else
+ * anira_handler_prepare drops or refuses the plan; a model of one length declares a
+ * fixed window. Every inference of the tensor runs a legal window: the anchor hops a
+ * Hard session's calls run are the joint grid of the time ratios and the window quanta
+ * within every window, and each call runs the largest legal windows its elements allow
+ * (they accumulate until the window at the smallest anchor hop, a small host block
+ * waiting for the next, and every window is then the largest legal one at or below what
+ * has accumulated, up to the largest a call can hold, so a large block runs as several
+ * inferences, each at its own Time extent, the overlap retained). A declared window
+ * always wins. A Static or State spec, a Buffer spec without a Time axis and a
+ * data-dependent Time axis (ANIRA_DATA_DEPENDENT) have no window: a declared one is
+ * ANIRA_ERROR_CONFIG, naming the tensor. The derivation never writes into the spec:
  * anira_tensor_spec_window reads (0, 0, 0), anira_model_config_to_json writes no window
  * back, and the window in use is the plan report's (anira_plan_slot.window,
  * window_derived). An overlap without a window is not derived: ANIRA_ERROR_CONFIG,
@@ -349,11 +372,43 @@ ANIRA_API anira_status ANIRA_CALL anira_tensor_spec_set_window(anira_tensor_spec
                                                                int64_t overlap) ANIRA_NOEXCEPT;
 
 /**
- * @brief The tensor's Time advance relative to the anchor tensor. A flexible window is pinned
- * at prepare from the anchor hop, the anchor elements one inference consumes, chosen
- * once for the whole model: the tensor's hop is the anchor hop times this ratio, so the
- * anchor hop is a multiple of den (the ratio reduced); a ratio of 0 is
- * ANIRA_ERROR_CONFIG at prepare.
+ * @brief The window quantum of a Streamed or Buffer spec (the model file's "window_quantum"):
+ * the legal windows, the Time extents one inference accepts, are the multiples of the
+ * quantum inside [window_min, window_max], the window declared or derived
+ * (anira_tensor_spec_set_window); the two ends need not be multiples (a quantum of 128
+ * over [100, 1000] admits 128, 256, ..., 896). What a model needs of its length is
+ * divisibility (a U-Net's multiples of 128), so the grid starts at 0, not at window_min.
+ * Checked when the model is validated (anira_handler_create, anira_handler_prepare),
+ * ANIRA_ERROR_CONFIG naming the tensor: a window with no multiple of the quantum inside
+ * it, and a quantum above 1 on a spec without a window (Static, State, a Buffer without
+ * a Time axis, a data-dependent Time axis). Under an Async contract a job whose extent
+ * is off the grid is refused or padded by the job's pad option
+ * (anira_job_options_set_pad). Under a Hard contract the quantum is part of the anchor
+ * hops of a Streamed tensor (the hops its window, the hop plus the overlap, is a
+ * multiple at), so every inference runs a legal window; quanta and time ratios that
+ * leave no anchor hop are ANIRA_ERROR_CONFIG naming the tensor. A second call replaces
+ * the quantum.
+ * @param spec The spec.
+ * @param quantum The quantum in elements along the Time axis, >= 0; 0 (the default) declares
+ *        none, and 1 means the same.
+ * @return ANIRA_OK, or ANIRA_ERROR_INVALID_ARGUMENT for a NULL spec or a negative quantum.
+ * @par Thread contract
+ * [main-thread]
+ * @since ABI 0.6
+ */
+ANIRA_API anira_status ANIRA_CALL anira_tensor_spec_set_window_quantum(anira_tensor_spec* spec,
+                                                                       int64_t quantum) ANIRA_NOEXCEPT;
+
+/**
+ * @brief The tensor's Time advance relative to the anchor tensor
+ * (anira_model_config_set_anchor), on a Streamed spec or a Buffer spec with a Time axis:
+ * a Buffer output's Time extent follows the anchor's by it. A flexible window follows
+ * the anchor hop, the anchor elements one inference consumes, one for every tensor of an
+ * inference: the tensor's hop is the anchor hop times this ratio, so every legal anchor
+ * hop is a multiple of den (the ratio reduced), and no host block pins one; a ratio of 0
+ * is ANIRA_ERROR_CONFIG at prepare. A Static or State spec, a Buffer spec without a Time
+ * axis and an output with an ANIRA_DATA_DEPENDENT axis have no time ratio, and neither
+ * has any tensor of a model without an anchor: ANIRA_ERROR_CONFIG, naming the tensor.
  * @param spec The spec.
  * @param num This tensor advances num elements ...
  * @param den ... per den anchor elements; (0, 0) = derive (default): a fixed window's ratio
@@ -474,19 +529,23 @@ ANIRA_API void ANIRA_CALL anira_tensor_spec_destroy(anira_tensor_spec* spec) ANI
  * (ANIRA_WAIT_SPIN_BACKOFF on WebAssembly), auto execution (ANIRA_EXECUTION_AUTO), no
  * edge-cost limit (ANIRA_EDGE_UNKNOWN). The blocks are both 0 (the host blocks left
  * unset, completed by hard_set_host_blocks or refused at prepare: 0, 0, 0 is legal here)
- * or both finite and > 0 with host_block_min <= host_block_max; host_block_min <
- * host_block_max allows every smaller block (whole samples of the finest stream, unless
- * anira_contract_hard_set_host_block_step declares the step between them). A block need
- * not be whole: a fractional block (for a model with no stream at the host rate, e.g. a
- * control-rate decoder at samplesPerBlock / 2048.0) is taken as the rational the latency
- * calculation recovers from it (1e-6 relative, denominator at most 2^20), and the host
- * moves an element of a stream only once a whole one has accumulated: after its k-th
- * call it has pushed and popped floor(k * b) elements of a stream whose block is b, so
- * one call carries floor(b) or ceil(b) of them (0 or 1 for 0.25, the 1 on every fourth
- * call); under a range of fractional blocks, floor(b_1 + ... + b_k) of the blocks so
- * far, the same rule for a varying block, and such a range declares its step
- * (anira_contract_hard_set_host_block_step: audio blocks of 1 to 512 samples over 2048
- * are the range 1/2048 to 512/2048 with the step 1/2048).
+ * or both finite and > 0 with host_block_min <= host_block_max (anira_handler_prepare
+ * refuses a host_block_max above 2^48 anchor elements, ANIRA_ERROR_CONFIG);
+ * host_block_min < host_block_max allows the blocks between them on the range's quantum
+ * (anira_contract_hard_set_host_block_quantum: its multiples; without one, every whole
+ * anchor element, or every multiple of host_block_min where that is below one anchor
+ * element, so a host that may pass blocks below its announced minimum announces a
+ * smaller one). A block need not be whole: a fractional block (for a model with no
+ * stream at the host rate, e.g. a control-rate decoder at samplesPerBlock / 2048.0) is
+ * taken as the rational the latency calculation recovers from it (1e-6 relative,
+ * denominator at most 2^20), and the host moves an element of a stream only once a whole
+ * one has accumulated: after its k-th call it has pushed and popped floor(k * b)
+ * elements of a stream whose block is b, so one call carries floor(b) or ceil(b) of them
+ * (0 or 1 for 0.25, the 1 on every fourth call); under a range of fractional blocks,
+ * floor(b_1 + ... + b_k) of the blocks so far, the same rule for a varying block, and
+ * such a range declares its quantum (anira_contract_hard_set_host_block_quantum: audio
+ * blocks of 1 to 512 samples over 2048 are the range 1/2048 to 512/2048 with the quantum
+ * 1/2048).
  * @param host_block_min Smallest block the host callback delivers, in Time-axis elements of the
  *        anchor tensor; may be fractional (0.25: one element every fourth
  *        callback).
@@ -509,9 +568,9 @@ ANIRA_API anira_status ANIRA_CALL anira_contract_create_hard(double host_block_m
                                                              anira_error* err) ANIRA_NOEXCEPT;
 
 /**
- * @brief Creates an Async contract: no deadline (the offline posture), FINISH on late, AUTO
- * priority, auto lanes and depth, POLLED delivery, no edge-cost limit
- * (ANIRA_EDGE_UNKNOWN).
+ * @brief Creates an Async contract: no deadline (the offline posture), FINISH on late, parallel
+ * and max_tickets auto (0), no window_max (ANIRA_UNBOUNDED), no host_block_max (0), no
+ * edge-cost limit (ANIRA_EDGE_UNKNOWN).
  * @param out Receives the handle on success.
  * @param err Nullable.
  * @return ANIRA_OK, or ANIRA_ERROR_INVALID_ARGUMENT for a NULL out.
@@ -525,9 +584,8 @@ ANIRA_API anira_status ANIRA_CALL anira_contract_create_async(anira_contract** o
 /**
  * @brief Patches the host blocks, e.g. of a contract loaded from a file (section 8), under the
  * rules of anira_contract_create_hard; a refusal leaves the host blocks as they were. A
- * stored host_block_step stays: a range narrower than it is refused at
- * anira_handler_prepare (ANIRA_ERROR_CONFIG); patch the step with the blocks
- * (anira_contract_hard_set_host_block_step).
+ * stored host_block_quantum stays: its multiples between the new ends are the new
+ * range's blocks (anira_contract_hard_set_host_block_quantum).
  * @param contract A Hard contract.
  * @param host_block_min See anira_contract_create_hard; may be fractional.
  * @param host_block_max See anira_contract_create_hard; may be fractional.
@@ -546,41 +604,47 @@ ANIRA_API anira_status ANIRA_CALL anira_contract_hard_set_host_blocks(anira_cont
                                                                       double host_rate) ANIRA_NOEXCEPT;
 
 /**
- * @brief The step between two blocks of the host block range: a range's blocks are its two ends
- * as they are and every block host_block_min + k * host_block_step between them (k = 1,
- * 2, ...), and the worker latency and inference-slot count, the inline load and its
+ * @brief The quantum of the host block range: a range's blocks are its two ends as they are and
+ * every multiple of host_block_quantum between them (the rule of a tensor's window
+ * quantum), and the worker latency and inference-slot count, the inline load and its
  * verdict (anira_rt_verdict), hybrid execution's delay and verdict and
- * ANIRA_EXECUTION_AUTO's time rule count exactly those blocks. For a range of fractional
- * blocks, whose blocks no grid of whole samples finds: audio blocks of 1 to 512 samples
- * on a control-rate anchor at 1/2048 of the audio rate are the range 1/2048 to 512/2048
- * with the step 1/2048 (a range from 64 samples has the smallest block 1/32, and 65/2048
- * occurs). The host moves a stream's elements by the accumulation rule, floor(b_1 + ...
- * + b_k) by its k-th call, whatever block each call carries
- * (anira_contract_create_hard). With a step or without, under worker execution the
- * latency covers each block of the range held from call to call, and a sequence that
- * varies the block can need more (issue #228); inline, a varying sequence never misses.
- * 0, the default, declares none: the blocks between the ends are whole samples of the
- * finest stream (the stream of the largest hop), and the worker latency counts every
- * such block from one sample up, as before the step existed. A fixed contract
- * (host_block_min == host_block_max), and two ends a relative 1e-6 apart, have one block
- * whatever the step. Read at prepare, which refuses a step wider than the range
- * (ANIRA_ERROR_CONFIG) and one whose blocks share no common denominator of at most 2^31
- * per hop with the anchor's hop. The contract file's "host_block_step".
+ * ANIRA_EXECUTION_AUTO's time rule count exactly those blocks. The ends need not be
+ * multiples: a quantum of 64 over the range 32 to 64 gives the blocks 32 and 64 (40
+ * gives 32, 40 and 64), and a quantum at or above host_block_max, of any finite size,
+ * its two ends alone. For a range of fractional blocks, whose blocks no grid of whole
+ * samples finds: audio blocks of 1 to 512 samples on a control-rate anchor at 1/2048 of
+ * the audio rate are the range 1/2048 to 512/2048 with the quantum 1/2048 (a range from
+ * 64 samples has the smallest block 1/32, and 65/2048 occurs). The host moves a stream's
+ * elements by the accumulation rule, floor(b_1 + ... + b_k) by its k-th call, whatever
+ * block each call carries (anira_contract_create_hard). With a quantum or without, the
+ * latency covers every sequence of the range's blocks, those of a burst host included,
+ * which calls the blocks of one device period back to back (issue #228; under inline
+ * execution the adaptation alone). 0, the default, declares none: the quantum is then
+ * one anchor element, or host_block_min where that is smaller (the blocks of a range
+ * from 1/2048 are its multiples), counted from host_block_min on every figure; a range
+ * whose host_block_min is below one anchor element logs one Warning at
+ * anira_handler_prepare naming that step and this field. Known limit: a host whose
+ * blocks are finer than such a minimum (a 64-sample host's range from 1/32 of a
+ * control-rate frame, where 65/2048 occurs) is under-counted, which anira cannot detect:
+ * it declares its quantum. A fixed contract (host_block_min == host_block_max), and two
+ * ends a relative 1e-6 apart, have one block whatever the quantum. Read at prepare,
+ * which refuses blocks and a quantum, declared or the default, that share no common
+ * denominator of at most 2^31 per hop with the anchor's hop, a block or quantum too
+ * small to represent (below about 1e-6 of a hop), and a range whose largest block is too
+ * large to count on that grid (ANIRA_ERROR_CONFIG). The contract file's
+ * "host_block_quantum".
  * @param contract A Hard contract.
- * @param host_block_step The step between two blocks of the host block range, in Time-axis
- *        elements of the anchor tensor, finite and > 0; 0 (the default)
- *        declares none.
+ * @param host_block_quantum The quantum of the host block range, in Time-axis elements of the
+ *        anchor tensor, finite and > 0; 0 (the default) declares none.
  * @return ANIRA_OK; ANIRA_ERROR_WRONG_CONTRACT on an Async contract;
- *         ANIRA_ERROR_INVALID_ARGUMENT for a NULL contract, a step that is NaN, infinite or
- *         negative, or one above the width of the contract's range (host_block_max -
- *         host_block_min, where the host blocks are set and differ); a refusal leaves the step
- *         as it was.
+ *         ANIRA_ERROR_INVALID_ARGUMENT for a NULL contract or a quantum that is NaN, infinite
+ *         or negative; a refusal leaves the quantum as it was.
  * @par Thread contract
  * [main-thread]
- * @since ABI 0.4
+ * @since ABI 0.6
  */
-ANIRA_API anira_status ANIRA_CALL anira_contract_hard_set_host_block_step(anira_contract* contract,
-                                                                          double host_block_step) ANIRA_NOEXCEPT;
+ANIRA_API anira_status ANIRA_CALL anira_contract_hard_set_host_block_quantum(anira_contract* contract,
+                                                                             double host_block_quantum) ANIRA_NOEXCEPT;
 
 /**
  * @brief The per-inference budget of a Hard contract (v2's max_inference_time when EXPLICIT):
@@ -719,7 +783,8 @@ ANIRA_API anira_status ANIRA_CALL anira_contract_hard_set_miss_fn(anira_contract
  * @brief The share of each host block's period the driver thread may spend on inference,
  * running it or waiting for it: under worker execution the ordinary Hard entries that
  * request a Streamed output (anira_handler_process, anira_handler_pop_data and their
- * multi forms) wait for their block up to that share of the call's own block (one that
+ * multi forms) wait for their block (over a range whose calls collect what they submit,
+ * for the inferences in flight too) up to that share of the call's own block (one that
  * does not carry the anchored slot, a pop of an input-driven model among them: the block
  * the last call that carried it moved, at most host_block_max), and the latency is sized
  * for that wait; a call that requests no Streamed output never waits in an ordinary
@@ -728,8 +793,9 @@ ANIRA_API anira_status ANIRA_CALL anira_contract_hard_set_miss_fn(anira_contract
  * inferences take stays below the ratio (anira_rt_verdict), and ANIRA_EXECUTION_AUTO
  * chooses inline only while every plan's share does. Under hybrid execution a call whose
  * block is not deliverable after its own share waits for the chunks the inference
- * threads took up to that share of its own block, and the latency is sized with it as a
- * worker's wait (at 0 it never waits, and a batch is collected a call later or more).
+ * threads took (over a range whose calls collect what they submit, also once its block
+ * is) up to that share of its own block, and the latency is sized with it as a worker's
+ * wait (at 0 it never waits, and a batch is collected a call later or more).
  * ANIRA_DRIVER_RATIO_AUTO (the default) resolves when the handler is prepared: 0, no
  * wait, under worker execution, 0.5 under inline and hybrid execution; an explicit value
  * from 0 to 1 applies to either as it is; anira_handler_get_driver_ratio answers the
@@ -765,8 +831,9 @@ ANIRA_API anira_status ANIRA_CALL anira_contract_hard_set_driver_ratio(anira_con
  * main thread) may not block: there a BLOCKING that is set resolves to SPIN_BACKOFF when
  * the handler is prepared, with an Info record, and a wait spins without a sleep. Read
  * at prepare only; every plan slot's wait_strategy reports what the prepare resolved.
- * The inference threads' wait for work is the context's
- * (anira_context_config_set_threads).
+ * The inference threads' wait for work is the idle wait of the thread group that runs
+ * the handler's work (anira_context_config_set_realtime_idle_wait;
+ * anira_context_config_set_normal_idle_wait under a realtime ANIRA_THREADS_SHARED).
  * @param contract A Hard contract.
  * @param wait ANIRA_WAIT_BLOCKING (the default natively) or ANIRA_WAIT_SPIN_BACKOFF (the
  *        default on WebAssembly).
@@ -872,27 +939,28 @@ ANIRA_API anira_status ANIRA_CALL anira_contract_hard_set_variant_state(anira_co
  * threads. INLINE: on the driver thread, inside the Hard entry that completes the hop,
  * on an executor of the handler's own, with the latency's queue term dropped
  * (anira_handler_get_latency). An inline handler needs no inference thread: its prepare
- * runs the warm-up pass on the calling thread, and a context without a pool streams it.
- * On WebAssembly no plan of an inline handler runs on a JavaScript engine
- * (anira_em_pipeline_add_js_engine), which runs on the inference threads alone: a forced
- * INLINE over one is ANIRA_ERROR_NOT_SUPPORTED at prepare, naming the plan and the
- * engine, and so is anira_handler_add_variant of such a variant beside an inline stream,
- * forced or chosen by AUTO. HYBRID: as INLINE, a call that completes several hops
- * sharing its inferences with the inference threads, its latency sized as a worker's
- * with the driver thread as one more parallel inference (natively only: a WebAssembly
- * build refuses it at prepare with ANIRA_ERROR_NOT_SUPPORTED; a stateful handler, a host
- * block range in which no call completes two hops and a context without a pool resolve
- * it to INLINE with an Info record). A processor that fills before_inference or
- * after_inference must promise them in realtime_phases under INLINE and HYBRID, since
- * they run on the driver thread then (ANIRA_ERROR_CONFIG at prepare otherwise; under
- * HYBRID they run on an inference thread too, at once with the driver thread's); an
- * engine that does not set ANIRA_ENGINE_FLAG_REALTIME_SAFE runs with a Warning, outside
- * RealtimeSanitizer's scope. AUTO, the default: the prepare chooses inline where every
- * plan's engine and every filled inference hook promise real-time safety and every
- * plan's inline load is below the driver_ratio, worker otherwise, with an Info record
- * (ANIRA_EXECUTION_AUTO); it never chooses HYBRID. Read at anira_handler_prepare with
- * the rest of the contract; the handler's, for every plan of its table
- * (anira_handler_get_execution, anira_plan_info.execution).
+ * runs the warm-up pass on the calling thread, and a context without inference threads
+ * of its own streams it. On WebAssembly no plan of an inline handler runs on a
+ * JavaScript engine (anira_em_pipeline_add_js_engine), which runs on the inference
+ * threads alone: a forced INLINE over one is ANIRA_ERROR_NOT_SUPPORTED at prepare,
+ * naming the plan and the engine, and so is anira_handler_add_variant of such a variant
+ * beside an inline stream, forced or chosen by AUTO. HYBRID: as INLINE, a call that runs
+ * several inferences (several hops, or where the calls vary in length several windows)
+ * sharing them with the inference threads, its latency sized as a worker's with the
+ * driver thread as one more parallel inference (natively only: a WebAssembly build
+ * refuses it at prepare with ANIRA_ERROR_NOT_SUPPORTED; a stateful handler, a host block
+ * range in which no call runs two inferences and a context without inference threads of
+ * its own resolve it to INLINE with an Info record). A processor that fills
+ * before_inference or after_inference must promise them in realtime_phases under INLINE
+ * and HYBRID, since they run on the driver thread then (ANIRA_ERROR_CONFIG at prepare
+ * otherwise; under HYBRID they run on an inference thread too, at once with the driver
+ * thread's); an engine that does not set ANIRA_ENGINE_FLAG_REALTIME_SAFE runs with a
+ * Warning, outside RealtimeSanitizer's scope. AUTO, the default: the prepare chooses
+ * inline where every plan's engine and every filled inference hook promise real-time
+ * safety and every plan's inline load is below the driver_ratio, worker otherwise, with
+ * an Info record (ANIRA_EXECUTION_AUTO); it never chooses HYBRID. Read at
+ * anira_handler_prepare with the rest of the contract; the handler's, for every plan of
+ * its table (anira_handler_get_execution, anira_plan_info.execution).
  * @param contract A Hard contract.
  * @param execution ANIRA_EXECUTION_WORKER, ANIRA_EXECUTION_INLINE, ANIRA_EXECUTION_HYBRID or
  *        ANIRA_EXECUTION_AUTO (default).
@@ -907,11 +975,23 @@ ANIRA_API anira_status ANIRA_CALL anira_contract_hard_set_execution(anira_contra
                                                                     anira_execution execution) ANIRA_NOEXCEPT;
 
 /**
- * @brief The per-job deadline of an Async contract; an absolute per-job override is the
- * deadline_ms argument of anira_handler_submit.
+ * @brief The per-job deadline of an Async contract (the contract file's "deadline_ms" of the
+ * async object); an absolute per-job override is the deadline_ms argument of
+ * anira_handler_submit. A contract deadline also warms the handler's plans up at
+ * anira_handler_prepare: each fixed-shape plan (no Time axis the job sets runs more than
+ * one window, no output is data-dependent) runs ordinary inferences on the thread group
+ * that runs the handler's class under ANIRA_WARMUP_UNTIL_STABLE (or takes the model's
+ * figure an earlier prepare measured), and its plan row reports the figure and its
+ * verdict against this deadline (anira_plan_info.rt_factor, rt_verdict); the prepare
+ * never fails for slowness, and a figure lets ANIRA_LATE_DROP cancel a job at admission.
+ * A refusal leaves the deadline as it was.
  * @param contract An Async contract.
- * @param deadline_ms < 0 (default) = none, the offline posture; the clock starts at submit.
- * @return ANIRA_OK; ANIRA_ERROR_WRONG_CONTRACT on a Hard contract.
+ * @param deadline_ms The relative deadline in milliseconds, the clock starting at submit, at
+ *        most 9223372036854 (about 292 years, the range of a signed 64-bit count of
+ *        nanoseconds); < 0 (the default) = none, the offline posture.
+ * @return ANIRA_OK; ANIRA_ERROR_WRONG_CONTRACT on a Hard contract; ANIRA_ERROR_INVALID_ARGUMENT
+ *         for a NULL contract, or a deadline that is NaN, infinite or above 9223372036854 ms
+ *         (no read-back could hold it).
  * @par Thread contract
  * [main-thread]
  * @since ABI 0.1
@@ -920,27 +1000,123 @@ ANIRA_API anira_status ANIRA_CALL anira_contract_async_set_deadline(anira_contra
                                                                     double deadline_ms) ANIRA_NOEXCEPT;
 
 /**
- * @brief The scheduling policy of an Async contract.
+ * @brief The scheduling policy of an Async contract: what a job past its deadline does, how
+ * many of the handler's inferences run at once, and how many tickets it holds open (the
+ * contract file's "on_late", "parallel" and "max_tickets" of the async object). Read at
+ * anira_handler_prepare, which resolves the two autos and refuses a parallel above 1 for
+ * a stateful model (ANIRA_ERROR_NOT_SUPPORTED) and a max_tickets above 65536, the slots
+ * a ticket's 16 bits number (ANIRA_ERROR_CONFIG). A job's deadline is its submit's
+ * (anira_handler_submit's deadline_ms), else the submit time plus the contract's
+ * relative one (anira_contract_async_set_deadline); a job without one is never late.
+ * ANIRA_LATE_DROP cancels a job at its first chunk boundary past its deadline, and at
+ * admission where its plan has a figure (a contract deadline's warm-up,
+ * anira_contract_async_set_deadline). A refusal leaves the policy as it was.
  * @param contract An Async contract.
- * @param on_late FINISH (default) or DROP (cancels at chunk boundaries, enables admission
- *        control).
- * @param priority AUTO (default): INTERACTIVE iff a deadline is set, else BATCH.
- * @param lanes Parallel plan instances; 0 = auto (1 if STATEFUL, else min(max_instances,
- *        pool-derived)).
- * @param max_in_flight Per-lane pipelining; 0 = auto (shallow iff deadline, else deep).
- * @param delivery POLLED (default) or IMMEDIATE.
+ * @param on_late FINISH (default: every window runs, a job ends DONE or LATE by its end) or
+ *        DROP (cancels a job at its first chunk boundary past its deadline, or at
+ *        admission when its plan's figure says it cannot end in time:
+ *        ANIRA_ERROR_DEADLINE). Under either class, REALTIME or NORMAL.
+ * @param parallel The most inferences of the handler that run at once, the plan row's
+ *        rt_parallel; 0 (the default) = auto, the resolved instance count of the load
+ *        the handler runs on (max_instances), so a stateless job's chunks fill every
+ *        instance. A stateful handler runs one at a time on its own executor, and
+ *        above 1 it is ANIRA_ERROR_NOT_SUPPORTED at prepare. A value below auto leaves
+ *        threads to everything else (an offline render beside a stream). On the
+ *        threads that serve REALTIME work the Hard reserve bounds every Async
+ *        handler's jobs together as well: at most those threads minus the parallel
+ *        inferences of the prepared Hard handlers that use them (worker: their
+ *        instances; hybrid: their shared slots), and one when that leaves none, which
+ *        the change that makes it so (a prepare, a group's start, a host thread made
+ *        or destroyed) logs as a Warning naming the handlers. The reserve holds back
+ *        the jobs that would start; one already running when the limit falls (a Hard
+ *        prepare that adds places: a handler's first, a re-prepare to more parallel
+ *        inferences, anira_handler_add_variant's warm-up pass while it runs; a thread
+ *        that serves REALTIME work destroyed) runs to its end (no job is interrupted).
+ *        A re-prepare keeps its previous session's places counted until the new
+ *        session takes them over, or, for an inline or an Async session, gives them
+ *        back by its end.
+ * @param max_tickets The most tickets the handler holds open: a ticket is open from its submit
+ *        to its close (anira_handler_ticket_close), and one closed while its job is
+ *        pending counts until the job ends; a submit with none free is
+ *        ANIRA_ERROR_CAPACITY. 0 (the default) = auto: parallel + 1 under a
+ *        contract deadline (one job per parallel inference and the next one), 64
+ *        without.
  * @return ANIRA_OK; ANIRA_ERROR_WRONG_CONTRACT on a Hard contract; ANIRA_ERROR_INVALID_ARGUMENT
- *         for an unknown enum value.
+ *         for a NULL contract or an on_late that anira_late_policy does not name.
  * @par Thread contract
  * [main-thread]
  * @since ABI 0.1
  */
 ANIRA_API anira_status ANIRA_CALL anira_contract_async_set_policy(anira_contract* contract,
                                                                   anira_late_policy on_late,
-                                                                  anira_priority priority,
-                                                                  uint32_t lanes,
-                                                                  uint32_t max_in_flight,
-                                                                  anira_delivery delivery) ANIRA_NOEXCEPT;
+                                                                  uint32_t parallel,
+                                                                  uint32_t max_tickets) ANIRA_NOEXCEPT;
+
+/**
+ * @brief The host's limit on one inference of an Async job (the contract file's "window_max" of
+ * the async object), what it can hold in memory: a maximum only (the smallest window is
+ * the model's window_min; a job below it is the job's pad option's,
+ * anira_job_options_set_pad). Three limits meet in one inference: the model's in the
+ * spec's window (anira_tensor_spec_set_window), the engine's as a refusal of an
+ * unbounded load, and the host's here; the effective window of one inference is the
+ * job's extent clamped to [window_min, min(the spec's window_max, this window_max)] on
+ * the window quantum's grid (anira_tensor_spec_set_window_quantum), the tensors other
+ * than the anchor following by their time ratios. A Streamed job longer than the
+ * effective maximum is cut into windows of at most that size; a Buffer job above it is
+ * refused at submit. An unbounded effective maximum stages nothing of the job's size:
+ * prepare refuses a slot that could need staging, naming this field. Read at
+ * anira_handler_prepare, which refuses a window_max below the anchor's window_min, one
+ * that holds no legal window of it, one at which a tensor's extents at the largest
+ * window or the chunk's storage would not fit the address space, one that leaves a
+ * follower none of its own windows, one at which no count of the anchor's range is a
+ * multiple of a follower's time ratio's denominator, and one that a follower's time
+ * ratio carries past int64 where the follower has no window of its own
+ * (ANIRA_ERROR_CONFIG, naming the slot). A refusal leaves the limit as it was.
+ * @param contract An Async contract.
+ * @param window_max The largest window one inference of a job takes, in Time-axis elements of
+ *        the model's anchor tensor (anira_model_config_set_anchor), from 1 to
+ *        9007199254740991 (2^53 - 1, which every read-back holds exactly,
+ *        TypeScript's number included); ANIRA_UNBOUNDED (the default) sets no limit.
+ * @return ANIRA_OK; ANIRA_ERROR_WRONG_CONTRACT on a Hard contract; ANIRA_ERROR_INVALID_ARGUMENT
+ *         for a NULL contract, or a window_max of 0, negative other than ANIRA_UNBOUNDED, or
+ *         above 9007199254740991.
+ * @par Thread contract
+ * [main-thread]
+ * @since ABI 0.6
+ */
+ANIRA_API anira_status ANIRA_CALL anira_contract_async_set_window_max(anira_contract* contract,
+                                                                      int64_t window_max) ANIRA_NOEXCEPT;
+
+/**
+ * @brief The host's block maximum under an Async contract (the contract file's "host_block_max"
+ * of the async object): the longest continued job (ANIRA_JOB_STREAM_CONTINUE) the host
+ * feeds its stream with, which the stream's ring holds beside what the windows in flight
+ * read. A handler whose model has a Streamed input anchor and a bounded effective window
+ * allocates the ring at prepare: 2 * parallel + 2 of the anchor's largest legal hops
+ * plus this maximum, the overlap, and one window more behind them (a mirror), by each
+ * Streamed input's time ratio, times its frame (the slot's other extents) and its
+ * element size. A continued job holds up to 2 * parallel + 1 of those hops plus this
+ * maximum; a longer one is refused at submit (ANIRA_ERROR_CONFIG). Without one (0) the
+ * ring holds the 2 * parallel + 2 hops alone, so a stateful model (parallel 1) takes
+ * continued jobs of up to 3 hops: declare the host's block when it is longer, an
+ * analyser fed audio callbacks of 1024 frames at a hop of 256 for one. Read at
+ * anira_handler_prepare, which refuses a block maximum where the handler has no ring to
+ * size (a model without a Streamed input anchor, an unbounded effective window, the edge
+ * cost ANIRA_EDGE_ZERO_COPY, under which no continued job runs) and one at which the
+ * ring would not fit the address space (ANIRA_ERROR_CONFIG, naming host_block_max). A
+ * refusal leaves the maximum as it was.
+ * @param contract An Async contract.
+ * @param host_block_max The longest continued job the host submits, in Time-axis elements of
+ *        the model's anchor tensor, from 1 to 9007199254740991 (2^53 - 1); 0
+ *        (the default) declares none.
+ * @return ANIRA_OK; ANIRA_ERROR_WRONG_CONTRACT on a Hard contract; ANIRA_ERROR_INVALID_ARGUMENT
+ *         for a NULL contract, or a host_block_max that is negative or above 9007199254740991.
+ * @par Thread contract
+ * [main-thread]
+ * @since ABI 0.6
+ */
+ANIRA_API anira_status ANIRA_CALL anira_contract_async_set_host_block_max(anira_contract* contract,
+                                                                          int64_t host_block_max) ANIRA_NOEXCEPT;
 
 /**
  * @brief The edge cost of the plans (section 7), plan validation, not scheduling: at
@@ -970,6 +1146,42 @@ ANIRA_API anira_status ANIRA_CALL anira_contract_async_set_policy(anira_contract
  */
 ANIRA_API anira_status ANIRA_CALL anira_contract_set_edge_cost(anira_contract* contract,
                                                                anira_edge_class worst_allowed) ANIRA_NOEXCEPT;
+
+/**
+ * @brief The handler's scheduling class and its value (anira_scheduling), common to both
+ * contract kinds like anira_contract_set_edge_cost: the order in which the inference
+ * threads take the chunks of the handlers of the process. Within one REALTIME priority a
+ * chunk's deadline orders it; a Hard chunk's is when the driver thread will collect it
+ * (docs/sphinx/latency.rst, "A chunk's deadline"). Two Hard handlers may differ: a main
+ * effect at 80, a meter at 60. The numbers order anira's own run list and never reach
+ * the kernel; the threads' OS priority is the context's thread policy
+ * (anira_context_config_set_realtime_thread_policy). AUTO resolves once, at
+ * anira_handler_prepare, from the contract alone (Hard: REALTIME 80), and the prepare's
+ * Info record and anira_handler_get_scheduling name the pair it runs with. In a contract
+ * file the key is a top-level "scheduling": {"policy": "realtime", "priority": 80},
+ * {"policy": "normal", "nice": 0} or {"policy": "auto"}; without the key, AUTO. A
+ * refusal leaves the pair as it was. The run list orders by them: of the handlers whose
+ * next chunk may start now, an inference thread takes the highest priority's first,
+ * within one priority the chunk due first, and handlers equal in both in turn, so under
+ * overload a higher-priority handler goes first and a hop-64 handler's chunks that are
+ * due first are taken before a hop-4096 handler's pushed earlier; a running chunk is
+ * never interrupted.
+ * @param contract Either contract kind.
+ * @param policy ANIRA_SCHEDULING_AUTO (the default), ANIRA_SCHEDULING_REALTIME or
+ *        ANIRA_SCHEDULING_NORMAL (an Async contract's only).
+ * @param value Under REALTIME the priority, 1 to 99; under NORMAL the nice value, -20 to 19;
+ *        under AUTO 0.
+ * @return ANIRA_OK; ANIRA_ERROR_CONFIG for ANIRA_SCHEDULING_NORMAL on a Hard contract (a Hard
+ *         handler is always REALTIME); ANIRA_ERROR_INVALID_ARGUMENT for a NULL contract, a
+ *         policy anira_scheduling does not name, or a value outside the policy's range (a
+ *         priority outside 1 to 99, a nice value outside -20 to 19, anything but 0 under AUTO).
+ * @par Thread contract
+ * [main-thread]
+ * @since ABI 0.6
+ */
+ANIRA_API anira_status ANIRA_CALL anira_contract_set_scheduling(anira_contract* contract,
+                                                                anira_scheduling policy,
+                                                                int32_t value) ANIRA_NOEXCEPT;
 
 /**
  * @brief The host-end domain of one tensor, common to both contract kinds like
@@ -1058,10 +1270,80 @@ ANIRA_API anira_contract_kind ANIRA_CALL anira_contract_get_kind(const anira_con
 ANIRA_API void ANIRA_CALL anira_contract_destroy(anira_contract* contract) ANIRA_NOEXCEPT;
 
 /**
- * @brief Creates a context config with the defaults: ANIRA_THREADS_AUTO threads that wait for
- * work by the platform's default (BLOCKING natively, SPIN_BACKOFF on WebAssembly), log
- * level WARNING, the drain thread every 10 ms, a 512-record queue, no sink, no device
- * blocks.
+ * @brief A thread group's OS policy (anira_context_config_set_realtime_thread_policy,
+ * anira_context_config_set_normal_thread_policy; the context file's
+ * "realtime_thread_policy" and "normal_thread_policy"): a portable level and the Linux
+ * and Apple fields that refine it, every field AUTO by default. AUTO gives the realtime
+ * threads REALTIME (SCHED_FIFO 4 on Linux, VERY_HIGH at nice -10 where refused; on Apple
+ * platforms 7.5 ms of computation within 15 ms, until anira derives them from the
+ * prepared sessions) and the normal threads NORMAL. anira_context_create and the context
+ * file refuse with ANIRA_ERROR_CONFIG, naming the field, the same on every platform: a
+ * value out of its range, a field the level does not read (the REALTIME fields on
+ * another level, apple_relative_priority on REALTIME), a realtime level not strictly
+ * above the normal level (unless the config sets a group ANIRA_THREADS_SHARED; the level
+ * alone: a linux_nice is outside the rule), and a policy set on a group set to
+ * ANIRA_THREADS_SHARED, every field AUTO included, as an idle wait set there. Applied by
+ * each thread of the group, anira's and a host thread anira_inference_thread_start
+ * starts; a loop on the host's own thread keeps the host's scheduling. A level the
+ * system refuses is tanh-lib's Warning, and the prepare's Info record names what the
+ * threads got. Without effect on WebAssembly (a Wasm Worker has no OS priority). Tier 2,
+ * struct_size first, read within it.
+ */
+typedef struct anira_thread_policy {
+    uint32_t struct_size;  /**< sizeof(anira_thread_policy) of the caller's header. */
+    /**
+     * anira_thread_priority; ANIRA_THREAD_PRIORITY_AUTO for the group's default.
+     */
+    uint32_t priority;
+    /**
+     * Linux and Android, REALTIME only: the SCHED_FIFO priority, 1 to 99; 0 for the default, 4.
+     * Another level refuses a value other than 0.
+     */
+    int32_t linux_fifo_priority;
+    /**
+     * Linux and Android: the nice of the level, -20 to 19, read by every level (REALTIME's and
+     * BACKGROUND's as their fallback's); ANIRA_NICE_AUTO for the level's own (VERY_HIGH -10,
+     * HIGH -5, NORMAL 0, LOW 10, BACKGROUND 19).
+     */
+    int32_t linux_nice;
+    /**
+     * Apple platforms, REALTIME only: the time-constraint policy's computation, 0.05 to 50 ms;
+     * 0 for anira's, 7.5 ms (until #255 derives it from the prepared sessions). An expert
+     * setting: it holds for every session the group runs, so a computation shorter than one job
+     * brings back the waits it exists to avoid.
+     */
+    double apple_computation_ms;
+    /**
+     * Apple platforms, REALTIME only: the constraint, at least the computation and at most 4294
+     * ms (the longest every Mac's timebase fits in the kernel's 32-bit fields); 0 for anira's,
+     * 15 ms.
+     */
+    double apple_constraint_ms;
+    /**
+     * Apple platforms, REALTIME only: the period, 0 to 4294 ms; 0, the default, is aperiodic
+     * (the threads serve every session, whatever its hop).
+     */
+    double apple_period_ms;
+    /**
+     * Apple platforms, the levels below REALTIME: the QoS relative priority, -15 to 0; REALTIME
+     * refuses a value other than 0.
+     */
+    int32_t apple_relative_priority;
+    /**
+     * Zero. Keeps the record free of tail padding: a setter copies within struct_size.
+     */
+    uint32_t reserved;
+} anira_thread_policy;
+/**
+ * @brief Every field AUTO: the group's default.
+ */
+#define ANIRA_THREAD_POLICY_INIT ANIRA_INIT(anira_thread_policy, sizeof(anira_thread_policy), ANIRA_THREAD_PRIORITY_AUTO, 0, ANIRA_NICE_AUTO, 0.0, 0.0, 0.0, 0, 0u)
+
+/**
+ * @brief Creates a context config with the defaults: ANIRA_THREADS_AUTO realtime and normal
+ * threads, each group waiting for work by the platform's default (BLOCKING natively,
+ * SPIN_BACKOFF on WebAssembly), log level WARNING, the drain thread every 10 ms, a
+ * 512-record queue, no sink, no device blocks.
  * @param out Receives the handle on success.
  * @param err Nullable.
  * @return ANIRA_OK, or ANIRA_ERROR_INVALID_ARGUMENT for a NULL out.
@@ -1073,26 +1355,137 @@ ANIRA_API anira_status ANIRA_CALL anira_context_config_create(anira_context_conf
                                                               anira_error* err) ANIRA_NOEXCEPT;
 
 /**
- * @brief The inference thread pool the first context sizes, and how its idle threads wait for
- * work. The strategy is the inference threads' alone: how the driver thread waits for a
- * result is the Hard contract's driver_wait (anira_contract_hard_set_driver_wait). On
- * WebAssembly BLOCKING becomes SPIN_BACKOFF, with a Warning (an idle Wasm Worker parks
- * on the core's wake word all the same).
+ * @brief The realtime threads (named "anira-realtime"): the thread group that runs REALTIME
+ * work, every Hard handler's, at the real-time OS class (SCHED_FIFO where the system
+ * grants it, Apple's time-constraint policy, Windows' TIME_CRITICAL). The group starts
+ * at the first prepare of a handler whose work it runs and stops with the last session
+ * (on WebAssembly a group with threads of its own starts with the first context that
+ * asks for them and lives while a context does); each group's size is the largest count
+ * among the live contexts: a prepare grows the group to its context's count, and no
+ * running group shrinks. anira_context_create refuses both groups ANIRA_THREADS_SHARED
+ * (ANIRA_ERROR_CONFIG).
  * @param config The config.
- * @param num_threads Pool size; ANIRA_THREADS_AUTO = the library default, 0 = bring your own
- *        threads.
- * @param wait How an idle inference thread waits for work: BLOCKING (the default natively; a
- *        call that submits inferences wakes the threads asleep on the job queue once, a
- *        system call on the driver thread) or SPIN_BACKOFF (the default on WebAssembly; a
- *        submit signals nothing).
- * @return ANIRA_OK, or ANIRA_ERROR_INVALID_ARGUMENT for an unknown wait strategy.
+ * @param count The realtime threads anira starts: a count, ANIRA_THREADS_AUTO (the default:
+ *        half the hardware threads, at least one), 0 (none: the host's threads that serve
+ *        REALTIME work are the ones there are) or ANIRA_THREADS_SHARED (none of its own:
+ *        REALTIME work runs on the normal threads).
+ * @return ANIRA_OK, or ANIRA_ERROR_INVALID_ARGUMENT for a NULL config.
  * @par Thread contract
  * [main-thread]
- * @since ABI 0.2
+ * @since ABI 0.6
  */
-ANIRA_API anira_status ANIRA_CALL anira_context_config_set_threads(anira_context_config* config,
-                                                                   uint32_t num_threads,
-                                                                   anira_wait_strategy wait) ANIRA_NOEXCEPT;
+ANIRA_API anira_status ANIRA_CALL anira_context_config_set_realtime_threads(anira_context_config* config,
+                                                                            uint32_t count) ANIRA_NOEXCEPT;
+
+/**
+ * @brief How an idle realtime thread waits for work, anira's and a host thread's that serves
+ * REALTIME work (anira_inference_thread_create), and a NORMAL host thread's under a
+ * normal ANIRA_THREADS_SHARED. The strategy is the inference threads' alone: how the
+ * driver thread waits for a result is the Hard contract's driver_wait
+ * (anira_contract_hard_set_driver_wait). A Hard latency counts its worst pickup once per
+ * call (anira_plan_info.pickup_margin_ms). On WebAssembly BLOCKING becomes SPIN_BACKOFF,
+ * with a Warning (an idle Wasm Worker parks on the core's wake word all the same).
+ * anira_context_create refuses it on a realtime group set to ANIRA_THREADS_SHARED
+ * (ANIRA_ERROR_CONFIG): no thread of its own waits.
+ * @param config The config.
+ * @param wait BLOCKING (the default natively; a call that pushes chunks to the run list wakes
+ *        the threads asleep on the group's semaphore once, a system call on the driver
+ *        thread while a thread sleeps there) or SPIN_BACKOFF (the default on WebAssembly;
+ *        a push signals nothing).
+ * @return ANIRA_OK, or ANIRA_ERROR_INVALID_ARGUMENT for a NULL config or an unknown wait
+ *         strategy.
+ * @par Thread contract
+ * [main-thread]
+ * @since ABI 0.6
+ */
+ANIRA_API anira_status ANIRA_CALL anira_context_config_set_realtime_idle_wait(anira_context_config* config,
+                                                                              anira_wait_strategy wait) ANIRA_NOEXCEPT;
+
+/**
+ * @brief The normal threads (named "anira-normal"): the thread group that runs NORMAL work (the
+ * Async contract's background jobs) at the normal OS class, so that the kernel sets them
+ * aside whenever a realtime thread needs the core. The group starts at the first prepare
+ * of a handler whose work it runs, so a host of Hard handlers never has normal threads,
+ * unless the realtime group is ANIRA_THREADS_SHARED (its work then runs here); on
+ * WebAssembly a count above 0 starts it with the context, as the realtime group starts
+ * there; it grows as the realtime group does and never shrinks while it runs.
+ * anira_context_create refuses both groups ANIRA_THREADS_SHARED (ANIRA_ERROR_CONFIG).
+ * @param config The config.
+ * @param count The normal threads anira starts: a count, ANIRA_THREADS_AUTO (the default: half
+ *        the hardware threads natively, at least one; ANIRA_THREADS_SHARED on
+ *        WebAssembly), 0 (none: the host's threads that serve NORMAL work are the ones
+ *        there are) or ANIRA_THREADS_SHARED (none of its own: NORMAL work runs on the
+ *        realtime threads).
+ * @return ANIRA_OK, or ANIRA_ERROR_INVALID_ARGUMENT for a NULL config.
+ * @par Thread contract
+ * [main-thread]
+ * @since ABI 0.6
+ */
+ANIRA_API anira_status ANIRA_CALL anira_context_config_set_normal_threads(anira_context_config* config,
+                                                                          uint32_t count) ANIRA_NOEXCEPT;
+
+/**
+ * @brief How an idle normal thread waits for work, anira's and a host thread's that serves
+ * NORMAL work alone (anira_inference_thread_create), and under a realtime
+ * ANIRA_THREADS_SHARED every host thread's, since the normal threads then run the
+ * REALTIME work. Its own setting beside the realtime threads', since a submit may run on
+ * an audio thread: a host that keeps that thread out of the kernel chooses SPIN_BACKOFF
+ * for both groups. On WebAssembly BLOCKING becomes SPIN_BACKOFF, with a Warning.
+ * anira_context_create refuses it on a normal group set to ANIRA_THREADS_SHARED
+ * (ANIRA_ERROR_CONFIG): no thread of its own waits. Under the normal threads'
+ * ANIRA_THREADS_AUTO on WebAssembly, SHARED there, it is accepted and without effect, so
+ * one context file serves both targets.
+ * @param config The config.
+ * @param wait BLOCKING (the default natively; a submit that finds a normal thread asleep wakes
+ *        it with a system call on the submitting thread) or SPIN_BACKOFF (the default on
+ *        WebAssembly; a submit signals nothing).
+ * @return ANIRA_OK, or ANIRA_ERROR_INVALID_ARGUMENT for a NULL config or an unknown wait
+ *         strategy.
+ * @par Thread contract
+ * [main-thread]
+ * @since ABI 0.6
+ */
+ANIRA_API anira_status ANIRA_CALL anira_context_config_set_normal_idle_wait(anira_context_config* config,
+                                                                            anira_wait_strategy wait) ANIRA_NOEXCEPT;
+
+/**
+ * @brief The realtime threads' OS policy (anira_thread_policy), by default REALTIME: SCHED_FIFO
+ * 4 on Linux and Android (below JACK2's clients at 5, above every thread that is not
+ * real-time; where the user has no rtprio rights, VERY_HIGH at nice -10 with a Warning),
+ * Apple's time-constraint policy at 7.5 ms within 15 ms, Windows' TIME_CRITICAL. No
+ * SCHED_FIFO priority serves a host whose audio thread is SCHED_OTHER (a JUCE standalone
+ * on ALSA): a level below REALTIME, or the realtime threads ANIRA_THREADS_SHARED, suits
+ * it (the troubleshooting page's ordering rule). The setter checks nothing but the
+ * record's size: anira_context_create refuses what anira_thread_policy says.
+ * @param config The config.
+ * @param policy The policy, read within its struct_size and copied; NULL unsets it (every field
+ *        AUTO, and nothing set for a SHARED group to refuse).
+ * @return ANIRA_OK, or ANIRA_ERROR_INVALID_ARGUMENT for a NULL config or a struct_size below
+ *         the record's fields.
+ * @par Thread contract
+ * [main-thread]
+ * @since ABI 0.6
+ */
+ANIRA_API anira_status ANIRA_CALL anira_context_config_set_realtime_thread_policy(anira_context_config* config,
+                                                                                  const anira_thread_policy* policy) ANIRA_NOEXCEPT;
+
+/**
+ * @brief The normal threads' OS policy (anira_thread_policy), by default NORMAL: SCHED_OTHER at
+ * nice 0, the default QoS class, Windows' NORMAL. Its level stays below the realtime
+ * threads' (anira_context_create refuses it otherwise). Accepted and without effect
+ * where the normal threads are SHARED by their ANIRA_THREADS_AUTO (WebAssembly); refused
+ * for a normal group set to ANIRA_THREADS_SHARED, as its idle wait is.
+ * @param config The config.
+ * @param policy The policy, read within its struct_size and copied; NULL unsets it (every field
+ *        AUTO, and nothing set for a SHARED group to refuse).
+ * @return ANIRA_OK, or ANIRA_ERROR_INVALID_ARGUMENT for a NULL config or a struct_size below
+ *         the record's fields.
+ * @par Thread contract
+ * [main-thread]
+ * @since ABI 0.6
+ */
+ANIRA_API anira_status ANIRA_CALL anira_context_config_set_normal_thread_policy(anira_context_config* config,
+                                                                                const anira_thread_policy* policy) ANIRA_NOEXCEPT;
 
 /**
  * @brief The runtime log level.
@@ -1715,7 +2108,7 @@ ANIRA_API anira_status ANIRA_CALL anira_model_config_set_default_provider(anira_
 /**
  * @brief Whether the model carries state across inferences (v2's session_exclusive_processor).
  * @param config The config.
- * @param state STATELESS (default) or STATEFUL (session-exclusive, lanes forced to 1).
+ * @param state STATELESS (default) or STATEFUL (session-exclusive, one inference at a time).
  * @return ANIRA_OK, or ANIRA_ERROR_INVALID_ARGUMENT for an unknown state.
  * @par Thread contract
  * [main-thread]
@@ -1725,15 +2118,17 @@ ANIRA_API anira_status ANIRA_CALL anira_model_config_set_state(anira_model_confi
                                                                anira_model_state state) ANIRA_NOEXCEPT;
 
 /**
- * @brief The ceiling within which the planner allocates lanes and pool instances (v2's
- * num_parallel_processors). Each instance is a full copy of the model in memory; set 1
- * to keep one. A stateful model (or one with a declared State pair) has no shared
- * instance whatever it says: each of its handlers runs on its own. The variants of one
- * inference stage declare the same value, unless their handler is exclusive (the form
- * rule of anira_pipeline_add_inference).
+ * @brief The ceiling within which the planner allocates pool instances (v2's
+ * num_parallel_processors), and so the most inferences an Async handler of the model
+ * runs at once (anira_contract_async_set_policy's parallel). Each instance is a full
+ * copy of the model in memory; set 1 to keep one. A stateful model (or one with a
+ * declared State pair) has no shared instance whatever it says: each of its handlers
+ * runs on its own. The variants of one inference stage declare the same value, unless
+ * their handler is exclusive (the form rule of anira_pipeline_add_inference).
  * @param config The config.
  * @param max_instances Memory ceiling of loaded model instances; >= 1, or ANIRA_INSTANCES_AUTO
- *        (the default): the inference pool's thread count.
+ *        (the default): the thread count of the group that runs the handler's
+ *        work.
  * @return ANIRA_OK, or ANIRA_ERROR_INVALID_ARGUMENT for 0.
  * @par Thread contract
  * [main-thread]
@@ -1743,16 +2138,25 @@ ANIRA_API anira_status ANIRA_CALL anira_model_config_set_max_instances(anira_mod
                                                                        uint32_t max_instances) ANIRA_NOEXCEPT;
 
 /**
- * @brief The anchor: the streamed tensor whose Time axis is the model's clock. A Hard
- * contract's host blocks and host rate (host_block_min, host_block_max, host_rate) are
- * counted in its elements, and every other streamed tensor's time ratio is stated
- * against it (v2's HostConfig reference stream). Default: the first streamed input, or,
- * for a model without one (a generator), the first streamed output. Resolved at prepare,
- * where a name that is not a streamed tensor of this config fails with
- * ANIRA_ERROR_CONFIG.
+ * @brief The anchor: the tensor whose Time axis is the model's clock. A Hard contract's host
+ * blocks and host rate (host_block_min, host_block_max, host_rate) and an Async
+ * contract's window_max (anira_contract_async_set_window_max) are counted in its
+ * elements, and every other tensor's time ratio is stated against it (v2's HostConfig
+ * reference stream). A Streamed tensor, or under an Async contract a Buffer tensor with
+ * a Time axis (an encoder-decoder anchors its target; a Buffer output's Time extent
+ * follows the anchor's by its ratio). Default: the first Streamed input, else, for a
+ * model without one (a generator), the first Streamed output, else, for a model without
+ * a Streamed tensor, the first Buffer input with a Time axis; a model with none of them
+ * (an image model) has no anchor and runs under an Async contract alone. Resolved when
+ * the model is validated (anira_handler_create, anira_handler_prepare): a name that is
+ * no tensor of this config, a Static or State tensor, a Buffer tensor without a Time
+ * axis or with a data-dependent one (ANIRA_DATA_DEPENDENT) fails with
+ * ANIRA_ERROR_CONFIG. Under a Hard contract a Buffer anchor, like every Buffer spec, is
+ * refused first with ANIRA_ERROR_NOT_SUPPORTED (ANIRA_ROLE_BUFFER), and a model without
+ * a Streamed tensor is ANIRA_ERROR_CONFIG.
  * @param config The config.
- * @param canonical Your canonical name of a streamed tensor, copied; NULL or empty restores the
- *        default.
+ * @param canonical Your canonical name of a Streamed tensor, or of a Buffer tensor with a Time
+ *        axis, copied; NULL or empty restores the default.
  * @return ANIRA_OK, or ANIRA_ERROR_INVALID_ARGUMENT for a NULL config.
  * @par Thread contract
  * [main-thread]
@@ -1804,9 +2208,18 @@ ANIRA_API anira_status ANIRA_CALL anira_model_config_set_ext_json(anira_model_co
 ANIRA_API void ANIRA_CALL anira_model_config_destroy(anira_model_config* config) ANIRA_NOEXCEPT;
 
 /**
- * @brief Creates job options with the defaults: no head trim, tail flush on, REJECT below the
- * window minimum. Build once, reuse across submits; never mutate concurrently with a
- * submit that reads it.
+ * @brief Creates job options with the defaults: no head trim, the tail flush unset (a NEW job
+ * flushes, a CONTINUE job does not), ANIRA_PAD_REJECT for a job whose extent is no legal
+ * window, ANIRA_JOB_STREAM_NEW, no wake (anira_job_options_set_on_end), no choice of the
+ * job's own plan (the handler's selection). Build once, reuse across submits; never
+ * mutate concurrently with a submit that reads it. A job's own variant or backend is an
+ * extension on them that anira_handler_submit consumes itself (anira_ext_job_variant,
+ * anira_ext_job_backend). An extension set on them (anira_job_options_set_ext,
+ * _set_ext_json) that nothing consumes is no refusal of the submit: the submit hands out
+ * the ticket, and the job ends ANIRA_TICKET_FAILED at its start, without an inference,
+ * on the inference thread that would have run it (anira_handler_ticket_error:
+ * ANIRA_ERROR_EXTENSION_UNCONSUMED); until then its ticket is pending, as every job's
+ * is.
  * @param out Receives the handle on success.
  * @param err Nullable.
  * @return ANIRA_OK, or ANIRA_ERROR_INVALID_ARGUMENT for a NULL out.
@@ -1818,11 +2231,21 @@ ANIRA_API anira_status ANIRA_CALL anira_job_options_create(anira_job_options** o
                                                            anira_error* err) ANIRA_NOEXCEPT;
 
 /**
- * @brief Per-output head trim of an Async job's outputs.
+ * @brief Per-output head trim of an Async job's outputs: a Streamed output's destination holds
+ * its stream from the trim on (the job's stream position of the trim is the
+ * destination's first element), for each output in its own elements; a trim on an output
+ * of another role changes nothing. Without a tail flush
+ * (anira_job_options_set_tail_flush) the destination's tail past what the job's windows
+ * wrote is zeros, and anira_handler_submit refuses a trim past the job's stream
+ * (ANIRA_ERROR_CONFIG: it would drop every element the job makes). A continued stream
+ * (ANIRA_JOB_STREAM_CONTINUE) takes the trims of its first job alone; its later jobs'
+ * trims change nothing. Default: no trim, the raw stream (the model's own latency as
+ * leading elements).
  * @param options The options.
- * @param count Number of trims, one per output.
- * @param trims Elements to drop at the head of each output; -1 = that output's latency
- *        (input-aligned). Copied.
+ * @param count Number of trims: 0 for none, else one per output of the handler's model
+ *        (anira_handler_submit refuses another count for a job with a Streamed tensor).
+ * @param trims Elements to drop at the head of each output; -1 = that output's own latency (its
+ *        spec's, anira_tensor_spec_set_latency: the output input-aligned). Copied.
  * @return ANIRA_OK, or ANIRA_ERROR_INVALID_ARGUMENT for a NULL trims with count > 0, or a value
  *         below -1.
  * @par Thread contract
@@ -1835,9 +2258,18 @@ ANIRA_API anira_status ANIRA_CALL anira_job_options_set_head_trim(anira_job_opti
 
 /**
  * @brief ViewChunker reassembly semantics: whether the tail of a job is flushed through the
- * model.
+ * model. On, a job's stream runs past its end on zeros for as many elements of the
+ * anchor as the largest head trim of a Streamed output with a destination takes
+ * (anira_job_options_set_head_trim; by that output's time ratio, rounded up), so that
+ * every trimmed destination is complete: with a trim of -1 the output input-aligned, the
+ * model's latency flushed out. Off, the stream runs the job's own extent, and a trimmed
+ * destination's tail past it is zeros. A trim of 0 (the default) flushes nothing either
+ * way. Unset (the options' default), a NEW job flushes and a CONTINUE job does not: a
+ * continued stream's last job asks for the flush, which runs the stream's rest and the
+ * flush to their end, as a NEW job's windows run its stretch, and ends the stream
+ * (anira_handler_submit).
  * @param options The options.
- * @param tail_flush Default true.
+ * @param tail_flush Unset by default: a NEW job flushes, a CONTINUE job does not.
  * @return ANIRA_OK.
  * @par Thread contract
  * [main-thread]
@@ -1847,21 +2279,74 @@ ANIRA_API anira_status ANIRA_CALL anira_job_options_set_tail_flush(anira_job_opt
                                                                    anira_bool tail_flush) ANIRA_NOEXCEPT;
 
 /**
- * @brief What happens to a submitted buffer shorter than the window minimum.
+ * @brief What happens to a job whose extent is no legal window, a submitted buffer shorter than
+ * the window minimum or off the window quantum's grid
+ * (anira_tensor_spec_set_window_quantum): ANIRA_PAD_REJECT (the default) refuses it at
+ * submit, ANIRA_PAD_ZEROS pads it with zeros up to the next legal window (staged), its
+ * outputs trimmed back by their ratios (anira_handler_submit refuses it,
+ * ANIRA_ERROR_CONFIG, over a data-dependent output with a Time axis the job sets, which
+ * the engine writes at the padded window). For a job of a model with a Streamed tensor
+ * this option decides on the job's extent alone: a job whose extent fits the largest
+ * legal anchor hop and is no legal hop itself is refused under ANIRA_PAD_REJECT and runs
+ * under ANIRA_PAD_ZEROS; the tail flush's zeros never make a job of a legal extent
+ * illegal (a stream that fits the largest window runs in one shot at the next legal hop
+ * at or above it), and a fixed window, and the last window of a longer job, always run
+ * the stream's zeros past its end.
  * @param options The options.
  * @param policy REJECT (default) or ZEROS.
  * @return ANIRA_OK, or ANIRA_ERROR_INVALID_ARGUMENT for an unknown policy.
  * @par Thread contract
  * [main-thread]
- * @since ABI 0.1
+ * @since ABI 0.6
  */
-ANIRA_API anira_status ANIRA_CALL anira_job_options_set_below_min(anira_job_options* options,
-                                                                  anira_pad_policy policy) ANIRA_NOEXCEPT;
+ANIRA_API anira_status ANIRA_CALL anira_job_options_set_pad(anira_job_options* options,
+                                                            anira_pad_policy policy) ANIRA_NOEXCEPT;
+
+/**
+ * @brief Whether a job starts its handler's stream or continues it. A NEW job's declared state
+ * starts from zeros (a stateful model's State pairs, its engine's own state, the
+ * processor's reset before its inference); a CONTINUE job runs with the state the
+ * stream's previous job left, the stream being the handler's jobs from its latest NEW
+ * one on, in the order they start. A stateful model's jobs start one at a time in submit
+ * order (the order of the handler's queue, which concurrent submits enter one at a
+ * time), so a stream's state passes from job to job in that order; the choice is taken
+ * when the job starts, so a job cancelled before it ran, or one that failed before its
+ * inference (an extension nothing consumes), leaves the stream as it was. Without
+ * declared state (a stateless model) the choice changes nothing. A prepare starts the
+ * stream over. A CONTINUE job whose plan differs from its stream's previous job's (a
+ * selection changed between their submits) carries the declared state; the new plan's
+ * engine starts its own state over. A CONTINUE job of a model whose Streamed anchor is
+ * an input carries the Streamed history as well, its windows spanning jobs
+ * (anira_handler_submit: continued jobs); a NEW job, and a continued one that flushes
+ * its tail, ends that history, so the next continued job's windows start with zeros
+ * while its declared state carries on. anira_ticket_info.sequence counts a continued
+ * stream's windows; a continued job that ends cancelled or failed loses its windows'
+ * output while the stream goes on (its input the history of the windows behind it, the
+ * declared state as the windows that ran left it), and the job of the stream behind it
+ * reports anira_ticket_info.discontinuity.
+ * @param options The options.
+ * @param stream ANIRA_JOB_STREAM_NEW (default) or ANIRA_JOB_STREAM_CONTINUE.
+ * @return ANIRA_OK, or ANIRA_ERROR_INVALID_ARGUMENT for a NULL options or an unknown value.
+ * @par Thread contract
+ * [main-thread]
+ * @since ABI 0.6
+ */
+ANIRA_API anira_status ANIRA_CALL anira_job_options_set_stream(anira_job_options* options,
+                                                               anira_job_stream stream) ANIRA_NOEXCEPT;
 
 /**
  * @brief Sets a per-job extension (host "job"): borrowed, not copied, because submit is
- * ANIRA_NONBLOCKING and copies what it needs into the job record; the consumed-or-fail
- * check runs at submit and fails the ticket, not the handler.
+ * ANIRA_NONBLOCKING and copies what it needs into the job record; one slot per kind, a
+ * second set of a kind replacing the first and the kind's JSON form
+ * (anira_job_options_set_ext_json). The submit consumes two kinds itself, the job's own
+ * variant and backend (anira_ext_job_variant, anira_ext_job_backend, version 1), and
+ * resolves the job's plan from them; a pair without a plan is the one refusal of the
+ * submit an extension causes (ANIRA_ERROR_NOT_FOUND, no ticket: no job could run it),
+ * and a record of the two that cannot be read is ANIRA_ERROR_INVALID_ARGUMENT. For every
+ * other kind, and the two at another version, the consumed-or-fail check runs at submit
+ * and fails the job, not the handler: the submit succeeds, and the job ends FAILED at
+ * its start, without an inference, on the thread that ends it
+ * (anira_handler_ticket_error: ANIRA_ERROR_EXTENSION_UNCONSUMED).
  * @param options The options.
  * @param ext The payload; BORROWED until every submit that reads the options has returned.
  * @return ANIRA_OK, or ANIRA_ERROR_INVALID_ARGUMENT for a NULL or short header.
@@ -1874,6 +2359,9 @@ ANIRA_API anira_status ANIRA_CALL anira_job_options_set_ext(anira_job_options* o
 
 /**
  * @brief The JSON twin every config handle carries; the parsed payload is owned by the options.
+ * One slot per kind across both forms: a set replaces the kind's record set by
+ * anira_job_options_set_ext. The JSON forms of the job's own variant and backend are
+ * their records' (anira_ext_job_variant, anira_ext_job_backend).
  * @param options The options.
  * @param kind The extension kind.
  * @param utf8 The extension object as JSON text.
@@ -1900,13 +2388,16 @@ ANIRA_API anira_status ANIRA_CALL anira_job_options_set_ext_json(anira_job_optio
 ANIRA_API void ANIRA_CALL anira_job_options_destroy(anira_job_options* options) ANIRA_NOEXCEPT;
 
 /**
- * @brief Loads a model config from JSON text (section 8.1). A version 2 document is upgraded
- * (section 8.4): the result carries the models, tensors and scalars, holds back
- * max_inference_time / warm_up / blocking_ratio as a legacy Hard contract for
- * anira_model_config_take_legacy_contract (blocking_ratio as its driver_ratio,
- * one-to-one up to 1, a larger one clamped to 1 with a Warning), logs one warning per
- * process, and returns ANIRA_SUCCESS_UPGRADED. Unknown keys are stored as extensions and
- * fail prepare by name.
+ * @brief Loads a model config from JSON text (section 8.1): an axis extent is a positive
+ * integer, "dynamic" (ANIRA_DYNAMIC) or "data_dependent" (ANIRA_DATA_DEPENDENT), a
+ * tensor's "window" is {"min": n, "max": n or "unbounded"} beside its "overlap", and its
+ * "window_quantum" an integer >= 0 (anira_tensor_spec_set_window_quantum). A version 2
+ * document is upgraded (section 8.4): the result carries the models, tensors and
+ * scalars, holds back max_inference_time / warm_up / blocking_ratio as a legacy Hard
+ * contract for anira_model_config_take_legacy_contract (blocking_ratio as its
+ * driver_ratio, one-to-one up to 1, a larger one clamped to 1 with a Warning), logs one
+ * warning per process, and returns ANIRA_SUCCESS_UPGRADED. Unknown keys are stored as
+ * extensions and fail prepare by name.
  * @param utf8 The document text (a v3 model file, or a v2 document with an inference_config
  *        root).
  * @param len Length of utf8 in bytes.
@@ -1991,7 +2482,9 @@ ANIRA_API anira_status ANIRA_CALL anira_model_config_take_legacy_contract(anira_
  * @param out Receives the handle on success.
  * @param err Nullable.
  * @return ANIRA_OK or ANIRA_SUCCESS_UPGRADED; ANIRA_ERROR_JSON with the key path for malformed
- *         text, a wrong type or an unknown vocabulary value.
+ *         text, a wrong type, an unknown vocabulary value or a 3.0 alpha key ("num_threads",
+ *         "wait_strategy": the message names the new ones); ANIRA_ERROR_CONFIG for both thread
+ *         groups "shared" or an idle wait beside a "shared" group.
  * @par Thread contract
  * [main-thread]
  * @since ABI 0.2
@@ -2022,13 +2515,14 @@ ANIRA_API anira_status ANIRA_CALL anira_context_config_to_json(const anira_conte
 /**
  * @brief Loads a contract from JSON text (section 8.3): budget is "measured" or {"ms": x},
  * warmup is "until_stable", "none" or {"fixed": n}, variant_state is "fresh" or "keep"
- * (anira_contract_hard_set_variant_state), host_block_step is a number, under the
- * setter's rule against the file's host blocks (anira_contract_hard_set_host_block_step;
- * absent: none), driver_wait is "blocking" or "spin_backoff"
- * (anira_contract_hard_set_driver_wait; absent: the platform's default, blocking
- * natively and spin_backoff on WebAssembly); a file with both roots or neither is
- * ANIRA_ERROR_JSON. A version 2 document yields its legacy Hard contract directly
- * (ANIRA_SUCCESS_UPGRADED).
+ * (anira_contract_hard_set_variant_state), host_block_quantum is a number, under the
+ * setter's rule (anira_contract_hard_set_host_block_quantum; absent: none), driver_wait
+ * is "blocking" or "spin_backoff" (anira_contract_hard_set_driver_wait; absent: the
+ * platform's default, blocking natively and spin_backoff on WebAssembly), the async
+ * object's window_max is an integer from 1 to 9007199254740991 or "unbounded"
+ * (anira_contract_async_set_window_max; absent: unbounded); a file with both roots or
+ * neither is ANIRA_ERROR_JSON. A version 2 document yields its legacy Hard contract
+ * directly (ANIRA_SUCCESS_UPGRADED).
  * @param utf8 The document text: {"hard": {...}} or {"async": {...}} with an optional top-level
  *        edge_cost (the worst edge class allowed, by its word: "zero_copy", "copy",
  *        "unified_transfer" or "dedicated_transfer"; anira_contract_set_edge_cost; without
@@ -2112,8 +2606,8 @@ ANIRA_API anira_status ANIRA_CALL anira_tensor_spec_axis(const anira_tensor_spec
 
 /**
  * @brief The window as anira_tensor_spec_set_window stored it; 0, 0, 0 until it ran, on every
- * role. Never the window a validation derives for a Streamed spec without one: that one
- * is the plan report's (anira_plan_slot.window).
+ * role. Never the window a validation derives for a spec without one: that one is the
+ * plan report's (anira_plan_slot.window).
  * @param spec The spec.
  * @param window_min Receives the smallest legal Time extent.
  * @param window_max Receives the largest, or ANIRA_UNBOUNDED.
@@ -2127,6 +2621,18 @@ ANIRA_API anira_status ANIRA_CALL anira_tensor_spec_window(const anira_tensor_sp
                                                            int64_t* window_min,
                                                            int64_t* window_max,
                                                            int64_t* overlap) ANIRA_NOEXCEPT;
+
+/**
+ * @brief The window quantum as anira_tensor_spec_set_window_quantum or the model file's
+ * "window_quantum" stored it; 0 (none) when never set.
+ * @param spec The spec.
+ * @return The quantum; 0 for a spec without one and for a NULL spec.
+ * @par Thread contract
+ * [main-thread]
+ * @since ABI 0.6
+ */
+ANIRA_API int64_t ANIRA_CALL anira_tensor_spec_window_quantum(const anira_tensor_spec* spec)
+                                                              ANIRA_NOEXCEPT;
 
 /**
  * @brief The time ratio as anira_tensor_spec_set_time_ratio stored it.
@@ -2266,9 +2772,9 @@ ANIRA_API anira_model_state ANIRA_CALL anira_model_config_state(const anira_mode
 
 /**
  * @brief The instance limit anira_model_config_set_max_instances stored, unresolved:
- * ANIRA_INSTANCES_AUTO when never set (the handler resolves it to the pool's thread
- * count when it is prepared; anira_engine_load_info.instances reports the resolved
- * count).
+ * ANIRA_INSTANCES_AUTO when never set (the handler resolves it to the thread count of
+ * the group that runs its work when it is prepared; anira_engine_load_info.instances
+ * reports the resolved count).
  * @param config The config.
  * @return The limit, at least 1, or ANIRA_INSTANCES_AUTO; 0 for NULL.
  * @par Thread contract
@@ -2280,7 +2786,8 @@ ANIRA_API uint32_t ANIRA_CALL anira_model_config_max_instances(const anira_model
 
 /**
  * @brief The anchor's canonical name as anira_model_config_set_anchor wrote it, unresolved:
- * whether it names a streamed tensor is prepare's question.
+ * whether it names a tensor that may be the anchor is validation's question
+ * (anira_handler_create, anira_handler_prepare).
  * @param config The config.
  * @return Object-owned; NULL for the default anchor and for NULL.
  * @par Thread contract
@@ -2370,18 +2877,18 @@ ANIRA_API anira_status ANIRA_CALL anira_contract_hard_host_blocks(const anira_co
                                                                   double* host_rate) ANIRA_NOEXCEPT;
 
 /**
- * @brief The step between two blocks of the host block range as
- * anira_contract_hard_set_host_block_step or the contract file's "host_block_step"
- * stored it: 0, the default, when none is declared.
+ * @brief The quantum of the host block range as anira_contract_hard_set_host_block_quantum or
+ * the contract file's "host_block_quantum" stored it: 0, the default, when none is
+ * declared.
  * @param contract A Hard contract.
- * @param host_block_step Receives the step as stored; 0 when none is declared.
+ * @param host_block_quantum Receives the quantum as stored; 0 when none is declared.
  * @return As anira_contract_hard_host_blocks.
  * @par Thread contract
  * [main-thread]
- * @since ABI 0.4
+ * @since ABI 0.6
  */
-ANIRA_API anira_status ANIRA_CALL anira_contract_hard_host_block_step(const anira_contract* contract,
-                                                                      double* host_block_step) ANIRA_NOEXCEPT;
+ANIRA_API anira_status ANIRA_CALL anira_contract_hard_host_block_quantum(const anira_contract* contract,
+                                                                         double* host_block_quantum) ANIRA_NOEXCEPT;
 
 /**
  * @brief The budget as anira_contract_hard_set_budget stored it.
@@ -2560,6 +3067,65 @@ ANIRA_API anira_status ANIRA_CALL anira_contract_hard_execution(const anira_cont
                                                                 anira_execution* execution) ANIRA_NOEXCEPT;
 
 /**
+ * @brief The per-job deadline as anira_contract_async_set_deadline or the contract file's
+ * "deadline_ms" stored it: -1 (none, the offline posture) when never set.
+ * @param contract An Async contract.
+ * @param deadline_ms Receives the relative deadline in milliseconds as stored; a negative value
+ *        is none.
+ * @return ANIRA_OK; ANIRA_ERROR_WRONG_CONTRACT on a Hard contract; ANIRA_ERROR_INVALID_ARGUMENT
+ *         for a NULL contract or a NULL out-parameter.
+ * @par Thread contract
+ * [main-thread]
+ * @since ABI 0.6
+ */
+ANIRA_API anira_status ANIRA_CALL anira_contract_async_deadline(const anira_contract* contract,
+                                                                double* deadline_ms) ANIRA_NOEXCEPT;
+
+/**
+ * @brief The scheduling policy as anira_contract_async_set_policy or the contract file's
+ * "on_late", "parallel" and "max_tickets" stored it: ANIRA_LATE_FINISH, 0 and 0 when
+ * never set. An auto value stays 0 here: a prepare resolves it.
+ * @param contract An Async contract.
+ * @param on_late Receives the late policy.
+ * @param parallel Receives parallel as stored; 0 (auto) when never set.
+ * @param max_tickets Receives max_tickets as stored; 0 (auto) when never set.
+ * @return As anira_contract_async_deadline.
+ * @par Thread contract
+ * [main-thread]
+ * @since ABI 0.6
+ */
+ANIRA_API anira_status ANIRA_CALL anira_contract_async_policy(const anira_contract* contract,
+                                                              anira_late_policy* on_late,
+                                                              uint32_t* parallel,
+                                                              uint32_t* max_tickets) ANIRA_NOEXCEPT;
+
+/**
+ * @brief The limit on one inference of a job as anira_contract_async_set_window_max or the
+ * contract file's "window_max" stored it: ANIRA_UNBOUNDED (no limit) when never set.
+ * @param contract An Async contract.
+ * @param window_max Receives the limit in anchor elements as stored; ANIRA_UNBOUNDED for none.
+ * @return As anira_contract_async_deadline.
+ * @par Thread contract
+ * [main-thread]
+ * @since ABI 0.6
+ */
+ANIRA_API anira_status ANIRA_CALL anira_contract_async_window_max(const anira_contract* contract,
+                                                                  int64_t* window_max) ANIRA_NOEXCEPT;
+
+/**
+ * @brief The host's block maximum as anira_contract_async_set_host_block_max or the contract
+ * file's "host_block_max" stored it: 0 (none) when never set.
+ * @param contract An Async contract.
+ * @param host_block_max Receives the block maximum in anchor elements as stored; 0 for none.
+ * @return As anira_contract_async_deadline.
+ * @par Thread contract
+ * [main-thread]
+ * @since ABI 0.6
+ */
+ANIRA_API anira_status ANIRA_CALL anira_contract_async_host_block_max(const anira_contract* contract,
+                                                                      int64_t* host_block_max) ANIRA_NOEXCEPT;
+
+/**
  * @brief The edge cost anira_contract_set_edge_cost stored: the worst edge class a plan may
  * take, ANIRA_EDGE_UNKNOWN for no limit (even unknown edges allowed).
  * @param contract Either contract kind.
@@ -2572,19 +3138,103 @@ ANIRA_API anira_edge_class ANIRA_CALL anira_contract_edge_cost(const anira_contr
                                                                ANIRA_NOEXCEPT;
 
 /**
- * @brief The pool size and the wait strategy as anira_context_config_set_threads (or a context
- * file) stored them.
- * @param config The config.
- * @param num_threads Receives the pool size; ANIRA_THREADS_AUTO when never set.
- * @param wait Receives the wait strategy.
- * @return ANIRA_OK; ANIRA_ERROR_INVALID_ARGUMENT for a NULL config or a NULL out-parameter.
+ * @brief The scheduling class and value as anira_contract_set_scheduling or the contract file's
+ * "scheduling" stored them: ANIRA_SCHEDULING_AUTO and 0 when never set. AUTO stays AUTO
+ * here; what a prepared handler runs with is anira_handler_get_scheduling's to say.
+ * @param contract Either contract kind.
+ * @param policy Receives the scheduling class as stored.
+ * @param value Receives its value as stored: the priority, the nice value, or 0 under AUTO.
+ * @return ANIRA_OK; ANIRA_ERROR_INVALID_ARGUMENT for a NULL contract or a NULL out-parameter.
  * @par Thread contract
  * [main-thread]
- * @since ABI 0.2
+ * @since ABI 0.6
  */
-ANIRA_API anira_status ANIRA_CALL anira_context_config_threads(const anira_context_config* config,
-                                                               uint32_t* num_threads,
-                                                               anira_wait_strategy* wait) ANIRA_NOEXCEPT;
+ANIRA_API anira_status ANIRA_CALL anira_contract_scheduling(const anira_contract* contract,
+                                                            anira_scheduling* policy,
+                                                            int32_t* value) ANIRA_NOEXCEPT;
+
+/**
+ * @brief The realtime threads' count as anira_context_config_set_realtime_threads (or a context
+ * file's "realtime_threads") stored it, unresolved.
+ * @param config The config.
+ * @return The count: a number, 0, ANIRA_THREADS_SHARED, or ANIRA_THREADS_AUTO when never set; 0
+ *         for NULL.
+ * @par Thread contract
+ * [main-thread]
+ * @since ABI 0.6
+ */
+ANIRA_API uint32_t ANIRA_CALL anira_context_config_realtime_threads(const anira_context_config* config)
+                                                                    ANIRA_NOEXCEPT;
+
+/**
+ * @brief How the realtime threads wait for work, as anira_context_config_set_realtime_idle_wait
+ * (or a context file's "realtime_idle_wait") stored it.
+ * @param config The config.
+ * @return The idle wait as stored, the platform's default (BLOCKING natively, SPIN_BACKOFF on
+ *         WebAssembly) when never set; ANIRA_WAIT_STRATEGY_FORCE32 for NULL.
+ * @par Thread contract
+ * [main-thread]
+ * @since ABI 0.6
+ */
+ANIRA_API anira_wait_strategy ANIRA_CALL anira_context_config_realtime_idle_wait(const anira_context_config* config)
+                                                                                 ANIRA_NOEXCEPT;
+
+/**
+ * @brief The normal threads' count as anira_context_config_set_normal_threads (or a context
+ * file's "normal_threads") stored it, unresolved.
+ * @param config The config.
+ * @return The count: a number, 0, ANIRA_THREADS_SHARED, or ANIRA_THREADS_AUTO when never set; 0
+ *         for NULL.
+ * @par Thread contract
+ * [main-thread]
+ * @since ABI 0.6
+ */
+ANIRA_API uint32_t ANIRA_CALL anira_context_config_normal_threads(const anira_context_config* config)
+                                                                  ANIRA_NOEXCEPT;
+
+/**
+ * @brief How the normal threads wait for work, as anira_context_config_set_normal_idle_wait (or
+ * a context file's "normal_idle_wait") stored it.
+ * @param config The config.
+ * @return The idle wait as stored, the platform's default (BLOCKING natively, SPIN_BACKOFF on
+ *         WebAssembly) when never set; ANIRA_WAIT_STRATEGY_FORCE32 for NULL.
+ * @par Thread contract
+ * [main-thread]
+ * @since ABI 0.6
+ */
+ANIRA_API anira_wait_strategy ANIRA_CALL anira_context_config_normal_idle_wait(const anira_context_config* config)
+                                                                               ANIRA_NOEXCEPT;
+
+/**
+ * @brief The realtime threads' policy as anira_context_config_set_realtime_thread_policy (or a
+ * context file's "realtime_thread_policy") stored it, unresolved: an AUTO field reads
+ * back as AUTO.
+ * @param config The config.
+ * @param out Receives the policy as stored, every field AUTO when never set, written within its
+ *        struct_size (set it before the call), which it keeps.
+ * @return ANIRA_OK; ANIRA_ERROR_INVALID_ARGUMENT for a NULL argument or a struct_size below the
+ *         record's fields.
+ * @par Thread contract
+ * [main-thread]
+ * @since ABI 0.6
+ */
+ANIRA_API anira_status ANIRA_CALL anira_context_config_realtime_thread_policy(const anira_context_config* config,
+                                                                              anira_thread_policy* out) ANIRA_NOEXCEPT;
+
+/**
+ * @brief The normal threads' policy as anira_context_config_set_normal_thread_policy (or a
+ * context file's "normal_thread_policy") stored it, unresolved.
+ * @param config The config.
+ * @param out Receives the policy as stored, every field AUTO when never set, written within its
+ *        struct_size (set it before the call), which it keeps.
+ * @return ANIRA_OK; ANIRA_ERROR_INVALID_ARGUMENT for a NULL argument or a struct_size below the
+ *         record's fields.
+ * @par Thread contract
+ * [main-thread]
+ * @since ABI 0.6
+ */
+ANIRA_API anira_status ANIRA_CALL anira_context_config_normal_thread_policy(const anira_context_config* config,
+                                                                            anira_thread_policy* out) ANIRA_NOEXCEPT;
 
 /**
  * @brief Every log field the config stores, in the record anira_context_config_set_log takes:

@@ -42,6 +42,19 @@ inline constexpr std::array<std::pair<const char*, anira_provider>, 7> k_provide
     {"xnnpack", ANIRA_PROVIDER_XNNPACK},
 }};
 
+/// The levels of a thread group's OS policy: the "priority" word of a context file's
+/// "realtime_thread_policy" and "normal_thread_policy" (ANIRA_THREAD_PRIORITY_AUTO is the key
+/// left out) and every message that names a level.
+inline constexpr std::array<std::pair<const char*, anira_thread_priority>, 6>
+    k_thread_priority_words{{
+        {"background", ANIRA_THREAD_PRIORITY_BACKGROUND},
+        {"low", ANIRA_THREAD_PRIORITY_LOW},
+        {"normal", ANIRA_THREAD_PRIORITY_NORMAL},
+        {"high", ANIRA_THREAD_PRIORITY_HIGH},
+        {"very_high", ANIRA_THREAD_PRIORITY_VERY_HIGH},
+        {"realtime", ANIRA_THREAD_PRIORITY_REALTIME},
+    }};
+
 /// The provider a word spells; nothing for a word the enum does not name (a custom provider).
 inline std::optional<anira_provider> provider_of_word(std::string_view word) noexcept {
     for (const auto& [name, value] : k_provider_words) {
@@ -246,6 +259,35 @@ inline constexpr const char* execution_word(anira_execution execution) noexcept 
         if (value == execution) { return name; }
     }
     return "unnamed";
+}
+
+/// anira_scheduling, as the contract file spells it (the "policy" of "scheduling") and the
+/// prepare's record prints it (a prepared handler's is never "auto": its prepare resolved it).
+inline constexpr std::array<std::pair<const char*, anira_scheduling>, 3> k_scheduling_words{{
+    {"realtime", ANIRA_SCHEDULING_REALTIME},
+    {"normal", ANIRA_SCHEDULING_NORMAL},
+    {"auto", ANIRA_SCHEDULING_AUTO},
+}};
+
+/// The word of a scheduling class in a log line; "unnamed" for a value the enum does not name.
+inline constexpr const char* scheduling_word(anira_scheduling policy) noexcept {
+    for (const auto& [name, value] : k_scheduling_words) {
+        if (value == policy) { return name; }
+    }
+    return "unnamed";
+}
+
+/// The word of a scheduling class's value, the key of the contract file's "scheduling" that
+/// carries it and the word a log line prints it under: "priority" under REALTIME, "nice" under
+/// NORMAL; NULL under AUTO, which takes none, and for a value the enum does not name.
+inline constexpr const char* scheduling_value_word(anira_scheduling policy) noexcept {
+    switch (policy) {
+        case ANIRA_SCHEDULING_REALTIME: return "priority";
+        case ANIRA_SCHEDULING_NORMAL: return "nice";
+        case ANIRA_SCHEDULING_AUTO:
+        case ANIRA_SCHEDULING_FORCE32: break;
+    }
+    return nullptr;
 }
 
 /// Who moves an edge's bytes, an OR of anira_mover_flags bits, as the plan report's log lines and

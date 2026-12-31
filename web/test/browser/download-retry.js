@@ -94,8 +94,8 @@ const run = async () => {
   check(own.length === 0, `no console.warn of the download's own (${own.length})`)
   console.warn = consoleWarn
 
-  // The downloaded model runs: a prepare whose warm-up runs it on the pool's Worker.
-  const context = Context.create(anira, { threads: 1 })
+  // The downloaded model runs: a prepare whose warm-up runs it on the realtime thread's Worker.
+  const context = Context.create(anira, { realtimeThreads: 1 })
   await context.ready()
   const pipeline = Pipeline.create(anira).addInference(model)
   const handler = InferenceHandler.create(context, pipeline)

@@ -3,7 +3,8 @@
 // failure (anira_em_inference_thread_boot_failure) and enters its loop all the same.
 // Context.ready() rejects with what it recorded as soon as it is there, and a prepare of a session
 // on the inference threads is refused with the same text, until the context (the last one) is
-// destroyed and the pool stopped. Contexts one after the other, each destroyed before the next:
+// destroyed and the thread groups stopped. Contexts one after the other, each destroyed before the
+// next:
 //
 // 1. boot-failure-init-worker.js, an engine whose init rejects: ready() rejects with an
 //    AniraError naming the worker module, the engine and the init's error; a prepare is refused
@@ -167,7 +168,7 @@ const initRejects = async (anira, check, workerModule) => {
     `the inference Worker module ${workerModule} failed its boot: the JavaScript engine ` +
     `'${engine}' failed its init: TypeError: the model download was cut short (test)`
   const model = await engineModel(anira, engine)
-  const context = Context.create(anira, { threads: THREADS, workerModule })
+  const context = Context.create(anira, { realtimeThreads: THREADS, workerModule })
   try {
     const ready = await readyOf(context)
     check(
@@ -248,13 +249,13 @@ const initRejects = async (anira, check, workerModule) => {
   }
   check(
     anira.abi.anira_em_inference_thread_boot_failure() === null,
-    'destroying the context (the pool stopped) forgets the failure'
+    'destroying the context (the thread groups stopped) forgets the failure'
   )
 }
 
 // 2. The worker module throws at its import.
 const importThrows = async (anira, check, workerModule) => {
-  const context = Context.create(anira, { threads: THREADS, workerModule })
+  const context = Context.create(anira, { realtimeThreads: THREADS, workerModule })
   try {
     const ready = await readyOf(context)
     const message = ready.error?.message ?? ''
@@ -276,7 +277,7 @@ const importThrows = async (anira, check, workerModule) => {
 const firstFailureStays = async (anira, check, workerModule) => {
   const counter = counterOn(anira)
   const url = `${workerModule}?counter=${counter.address}&step=300`
-  const context = Context.create(anira, { threads: 2, workerModule: url })
+  const context = Context.create(anira, { realtimeThreads: 2, workerModule: url })
   try {
     const first =
       `the inference Worker module ${url} failed its boot: the JavaScript engine ` +
@@ -305,9 +306,9 @@ const firstFailureStays = async (anira, check, workerModule) => {
 const cancelledRecordsNothing = async (anira, check, workerModule) => {
   const counter = counterOn(anira)
   const url = `${workerModule}?counter=${counter.address}&step=400`
-  const context = Context.create(anira, { threads: 1, workerModule: url })
+  const context = Context.create(anira, { realtimeThreads: 1, workerModule: url })
   const inInit = await within(5000, () => counter.value() === 1)
-  context.destroy() // the pool stops while the engine's init waits: the boot is cancelled
+  context.destroy() // the thread groups stop while the engine's init waits: the boot is cancelled
   await sleep(1500) // the init fails 400 ms after it began, the Worker finishes its boot
   check(
     inInit && anira.abi.anira_em_inference_thread_boot_failure() === null,
@@ -332,7 +333,7 @@ const longFailureCut = async (anira, check, workerModule) => {
   const url = urlOf(pad)
   const full = textOf(url, pad, 400)
   const kept = head + pad + 3 * Math.floor((RECORD - head - pad) / 3)
-  const context = Context.create(anira, { threads: 1, workerModule: url })
+  const context = Context.create(anira, { realtimeThreads: 1, workerModule: url })
   try {
     const ready = await readyOf(context)
     const recorded = anira.abi.anira_em_inference_thread_boot_failure() ?? ''
@@ -356,7 +357,7 @@ const longFailureCut = async (anira, check, workerModule) => {
 const slowInit = async (anira, check, workerModule) => {
   const engine = 'org.anira-test.slow-init'
   const model = await engineModel(anira, engine)
-  const context = Context.create(anira, { threads: THREADS, workerModule })
+  const context = Context.create(anira, { realtimeThreads: THREADS, workerModule })
   try {
     const ready = await readyOf(context)
     check(
@@ -397,7 +398,7 @@ const downloadCutShort = async (anira, check, workerModule, state) => {
     fetchModel: () => false, // the engine runs its own model
   })
   const context = Context.create(anira, {
-    threads: 1,
+    realtimeThreads: 1,
     workerModule: workerModule + query,
   })
   try {
@@ -458,7 +459,7 @@ const downloadCutShort = async (anira, check, workerModule, state) => {
 const unregisteredLog = async (anira, check, workerModule) => {
   const pageRecords = []
   anira.setLogSink((record) => pageRecords.push(record))
-  const context = Context.create(anira, { threads: 1, workerModule })
+  const context = Context.create(anira, { realtimeThreads: 1, workerModule })
   try {
     const ready = await readyOf(context)
     check(ready.resolved, `ready() resolves (${ready.error?.message ?? 'resolved'})`)

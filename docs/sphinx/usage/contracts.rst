@@ -5,8 +5,8 @@ Contracts
 
 A **contract** names the run. A **Hard** contract is the real-time stream: the host blocks, the
 inference budget, the warm-up, what a missed block delivers, the driver ratio. An **Async** contract
-is for jobs without a real-time deadline (refused at prepare in this pre-release,
-:ref:`usage-pre-release`). Its file form is the contract file (:ref:`usage-json`).
+is for jobs: one inference over Buffer, Static and State tensors, or a whole stretch of a
+stream cut into windows (:ref:`usage-async`). Its file form is the contract file (:ref:`usage-json`).
 
 .. code-block:: cpp
 
@@ -25,10 +25,11 @@ is for jobs without a real-time deadline (refused at prepare in this pre-release
     anira::Hard back = loaded.hard();   // every field read back, to change and mint again
 
 ``contract.hard()`` reads a Hard handle back into the aggregate (the budget rounded to the
-nanosecond; an Async handle throws ``ANIRA_ERROR_WRONG_CONTRACT``), and ``contract.kind()`` tells the
-two kinds apart; a Hard setter on an Async contract throws ``ANIRA_ERROR_WRONG_CONTRACT`` too.
-``anira::Contract`` is the ``std::variant`` of ``anira::Hard`` and ``anira::Async``, and the handle
-is minted from either.
+nanosecond; an Async handle throws ``ANIRA_ERROR_WRONG_CONTRACT``), ``contract.async()`` an Async
+handle (:ref:`usage-async`; a Hard handle throws ``ANIRA_ERROR_WRONG_CONTRACT``), and
+``contract.kind()`` tells the two kinds apart; a setter of one kind on a contract of the other
+throws ``ANIRA_ERROR_WRONG_CONTRACT`` too. ``anira::Contract`` is the ``std::variant`` of
+``anira::Hard`` and ``anira::Async``, and the handle is minted from either.
 
 .. _usage-host-blocks:
 
@@ -43,46 +44,160 @@ device (``hard_host_blocks``).
 - ``host_block_min == host_block_max`` is a fixed block, at the lowest latency, for a host that
   never changes it.
 - ``host_block_min`` below the maximum lets the host deliver any smaller block; the latency anira
-  reserves covers every block of the range held from call to call. A plugin declares the range its
-  host promises: JUCE's ``prepareToPlay`` names the largest block only
-  (``hard_host_blocks(1, samplesPerBlock, sampleRate)``), CLAP's ``activate`` both ends. Under worker
-  execution a host that changes the size between calls can still miss a block in rare sequences (a
-  full block right after a short one that completed a hop, `#228
-  <https://github.com/anira-project/anira/issues/228>`_).
-- The blocks of a range: without ``host_block_step`` (the default) today's grids, the two ends and
-  every whole sample of the finest stream (the stream of the largest hop) between them, from one
-  sample for the worker's latency; with a declared step the two ends and every block
-  ``host_block_min + k * host_block_step`` between them, on every path alike
-  (:ref:`usage-fractional-blocks`). The latency, the inline load and its verdict, hybrid's figures
-  and ``auto``'s time rule count those blocks.
+  reserves covers every sequence of the range's blocks, those of a host that calls the blocks of
+  one device period back to back included (:ref:`latency-sequences`, `#228
+  <https://github.com/anira-project/anira/issues/228>`_): where an inference does not fit the
+  smallest block's wait, the latency holds at least one hop and a whole ``host_block_max``. A
+  plugin declares the range its host promises: JUCE's ``prepareToPlay`` names the largest block
+  only (``hard_host_blocks(1, samplesPerBlock, sampleRate)``), CLAP's ``activate`` both ends.
+- The blocks of a range: the two ends and every multiple of the range's quantum between them. The
+  quantum is ``host_block_quantum`` where the contract declares one; else one anchor element, or
+  ``host_block_min`` where that is smaller (:ref:`usage-fractional-blocks`). The blocks are counted
+  from ``host_block_min``: a host that may pass a block below its announced minimum announces a
+  smaller one (``host_block_min = 1``). One grid serves every figure: the latency and the inference
+  slots, the inline load and its verdict, hybrid's figures and ``auto``'s time rule count exactly
+  those blocks.
 - The blocks are doubles, both 0 (unset) or both finite and above 0 with ``min <= max``; anything
   else is ``ANIRA_ERROR_INVALID_ARGUMENT``. Unset blocks are legal on the contract and refused at
-  prepare (``ANIRA_ERROR_CONFIG``, "Hard host blocks missing"). ``host_block_max`` is also the most
-  one call may carry: a Hard entry refuses a larger block.
+  prepare (``ANIRA_ERROR_CONFIG``, "Hard host blocks missing"), as is a ``host_block_max`` above 2^48
+  anchor elements, the most the latency calculation counts. ``host_block_max`` is also the most one
+  call may carry: a Hard entry refuses a larger block.
 
 .. _usage-flexible-windows:
 
-Flexible windows and the anchor hop
------------------------------------
+Flexible windows and the anchor hops
+------------------------------------
 
-The host blocks pin every flexible window (``window_min < window_max``, declared or derived) at
-prepare. One inference consumes the same span of the stream on every tensor, so anira chooses one
-**anchor hop**, the anchor elements one inference consumes: the anchor, every Streamed tensor with
-a time ratio and every flexible window advance that hop times their ratio (1/1 for a flexible
-window without one), and a fixed window without a ratio keeps its own hop.
+A flexible window (``window_min < window_max`` on a dynamic Time axis, declared or derived) is a
+promise: the model runs any legal length per call. No host block pins it. One inference consumes
+the same span of the stream on every tensor, so its lengths follow one **anchor hop**, the anchor
+elements one inference consumes: the anchor, every Streamed tensor with a time ratio and every
+flexible window advance that hop times their ratio (1/1 for a flexible window without one). The
+**anchor hops** of a model are every hop that leaves each such tensor a legal window, and they
+depend on the model alone:
 
-- A time ratio ``num/den`` makes the anchor hop a multiple of ``den`` (reduced), and each window
-  bounds it.
-- Of the hops that leave every such tensor a whole hop within its window, anira takes the largest at
-  or below ``host_block_max`` (one inference per block, or several when the block is larger), else
-  the smallest above it (one inference every few blocks).
-- A fixed anchor window is the anchor hop whatever the block.
+- A time ratio ``num/den`` makes every anchor hop a multiple of ``den`` (reduced): the joint grid of
+  the time ratios.
+- Each window bounds the anchor hops, and a window quantum (:ref:`usage-windows`) keeps them where
+  the window (the hop plus the overlap) is one of its multiples.
+- A fixed anchor window is the only anchor hop.
 - What no hop satisfies is ``ANIRA_ERROR_CONFIG``, naming the tensor, the hops it needs and the hops
   the tensors before it allow.
+- A fixed window without a time ratio keeps its own hop; beside anchor hops that vary it has none to
+  follow, and a Hard contract refuses it (``ANIRA_ERROR_CONFIG``, naming the tensor): declare its
+  time ratio, or a fixed window on the anchor.
 
-A model whose audio input is flexible and whose latent output runs at ``time_ratio(1, 2048)`` gets
-an anchor hop of 2048 under a block of 3000 (one or two inferences per call), of 4096 under 4096,
-and of 2048 under 512 (one inference every fourth call).
+**Each call runs the largest legal windows its elements allow.** This is the rule of every Hard
+session, with no setting to choose another; a fixed window is its case of one legal window, one
+inference per hop. The anchor elements a call brings join those waiting; while at least the smallest
+anchor hop waits, the call runs the largest legal anchor hop at or below what waits, one window
+after the other, and fewer than the smallest wait for the next call. A small block accumulates:
+under a window ``[64, 256]`` two blocks of 32 run as one window of 64. A large block splits: a block
+of 512 runs as two windows of 256. A block between runs at once as one window of its own length.
+Every inference runs at its own Time extent, on the window quantum's multiples, the overlap read
+from the stream's history whatever the window before it. This holds under worker, inline and hybrid
+execution, and a generator's windows follow the samples its pops ask for. The largest window a call
+can hold is the largest legal one at or below the smallest anchor hop less one, the most that waits,
+plus one block of ``host_block_max``. The engine's load record spans the windows from the smallest
+to that one, and every chunk's buffers are built for it. The plan report's ``window`` of a flexible
+slot is the smallest a call runs.
+
+**Each window's inference time.** The warm-up measures a plan at three lengths, each a pass of the
+contract's warm-up rule: the largest window a call runs first, which primes the engine's memory for
+it, then the smallest legal window and the legal window nearest the middle of the two (none where no
+legal window lies between them). An inference of the anchor's window :math:`L` is estimated on the
+straight line through the two ends, exact where its time is an overhead plus a cost per element.
+Where the middle point lies above that line by more than the warm-up's stability tolerance (20 % of
+its own figure, at least one clock step), the estimate is the parabola through the three points: it
+is concave then, and lies on or above the line over the whole range, closer to a time that grows
+sublinearly. One formula covers both, :math:`T_{est}(L) = \max(\text{line}(L),
+\text{parabola}(L))`, evaluated only between the smallest and the largest window, never
+extrapolated. A time that bends more sharply than a parabola between the points (a cliff, such as a
+cache size crossed) is underestimated, which shows as misses under the overload contract, and under
+inline execution as a call that can overrun the host's period; a prepare never refuses a model for
+being slow, a forced inline execution whose calls cannot fit their period excepted (below). The
+plan row reports the three points, not the curve (``measured_low_window``,
+``measured_mid_window``, ``measured_high_window`` and their ``measured_low_ms``,
+``measured_mid_ms``, ``measured_high_ms``; :ref:`usage-plan-report`),
+``budget_ms`` the largest window's figure under a measured budget and ``rt_factor`` the worst
+window's time per hop period, and the prepare's log names each plan's estimate and why
+(:doc:`../logging`). A fixed window measures its one window, as before.
+
+**The latency, in plain words.** Hard reports one latency per session (``get_latency``), the delay
+a host compensates once: every call is delivered at it, so it is the worst call's. Per-call windows
+add to it in two ways:
+
+- **What waits.** Elements a call cannot run as a legal window wait for the next call: a block
+  below the smallest legal window, or what a split leaves below it (a block of 300 under
+  ``[64, 256]`` runs 256 and leaves 44). The host may pass such a block at any time, so the latency
+  counts the most that may wait, one less than the smallest anchor hop, in every call; nothing
+  where no block of the contract's grid leaves an element waiting (below).
+- **The inference.** Under worker and hybrid execution a window's result may come one or more calls
+  after the call that formed it, and the latency adds those calls, every window's time taken as
+  the largest the session's estimate gives a window the calls of a block hold (an explicit budget's
+  figure without a measured one), over every block of the contract's grid and every sequence of
+  them (:ref:`latency-sequences`). Inline execution runs every window inside its call and adds
+  nothing here.
+
+**No added latency**, the classic plugin mode, holds where both are nothing: inline execution, and
+every host block a legal window (a block above the largest splitting into legal windows with
+nothing left over). anira checks every block of the contract's grid: each must bring whole anchor
+elements that its call's windows consume exactly from nothing waiting. Then no call of any
+sequence of the blocks leaves an element waiting, each window is formed by the call that brings
+its first element, and the latency counts nothing for what waits (an inline session reports 0).
+This holds for any whole-element blocks over a smallest anchor hop of one element (a window from 1,
+with no window quantum above 1 and no time ratio that makes the anchor hops coarser). Where one
+block of the grid leaves elements waiting, the latency holds what may wait, one less than the
+smallest anchor hop, in every call. Inline at 48 kHz, ``[64, 4096]`` reports 0 samples under blocks
+of 64 to 512 on the quantum 64, every block a legal window, and 63 under blocks of 1 to 512 (a block
+of 37 waits for the next call); ``[1, 4096]`` reports 0 under both. The example
+``examples/minimal-inference/per-call-windows/`` runs the first (:ref:`examples-benchmarks`). A grid
+of more than 2^20 blocks is not checked and counts what may wait.
+
+**What prepare asks of the engines.** Every plan of a model with a flexible window runs on an engine
+that takes each call at its own Time extent (``ANIRA_ENGINE_FLAG_DYNAMIC_TIME``: every built-in
+engine on the CPU path of a native build, a registered engine that declares it). Under the default
+candidate set a plan whose engine lacks it leaves the plan table; a named candidate without it, or a
+table left empty, fails the prepare with ``ANIRA_ERROR_NOT_SUPPORTED``, naming the engine and the
+tensor. A forced inline or hybrid execution runs the lengths on the driver thread and also needs the
+engine's real-time promise (``ANIRA_ENGINE_FLAG_REALTIME_SAFE`` beside it: no allocation, lock or
+system call at any legal length after prepare, :ref:`engines-flags`); auto runs such a plan on the
+inference threads. Under a forced inline execution (a forced hybrid that resolves to inline
+included) every call's inferences, each at its window's estimate, must fit that call's period at
+every block of the contract's grid, or the prepare fails with ``ANIRA_ERROR_NOT_SUPPORTED`` naming
+the block: worker execution counts what the calls wait in its latency.
+``anira_handler_add_variant`` asks the same of the plans it adds, under the execution the prepare
+resolved: a slow one beside an inline stream, forced or chosen by auto, is refused, since an add
+never builds the handler again as worker. A model whose export runs one length only
+fails its load with ``ANIRA_ERROR_CONFIG``, naming the Time axes.
+
+**When a model declares a fixed window.** A fixed window (``window_min = window_max``) is the one
+legal length, which behaves as it always did on every engine: one inference per hop, whatever the
+blocks (:doc:`../latency`). Declare one:
+
+- for an engine without per-call lengths: a registered engine without
+  ``ANIRA_ENGINE_FLAG_DYNAMIC_TIME``, a built-in engine on another provider than the CPU or under
+  WebAssembly, an export of one length;
+- for inline or hybrid execution on an engine without the real-time promise (every built-in
+  engine), where a fixed window runs with a Warning; or keep the flexible window under worker
+  execution;
+- for a model that should run one length whatever the host's blocks.
+
+A dynamic Time axis without a declared window derives the flexible window ``[1, unbounded]``
+(:ref:`usage-windows`), so it needs per-call lengths too. Up to 3.0.0-alpha.5 prepare pinned a
+flexible window to one length on any engine: the largest legal anchor hop at or below
+``host_block_max``, else the smallest above it, plus the window's overlap (the ``window`` that
+release's plan report showed). A model that relied on that declares that window as its fixed one:
+
+.. code-block:: cpp
+
+    // a model exported for 512 samples per inference
+    spec.window(512, 512, 0);   // anira_tensor_spec_set_window(spec, 512, 512, 0)
+                                // in the model file: "window": {"min": 512, "max": 512}
+
+A model whose audio input is flexible and whose latent output runs at ``time_ratio(1, 2048)`` has
+the anchor hops 2048, 4096, ...: it runs 2048 per inference under every block, and a call of a block
+of 3000 holds up to 4096.
 
 .. _usage-fractional-blocks:
 
@@ -92,14 +207,14 @@ Fractional blocks
 A model with no stream at the host rate (a control-rate model whose streams move one frame per 2048
 audio samples) has an anchor whose block is a fraction of a sample. Anchor on a stream at the host
 rate whenever the model has one; the fractional block is for the model that has none. Its host may
-hold one block or vary it, as a plugin's does: a range of fractional blocks declares the step
-between two of its blocks, ``host_block_step``, since no grid of whole samples finds them (audio
-blocks of 1 to 512 samples are anchor blocks of 1/2048 to 1/4 on a grid of 1/2048: a range from 64
-audio samples has the smallest block 1/32, yet 65/2048 occurs).
+hold one block or vary it, as a plugin's does: a range of fractional blocks declares its quantum,
+``host_block_quantum``, the finest step its blocks take (audio blocks of 1 to 512 samples are
+anchor blocks of 1/2048 to 1/4 on the quantum 1/2048: a range from 64 audio samples has the
+smallest block 1/32, yet 65/2048 occurs).
 
 .. code-block:: cpp
 
-    // audio blocks of 1 to max_block samples at sample_rate, a step of one audio sample
+    // audio blocks of 1 to max_block samples at sample_rate, a quantum of one audio sample
     const double sample = 1 / 2048.0;
     contract.hard_host_blocks(sample, max_block * sample, sample_rate * sample, sample);
     // or one block the host holds: contract.hard_host_blocks(block * sample, block * sample, ...)
@@ -120,34 +235,38 @@ computed for the sample arriving on the last call of its accumulation. ``ceil`` 
 refused with ``ANIRA_ERROR_INVALID_ARGUMENT`` before anything moves; a pop within the bound that
 the stream cannot cover returns ``ANIRA_MISSED``.
 
-Which blocks a range counts:
+Which blocks a range counts: its two ends, as they are, and every multiple of its quantum between
+them (the multiples rule of a tensor's window quantum), on every path alike: the worker's latency
+and inference slots, the inline load and its verdict, hybrid's delay and verdict, ``auto``'s time
+rule.
 
-- **No step** (``host_block_step`` 0, the default): today's grids. The blocks between the two ends
-  are whole samples of the finest stream (the stream of the largest hop), and the worker's latency
-  counts every such block from one sample up to the largest, whatever the smallest is. A range of
-  fractional blocks without a step counts its two ends and the whole samples between them only.
-- **A declared step**: the two ends, as they are, and every block ``host_block_min + k *
-  host_block_step`` between them, on every path alike: the worker's latency and inference slots,
-  the inline load and its verdict, hybrid's delay and verdict, ``auto``'s time rule. Where the
-  anchor is the finest stream, a step of one sample over a range from one sample gives the figures
-  of no step; from a larger smallest block the worker's latency counts from that block, and may be
-  lower.
+- **A declared quantum** (``host_block_quantum``): its multiples. The ends need not be multiples:
+  a quantum of 64 over 32 to 64 is the blocks 32 and 64 (40 is 32, 40 and 64), and a quantum at or
+  above ``host_block_max``, of any size, leaves the two ends alone.
+- **No quantum** (0, the default): one anchor element, or ``host_block_min`` where that is smaller.
+  A range of whole samples counts every whole sample from its smallest block; a range from 1/32 of a
+  frame counts the multiples of 1/32, and its prepare logs one Warning naming the step it assumed
+  and ``host_block_quantum``. Streams faster than the anchor add no blocks: anchor on the stream at
+  the host rate, or declare the quantum.
 
-What the latency guarantees is the same with or without a step. Inline, a varying sequence of the
-range's blocks never misses (:ref:`usage-execution`). Under worker execution the latency covers
-each block of the range held from call to call; a sequence that varies the block can need more,
-a hop completed late by a short block and needed soon after (`#228
-<https://github.com/anira-project/anira/issues/228>`_, which a fractional range shares).
+The default has a limit anira cannot see, since the host's rate is in neither the model nor the
+contract: a host whose blocks are finer than a fractional minimum (the 64-sample host above, whose
+range starts at 1/32 yet passes 65/2048) is under-counted. Such a host declares its quantum.
 
-The step is in anchor elements, finite, above 0 and at most the range's width
-(``ANIRA_ERROR_INVALID_ARGUMENT`` from the setter, ``ANIRA_ERROR_JSON`` from a contract file,
-``ANIRA_ERROR_CONFIG`` at prepare for a range patched narrower since, or for blocks and a step
-without a common denominator of at most 2^31 per hop); a fixed block, and two ends a relative 1e-6
-apart, ignore it.
+What the latency guarantees is the same with or without a quantum: every sequence of the range's
+blocks, under a host that calls the blocks of one device period back to back as under one that
+paces them (:ref:`latency-sequences`); inline, at the adaptation alone (:ref:`usage-execution`).
 
-A flexible window under a fractional block gets the smallest anchor hop the windows and time ratios
-allow: a latent input ``[1, unbounded]`` under 0.25 runs on one frame every fourth call, and an
-output at ``time_ratio(2, 1)`` beside it gets a window of 2.
+The quantum is in anchor elements, finite and above 0 (``ANIRA_ERROR_INVALID_ARGUMENT`` from the
+setter, ``ANIRA_ERROR_JSON`` from a contract file), whatever the blocks; prepare refuses blocks
+and a quantum, declared or the default, without a common denominator of at most 2^31 per hop, a
+block or quantum too small to represent (below about 1e-6 of a hop), and a range whose largest
+block is too large to count on that grid (``ANIRA_ERROR_CONFIG``). A fixed block, and two ends a
+relative 1e-6 apart, ignore it.
+
+A flexible window under a fractional block runs the windows its calls allow, as under any block: a
+latent input ``[1, unbounded]`` under 0.25 runs on one frame every fourth call, the one element a
+call can hold, and an output at ``time_ratio(2, 1)`` beside it gets a window of 2.
 
 .. _usage-budget-warmup:
 
@@ -168,7 +287,7 @@ four inferences; under an explicit budget the timings are only reported.
 - **The budget** (``anira::Hard::budget``, an ``anira::Budget``) is measured by default
   (``anira::Budget{}``, ``Budget::measured()``, ``ANIRA_BUDGET_MEASURED``, a fresh C contract's). A
   ``std::chrono`` duration is an explicit budget (``ANIRA_BUDGET_EXPLICIT``): the worst-case time per
-  inference at the pinned window. ``budget.kind()`` / ``budget.value()`` read it back. An inference
+  inference at the window in use. ``budget.kind()`` / ``budget.value()`` read it back. An inference
   that exceeds the budget produces a dropout.
 - **The pass** runs at ``prepare``, once the session is sized (for the explicit budget, or for one
   clock step under a measured one) and the registered engines and the processor are prepared:
@@ -188,25 +307,32 @@ four inferences; under an explicit budget the timings are only reported.
   ``NONE`` or ``FIXED`` 0 is ``ANIRA_ERROR_CONFIG``.
 - **Per plan, the worst case:** under a measured budget every plan row takes its own figure
   (``anira_plan_info.budget_ms``, unrounded, without a margin) and the session runs the slowest
-  plan's. The session is then sized again for it, which starts the stream over, so nothing of the
-  pass reaches the stream or the declared state; when that changes the entry count, the registered
-  engines and the processor are unprepared and prepared again with the final record.
+  plan's; where the calls vary in length, an estimate at or above every plan's at each window
+  (:ref:`usage-flexible-windows`). The session is then sized again for it, which starts the
+  stream over, so nothing of the pass reaches the stream or the declared state; when that changes
+  the entry count, the registered engines and the processor are unprepared and prepared again with
+  the final record.
 - A measured latency depends on the machine and its load at the prepare; an explicit budget gives a
   reproducible one. A model too slow for the stream is not refused: the session is sized for one
   host block's burst, the stream misses blocks under the miss policy, and the plan's real-time
-  verdict says so (:ref:`usage-plan-report`).
-- The pass needs an inference thread in its loop, unless the handler runs inline (its pass runs
-  on the preparing thread, :ref:`usage-execution`): a context without a pool needs a host thread in
-  ``anira_inference_thread_run_loop`` (on the web, ``await context.ready()`` first), else
-  ``ANIRA_ERROR_INVALID_STATE``, as for an inference of the pass not complete within 10 s (a hang
-  guard). An inference of the pass that fails fails the prepare with ``ANIRA_ERROR_ENGINE`` naming
-  the plan. A Hard prepare never returns ``ANIRA_ERROR_BUDGET`` (the Async contract's). Apart from
-  the pass, every executor of a built-in engine runs one inference over its own scratch when it is
-  made (at load, or at an exclusive handler's prepare).
+  verdict says so (:ref:`usage-plan-report`). The one exception is an inline execution of a
+  flexible window whose calls cannot fit their period (:ref:`usage-flexible-windows`).
+- The pass needs an inference thread in its loop, unless the handler runs inline (its pass runs on
+  the preparing thread, :ref:`usage-execution`): a context without inference threads of its own
+  needs a host thread in ``anira_inference_thread_run_loop`` (on the web, ``await context.ready()``
+  first), else ``ANIRA_ERROR_INVALID_STATE``, as for an inference of the pass not complete within 10
+  s (a hang guard). An inference of the pass that fails fails the prepare with
+  ``ANIRA_ERROR_ENGINE`` naming the plan. anira's prepare never answers ``ANIRA_ERROR_DEADLINE`` (an
+  Async job's error, :ref:`usage-async`) for a slow model. Apart from the pass, every executor of a
+  built-in engine warms up over its own scratch when it is made (at load, or at an exclusive
+  handler's prepare): one inference at the template's extents (two for LibTorch, whose graph
+  executor profiles a method's first call and optimises at its second), and one more at the smallest
+  extents for a model whose calls vary in length, which also checks at load that the model runs them
+  (a static export fails the load there).
 
 **The model's figure.** The inference time belongs to the model: the core keeps what every pass
 measured, under either budget kind, keyed like its pool of loaded models (the engine, the provider
-and its options, the model, its entry, its tensors at the pinned window, its instances), except that
+and its options, the model, its entry, its tensors at their windows, its instances), except that
 a model given as bytes counts by a content hash of its bytes (two plugin instances borrowing one
 embedded model are one model) and a registered engine by its id (``anira.v2.custom`` by its engine
 object), plus the
@@ -245,7 +371,7 @@ Where inference runs
     pinned.execution = ANIRA_EXECUTION_WORKER;  // on the inference threads, whatever is promised
 
     anira::Hard shared{.host_block_min = 2048, .host_block_max = 2048, .host_rate = 48000};
-    shared.execution = ANIRA_EXECUTION_HYBRID;  // inline, a call's hops shared with the inference threads
+    shared.execution = ANIRA_EXECUTION_HYBRID;  // inline, a call's inferences shared with the inference threads
 
 The **execution** (``execution``, ``hard_execution``; ``"execution"`` in the file,
 ``anira_contract_hard_set_execution``) says where a handler's inferences run. It is the handler's,
@@ -268,8 +394,8 @@ real-time safety, a handler that says nothing runs worker.
   samples). A block is delivered by the call that asks for it, so a varying block sequence never
   misses. The success path never waits and reads no clock; an inference that takes too long is the
   host's overrun, which anira does not see.
-- ``ANIRA_EXECUTION_HYBRID`` (``"hybrid"``): inline, with a call that completes several hops
-  sharing its inferences with the inference threads (below). Never chosen by ``auto``; natively
+- ``ANIRA_EXECUTION_HYBRID`` (``"hybrid"``): inline, with a call that runs several inferences
+  sharing them with the inference threads (below). Never chosen by ``auto``; natively
   only.
 - ``ANIRA_EXECUTION_AUTO`` (``"auto"``, the default): the prepare chooses inline where every engine
   and hook promised real-time safety and every plan fits the host's callback, else worker
@@ -278,18 +404,20 @@ real-time safety, a handler that says nothing runs worker.
 
 What inline needs and changes:
 
-- **No inference thread.** A context without a pool streams an inline handler; its prepare runs
-  the warm-up pass on the thread that calls ``prepare``, on the handler's own executor, the
-  processor's hooks included, and that figure stands in for the driver thread's. A prepare of
-  inline handlers alone starts no inference thread. The ``_wait`` twins of an inline handler wait for
-  nothing: they deliver the call's block at once, with or without an inference thread.
+- **No inference thread.** A context without inference threads of its own streams an inline handler;
+  its prepare runs the warm-up pass on the thread that calls ``prepare``, on the handler's own
+  executor, the processor's hooks included, and that figure stands in for the driver thread's. A
+  prepare of inline handlers alone starts no inference thread. The ``_wait`` twins of an inline
+  handler wait for nothing: they deliver the call's block at once, with or without an inference
+  thread.
 - **The promises.** The processor's ``before_inference`` and ``after_inference`` run on the driver
   thread, so a filled one needs its bit in ``realtime_phases`` (``ANIRA_ERROR_CONFIG`` naming the
   phase otherwise). The engine runs on the host's thread: one that does not set
   ``ANIRA_ENGINE_FLAG_REALTIME_SAFE`` (no built-in engine does) still runs inline when the
   contract forces it, with one Warning naming its plans at ``prepare`` and when an added variant
   brings such plans (``anira_handler_add_variant``), and its calls run outside RealtimeSanitizer's
-  scope (:ref:`engines-flags`).
+  scope (:ref:`engines-flags`); a flexible window's plans are dropped or refused instead
+  (:ref:`usage-flexible-windows`).
 - **An executor of the handler's own.** The engine builds one for the handler
   (``ANIRA_PREPARE_OWN_EXECUTOR``) over a load without shared slots, so a worker and an
   inline handler of one stateless model load it twice. A stateless inline handler's engine is never
@@ -331,32 +459,36 @@ on the host's callback).
 
 .. _usage-hybrid:
 
-**Hybrid execution.** ``ANIRA_EXECUTION_HYBRID`` is inline for a call that completes one hop, and
-shares a call that completes several (a block of 2048 over a hop of 512 completes four) between the
-driver thread and the inference threads:
+**Hybrid execution.** ``ANIRA_EXECUTION_HYBRID`` is inline for a call that runs one inference, and
+shares a call that runs several (a block of 2048 over a hop of 512 completes four hops; where the
+calls vary in length a call runs its windows, :ref:`usage-flexible-windows`) between the driver
+thread and the inference threads:
 
 - **The call.** Every ``pre_process`` of the call runs first, as under inline. Then every chunk but
-  the first is offered to the inference threads, in the queue's order behind other handlers' jobs
-  (no precedence), and the driver thread claims the call's chunks in order and runs each one no
-  inference thread has taken on the handler's own executor. An inference thread takes an offered
-  chunk only if it can start at once: a shared slot of the plan's model is free and no job waits
-  for one; otherwise it leaves the chunk to the driver thread. With every inference thread busy, a
-  call is inline's work, and the driver thread runs all of it without a look at the clock: a
-  model that fits the host's callback only with the inference threads' help then overruns it, as a
-  forced inline handler of that model would (the price of a busy pool; nothing caps the call at the
-  driver ratio's share).
+  the first is offered to the inference threads on the session's ring of the run list, where they
+  take it in the run list's order of priority and deadline among other handlers' chunks
+  (:ref:`usage-contract-options`, ``scheduling``; an offer is due at the call's start plus the
+  call's own share of the driver ratio, :ref:`latency-deadline`), and the driver thread claims the
+  call's chunks in order and runs each one no inference thread has taken on the handler's own
+  executor. An inference thread takes an offered chunk only if it can start at once, having
+  claimed a free shared slot of the plan's model; otherwise it leaves the chunk to the driver
+  thread. At the end of the call the driver thread takes back the offers no inference thread
+  claimed, so no offer outlives its call. With every inference thread busy, a call is inline's
+  work, and the driver thread runs all of it: a model that fits the host's callback only with the
+  inference threads' help then overruns it, as a forced inline handler of that model would (the
+  price of busy inference threads; nothing caps the call at the driver ratio's share).
 - **The pooled model.** The plan runs on the model's ordinary load, a worker handler's, with its
   shared slots, and the engine builds one executor of its own beside them for the driver thread
   (``ANIRA_PREPARE_OWN_EXECUTOR``): a worker and a hybrid handler of one stateless model load
   it once. The engine's calls on its own executor and on the shared slots of one handler run at once
   (:ref:`engines-flags`).
 - **The latency** is sized as a worker's (:doc:`../latency`) from the plan's figure, with the
-  driver thread as one more parallel inference, ``k = 1 + min(shared slots, pool threads)``
+  driver thread as one more parallel inference, ``k = 1 + min(shared slots, inference threads)``
   (``rt_parallel``), and the driver ratio as its wait share (0.5 when left to the execution). Each
   inference counts the figure, and a call once an idle inference thread's worst pickup, as a
   worker's does (:ref:`usage-pickup-margin`): the backoff schedule's longest sleep (0.1 ms; on
   Windows 0.5 ms, most of its timer's lateness counted) under the context's
-  ``ANIRA_WAIT_SPIN_BACKOFF``, one wake from the queue's semaphore (0.1 ms) under
+  ``ANIRA_WAIT_SPIN_BACKOFF``, one wake from the thread group's semaphore (0.1 ms) under
   ``ANIRA_WAIT_BLOCKING``; the rest of a platform's lateness of a sleep (macOS's) is not in it.
   Where a call's batch fits the ratio's
   share of the call, the latency is inline's and every chunk is collected in its own call;
@@ -368,17 +500,20 @@ driver thread and the inference threads:
 - **The wait.** After its own share, a call whose block is not deliverable waits for the oldest
   chunk in flight by the contract's ``driver_wait``, until its start plus ``driver_ratio`` times its
   block's period, and only until the block is deliverable; chunks it does not need are collected by
-  later calls. A chunk not done by then is a miss (``on_miss``, ``ANIRA_MISSED``, not recorded in
+  later calls, except over a range whose calls collect what they submit, where it waits for its own
+  chunks too, to the same deadline (:ref:`usage-wait`). A chunk not done by then is a miss
+  (``on_miss``, ``ANIRA_MISSED``, not recorded in
   ``rt_error``), which with the latency sized as above only contention makes: an inference thread
-  preempted, every slot busy. A hybrid call may read the clock (an inline one never does): at its
-  start when a wait can come (it requests a Streamed output, and a chunk of an earlier call is in
-  flight or the call shares its chunks), and in its wait, which runs outside RealtimeSanitizer's
-  scope. At a driver ratio of 0 it never waits. A call that requests no Streamed output never waits
-  in an ordinary entry; the chunks the inference threads took are collected by later calls, with
-  the Static outputs they capture. The ``_wait`` twins wait by the host's timeout instead of the
-  ratio's deadline (a finite one by the block rule, ``ANIRA_WAIT_FOREVER`` for every chunk in
-  flight).
-- **The threads.** Offering chunks wakes an inference thread asleep on the queue's semaphore under
+  preempted, every slot busy. A hybrid call may read the clock (an inline one never does): once to
+  date its offers and start its wait, at its start when a wait can come (it requests a Streamed
+  output, and a chunk of an earlier call is in flight or the call shares its chunks), else when it
+  offers its first chunk, and then in its wait, which runs outside RealtimeSanitizer's scope; a
+  call that offers nothing and waits for nothing reads none. At a driver ratio of 0 it never
+  waits. A call that requests no Streamed output never waits in an ordinary entry; the chunks the
+  inference threads took are collected by later calls, with the Static outputs they capture. The
+  ``_wait`` twins wait by the host's timeout instead of the ratio's deadline (a finite one by the
+  block rule, ``ANIRA_WAIT_FOREVER`` for every chunk in flight).
+- **The threads.** Offering chunks wakes an inference thread asleep on its group's semaphore under
   ``ANIRA_WAIT_BLOCKING``, the context's default natively: the call then posts that semaphore, a
   system call on the host's thread, as every worker submission does (``ANIRA_WAIT_SPIN_BACKOFF``
   posts nothing, :doc:`context`). The inference threads run at real-time priority (Linux: FIFO
@@ -388,8 +523,8 @@ driver thread and the inference threads:
 - **The verdict** is the worse of two: a worker's of ``k`` parallel inferences, ``rt_factor / k``
   against 0.75 and 1 (``NOT_REALTIME``: even ``k`` executors cannot keep up, the stream misses), and
   the inline verdict of the driver thread's share against the driver ratio: the largest share of a
-  host block's period its ``ceil(c / k)`` inferences of a call of ``c`` hops and the pickup margin
-  once take, the inferences at the figure, over every block the contract allows
+  host block's period its ``ceil(c / k)`` inferences of a call of ``c`` hops (where the calls vary
+  in length, ``c`` windows) and the pickup margin once take, the inferences at the figure, over every block the contract allows
   (comfortable below the ratio, marginal below 1, else the host's callback overruns). Over hop 512 at 48 kHz, blocks of 2048 and ``k = 4`` at the default ratio: a 5 ms
   inference is comfortable (share 0.12), a 30 ms one marginal (share 0.71, above the ratio, though
   its four parallel inferences keep up). The measurement record prints both loads, the largest
@@ -399,12 +534,13 @@ driver thread and the inference threads:
   (they run on the driver thread, and on the inference threads at the same time), and an engine
   without ``ANIRA_ENGINE_FLAG_REALTIME_SAFE`` runs with the Warning.
 - **The resolution.** A stateful model (``ANIRA_MODEL_STATEFUL`` or a declared State pair), a host
-  block range in which no call completes two hops (``host_block_max`` at most one hop), and a context
-  that starts no inference threads of its own resolve a forced hybrid to inline, with an Info
-  record naming why. On WebAssembly ``prepare`` refuses it (``ANIRA_ERROR_NOT_SUPPORTED``).
-- **A removal** (``anira_handler_remove_variant``) waits, as for the variant's chunks in flight,
-  for every chunk of the variant still offered in the inference queue: with every inference thread
-  busy it returns once they take the offers, which they let go at once.
+  block range in which no call runs two inferences (``host_block_max`` at most one hop, or where
+  the calls vary in length one window: a flexible window from 1 runs every block of a range up to
+  its largest as one), and a context that starts no inference threads of its own resolve a forced
+  hybrid to inline, with an Info record naming why. On WebAssembly ``prepare`` refuses it (``ANIRA_ERROR_NOT_SUPPORTED``).
+- **A removal** (``anira_handler_remove_variant``) waits for the variant's chunks in flight and for
+  the call that runs; no offer of the variant is left behind that call, which took back every
+  offer no inference thread claimed.
 
 **What auto chooses.** ``ANIRA_EXECUTION_AUTO`` takes inline where it is safe on the host's thread
 and fits its callback, worker everywhere else; it never refuses, and one Info record says what it
@@ -430,9 +566,9 @@ chose and why (:doc:`../logging`).
 - **The whole block range counts,** ``host_block_min`` included: the inline load is the largest
   share of a block's period the inferences that block completes take, over every block from
   ``host_block_min`` to ``host_block_max``. The blocks of a range are those the worker's latency
-  counts: the declared ``host_block_step``'s (:ref:`usage-fractional-blocks`), else whole samples,
-  of the stream with the largest hop where the streams differ; the two ends count as the blocks
-  they are, a fractional one included. A range from 1 sample makes it the
+  counts: the multiples of its quantum, the declared ``host_block_quantum`` or the default
+  (:ref:`usage-fractional-blocks`); the two ends count as the blocks they are, a fractional one
+  included. A range from 1 sample makes it the
   inference time over one sample's period, the inference time times the host rate, whatever the hop:
   at 48 kHz auto takes inline for a model below 10.4 µs at the default ratio, and an inline plan of
   20.8 µs or more is not real-time. Over hop 512 at 48 kHz and a 5 ms budget a fixed block of 512 is
@@ -517,8 +653,8 @@ policy without a function is ``ANIRA_ERROR_CONFIG`` at prepare, and a contract f
 
 .. _usage-contract-options:
 
-Driver ratio, ring dtypes, latencies, variant state, host domains, edge cost
-----------------------------------------------------------------------------
+Driver ratio, ring dtypes, latencies, variant state, host domains, edge cost, scheduling
+----------------------------------------------------------------------------------------
 
 .. code-block:: cpp
 
@@ -527,6 +663,7 @@ Driver ratio, ring dtypes, latencies, variant state, host domains, edge cost
     hard.latencies = {{"audio_out", 4096}};                // the reported latency of this output
     hard.variant_state = ANIRA_VARIANT_STATE_KEEP;         // a switch to another variant keeps the state
     hard.edge_cost = ANIRA_EDGE_COPY;                      // no plan that crosses a domain
+    hard.scheduling = {.policy = ANIRA_SCHEDULING_REALTIME, .value = 60};  // below another handler's 80
     contract.host_domain("audio_in", ANIRA_DOMAIN_HOST);   // where the host end lives (both kinds)
 
 - **Driver ratio** (``driver_ratio``, ``hard_driver_ratio``; ``"driver_ratio"`` in the file): the
@@ -535,13 +672,14 @@ Driver ratio, ring dtypes, latencies, variant state, host domains, edge cost
   no key), is resolved by the prepare: to 0 under worker execution, to 0.5 under inline execution
   (:ref:`usage-execution`), where nothing waits and the ratio is the share of a block's period the
   inferences may take, and to 0.5 under hybrid execution, where it is the driver thread's wait and
-  the latency's wait share (:ref:`usage-hybrid`). ``get_driver_ratio()``
+  the latency's wait share (:ref:`hybrid execution <usage-hybrid>`). ``get_driver_ratio()``
   (``anira_handler_get_driver_ratio``) answers what the prepare resolved, the contract's getter what
   was set. Above 0 a worker handler's ordinary ``process`` and ``pop_data`` wait for a requested Streamed block up
   to that share of the call's own block's period, and the latency counts on that wait
   (:ref:`usage-ratio-wait`, :doc:`../latency`); a push, and a call that requests no Streamed output,
   never waits. The ratio is each handler's own: handlers that share a driver thread add up. A
-  wait is for the call's own block alone, from the start of the call, by the contract's
+  wait is for the call's own block alone (over a range whose calls collect what they submit, also
+  for the inferences in flight, :ref:`usage-wait`), from the start of the call, by the contract's
   ``driver_wait`` (below). It replaces the alpha's ``wait_ratio`` and is the 2.x
   ``blocking_ratio``.
 - **Driver wait** (``driver_wait``, ``hard_driver_wait``; ``"driver_wait"`` in the file:
@@ -588,12 +726,132 @@ Driver ratio, ring dtypes, latencies, variant state, host domains, edge cost
   the eligible plans alone; with none left prepare throws ``ANIRA_ERROR_EDGE_UNREACHABLE``. The
   session is then made again over the remaining plans, so no model loads twice (an exclusive
   session's own executor is made, and warmed up, a second time).
+- **Scheduling** (``scheduling``, both kinds; ``contract.scheduling(...)``, C
+  ``anira_contract_set_scheduling`` / ``anira_contract_scheduling``; a top-level ``"scheduling"`` in
+  the file: ``{"policy": "realtime", "priority": 60}``, ``{"policy": "normal", "nice": 0}`` or
+  ``{"policy": "auto"}``): the handler's scheduling class and its value, the order in which the
+  inference threads take the chunks of the handlers of a process. ``ANIRA_SCHEDULING_REALTIME``
+  with a priority from 1 to 99, the higher first and, within one priority, the chunk due first (a
+  Hard chunk is due when the driver thread will collect it, :ref:`latency-deadline`);
+  ``ANIRA_SCHEDULING_NORMAL`` with a nice value from -20 to 19, an Async contract's only: a Hard
+  handler is always realtime, and a Hard contract refuses it with ``ANIRA_ERROR_CONFIG`` (in C, in
+  the file and through both wrappers). ``ANIRA_SCHEDULING_AUTO`` with 0, the default, resolves once,
+  at prepare, from the contract alone: a Hard handler runs at REALTIME 80, so two Hard handlers may
+  differ (a main effect at 80, a meter at 60). One Info record of the prepare names the pair, and
+  ``get_scheduling()`` (``anira_handler_get_scheduling``) answers it once the handler is prepared,
+  AUTO and 0 before, as ``get_execution()`` does. The numbers order anira's own work only; neither
+  reaches the kernel, and the inference threads' OS priority is the context's thread policy
+  (:doc:`context`). A priority outside 1 to 99, a nice value outside -20 to 19 or a value other
+  than 0 under AUTO is ``ANIRA_ERROR_INVALID_ARGUMENT`` (``ANIRA_ERROR_JSON`` in a file), and a
+  refusal leaves the pair as it was. The run list orders by them (:doc:`../architecture`): of the
+  handlers whose next chunk may start now, an inference thread takes the highest priority's first,
+  within one priority the chunk due first, and handlers equal in both in turn. Under overload a
+  higher-priority handler goes first, and a hop-64 handler's chunks that are due first are taken
+  before a hop-4096 handler's pushed earlier; a running chunk is never interrupted. The whole order,
+  its differences from ``SCHED_FIFO`` and what it does under overload are on :doc:`../scheduling`.
 
 .. _usage-async:
 
 Async
 -----
 
-``anira::Async`` holds an optional ``deadline``, ``on_late``, ``priority``, ``lanes``,
-``max_in_flight``, ``delivery`` and the ``edge_cost`` above: jobs without a real-time deadline, the
-offline posture. An Async contract is refused at prepare in this pre-release.
+An **Async** contract is for jobs without a real-time deadline, the offline posture: a host hands
+anira a whole job and collects it by its ticket. A job of a model without a Streamed tensor is one
+inference: its tensors are Buffer tensors (the whole tensor of the inference, a token sequence, an
+image, a clip), Static and State ones. A job of a model with a Streamed tensor is a whole stretch
+of the stream, an audio file through a streaming effect, cut into windows
+(:ref:`usage-async-windows`), or a part of the handler's stream that a continued job feeds
+(:ref:`usage-async-continued`). What a job is, what its tensors are, and how a host learns that one
+ended and closes its ticket is the jobs guide's (:doc:`jobs`); this section is the contract.
+
+.. code-block:: cpp
+
+    handler.prepare(anira::Async{});              // then handler.submit(inputs, outputs, ticket)
+
+A handler prepared under an Async contract loads its models apart from a Hard handler of the same
+model (an offline job never holds an instance a Hard latency was sized for); Async handlers of one
+model share their load. A prepare or a destroy of the handler ends every job outstanding, one with
+no window in flight (queued, or a Streamed job between two of its windows)
+``ANIRA_TICKET_CANCELLED`` without a wake, waits for the ones with a window in flight (``CANCELLED``
+too, their wakes before the call returns), and drops the ticket table: the tickets do not outlive
+the session (:ref:`usage-jobs`).
+
+.. code-block:: cpp
+
+    anira::Async async{
+        .deadline = std::chrono::milliseconds{40},   // per job, from its submit; none by default
+        .on_late = ANIRA_LATE_DROP,                  // cancel a job past its deadline
+        .parallel = 2,                               // at most two inferences at once
+    };
+    anira::ContractHandle contract(async);
+    anira::Async back = contract.async();            // every field read back, to mint again
+
+- **Deadline** (``deadline``; C ``anira_contract_async_set_deadline`` /
+  ``anira_contract_async_deadline``, milliseconds, a negative value for none; ``"deadline_ms"``):
+  the time a job has from its submit. ``std::nullopt``, the default, is none. A deadline above
+  9223372036854 ms (about 292 years: the range of a signed 64-bit count of nanoseconds, which the
+  read-back holds it in), a NaN or an infinite one is ``ANIRA_ERROR_INVALID_ARGUMENT``
+  (``ANIRA_ERROR_JSON`` in a contract file). A deadline also warms the handler's plans up at
+  prepare, and each plan row reports its verdict against it (:ref:`usage-job-warm-up`).
+- **Late policy** (``on_late``; ``"on_late"``: ``"finish"`` or ``"drop"``): ``ANIRA_LATE_FINISH``,
+  the default, runs a job past its deadline to its end and ends it ``ANIRA_TICKET_LATE``;
+  ``ANIRA_LATE_DROP`` cancels it at its first chunk boundary past the deadline
+  (``ANIRA_TICKET_CANCELLED`` with ``ANIRA_ERROR_DEADLINE``), and a job whose last window ends past
+  it ends ``LATE``; where the plan has a figure (the warm-up's, under a contract deadline) it also
+  cancels a job at admission, before its first window, when the figure says it cannot end in time.
+  The same under ``REALTIME`` and ``NORMAL`` (:ref:`usage-job-deadlines`).
+- **Scheduling class** (``scheduling``, as above; :doc:`../scheduling`): ``AUTO`` resolves an
+  Async contract to ``REALTIME`` 50 with a deadline and to ``NORMAL`` 0 without one. A
+  ``REALTIME`` handler's jobs run on the realtime threads beside the Hard handlers' chunks, the
+  higher priority first and, within one priority, the job due first (a job without a deadline
+  last), within the Hard reserve; a ``NORMAL`` handler's jobs run on the normal threads, shared
+  by the handlers' nice values, and a deadline orders nothing there. A handler's own jobs start
+  in submit order under both, and the class changes nothing of how a deadline judges a job:
+  ``LATE``, the late policy's cancel at a boundary and admission are the same under both.
+- **Parallel** (``parallel``; ``"parallel"``): the most inferences of the handler that run at once.
+  0, the default, is auto: the instance count of the load the handler runs on, so a stateless job's
+  chunks fill every instance; a stateful handler runs one at a time. A value below auto leaves
+  threads to everything else, an offline render beside a stream. On the threads that serve
+  ``REALTIME`` work the Hard reserve bounds every Async handler's inferences together as well
+  (:ref:`scheduling-reserve`).
+- **Max tickets** (``max_tickets``; ``"max_tickets"``): the most tickets the handler holds open,
+  from a job's submit to its ticket's close; a submit beyond it is ``ANIRA_ERROR_CAPACITY``. 0, the
+  default, is auto: ``parallel + 1`` under a deadline, 64 without.
+- **Window max** (``window_max``; C ``anira_contract_async_set_window_max`` /
+  ``anira_contract_async_window_max``; ``"window_max"``): the host's limit on one inference of a
+  job, what it can hold in memory, in Time-axis elements of the model's anchor tensor
+  (:ref:`usage-instances`), from 1 to 2^53 - 1 (9007199254740991, which every read-back holds
+  exactly, TypeScript's included). ``std::nullopt``, the default, is no limit (the C value
+  ``ANIRA_UNBOUNDED``, ``"unbounded"`` in a file). A maximum only: the smallest window is the
+  model's ``window_min``. Three limits meet in one inference: the model's in the tensor's window
+  (:ref:`usage-windows`), the engine's, and the host's here; the effective window of one inference
+  is the job's extent clamped to ``[window_min, min(the spec's window_max, this)]`` on the window
+  quantum's grid. A Streamed job longer than that is cut into windows of at most that size (a
+  10-minute file through a model with a 1 s cap runs as windows of at most 1 s); a Buffer job above
+  it is refused. A limit of 0 or below, or above the bound, is ``ANIRA_ERROR_INVALID_ARGUMENT``
+  (``ANIRA_ERROR_JSON`` in a contract file).
+- **Host block max** (``host_block_max``; C ``anira_contract_async_set_host_block_max`` /
+  ``anira_contract_async_host_block_max``; ``"host_block_max"``): the longest continued job the
+  host feeds its stream with, in anchor elements, from 1 to 2^53 - 1, which the stream's ring
+  holds beside ``2 * parallel + 2`` of the anchor's largest hops (:ref:`usage-async-continued`).
+  ``std::nullopt``, the default, declares none (the C value 0, a key left out in a file): a
+  continued job then holds up to ``2 * parallel + 1`` hops. The C setter refuses a negative value
+  and one above 2^53 - 1 (``ANIRA_ERROR_INVALID_ARGUMENT``); C++ and TypeScript refuse a value not
+  above 0 as well (none has one spelling there), and a file refuses 0 too (none is the key
+  left out there), each with ``ANIRA_ERROR_JSON``.
+  Prepare refuses one where the handler has no ring to size (no Streamed input anchor, an
+  unbounded effective window, the edge cost ``ANIRA_EDGE_ZERO_COPY``) and one at which the ring
+  passes the address space (``ANIRA_ERROR_CONFIG``).
+- **Edge cost** (``edge_cost``), as above.
+
+``parallel``, ``max_tickets`` and the late policy are one C call,
+``anira_contract_async_set_policy(contract, on_late, parallel, max_tickets)``, read back by
+``anira_contract_async_policy(contract, &on_late, &parallel, &max_tickets)``; an auto value reads
+0, as stored, and the prepare resolves it. ``contract.async()`` reads an Async handle back into
+the aggregate, a loaded contract file's alike (the deadline rounded to the nanosecond, a negative
+one and an unbounded ``window_max`` as ``std::nullopt``), and minting it gives an equal contract; a
+Hard handle throws ``ANIRA_ERROR_WRONG_CONTRACT``, as the Async getters answer on a Hard contract.
+On the web ``ContractHandle.async(anira, {deadlineMs, onLate, parallel, maxTickets, windowMax,
+hostBlockMax, edgeCost})`` builds one (``asyncWindowMax`` patches the limit and
+``asyncHostBlockMax`` the block maximum, ``undefined`` restoring none) and ``contract.async()``
+reads it back into those options.

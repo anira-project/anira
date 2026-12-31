@@ -79,7 +79,7 @@ C entry beside it (:doc:`../usage/models`, :doc:`../usage/contracts`).
        n inferences per instance when the model loaded; 3.x runs n per plan at prepare, through
        the session on the inference threads, and times them (the warm-up pass,
        :ref:`usage-budget-warmup`; the default is ``ANIRA_WARMUP_UNTIL_STABLE``). Every executor
-       still runs one inference when it is made.
+       still warms up when it is made (one inference; LibTorch's two).
    * - ``anira::InferenceConfig::blocking_ratio``
      - ``hard.driver_ratio`` (``anira_contract_hard_set_driver_ratio``), one-to-one from 0 to 1; a
        ratio above 1 is clamped to 1 with a Warning. The ordinary ``process`` and ``pop_data``
@@ -90,9 +90,12 @@ C entry beside it (:doc:`../usage/models`, :doc:`../usage/contracts`).
    * - ``anira::InferenceConfig::num_parallel_processors``
      - ``cfg.max_instances(n)`` (``anira_model_config_set_max_instances``).
    * - ``anira::ContextConfig::m_num_threads`` / ``m_wait_strategy``
-     - ``context.threads(num_threads, wait)`` (``anira_context_config_set_threads``);
-       ``ANIRA_THREADS_AUTO`` is the 2.x default, ``0`` means the host brings its own threads. The
-       strategy is how an idle inference thread waits for work, as in 2.x.
+     - ``context.realtime_threads(num_threads).realtime_idle_wait(wait)``
+       (``anira_context_config_set_realtime_threads``, ``_set_realtime_idle_wait``): 2.x's one
+       pool is 3.x's realtime threads, which run every Hard handler's work
+       (:ref:`usage-thread-groups`). ``ANIRA_THREADS_AUTO`` is the 2.x default, ``0`` means the
+       host brings its own threads. The strategy is how an idle inference thread waits for work,
+       as in 2.x.
    * - ``anira::LogConfig`` (``level``, ``drain``, ``queue_capacity``, ``drain_interval_ms``)
      - ``context.log_level`` / ``log_drain`` / ``log_queue_capacity``
        (``anira_context_config_set_log_level`` / ``set_log_drain`` /
@@ -101,8 +104,13 @@ C entry beside it (:doc:`../usage/models`, :doc:`../usage/contracts`).
    * - ``anira::HostConfig{buffer_size, sample_rate}``
      - ``hard.host_block_min``, ``host_block_max``, ``host_rate`` (``anira_contract_create_hard``) or
        ``contract.hard_host_blocks(host_block_min, host_block_max, host_rate)``
-       (``anira_contract_hard_set_host_blocks``); ``allow_smaller_buffers`` is ``host_block_min = 1``
-       against ``host_block_min == host_block_max``. The blocks are doubles, so a fractional
+       (``anira_contract_hard_set_host_blocks``); ``allow_smaller_buffers`` is a range from the
+       smallest block the host passes (``host_block_min = 1`` for a host at the anchor's rate)
+       against ``host_block_min == host_block_max``. 2.x counted every whole sample of its finest
+       stream from one; 3.x counts the range's quantum from ``host_block_min``, so a model whose
+       finest stream is faster than the anchor declares one of its samples as both
+       (``host_block_min = host_block_quantum = 1 / 2048.0`` for audio beside a control-rate
+       anchor, what ``compat/v2.hpp`` translates the flag to). The blocks are doubles, so a fractional
        ``buffer_size`` (the ``samplesPerBlock / 2048.f`` idiom of a control-rate model) is a
        fractional block: ``contract.hard_host_blocks(samples_per_block / 2048.0, ...)``.
    * - ``anira::HostConfig{tensor_index, tensor_is_input}`` (the reference stream)
@@ -174,7 +182,7 @@ key path in ``anira_error::message``.
    * - 2.x key
      - 3.x
    * - ``context_config.num_threads``, ``wait_strategy``
-     - The context file's ``num_threads`` and ``wait_strategy``.
+     - The context file's ``realtime_threads`` and ``realtime_idle_wait``.
    * - ``context_config.log`` (or the pre-2.3 bare ``log_level``)
      - The context file's ``log`` block; the bare key is accepted on this path only.
    * - ``model_data[].model_path``, ``inference_backend``

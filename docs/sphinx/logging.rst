@@ -92,8 +92,10 @@ The reason comes first and the place second, so the reason survives truncation:
 cut at the end; the record is 520 bytes on every target, so it lives on the stack, in a struct or in a
 WebAssembly allocation of ``anira_sizeof(ANIRA_STRUCT_ERROR)``.
 
-``ANIRA_ERROR_INTERNAL`` is a bug in anira, an exception the firewall could not classify: the one
+``ANIRA_ERROR_INTERNAL`` is a bug in anira, an exception the firewall could not classify: a
 returned failure anira also logs, once, at Error, with the entry's name. Report it with the log line.
+The other is a Promise from a JavaScript processor's ``prepare`` or ``init`` on the web, once per
+scope (:ref:`below <logging-js-promise>`).
 
 **The trace flag.** ``ANIRA_LOG_FLAG_TRACE_FAILURES`` (``context.log_flags(...)``,
 ``anira_context_config_set_log_flags``, the ``flags`` of ``anira_log_desc``) makes every failed status
@@ -133,17 +135,19 @@ Two statuses reach ``rt_error`` from elsewhere, each logged by its own latched r
 as a violation: ``ANIRA_ERROR_ENGINE`` from the inference thread (a failed inference, whose output is
 zeros), and ``ANIRA_ERROR_CAPACITY`` from the scheduler, for a hop it drops because every inference
 slot is busy (the entry still returns its own status, the hop is filled under the miss policy at its
-position, and the site "no free inference queue" logs one Warning per prepare). The same status
+position, and the site "no free inference slot" logs one Warning per prepare). The same status
 *returned* by an entry (no free ticket slot, a full ring) is back-pressure: the return value only.
+An inference passed over because its block was already missed (:doc:`latency`) records nothing on
+``rt_error``, since the miss was reported already; the site "inference passed over (its block
+already missed)" logs one Warning per prepare.
 ``ANIRA_ERROR_CONCURRENT_CALL`` depends on who returns it: a driver-thread entry that overlapped
 another one (two threads drive one handler) records it and logs it as a violation, like every other
 refusal; a selection entry that met another one inside the handler (``set_plan``, ``set_variant``,
 ``set_backend``) and a ``set_static_input`` that met another store of the same slot return it and
-record nothing: legal overlaps, the caller calls again. A
-chunk a queue of the core has no room for is recorded too (zeros at its position, logged once per prepare): a prepare reserves room for
-every chunk of its pool, so that takes an inference thread stalled inside its dequeue while the
-handler's other chunks go round, or a drain of another handler (its prepare or destroy) that has
-no memory to set the chunk aside or to requeue it.
+record nothing: legal overlaps, the caller calls again. A chunk its session's ring of the run list
+has no room for is recorded too (zeros at its position, one Error per prepare, "A chunk found no
+room on its session's ring of the run list!"): the ring holds the whole chunk pool, so only an
+anira bug gets there.
 
 **The latch.** A record is latched per handler and per kind of status: the first occurrence after
 ``prepare`` or ``reset`` is logged, later ones increment a suppressed counter with one relaxed add.
@@ -153,7 +157,8 @@ condition) without re-arming anything, and the re-arm (``prepare`` and ``reset``
 ``prepare`` for the operational sites) logs the final count; the summary runs on the drain thread, or
 in ``anira_drain_log`` under ``ANIRA_LOG_DRAIN_MANUAL`` and on WebAssembly. The same latch, per site,
 covers the operational conditions that would otherwise fire on every block: missing samples, an output
-stream nobody pops, an engine without a model, an inference dropped for a full queue, a host tensor
+stream nobody pops, an engine without a model, an inference dropped for a full ring, an inference
+passed over (its block already missed), a host tensor
 whose dtype is not its slot's (the input is not pushed, the output is zero-filled and reports 0), a
 failed inference. A failed inference (an engine exception, or an engine call that returns a
 failure) zero-fills its output, never the previous job's data, sets ``ANIRA_ERROR_ENGINE`` and is one
@@ -164,17 +169,31 @@ than ``ANIRA_OK`` latches *that* status and its chunk delivers zeros; the hop ru
 or channel out of range), each with one record naming the entry and the slot or channel
 (:ref:`processor-accessors`).
 
+.. _logging-js-promise:
+
+**A JavaScript callback that returns a Promise** (on the web: an engine's ``process``, a processor's
+``preProcess``, ``postProcess``, ``beforeInference``, ``afterInference``, ``prepare`` or ``init``)
+fails its call as one that throws does, and the scope's registry logs one Error record
+(``anira.web``) naming the engine or the processor and the method, through the real-time queue
+from every scope: the status the call fails with cannot say why. A Promise from ``prepare`` or
+``init`` fails ``anira_handler_prepare``, whose message says only that the processor refused, so
+it is logged too: an exception to rule 1, beside ``ANIRA_ERROR_INTERNAL``. The registry's latch
+is per method and scope (the main thread, each inference Worker, the worklet) for the scope's life,
+with no counter and no re-arm: several inference Workers may log an engine's record once per
+Worker, and a later handler in a scope that logged already gets the C side's record of the failed
+phase alone (:ref:`web-registry`).
+
 Levels
 ------
 
 The four levels are ``ANIRA_LOG_DEBUG`` (0) to ``ANIRA_LOG_ERROR`` (3). Every failure record is
 Error; Warning is a condition the call survived (a clamped value, a process-global setting a later
-context could not change, a slow plan); Info is lifecycle (the pool started, a session prepared);
-Debug additionally switches the engines' verbose output on. The context config's ``log_level``
-(default ``ANIRA_LOG_WARNING``; across contexts the most verbose wins) applies to anira's logger and is
-forwarded to the engines' runtimes that take one (ONNX Runtime, LiteRT, LibTorch's c10; TFLite and
-ExecuTorch expose none) at each engine's init, when its first model loads, with the level in effect
-then (:ref:`engines-lifecycle`).
+context could not change, a slow plan); Info is lifecycle (a thread group started, a session
+prepared); Debug additionally switches the engines' verbose output on. The context config's
+``log_level`` (default ``ANIRA_LOG_WARNING``; across contexts the most verbose wins) applies to
+anira's logger and is forwarded to the engines' runtimes that take one (ONNX Runtime, LiteRT,
+LibTorch's c10; TFLite and ExecuTorch expose none) at each engine's init, when its first model
+loads, with the level in effect then (:ref:`engines-lifecycle`).
 
 .. list-table::
    :header-rows: 1
@@ -222,8 +241,8 @@ Every successful prepare logs its measurement and then its plan report, in the g
 a worker plan's names the pickup margin its row carries beside its load, which the margin does not
 move), a Warning for a pass that did not settle and for an explicit budget below its measurement,
 one record for the session (its budget and the pickup margin it is sized for once per call,
-:ref:`usage-pickup-margin`; the worst verdict, the latency and the entries; a Warning when the pool
-cannot keep up), then the report at Info:
+:ref:`usage-pickup-margin`; the worst verdict, the latency and the entries; a Warning when the
+inference threads cannot keep up), then the report at Info:
 
 .. code-block:: text
 
@@ -233,10 +252,11 @@ cannot keep up), then the report at Info:
     anira_handler_prepare: plan 0 (onnxruntime, cpu): the model's figure from an earlier prepare (6 inferences, stable, 21 s ago): 4.849 ms (median 4.708 ms; before_inference 2.004 ms, after_inference 1.003 ms); real-time factor 0.45 of 4 parallel inferences (load 0.11; pickup margin 0.100 ms, counted once per call): comfortable (89 % headroom)
     anira_handler_prepare: plan 1 (libtorch, cpu): warm-up until_stable, 5 inferences, stable; measured 9.100 ms (median 8.870 ms) on the inference threads; real-time factor 0.85 of 1 parallel inference (load 0.85; pickup margin 0.100 ms, counted once per call): marginal (15 % headroom); the stream may miss blocks under load
     anira_handler_prepare: plan 0 (onnxruntime, cpu): the warm-up did not settle in 32 inferences (the last four 1.701-2.380 ms); the budget is their maximum, 2.380 ms
+    anira_handler_prepare: plan 0 (onnxruntime, cpu): the warm-up did not settle in 40 inferences (over the measured window lengths; the largest window's: the last four 1.812-1.890 ms); the budget is their maximum, 1.890 ms
     anira_handler_prepare: plan 0 (onnxruntime, cpu): measured 1.842 ms per inference, above the explicit budget 1.500 ms; the latency is sized for 1.500 ms
     anira_handler_prepare: plan 0 (onnxruntime, cpu): no warm-up; real-time factor 0.47 of 4 parallel inferences (load 0.12; pickup margin 0.100 ms, counted once per call) from the explicit budget 5.000 ms: unmeasured
     anira_handler_prepare: plan 1 (libtorch, cpu): warm-up until_stable, 5 inferences, stable; measured 48.120 ms (median 47.990 ms) on the inference threads; real-time factor 4.51 of 4 parallel inferences (load 1.13; pickup margin 0.100 ms, counted once per call): NOT real-time on this machine; the stream will miss blocks, which on_miss fills
-    anira_handler_prepare: budget 48.120 ms, measured (the slowest of 2 plans), pickup margin 0.100 ms, counted once per call: not real-time; the pool cannot keep up (every hop brings 4.51 hop periods of inference for 4 parallel inferences): latency 3072 samples and 12 entries are sized for one host block's burst, and the stream will miss blocks
+    anira_handler_prepare: budget 48.120 ms, measured (the slowest of 2 plans), pickup margin 0.100 ms, counted once per call: not real-time; the inference threads cannot keep up (every hop brings 4.51 hop periods of inference for 4 parallel inferences): latency 3072 samples and 12 entries are sized for one host block's burst, and the stream will miss blocks
     anira_handler_prepare: budget 1.842 ms, measured (the slowest of 1 plan), pickup margin 0.100 ms, counted once per call: comfortable; latency 512 samples, 4 entries
     anira_handler_prepare: plan report: plans 1, input slots 1, output slots 1, selected plan 0
     anira_handler_prepare: plan 0: variant 0, engine onnxruntime, provider cpu, execution worker, budget 1.842 ms (measured), pickup margin 0.100 ms, memory unified
@@ -245,6 +265,33 @@ These lines come from different prepares; one prepare writes one measurement rec
 its Warnings, the session record and the report. The plan line names the handler's execution
 (:ref:`usage-execution`) and the pickup margin the row carries (``pickup_margin_ms``,
 :ref:`usage-pickup-margin`; 0.000 ms for an inline plan).
+
+**A flexible window's estimate.** Where the calls vary in length (a flexible window,
+:ref:`usage-flexible-windows`) each plan's measurement record is followed by one Info record naming
+the estimate of a window's time its figures read and why: the line through the two measured ends,
+with where the middle point lay; the curve through the three points, with how far the middle lay
+above the line; or, without a measurement, the explicit budget for every window. Its measurement
+record counts every pass's inferences and names the largest window's figure. Under a measured
+budget the session's record names the peak of the estimate the session is sized for, at or above
+every plan's at each window (:ref:`latency-window-time`), which may lie above every plan's own
+figure:
+
+.. code-block:: text
+
+    anira_handler_prepare: plan 0 (my.engine, cpu): estimate: line through the windows 64 and 4128 (0.226 and 1.858 ms), the middle point (window 2080, 1.037 ms) 0.001 ms above it, within the warm-up's tolerance of 0.207 ms
+    anira_handler_prepare: plan 1 (my.engine, cpu): estimate: curve, the middle point lay 0.471 ms above the line, beyond the warm-up's tolerance of 0.304 ms: the parabola through the windows 64, 2080 and 4128 (0.111, 1.522 and 2.005 ms), only between the two ends
+    anira_handler_prepare: plan 2 (my.engine, cpu): estimate: line through the windows 64 and 4128 (0.109 and 1.881 ms), the middle point (window 2080, 0.655 ms) on or below it
+    anira_handler_prepare: budget 2.025 ms, measured (the peak of an estimate covering 3 plans at each window), pickup margin 0.100 ms, counted once per call: comfortable; latency 4260 samples, 272 entries
+
+**A range counted in steps of its smallest block.** A Hard block range without
+``host_block_quantum`` whose ``host_block_min`` is below one anchor element (a control-rate model's
+fractional blocks) is counted in multiples of that smallest block; before anything is built the
+prepare logs one Warning naming the step, as a fraction of an anchor element, and the field a host
+with finer blocks declares (:ref:`usage-fractional-blocks`):
+
+.. code-block:: text
+
+    anira_handler_prepare: host blocks counted in steps of host_block_min (1/32 of an anchor element); declare host_block_quantum if the host's blocks are finer
 
 **An inline handler.** Under ``ANIRA_EXECUTION_INLINE`` a plan's record names the mode and the
 inline load against the resolved driver ratio, which its verdict reads (:ref:`usage-plan-report`),
@@ -267,22 +314,22 @@ ANIRA_ENGINE_FLAG_REALTIME_SAFE, plan 0 (onnxruntime): ...``), and so does an
 entry's name. Set the context's
 level to ``ANIRA_LOG_INFO`` to see the Info records; a default run (Warning) shows the problems alone.
 
-**A hybrid handler.** Under ``ANIRA_EXECUTION_HYBRID`` (:ref:`usage-hybrid`) a plan's record reads
-the two loads its verdict takes the worse of: the load of its ``k`` parallel inferences, as a
-worker plan's, and the driver thread's share of a block against the driver ratio. Beside them it
-prints the largest delay of a call's batch in calls, with the pickup margin it counts once per
-call, and the inline load, what the driver thread takes when no inference
-thread is free; its pass ran on the preparing thread. The session's record is a worker's with the
-execution, the ratio, ``k`` and that delay in front. A forced hybrid that can gain nothing writes
-one Info record of why it resolved to inline, and an ``anira_handler_add_variant`` whose plan
-needs more calls than the stream is sized for writes a Warning. Over hop 512 at 48 kHz, a block of
-2048, a pool of 3 (``ANIRA_WAIT_SPIN_BACKOFF``) and a 30 ms budget:
+**A hybrid handler.** Under ``ANIRA_EXECUTION_HYBRID`` (:ref:`its contract option <usage-hybrid>`) a
+plan's record reads the two loads its verdict takes the worse of: the load of its ``k`` parallel
+inferences, as a worker plan's, and the driver thread's share of a block against the driver ratio.
+Beside them it prints the largest delay of a call's batch in calls, with the pickup margin it counts
+once per call, and the inline load, what the driver thread takes when no inference thread is free;
+its pass ran on the preparing thread. The session's record is a worker's with the execution, the
+ratio, ``k`` and that delay in front. A forced hybrid that can gain nothing writes one Info record
+of why it resolved to inline, and an ``anira_handler_add_variant`` whose plan needs more calls than
+the stream is sized for writes a Warning. Over hop 512 at 48 kHz, a block of 2048, 3 realtime
+threads (``ANIRA_WAIT_SPIN_BACKOFF``) and a 30 ms budget:
 
 .. code-block:: text
 
     anira_handler_prepare: plan 0 (anira.v2.custom, cpu): no warm-up; real-time factor 2.81 of 4 parallel inferences, execution hybrid (load 0.70; the driver thread's share 0.71 against the driver ratio 0.50; a call's batch collected up to 1 calls later, pickup margin 0.100 ms, counted once per call; inline load 2.81, the driver thread alone) from the explicit budget 30.000 ms: unmeasured
     anira_handler_prepare: execution hybrid, driver ratio 0.50, 4 parallel inferences, a call's batch collected up to 1 calls later, budget 30.000 ms, explicit, pickup margin 0.100 ms, counted once per call: unmeasured; latency 2048 samples, 16 entries
-    anira_handler_prepare: execution hybrid resolves to inline: no call of the host block range completes two hops (host_block_max 512 samples of the anchor: 1 at most)
+    anira_handler_prepare: execution hybrid resolves to inline: no call of the host block range runs two inferences (host_block_max 512 samples of the anchor: 1 at most)
 
 **What auto chose.** Under ``ANIRA_EXECUTION_AUTO`` the prepare writes one Info record of the
 execution it resolved and why, ahead of the build's records: inline, where every promise is there
@@ -301,6 +348,15 @@ as worker, and the one record, worker's, says so:
     anira_handler_prepare: execution auto resolves to worker: models[0] on anira.v2.custom: inline load 2.40, not below the driver ratio 0.50 (the model's figure, 0.050 ms per inference); nothing is built inline
     anira_handler_prepare: execution auto resolves to worker: models[1] of variants[1] on my.engine: inline load 2.40, not below the driver ratio 0.50 (the inline pass's figure, 0.050 ms per inference); built again as worker
     anira_handler_prepare: execution auto resolves to inline: every plan's engine and every filled inference hook promise real-time safety, and every plan's inline load is below the driver ratio 0.50 (0.47 at most)
+
+**The scheduling class.** Every prepare writes one Info record of the handler's scheduling class
+and value (:ref:`usage-contract-options`, ``scheduling``), ahead of the build's records: the pair
+the contract set, or what ``ANIRA_SCHEDULING_AUTO`` resolved it to, and which of the two:
+
+.. code-block:: text
+
+    anira_handler_prepare: scheduling realtime, priority 80 (auto resolves the contract to it)
+    anira_handler_prepare: scheduling realtime, priority 60 (as the contract sets it)
 
 **The hooks' times.** A plan whose row has hook times (``anira_plan_info.hook_source`` other than
 ``ANIRA_HOOK_SOURCE_NONE``: the pipeline's processor fills ``before_inference`` or

@@ -7,7 +7,7 @@
  * (a descriptor without a list serves ANIRA_PROVIDER_CPU alone, one with a list exactly what
  * it lists). The query runs inside three entries only, on their caller's thread (each is
  * [main-thread]): anira_handler_create asks it for every plan's provider and every
- * provider_options set (handler.cpp check_providers, check_option_sets) and of every other
+ * provider_options set (control.cpp check_providers, check_option_sets) and of every other
  * engine of the pipeline that declares providers (a plan may reach it later), and keeps the
  * answers with the handler (QueryAnswers, engine.h), which anira_handler_prepare checks the
  * plans against again without asking; the pipeline's two capabilities entries ask it to build
@@ -73,9 +73,9 @@ void set_provider_edge(anira_edge_info& edge,
                        const char* device_reason,
                        MemoryKinds& texts);
 
-/// The facts of the core a query receives: the level in effect, the thread count the
-/// context's config asks for (ANIRA_THREADS_AUTO resolved; 0 for a caller's own threads), the
-/// context asking.
+/// The facts of the core a query receives: the level in effect, the two thread counts the
+/// context's config asks for (ANIRA_THREADS_AUTO resolved; 0 for a caller's own threads and for
+/// a SHARED group), the context asking.
 anira_init_info query_info(const anira_context& context);
 
 /// What one engine serves here.

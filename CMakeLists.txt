@@ -161,30 +161,7 @@ if(ANIRA_WITH_EXECUTORCH)
     list(APPEND BACKEND_SOURCES src/engines/ExecuTorchAdapter.cpp)
 endif()
 
-## ==============================================================================
-# Fetch threadsafe queue
-# ==============================================================================
-
 include(FetchContent)
-
-# Private and header-only (docs/anira-v3-architecture.md, section 6b): fetched without running its
-# own CMake, whose install rules would put it into anira's package, and wrapped in a build-only
-# interface target that the objects link.
-FetchContent_Declare(
-    concurrentqueue
-    GIT_REPOSITORY https://github.com/cameron314/concurrentqueue.git
-    GIT_TAG v1.0.5
-    SOURCE_SUBDIR anira-uses-the-headers-only
-)
-
-FetchContent_MakeAvailable(concurrentqueue)
-add_library(anira_concurrentqueue INTERFACE)
-target_include_directories(anira_concurrentqueue SYSTEM INTERFACE "${concurrentqueue_SOURCE_DIR}")
-# The queue's namespace is anira's own in every TU that includes it (the objects and the white-box
-# suites that link them): moodycamel's templates carry no ABI namespace, so in a static libanira
-# their instantiations would merge by name with a host's own concurrentqueue. The preprocessor
-# renames the token; nothing is patched on disk, and no public header names the queue (gate 4).
-target_compile_definitions(anira_concurrentqueue INTERFACE moodycamel=anira_moodycamel)
 
 # ==============================================================================
 # Fetch tanh-lib (Apache-2.0 core component only)
@@ -260,7 +237,7 @@ FetchContent_Declare(
     URL_HASH SHA256=42f6e95cad6ec532fd372391373363b62a14af6d771056dbfc86160e6dfff7aa
     SYSTEM
 )
-# Private and header-only, like the queue: as a subproject nlohmann_json installs nothing
+# Private and header-only: as a subproject nlohmann_json installs nothing
 # (JSON_Install defaults to OFF there), and only the objects link it.
 FetchContent_MakeAvailable(nlohmann_json)
 
@@ -299,7 +276,7 @@ FetchContent_MakeAvailable(nlohmann_json)
 # ------------------------------------------------------------------------------
 # The objects and the library. anira_objects compiles every source of anira once, under the
 # symbol policy and with every build-time requirement (anira's include directories, the
-# engines, the USE_* switches, tanh-lib, the queue and the JSON library). libanira, shared or
+# engines, the USE_* switches, tanh-lib and the JSON library). libanira, shared or
 # static, is linked from those objects alone. The white-box test binaries (test/CMakeLists.txt)
 # link the objects themselves and reach the private classes; everything else (the black-box
 # suites, the gates, the install consumers, the examples) links anira::anira as a consumer does.
@@ -414,12 +391,21 @@ target_sources(anira_objects
         ${BACKEND_SOURCES}
 
         # Scheduler
+        src/scheduler/Actor.cpp
         src/scheduler/InferenceManager.cpp
         src/scheduler/InferenceThread.cpp
+        src/scheduler/JobStream.cpp
+        src/scheduler/JobTable.cpp
+        src/scheduler/ChunkDeadline.cpp
+        src/scheduler/ChunkMark.cpp
         src/scheduler/CompletionWord.cpp
         src/scheduler/Core.cpp
         src/scheduler/SessionElement.cpp
+        src/scheduler/HardStream.cpp
         src/scheduler/LatencyCalculator.cpp
+        src/scheduler/RunList.cpp
+        src/scheduler/RunLists.cpp
+        src/scheduler/TimeEstimate.cpp
         src/scheduler/Warmup.cpp
 
         # Utils
@@ -477,10 +463,14 @@ target_sources(anira_objects PRIVATE
     src/capi/providers.cpp
     src/capi/memory.cpp
     src/capi/version.cpp
-    src/capi/handler.cpp
+    src/capi/control.cpp
+    src/capi/hard.cpp
+    src/capi/selection.cpp
+    src/capi/ticket.cpp
     src/capi/processor.cpp
     src/capi/engine.cpp
     src/capi/tensor.cpp
+    src/capi/thread_policy.cpp
 )
 # anira/anira_em.h, the Emscripten companion (registry `platform: emscripten`): the trampolines
 # into the JavaScript hook object, the JS log sink, the inference Workers and the Wasm Audio
@@ -586,11 +576,11 @@ foreach(_anira_target anira_objects ${PROJECT_NAME})
 endforeach()
 unset(_anira_target)
 
-# tanh-lib, the queue and the JSON library: the objects' build-time requirements (include
-# directories, TANH_STATIC and the THL_* definitions), which reach the white-box binaries that
-# link the objects and nothing else; libanira carries tanh's objects (above) and links none of
-# the three. The one system library anira_tanh_core links, repeated for the absorbed objects.
-target_link_libraries(anira_objects PUBLIC anira_concurrentqueue nlohmann_json::nlohmann_json anira_tanh_core)
+# tanh-lib and the JSON library: the objects' build-time requirements (include directories,
+# TANH_STATIC and the THL_* definitions), which reach the white-box binaries that link the
+# objects and nothing else; libanira carries tanh's objects (above) and links neither. The one
+# system library anira_tanh_core links, repeated for the absorbed objects.
+target_link_libraries(anira_objects PUBLIC nlohmann_json::nlohmann_json anira_tanh_core)
 if(TANH_OPERATING_SYSTEM STREQUAL "Android")
     target_link_libraries(${PROJECT_NAME} PRIVATE log)
 endif()

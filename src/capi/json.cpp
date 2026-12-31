@@ -35,6 +35,7 @@
 #include "ext_registry.h"
 #include "handles.h"
 #include "layout.h"
+#include "thread_policy.h"
 #include "words.h"
 
 using anira::capi::k_v2_custom_engine;  // the id of every version-2 "CUSTOM" row
@@ -64,7 +65,9 @@ Json parse_text(const char* utf8, size_t len) {
         Json document = Json::parse(std::string_view(utf8, len));
         if (!document.is_object()) { fail_json("", "the document is not a JSON object"); }
         return document;
-    } catch (const Json::parse_error& e) {
+    } catch (const Json::exception& e) {
+        // A parse error, or a number the parser cannot hold (1e999 overflows a double,
+        // out_of_range): the text's fault either way, never an internal error.
         fail_json("", std::string("malformed JSON: ") + e.what());
     }
 }
@@ -83,11 +86,29 @@ uint32_t require_u32(const Json& node, const std::string& path) {
     return node.get<uint32_t>();
 }
 
+// A thread group's count (the context file's "realtime_threads", "normal_threads"): a number,
+// or the word "shared" for ANIRA_THREADS_SHARED; ANIRA_THREADS_AUTO is the key left out.
+uint32_t require_thread_count(const Json& node, const std::string& path) {
+    if (node.is_string()) {
+        if (node.get<std::string>() == "shared") { return ANIRA_THREADS_SHARED; }
+        fail_json(path, "a thread count is a number or \"shared\", got " + node.dump());
+    }
+    return require_u32(node, path);
+}
+
 int64_t require_i64(const Json& node, const std::string& path) {
     if (!node.is_number_integer()) {
         fail_json(path, "an integer is required, got " + node.dump());
     }
     return node.get<int64_t>();
+}
+
+int32_t require_i32(const Json& node, const std::string& path) {
+    const int64_t value = require_i64(node, path);
+    if (value < INT32_MIN || value > INT32_MAX) {
+        fail_json(path, "a 32-bit integer is required, got " + node.dump());
+    }
+    return static_cast<int32_t>(value);
 }
 
 double require_number(const Json& node, const std::string& path) {
@@ -192,15 +213,6 @@ const std::array<std::pair<const char*, anira_late_policy>, 2> k_late{{
     {"finish", ANIRA_LATE_FINISH},
     {"drop", ANIRA_LATE_DROP},
 }};
-const std::array<std::pair<const char*, anira_priority>, 3> k_priorities{{
-    {"auto", ANIRA_PRIORITY_AUTO},
-    {"interactive", ANIRA_PRIORITY_INTERACTIVE},
-    {"batch", ANIRA_PRIORITY_BATCH},
-}};
-const std::array<std::pair<const char*, anira_delivery>, 2> k_deliveries{{
-    {"polled", ANIRA_DELIVERY_POLLED},
-    {"immediate", ANIRA_DELIVERY_IMMEDIATE},
-}};
 const std::array<std::pair<const char*, anira_gl_threads>, 2> k_gl_threads{{
     {"caller_thread", ANIRA_GL_CALLER_THREAD},
     {"shared_context", ANIRA_GL_SHARED_CONTEXT},
@@ -293,19 +305,24 @@ void load_spec_v3(const Json& node,
                     fail_json(axis_path, "an axis is [tag, extent], got " + axis.dump());
                 }
                 const anira_axis_tag tag = vocabulary(axis[0], index(axis_path, 0), k_axis_tags);
+                // The two markers by their words: "dynamic" (ANIRA_DYNAMIC, set by the job) and
+                // "data_dependent" (ANIRA_DATA_DEPENDENT, decided by the model); where each may
+                // stand is validate's question.
+                constexpr const char* k_extent_rule =
+                    R"(an extent is a positive integer, "dynamic" or "data_dependent")";
                 int64_t extent = 0;
                 if (axis[1].is_string()) {
-                    if (axis[1].get<std::string>() != "dynamic") {
-                        fail_json(index(axis_path, 1),
-                                  R"(an extent is a positive integer or "dynamic")");
+                    const std::string word = axis[1].get<std::string>();
+                    if (word == "dynamic") {
+                        extent = ANIRA_DYNAMIC;
+                    } else if (word == "data_dependent") {
+                        extent = ANIRA_DATA_DEPENDENT;
+                    } else {
+                        fail_json(index(axis_path, 1), k_extent_rule);
                     }
-                    extent = ANIRA_DYNAMIC;
                 } else {
                     extent = require_i64(axis[1], index(axis_path, 1));
-                    if (extent <= 0) {
-                        fail_json(index(axis_path, 1),
-                                  R"(an extent is a positive integer or "dynamic")");
-                    }
+                    if (extent <= 0) { fail_json(index(axis_path, 1), k_extent_rule); }
                 }
                 spec.m_axes[i] =
                     anira::capi::Axis{.m_tag = tag, .m_extent = extent, .m_written = true};
@@ -335,6 +352,11 @@ void load_spec_v3(const Json& node,
         } else if (key == "overlap") {
             spec.m_overlap = require_i64(value, key_path);
             if (spec.m_overlap < 0) { fail_json(key_path, "must not be negative"); }
+        } else if (key == "window_quantum") {
+            // The setter's rule (anira_tensor_spec_set_window_quantum); whether the role has a
+            // window, and whether the window holds a multiple, is validate's question.
+            spec.m_window_quantum = require_i64(value, key_path);
+            if (spec.m_window_quantum < 0) { fail_json(key_path, "must not be negative"); }
         } else if (key == "latency") {
             if (!is_output) { fail_json(key_path, "latency is an output key"); }
             spec.m_latency = require_i64(value, key_path);
@@ -618,6 +640,54 @@ void load_log_block(const Json& node,
     }
 }
 
+// A thread group's OS policy (the context file's "realtime_thread_policy", "normal_thread_policy"):
+// "priority", a level's word; "linux": {"fifo_priority", "nice"}; "apple": {"computation_ms",
+// "constraint_ms", "period_ms", "relative_priority"}; every key left out AUTO. Its ranges are
+// thread_groups_refusal's, as anira_context_create's (ANIRA_ERROR_CONFIG).
+anira_thread_policy load_thread_policy(const Json& node, const std::string& path) {
+    require_object(node, path);
+    anira_thread_policy policy = ANIRA_THREAD_POLICY_INIT;
+    for (const auto& [key, value] : node.items()) {
+        const std::string key_path = child(path, key.c_str());
+        if (key == "priority") {
+            policy.priority = vocabulary(value, key_path, anira::capi::k_thread_priority_words);
+        } else if (key == "linux") {
+            require_object(value, key_path);
+            for (const auto& [field, field_value] : value.items()) {
+                const std::string field_path = child(key_path, field.c_str());
+                if (field == "fifo_priority") {
+                    policy.linux_fifo_priority = require_i32(field_value, field_path);
+                } else if (field == "nice") {
+                    policy.linux_nice = require_i32(field_value, field_path);
+                } else {
+                    fail_json(field_path, "unknown linux key (fifo_priority, nice)");
+                }
+            }
+        } else if (key == "apple") {
+            require_object(value, key_path);
+            for (const auto& [field, field_value] : value.items()) {
+                const std::string field_path = child(key_path, field.c_str());
+                if (field == "computation_ms") {
+                    policy.apple_computation_ms = require_number(field_value, field_path);
+                } else if (field == "constraint_ms") {
+                    policy.apple_constraint_ms = require_number(field_value, field_path);
+                } else if (field == "period_ms") {
+                    policy.apple_period_ms = require_number(field_value, field_path);
+                } else if (field == "relative_priority") {
+                    policy.apple_relative_priority = require_i32(field_value, field_path);
+                } else {
+                    fail_json(field_path,
+                              "unknown apple key (computation_ms, constraint_ms, period_ms, "
+                              "relative_priority)");
+                }
+            }
+        } else {
+            fail_json(key_path, "unknown thread policy key (priority, linux, apple)");
+        }
+    }
+    return policy;
+}
+
 template <class Desc, class Fill>
 void load_device_block(const Json& node,
                        const std::string& path,
@@ -637,10 +707,26 @@ void load_device_block(const Json& node,
 void load_context_v3(const Json& root, anira_context_config& context_config) {
     for (const auto& [key, value] : root.items()) {
         const std::string path = key;
-        if (key == "num_threads") {
-            context_config.m_num_threads = require_u32(value, path);
-        } else if (key == "wait_strategy") {
-            context_config.m_wait = vocabulary(value, path, k_waits);
+        if (key == "realtime_threads") {
+            context_config.m_realtime_threads = require_thread_count(value, path);
+        } else if (key == "realtime_idle_wait") {
+            context_config.m_realtime_idle_wait = vocabulary(value, path, k_waits);
+        } else if (key == "normal_threads") {
+            context_config.m_normal_threads = require_thread_count(value, path);
+        } else if (key == "normal_idle_wait") {
+            context_config.m_normal_idle_wait = vocabulary(value, path, k_waits);
+        } else if (key == "realtime_thread_policy") {
+            context_config.m_realtime_thread_policy = load_thread_policy(value, path);
+        } else if (key == "normal_thread_policy") {
+            context_config.m_normal_thread_policy = load_thread_policy(value, path);
+        } else if (key == "num_threads" || key == "wait_strategy") {
+            // One spelling per fact: the 3.0 alpha keys name the thread groups' keys.
+            fail_json(path,
+                      key == "num_threads"
+                          ? "\"num_threads\" is now \"realtime_threads\" (the threads that run "
+                            "every Hard handler's work; \"normal_threads\" beside it)"
+                          : "\"wait_strategy\" is now \"realtime_idle_wait\" (and "
+                            "\"normal_idle_wait\" for the normal threads)");
         } else if (key == "log") {
             load_log_block(value, path, context_config);
         } else if (key == "log_level") {
@@ -741,6 +827,11 @@ void load_context_v3(const Json& root, anira_context_config& context_config) {
             set_ext_from_json(context_config.m_ext, key, value, "");
         }
     }
+    // What anira_context_create would refuse, refused where the file says it.
+    if (const std::string refusal = anira::capi::thread_groups_refusal(context_config);
+        !refusal.empty()) {
+        throw StatusError(ANIRA_ERROR_CONFIG, refusal);
+    }
 }
 
 // ---- v3 contract file (8.3) ---------------------------------------------------------------
@@ -756,14 +847,17 @@ void load_hard_v3(const Json& node, const std::string& path, anira::capi::HardCo
             fail_json(key_path, renamed);
         }
         if (key == "wait_ratio") { fail_json(key_path, R"("wait_ratio" is now "driver_ratio")"); }
+        if (key == "host_block_step") {
+            fail_json(key_path, R"("host_block_step" is now "host_block_quantum")");
+        }
         if (key == "host_block_min") {
             // Any number: a fractional block is legal (host_blocks_refusal below).
             hard.m_host_block_min = require_number(value, key_path);
         } else if (key == "host_block_max") {
             hard.m_host_block_max = require_number(value, key_path);
-        } else if (key == "host_block_step") {
-            // The setter's rule against the file's blocks (host_block_step_refusal below).
-            hard.m_host_block_step = require_number(value, key_path);
+        } else if (key == "host_block_quantum") {
+            // The setter's rule (host_block_quantum_refusal below).
+            hard.m_host_block_quantum = require_number(value, key_path);
         } else if (key == "host_rate") {
             hard.m_host_rate = require_number(value, key_path);
             if (hard.m_host_rate < 0.0) { fail_json(key_path, "must not be negative"); }
@@ -850,10 +944,9 @@ void load_hard_v3(const Json& node, const std::string& path, anira::capi::HardCo
                                                                  hard.m_host_block_max,
                                                                  hard.m_host_rate);
     if (!refusal.empty()) { fail_json(path, refusal); }
-    const std::string step_refusal = anira::capi::host_block_step_refusal(hard.m_host_block_min,
-                                                                          hard.m_host_block_max,
-                                                                          hard.m_host_block_step);
-    if (!step_refusal.empty()) { fail_json(child(path, "host_block_step"), step_refusal); }
+    const std::string quantum_refusal =
+        anira::capi::host_block_quantum_refusal(hard.m_host_block_quantum);
+    if (!quantum_refusal.empty()) { fail_json(child(path, "host_block_quantum"), quantum_refusal); }
 }
 
 void load_async_v3(const Json& node,
@@ -863,21 +956,78 @@ void load_async_v3(const Json& node,
     for (const auto& [key, value] : node.items()) {
         const std::string key_path = child(path, key.c_str());
         if (key == "deadline_ms") {
-            async_part.m_deadline_ms = require_number(value, key_path);
+            // The setter's rule (valid_async_deadline): JSON has no NaN or infinity and parse_text
+            // refuses a number that overflows, but a finite one may lie past the bound.
+            const double deadline_ms = require_number(value, key_path);
+            if (!anira::capi::valid_async_deadline(deadline_ms)) {
+                fail_json(
+                    key_path,
+                    "a deadline of at most " +
+                        std::to_string(static_cast<int64_t>(anira::capi::k_max_async_deadline_ms)) +
+                        " ms is required, got " + value.dump());
+            }
+            async_part.m_deadline_ms = deadline_ms;
         } else if (key == "on_late") {
             async_part.m_on_late = vocabulary(value, key_path, k_late);
-        } else if (key == "priority") {
-            async_part.m_priority = vocabulary(value, key_path, k_priorities);
-        } else if (key == "lanes") {
-            async_part.m_lanes = require_u32(value, key_path);
-        } else if (key == "max_in_flight") {
-            async_part.m_max_in_flight = require_u32(value, key_path);
-        } else if (key == "delivery") {
-            async_part.m_delivery = vocabulary(value, key_path, k_deliveries);
+        } else if (key == "parallel") {
+            async_part.m_parallel = require_u32(value, key_path);
+        } else if (key == "max_tickets") {
+            async_part.m_max_tickets = require_u32(value, key_path);
+        } else if (key == "window_max") {
+            // The setter's rule (valid_async_window_max), "unbounded" spelled as a spec window's.
+            constexpr const char* k_window_max_rule =
+                R"(a window_max is a positive integer of at most 9007199254740991 (2^53 - 1), or "unbounded")";
+            if (value.is_string()) {
+                if (value.get<std::string>() != "unbounded") {
+                    fail_json(key_path, k_window_max_rule);
+                }
+                async_part.m_window_max = ANIRA_UNBOUNDED;
+            } else {
+                const int64_t window_max = require_i64(value, key_path);
+                if (!anira::capi::valid_async_window_max(window_max) ||
+                    window_max == ANIRA_UNBOUNDED) {
+                    fail_json(key_path, k_window_max_rule);
+                }
+                async_part.m_window_max = window_max;
+            }
+        } else if (key == "host_block_max") {
+            // The setter's rule (valid_async_host_block_max) but for 0: leaving the key out is
+            // the one spelling of none.
+            const int64_t host_block_max = require_i64(value, key_path);
+            if (!anira::capi::valid_async_host_block_max(host_block_max) || host_block_max == 0) {
+                fail_json(key_path,
+                          "a host_block_max is a positive integer of at most 9007199254740991 "
+                          "(2^53 - 1)");
+            }
+            async_part.m_host_block_max = host_block_max;
         } else {
             fail_json(key_path, "unknown async contract key");
         }
     }
+}
+
+// A contract file's "scheduling" (anira_contract_set_scheduling): {"policy": "realtime",
+// "priority": n}, {"policy": "normal", "nice": n} or {"policy": "auto"}, the policy's one value key
+// (scheduling_value_word) and no other. The setter's rule is the caller's, once the kind is known.
+anira::capi::Scheduling load_scheduling(const Json& node, const std::string& path) {
+    constexpr const char* k_scheduling_rule =
+        R"(scheduling is {"policy": "realtime", "priority": 1 to 99}, {"policy": "normal", "nice": -20 to 19} or {"policy": "auto"})";
+    require_object(node, path);
+    if (!node.contains("policy")) { fail_json(path, k_scheduling_rule); }
+    anira::capi::Scheduling scheduling;
+    scheduling.m_policy =
+        vocabulary(node["policy"], child(path, "policy"), anira::capi::k_scheduling_words);
+    // The policy's value key: none under auto.
+    const char* const value_key = anira::capi::scheduling_value_word(scheduling.m_policy);
+    for (const auto& [key, value] : node.items()) {
+        if (key == "policy") { continue; }
+        if (value_key == nullptr || key != value_key) {
+            fail_json(child(path, key.c_str()), k_scheduling_rule);
+        }
+        scheduling.m_value = require_i32(value, child(path, key.c_str()));
+    }
+    if (value_key != nullptr && !node.contains(value_key)) { fail_json(path, k_scheduling_rule); }
+    return scheduling;
 }
 
 void load_contract_v3(const Json& root, anira_contract& contract) {
@@ -897,6 +1047,10 @@ void load_contract_v3(const Json& root, anira_contract& contract) {
             contract.m_kind = async_part;
         } else if (key == "edge_cost") {
             contract.m_edge_cost = vocabulary(value, key, anira::capi::k_edge_class_words);
+        } else if (key == "scheduling") {
+            // Common to both kinds, like edge_cost; checked against the kind below, which a later
+            // key may set.
+            contract.m_scheduling = load_scheduling(value, key);
         } else if (key == "host_domains") {
             // Common to both kinds, like edge_cost: the declared host-end domain per tensor.
             require_object(value, key);
@@ -909,6 +1063,15 @@ void load_contract_v3(const Json& root, anira_contract& contract) {
             set_ext_from_json(contract.m_ext, key, value, "");
         }
     }
+    // What anira_contract_set_scheduling would refuse, refused where the file says it, under the
+    // kind the file has: NORMAL for a Hard contract is ANIRA_ERROR_CONFIG, as the setter's; a value
+    // outside its policy's range the file's fault.
+    const anira::capi::SchedulingRefusal refusal =
+        anira::capi::scheduling_refusal(contract.is_hard(), contract.m_scheduling);
+    if (refusal.m_status == ANIRA_ERROR_CONFIG) {
+        throw StatusError(ANIRA_ERROR_CONFIG, "scheduling: " + refusal.m_why);
+    }
+    if (refusal.m_status != ANIRA_OK) { fail_json("scheduling", refusal.m_why); }
 }
 
 // ---- version 2 documents (8.4) ------------------------------------------------------------
@@ -1338,9 +1501,10 @@ void upgrade_model_v2(const Json& root, const char* base_dir, anira_model_config
 }
 
 void upgrade_context_v2(const Json& root, anira_context_config& context_config) {
-    // 2.x's default strategy, which a version 2 document that names none keeps, as the 2.x
-    // shim's ContextConfig does: 3.x's is the platform's (k_default_wait, BLOCKING natively).
-    context_config.m_wait = ANIRA_WAIT_SPIN_BACKOFF;
+    // 2.x's one pool is the realtime threads: its count and its strategy are theirs. 2.x's default
+    // strategy, which a version 2 document that names none keeps, as the 2.x shim's ContextConfig
+    // does: 3.x's is the platform's (k_default_wait, BLOCKING natively).
+    context_config.m_realtime_idle_wait = ANIRA_WAIT_SPIN_BACKOFF;
     const auto context = root.find("context_config");
     if (context == root.end()) {
         context_config.m_upgraded = true;  // a document with only inference_config: the defaults
@@ -1350,9 +1514,9 @@ void upgrade_context_v2(const Json& root, anira_context_config& context_config) 
     for (const auto& [key, value] : context->items()) {
         const std::string path = child("context_config", key.c_str());
         if (key == "num_threads") {
-            context_config.m_num_threads = require_u32(value, path);
+            context_config.m_realtime_threads = require_u32(value, path);
         } else if (key == "wait_strategy") {
-            context_config.m_wait = vocabulary(value, path, k_waits);
+            context_config.m_realtime_idle_wait = vocabulary(value, path, k_waits);
         } else if (key == "log_level") {
             context_config.m_log_level = vocabulary(value, path, k_levels);
         } else if (key == "log") {
@@ -1383,6 +1547,8 @@ Json spec_to_json(const anira_tensor_spec& spec, bool is_output) {
         axis.push_back(word_of(spec.m_axes[i].m_tag, k_axis_tags));
         if (spec.m_axes[i].m_extent == ANIRA_DYNAMIC) {
             axis.push_back("dynamic");
+        } else if (spec.m_axes[i].m_extent == ANIRA_DATA_DEPENDENT) {
+            axis.push_back("data_dependent");
         } else {
             axis.push_back(spec.m_axes[i].m_extent);
         }
@@ -1391,8 +1557,11 @@ Json spec_to_json(const anira_tensor_spec& spec, bool is_output) {
     object["axes"] = axes;
     // A window is written back exactly when the spec declares one: the window a validation
     // derives lives in the derived form alone. An overlap without a window (which validation
-    // refuses) is kept as it is.
-    if (spec.m_role == ANIRA_ROLE_STREAMED && spec.window_declared()) {
+    // refuses) is kept as it is. A Streamed and a Buffer spec have a window; the quantum is
+    // written wherever one is set.
+    const bool windowed_role =
+        spec.m_role == ANIRA_ROLE_STREAMED || spec.m_role == ANIRA_ROLE_BUFFER;
+    if (windowed_role && spec.window_declared()) {
         Json window = Json::object();
         window["min"] = spec.m_window_min;
         if (spec.m_window_max == ANIRA_UNBOUNDED) {
@@ -1402,9 +1571,10 @@ Json spec_to_json(const anira_tensor_spec& spec, bool is_output) {
         }
         object["window"] = window;
         object["overlap"] = spec.m_overlap;
-    } else if (spec.m_role == ANIRA_ROLE_STREAMED && spec.m_overlap != 0) {
+    } else if (windowed_role && spec.m_overlap != 0) {
         object["overlap"] = spec.m_overlap;
     }
+    if (spec.m_window_quantum != 0) { object["window_quantum"] = spec.m_window_quantum; }
     if (is_output && spec.m_latency != 0) { object["latency"] = spec.m_latency; }
     if (!is_output && !spec.m_state_source.empty()) {
         object["state_source"] = spec.m_state_source;
@@ -1466,12 +1636,58 @@ Json model_to_json(const anira_model_config& cfg) {
     return root;
 }
 
+// A thread group's policy, set or not: a policy never set writes no key, a set one its fields
+// set alone (one of every field AUTO, {}), so the file reads back as the config it came from.
+void write_thread_policy(Json& root,
+                         const char* key,
+                         const std::optional<anira_thread_policy>& set) {
+    if (!set.has_value()) { return; }
+    const anira_thread_policy& policy = *set;
+    Json node = Json::object();
+    if (policy.priority != ANIRA_THREAD_PRIORITY_AUTO) {
+        node["priority"] =
+            anira::capi::priority_word(static_cast<anira_thread_priority>(policy.priority));
+    }
+    Json linux_block = Json::object();
+    if (policy.linux_fifo_priority != 0) {
+        linux_block["fifo_priority"] = policy.linux_fifo_priority;
+    }
+    if (policy.linux_nice != ANIRA_NICE_AUTO) { linux_block["nice"] = policy.linux_nice; }
+    if (!linux_block.empty()) { node["linux"] = linux_block; }
+    Json apple = Json::object();
+    if (policy.apple_computation_ms != 0.0) {
+        apple["computation_ms"] = policy.apple_computation_ms;
+    }
+    if (policy.apple_constraint_ms != 0.0) { apple["constraint_ms"] = policy.apple_constraint_ms; }
+    if (policy.apple_period_ms != 0.0) { apple["period_ms"] = policy.apple_period_ms; }
+    if (policy.apple_relative_priority != 0) {
+        apple["relative_priority"] = policy.apple_relative_priority;
+    }
+    if (!apple.empty()) { node["apple"] = apple; }
+    root[key] = node;
+}
+
 Json context_to_json(const anira_context_config& context_config) {
     Json root = Json::object();
-    if (context_config.m_num_threads != ANIRA_THREADS_AUTO) {
-        root["num_threads"] = context_config.m_num_threads;
+    // A count left at ANIRA_THREADS_AUTO and an idle wait never set are the keys left out, so
+    // the file reads back as the config it came from (a SHARED group refuses a set idle wait).
+    const auto write_count = [&root](const char* key, uint32_t count) {
+        if (count == ANIRA_THREADS_SHARED) {
+            root[key] = "shared";
+        } else if (count != ANIRA_THREADS_AUTO) {
+            root[key] = count;
+        }
+    };
+    write_count("realtime_threads", context_config.m_realtime_threads);
+    if (context_config.m_realtime_idle_wait) {
+        root["realtime_idle_wait"] = word_of(*context_config.m_realtime_idle_wait, k_waits);
     }
-    root["wait_strategy"] = word_of(context_config.m_wait, k_waits);
+    write_thread_policy(root, "realtime_thread_policy", context_config.m_realtime_thread_policy);
+    write_count("normal_threads", context_config.m_normal_threads);
+    if (context_config.m_normal_idle_wait) {
+        root["normal_idle_wait"] = word_of(*context_config.m_normal_idle_wait, k_waits);
+    }
+    write_thread_policy(root, "normal_thread_policy", context_config.m_normal_thread_policy);
     Json log = Json::object();
     log["level"] = word_of(context_config.m_log_level, k_levels);
     log["drain"] = word_of(context_config.m_log_drain, k_drains);
@@ -1624,7 +1840,13 @@ anira_status ANIRA_CALL anira_context_config_from_json(const char* utf8,
     anira_status status = ANIRA_OK;
     if (is_v2(root)) {
         refuse_mixed_roots(root,
-                           {"num_threads",
+                           {"realtime_threads",
+                            "realtime_idle_wait",
+                            "normal_threads",
+                            "normal_idle_wait",
+                            "realtime_thread_policy",
+                            "normal_thread_policy",
+                            "num_threads",
                             "wait_strategy",
                             "log",
                             "cuda",
@@ -1662,7 +1884,7 @@ anira_status ANIRA_CALL anira_contract_from_json(const char* utf8,
                        "contract: NULL JSON text");
     const Json root = parse_text(utf8, len);
     if (is_v2(root)) {
-        refuse_mixed_roots(root, {"hard", "async", "edge_cost"});
+        refuse_mixed_roots(root, {"hard", "async", "edge_cost", "scheduling"});
         anira_model_config cfg;
         upgrade_model_v2(root, nullptr, cfg);
         warn_upgraded_once("contract document");

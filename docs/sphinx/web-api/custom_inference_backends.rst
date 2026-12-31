@@ -22,7 +22,7 @@ and name the module in the context, bundled into one file (with Vite,
 
 .. code-block:: ts
 
-   const context = Context.create(anira, { threads: 2, workerModule })
+   const context = Context.create(anira, { realtimeThreads: 2, workerModule })
 
 The engine (``Engine``) has the members of ``anira::Engine`` that a Worker can run:
 
@@ -44,13 +44,15 @@ The engine (``Engine``) has the members of ``anira::Engine`` that a Worker can r
 
 The object ``load`` returns (``Engine.Loaded``) is one loaded model of the engine in one Worker:
 
-- ``process(ctx)`` runs once per inference of the model: ``engineTensors(env, ctx)`` gives the
+- ``process(ctx)`` runs once per inference of the model (``engineContinuity(env, ctx)`` gives the
+  chunk's index in its stream and whether a break comes ahead of it, for an engine that keeps
+  state across calls): ``engineTensors(env, ctx)`` gives the
   call's input and output tensors: ``elements``; ``dtype``, the tensor's ``anira_dtype`` (its spec's:
   a model of any dtype anira names reaches the engine in that dtype); ``data``, a typed array of
   that dtype over the tensor's data (``Float32Array`` for float32, ``Int16Array`` for int16,
   ``BigInt64Array`` for int64, the 16-bit words as a ``Uint16Array`` for float16 and bfloat16, the
   bytes as a ``Uint8Array`` for bool8); and ``f32``, ``data`` when the tensor is float32. It fills
-  the outputs and returns an ``anira_status``.
+  the outputs and returns an ``anira_status``, synchronously (below).
 - ``reset(ctx)`` (optional, with ``hooks: ANIRA_EM_ENGINE_HOOK_RESET`` in ``addEngine``) runs at a
   new stream of an exclusive handler and at the first inference behind a switch to another model
   variant under ``ANIRA_VARIANT_STATE_FRESH`` (:ref:`usage-variant-state`), on the Worker that takes
@@ -63,7 +65,12 @@ threads.
 
 ``process`` must be synchronous: the Worker's event loop does not run while it is in its loop, so
 an engine whose inference is a promise (onnxruntime-web's ``session.run()``, a WebGPU readback)
-cannot run there yet. :ref:`web-realms` says what an engine can reach once the Worker runs.
+cannot run there yet. A ``process`` that returns a Promise fails its inference with
+``ANIRA_ERROR_ENGINE``, as one that throws does (zeros, the real-time error latched), and the first
+one on a Worker logs one Error record naming the engine. An ``async`` ``process`` that never
+awaits returns a Promise too, so it fails although it wrote its outputs: remove the ``async``.
+Asynchronous engines come in M4 of the 3.0 roadmap; ``init`` is the one member that may be
+asynchronous now. :ref:`web-realms` says what an engine can reach once the Worker runs.
 
 .. _web-engine-loaded:
 
@@ -88,7 +95,7 @@ fails the prepare.
 **Unload.** A model is unloaded when the last handler that holds it is destroyed or prepared again,
 or removes its variant (:js:meth:`InferenceHandler.removeVariant`); anira waits until no inference of
 the model is in flight first. The call then wakes the Workers, and each calls ``destroy`` on its
-object of the model at its next look at the queue: at once when the Worker is parked, else behind
+object of the model at its next look at the run list: at once when the Worker is parked, else behind
 the inference it is running, which is another model's. No further audio is needed for it. The call
 that unloaded does not wait for the Workers and returns before their objects are released, where
 natively it returns with the memory released: the main thread must not block on a Worker. The model
@@ -223,15 +230,15 @@ id and the statements are a module of their own, so the page does not bundle onn
 that defines the engine does. ``npm run check:bundle`` holds the root and scope entries to
 that.
 
-``onnxRuntimeWeb({ numThreads: 2 })`` runs each inference on two threads: the inference Worker's
-own and one Worker that onnxruntime-web's module starts in the engine's ``init``, before the
-inference Worker's loop (its glue loads itself into it). anira's own ONNX Runtime engine cannot do
-this: the module starts no pthread. It pays off where anira's inference threads cannot run
-inferences side by side: a stateful model (a declared state pair), whose inferences run one
-after another, or one large model on one handler. Every inference Worker's runtime starts its own
-threads, so a pool of ``n`` Workers uses up to ``n × numThreads`` threads; size the pool and the
-count together. The engines one worker module defines share its runtime, so they share one count:
-an engine asking for another fails its ``init``. The default is 1.
+``onnxRuntimeWeb({ numThreads: 2 })`` runs each inference on two threads: the inference Worker's own
+and one Worker that onnxruntime-web's module starts in the engine's ``init``, before the inference
+Worker's loop (its glue loads itself into it). anira's own ONNX Runtime engine cannot do this: the
+module starts no pthread. It pays off where anira's inference threads cannot run inferences side by
+side: a stateful model (a declared state pair), whose inferences run one after another, or one large
+model on one handler. Every inference Worker's runtime starts its own threads, so ``n`` inference
+Workers use up to ``n × numThreads`` threads; size the thread groups and the count together. The
+engines one worker module defines share its runtime, so they share one count: an engine asking for
+another fails its ``init``. The default is 1.
 
 .. code-block:: ts
 

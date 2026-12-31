@@ -10,7 +10,7 @@
  * "library"), or "blocking": the library's ANIRA_WAIT_BLOCKING, an inference thread waiting
  * for work and a driver-thread wait under driver_wait ANIRA_WAIT_BLOCKING, each the one wait of
  * #302 (detail::spin_then_block): the library schedule's immediate and paused retries, then
- * asleep on the job queue's semaphore (detail::JobQueue) or the chunk's (anira::Semaphore);
+ * asleep on the run list's semaphore (scheduler::RunList) or the chunk's (anira::Semaphore);
  * "blocking:immediate:paused" is the same wait with another spin ("blocking:0:0": the
  * semaphore alone), or "std": the driver-thread wait on the standard library's
  * std::binary_semaphore instead, which backed anira::Semaphore on Linux and Apple platforms
@@ -19,12 +19,16 @@
  *
  * The metrics, each over the events of its condition as p50, p99 and max (a rate as % of one
  * core):
- *   pickup      an idle inference thread's latency from an enqueue to the job's dequeue, after
- *               an idle gap since its last job (condition gap_ms): the library's
- *               scheduler::InferenceThread over a queue of the probe's, on the shape's schedule,
- *               running placeholder jobs (a job without a chunk, which the thread counts down
- *               on its session at once) of a stand-in session; the probe's thread enqueues and
- *               watches the count, spinning.
+ *   pickup      an idle inference thread's latency from a chunk's push to its done signal,
+ *               after an idle gap since its last chunk (condition gap_ms): the library's
+ *               scheduler::InferenceThread over a run list of the probe's, on the shape's
+ *               schedule, taking the one chunk of a stand-in session (a chunk of no tensors of a
+ *               session never initialised: the thread runs no model and completes it as zeros,
+ *               a memset of nothing and the done signal); the probe's thread pushes the chunk
+ *               with a unit and watches its completion word, spinning. With --sessions N the run
+ *               list holds N - 1 more stand-in sessions, their rings empty, which every pick scans
+ *               beside the measured one (condition gap_ms=G/sessions=N): what the run list costs
+ *               a pickup under many sessions.
  *   gap_cpu     the inference thread's CPU time over each of those idle gaps and pickups, per
  *               wall time: what an idle period between two jobs costs (the process's CPU
  *               clock less the probe thread's own; nothing else runs).
@@ -62,6 +66,7 @@
  * on a timer of the probe thread's.
  */
 #include <anira/abi/enums.h>
+#include <anira/abi/thread.h>
 #include <tanh/core/threading/Thread.h>
 
 #include <algorithm>
@@ -97,11 +102,14 @@
 #include "capi/port.h"
 #include "capi/processor.h"
 #include "capi/validate.h"
+#include "scheduler/Actor.h"
 #include "scheduler/ChunkStorage.h"
 #include "scheduler/Core.h"
 #include "scheduler/InferenceThread.h"
-#include "scheduler/QueueCapacity.h"
+#include "scheduler/RunList.h"
+#include "scheduler/RunLists.h"
 #include "scheduler/SessionElement.h"
+#include "scheduler/ThreadGroup.h"
 #include "utils/Backoff.h"
 
 #if defined(_WIN32)
@@ -121,10 +129,10 @@
 namespace {
 
 using anira::Core;
-using anira::InferenceData;
-using anira::InferenceQueue;
 using anira::SessionElement;
 using anira::detail::BackoffSchedule;
+using anira::scheduler::RunList;
+using anira::scheduler::RunLists;
 using Clock = std::chrono::steady_clock;
 using std::chrono::nanoseconds;
 
@@ -479,52 +487,51 @@ std::string condition(const char* key, double value) {
 
 // ---- the stand-in session --------------------------------------------------------------
 
-/// A session of no tensors, no processor and no engine, over the probe's own queue: what a
-/// placeholder job needs (the session's count of jobs in flight). Its producer holds the blocks
-/// for one job in the queue (Core::reserve_inference_capacity's reservation), so every enqueue
-/// below is the real-time path's try_enqueue, which never allocates.
+/// A session of no tensors, no processor and no engine, on the probe's own run list, with one
+/// chunk of no tensors on a ring of one: a pick takes it there. The session is never initialised,
+/// so the thread that takes the chunk runs no model and completes it as zeros (a memset of nothing
+/// and the done signal, InferenceThread::run_taken). Every push below is the real-time path's
+/// (Actor::push), which never allocates.
 class StandInSession {
 public:
-    explicit StandInSession(InferenceQueue& queue)
-        : m_queue(queue)
+    explicit StandInSession(RunList& run_list)
+        : m_run_list(run_list)
         , m_session(std::make_shared<SessionElement>(0,
+                                                     nullptr,
                                                      m_runner,
                                                      std::vector<size_t>{},
                                                      m_derived,
-                                                     m_hard,
-                                                     1,
-                                                     queue.make_producer_token())) {}
-
-    /// Reserves the producer's blocks: one placeholder, which a running inference thread takes.
-    bool reserve() {
-        const size_t count = anira::detail::reservation_size<InferenceQueue>(1);
-        m_session->m_active_inferences->fetch_add(static_cast<int>(count));
-        if (!anira::detail::reserve_capacity(m_queue,
-                                             m_session->m_producer_token,
-                                             count,
-                                             placeholder())) {
-            m_session->m_active_inferences->fetch_sub(static_cast<int>(count));
-            return false;
-        }
-        anira::scheduler::InferenceThread::notify_work();
-        wait_for_pickup();
-        return true;
+                                                     &m_hard,
+                                                     1)) {
+        m_session->m_struct_pool.push_back(std::make_shared<SessionElement::ThreadSafeStruct>(
+            std::vector<anira::capi::DerivedSpec>{},
+            std::vector<anira::capi::DerivedSpec>{},
+            std::vector<bool>{},
+            std::vector<bool>{},
+            anira::host_chunk_storage(),
+            64));
+        m_session->m_actor.prepare(1, m_session->m_priority, false);
+        m_run_list.add(*m_session);
     }
+    ~StandInSession() { m_run_list.remove(*m_session); }
+    StandInSession(const StandInSession&) = delete;
+    StandInSession& operator=(const StandInSession&) = delete;
+    StandInSession(StandInSession&&) = delete;
+    StandInSession& operator=(StandInSession&&) = delete;
 
-    /// One placeholder into the queue, counted first, as the library's dispatch does.
+    /// The chunk onto the session's ring with a unit for it and the wake, as the driver thread's
+    /// push does; whether the ring had room (it has while the last chunk was taken).
     bool submit() {
-        m_session->m_active_inferences->fetch_add(1, std::memory_order::seq_cst);
-        if (!m_queue.try_enqueue(m_session->m_producer_token, placeholder())) {
-            m_session->m_active_inferences->fetch_sub(1, std::memory_order::release);
-            return false;
-        }
+        chunk().m_completion.reset();
+        if (!m_session->m_actor.push(anira::scheduler::ChunkRef{.m_entry = 0})) { return false; }
+        m_run_list.post(1);
         anira::scheduler::InferenceThread::notify_work();
         return true;
     }
 
-    /// Spins until an inference thread took every job of the session.
+    /// Spins until an inference thread took the chunk and gave its done signal.
     void wait_for_pickup() const {
-        while (m_session->m_active_inferences->load(std::memory_order::acquire) != 0) {}
+        while (!chunk().m_completion.done()) {}
     }
 
     /// The session's contract's driver_wait, which Core::wait_for_chunk reads: set before the
@@ -534,13 +541,11 @@ public:
     [[nodiscard]] const std::shared_ptr<SessionElement>& session() const { return m_session; }
 
 private:
-    InferenceData placeholder() const {
-        return InferenceData{.m_session = m_session,
-                             .m_thread_safe_struct = nullptr,
-                             .m_kind = InferenceData::Kind::Placeholder};
+    [[nodiscard]] SessionElement::ThreadSafeStruct& chunk() const {
+        return *m_session->m_struct_pool.front();
     }
 
-    InferenceQueue& m_queue;
+    RunList& m_run_list;
     anira::capi::Ports m_inputs{0};
     anira::capi::Ports m_outputs{0};
     anira::capi::ProcessorRunner m_runner{nullptr, m_inputs, m_outputs};
@@ -572,21 +577,36 @@ struct Budget {
     }
 };
 
+/// The pickup's condition: its gap, and the sessions on the run list where they are more than one.
+std::string pickup_condition(double gap_ms, unsigned int sessions) {
+    std::string text = condition("gap_ms", gap_ms);
+    if (sessions > 1) { text += "/sessions=" + std::to_string(sessions); }
+    return text;
+}
+
 void measure_pickup(Samples& samples,
                     const Shape& shape,
                     const std::vector<double>& gaps_ms,
+                    unsigned int sessions,
                     const Budget& budget) {
     Jitter jitter;
-    InferenceQueue queue{0};
-    StandInSession session(queue);
-    anira::scheduler::InferenceThread thread(queue, strategy_of(shape), shape.m_schedule);
+    RunLists lists;
+    RunList& run_list = lists.m_realtime;
+    // The idle sessions first, then the measured one: a pick scans every entry of the table
+    // whatever its order, for the highest priority and the earliest deadline.
+    std::vector<std::unique_ptr<StandInSession>> idle;
+    for (unsigned int i = 1; i < sessions; ++i) {
+        idle.push_back(std::make_unique<StandInSession>(run_list));
+    }
+    StandInSession session(run_list);
+    anira::scheduler::InferenceThread thread(lists,
+                                             strategy_of(shape),
+                                             anira::scheduler::ThreadGroup::Realtime,
+                                             ANIRA_THREAD_REALTIME,
+                                             std::nullopt,
+                                             shape.m_schedule);
     if (!thread.start()) {
         std::fprintf(stderr, "pickup: the inference thread did not start\n");
-        return;
-    }
-    if (!session.reserve()) {
-        std::fprintf(stderr, "pickup: the queue's reservation failed\n");
-        thread.stop();
         return;
     }
     for (const double gap_ms : gaps_ms) {
@@ -603,7 +623,7 @@ void measure_pickup(Samples& samples,
             wait_until(last + jitter(gap));
             const Clock::time_point submitted = Clock::now();
             if (!session.submit()) {
-                std::fprintf(stderr, "pickup: the queue refused a job\n");
+                std::fprintf(stderr, "pickup: the ring refused the chunk\n");
                 break;
             }
             session.wait_for_pickup();
@@ -619,8 +639,8 @@ void measure_pickup(Samples& samples,
             }
             last = taken;
         }
-        samples.add(shape, "pickup", condition("gap_ms", gap_ms), "us", pickup_us);
-        samples.add(shape, "gap_cpu", condition("gap_ms", gap_ms), "%core", cpu_percent);
+        samples.add(shape, "pickup", pickup_condition(gap_ms, sessions), "us", pickup_us);
+        samples.add(shape, "gap_cpu", pickup_condition(gap_ms, sessions), "%core", cpu_percent);
     }
     thread.stop();
 }
@@ -697,11 +717,11 @@ private:
 
 /// The driver thread's waits of one shape: Core::wait_for_chunk over the completer's chunk, in a
 /// stand-in session whose driver_wait is the shape's, with an idle inference thread parked in
-/// its loop (BLOCKING, on a queue of its own) so that the wait does not end for want of one.
+/// its loop (BLOCKING, on a run list of its own) so that the wait does not end for want of one.
 class DriverWait {
 public:
     explicit DriverWait(const Shape& shape)
-        : m_shape(shape), m_session(m_queue), m_idle(m_idle_queue, ANIRA_WAIT_BLOCKING) {
+        : m_shape(shape), m_session(m_lists.m_realtime), m_idle(m_idle_lists, ANIRA_WAIT_BLOCKING) {
         m_session.set_driver_wait(shape.m_blocking ? ANIRA_WAIT_BLOCKING : ANIRA_WAIT_SPIN_BACKOFF);
         m_started = m_idle.start();
         while (m_started && !anira::scheduler::InferenceThread::any_loop_active()) {
@@ -733,8 +753,8 @@ public:
 
 private:
     Shape m_shape;
-    InferenceQueue m_queue{0};
-    InferenceQueue m_idle_queue{0};
+    RunLists m_lists;
+    RunLists m_idle_lists;
     StandInSession m_session;
     anira::scheduler::InferenceThread m_idle;
     bool m_started = false;
@@ -856,13 +876,16 @@ void measure_idle(Samples& samples,
                   const std::vector<unsigned int>& counts,
                   double seconds) {
     for (const unsigned int count : counts) {
-        InferenceQueue queue{0};
+        RunLists lists;
         std::vector<std::unique_ptr<anira::scheduler::InferenceThread>> threads;
         for (unsigned int i = 0; i < count; ++i) {
-            threads.push_back(
-                std::make_unique<anira::scheduler::InferenceThread>(queue,
-                                                                    strategy_of(shape),
-                                                                    shape.m_schedule));
+            threads.push_back(std::make_unique<anira::scheduler::InferenceThread>(
+                lists,
+                strategy_of(shape),
+                anira::scheduler::ThreadGroup::Realtime,
+                ANIRA_THREAD_REALTIME,
+                std::nullopt,
+                shape.m_schedule));
             if (!threads.back()->start()) {
                 std::fprintf(stderr, "idle: an inference thread did not start\n");
                 return;
@@ -935,6 +958,8 @@ void usage() {
         "                     default: library and blocking\n"
         "  --metrics LIST     of pickup,completion,deadline,idle (default all)\n"
         "  --gaps MS,...      pickup's idle gaps (default 0,0.1,1,10,100,1000)\n"
+        "  --sessions N,...   pickup's sessions on the run list: the measured one and N - 1\n"
+        "                     idle ones, which every pick scans (default 1)\n"
         "  --after MS,...     completion's delays (default 0.002,0.01,0.1,1,10)\n"
         "  --deadlines MS,... deadline's timeouts (default 1,10)\n"
         "  --idle-threads N,..  idle_cpu's thread counts, 0 = the library's default (default "
@@ -957,6 +982,7 @@ struct Options {
     bool m_deadline = true;
     bool m_idle = true;
     std::vector<double> m_gaps{0.0, 0.1, 1.0, 10.0, 100.0, 1000.0};
+    std::vector<unsigned int> m_sessions{1};
     std::vector<double> m_after{0.002, 0.01, 0.1, 1.0, 10.0};
     std::vector<double> m_deadlines{1.0, 10.0};
     std::vector<unsigned int> m_idle_threads{1, 4, 0};
@@ -992,7 +1018,7 @@ std::optional<Options> parse(const std::vector<std::string>& args) {
                 }
             }
         } else if (arg == "--gaps" || arg == "--after" || arg == "--deadlines" ||
-                   arg == "--idle-threads") {
+                   arg == "--idle-threads" || arg == "--sessions") {
             std::optional<std::vector<double>> list = parse_list(value);
             if (!list) { return std::nullopt; }
             if (arg == "--gaps") {
@@ -1001,6 +1027,12 @@ std::optional<Options> parse(const std::vector<std::string>& args) {
                 options.m_after = *list;
             } else if (arg == "--deadlines") {
                 options.m_deadlines = *list;
+            } else if (arg == "--sessions") {
+                options.m_sessions.clear();
+                for (const double count : *list) {
+                    if (count < 1.0) { return std::nullopt; }
+                    options.m_sessions.push_back(static_cast<unsigned int>(count));
+                }
             } else {
                 options.m_idle_threads.clear();
                 for (const double count : *list) {
@@ -1047,14 +1079,12 @@ int run(const Options& options) {
             return 2;
         }
     }
-    // The probe's thread drives the jobs and waits as a host's audio thread does: at real-time
-    // priority where the system grants it (the inference threads ask for it too). On Apple
-    // platforms without the time-constraint policy, as before tanh-lib v0.7.0: a thread that
-    // computes about 1 s without blocking under it is demoted for about 2 s, which would skew
-    // the measurement.
-    const bool realtime =
-        thl::core::Thread::set_current_priority(thl::core::ThreadPriority::RealTime,
-                                                thl::core::RealtimeConstraint{.m_enabled = false});
+    // The probe's thread drives the jobs and waits as a host's audio thread does, at VeryHigh
+    // where the system grants it (nice -10, the user-interactive QoS class, HIGHEST): on Apple
+    // platforms without the time-constraint policy, under which a thread that computes about 1 s
+    // without blocking is demoted for about 2 s, which would skew the measurement.
+    const bool very_high =
+        thl::core::Thread::set_current_policy({.m_priority = thl::core::ThreadPriority::VeryHigh});
 #if defined(_WIN32)
     // Windows: the probe thread sleeps on a high-resolution timer of its own, as an inference
     // thread does (InferenceThread::run_loop): the driver-thread spin wait's sleeps and the
@@ -1069,8 +1099,8 @@ int run(const Options& options) {
 #endif
     Csv csv(file, options.m_machine);
     csv.comment("anira_backoff_probe; hardware threads " +
-                std::to_string(std::thread::hardware_concurrency()) + "; real-time priority " +
-                (realtime ? "granted" : "denied") + "; library schedule " +
+                std::to_string(std::thread::hardware_concurrency()) + "; VeryHigh priority " +
+                (very_high ? "granted" : "denied") + "; library schedule " +
                 spell(anira::detail::k_backoff_schedule) + platform);
     const Budget& budget = options.m_budget;
     const double idle_seconds = options.m_idle_seconds / budget.m_rounds;
@@ -1084,7 +1114,9 @@ int run(const Options& options) {
                          shape.m_name.c_str());
             // The std shape is a driver-thread wait alone: no inference thread waits on it.
             if (options.m_pickup && !shape.m_std) {
-                measure_pickup(samples, shape, options.m_gaps, budget);
+                for (const unsigned int sessions : options.m_sessions) {
+                    measure_pickup(samples, shape, options.m_gaps, sessions, budget);
+                }
             }
             if (options.m_completion) {
                 measure_completion(samples, shape, options.m_after, budget);

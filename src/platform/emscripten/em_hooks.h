@@ -22,7 +22,7 @@ bool is_javascript_engine(const anira_engine_desc& desc) noexcept;
 /// unloaded since the thread's last call: one atomic load when no unload happened since; else
 /// the registry of the thread's scope is handed the loaded models of now and releases its
 /// object of every other one (the object's destroy). For a thread that runs engine calls,
-/// between two jobs (InferenceThread::execute calls it before every dequeue): never inside an
+/// between two chunks (InferenceThread::run_next_chunk calls it before every pick): never inside an
 /// engine call, and an unload comes only once no inference of the model is in flight and none
 /// can follow, so no call of this thread meets an object released here. A scope without a
 /// registry built nothing and is left alone.

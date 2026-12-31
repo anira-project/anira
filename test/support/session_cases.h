@@ -16,6 +16,7 @@
 #include <anira/abi/status.h>
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <anira/anira.hpp>
 #include <chrono>
 #include <cstddef>
@@ -23,10 +24,12 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
 #include "../abi/handler_support.h"
+#include "scheduler/HardStream.h"
 #include "scheduler/SessionElement.h"
 
 namespace anira_test {
@@ -102,14 +105,39 @@ inline anira::ModelConfig sizing_model(const std::vector<SizingSlot>& inputs,
     return model;
 }
 
-/// The contract of a case: its host blocks (host_block_min half the block when smaller blocks are
-/// admitted, the block otherwise), an explicit budget, no warm-up, ZEROS on a miss (the 2.x
-/// manager's policy; BYPASS asks for channel counts the cases do not keep) and the driver ratio.
+/// One sample of the finest stream of `model` (the largest hop of its Streamed tensors, each a
+/// window of its hop without overlap) in elements of its anchor (ModelConfig::anchor, else the
+/// first Streamed input, else the first Streamed output): 1 where the anchor is the finest stream.
+inline double finest_sample(const anira::ModelConfig& model) {
+    const std::string_view anchor_name = model.anchor();
+    int64_t finest = 0;
+    int64_t anchor = 0;
+    const auto visit = [&](const anira::SpecView& spec) {
+        if (spec.role() != ANIRA_ROLE_STREAMED) { return; }
+        const int64_t hop = spec.window().min - spec.window().overlap;
+        finest = std::max(finest, hop);
+        if (anchor == 0 && (anchor_name.empty() || spec.name() == anchor_name)) { anchor = hop; }
+    };
+    for (uint32_t i = 0; i < model.input_count(); ++i) { visit(model.input_spec(i)); }
+    for (uint32_t i = 0; i < model.output_count(); ++i) { visit(model.output_spec(i)); }
+    if (anchor <= 0 || finest <= 0) { return 1.0; }
+    return static_cast<double>(anchor) / static_cast<double>(finest);
+}
+
+/// The contract of a case over `model`: its host blocks, an explicit budget, no warm-up, ZEROS on a
+/// miss (the 2.x manager's policy; BYPASS asks for channel counts the cases do not keep) and the
+/// driver ratio. Smaller blocks admitted are 2.x's: every whole sample of the finest stream up to
+/// the block, so one such sample (finest_sample) is both the smallest block and the quantum, as
+/// compat/v2's prepare translates allow_smaller_buffers; else the block alone.
 inline anira::ContractHandle sizing_contract(const SizingHostBlocks& blocks,
+                                             const anira::ModelConfig& model,
                                              double budget_ms,
                                              double driver_ratio) {
-    anira::Hard hard{.host_block_min = blocks.m_allow_smaller ? blocks.m_block / 2 : blocks.m_block,
+    const double smallest =
+        blocks.m_allow_smaller ? std::min(finest_sample(model), blocks.m_block) : blocks.m_block;
+    anira::Hard hard{.host_block_min = smallest,
                      .host_block_max = blocks.m_block,
+                     .host_block_quantum = blocks.m_allow_smaller ? smallest : 0.0,
                      .host_rate = blocks.m_host_rate,
                      .budget = std::chrono::duration<double, std::milli>(budget_ms)};
     hard.warmup = ANIRA_WARMUP_FIXED;
@@ -141,10 +169,10 @@ public:
     SizingResult measure() const {
         const std::shared_ptr<anira::SessionElement> session = session_of(m_handler.m_handler);
         if (session == nullptr) { return {}; }
-        return SizingResult{.m_latency = session->m_latency,
+        return SizingResult{.m_latency = session->hard_stream().m_latency,
                             .m_num_structs = session->m_num_structs,
-                            .m_send = session->m_send_buffer_size,
-                            .m_receive = session->m_receive_buffer_size};
+                            .m_send = session->hard_stream().m_send_buffer_size,
+                            .m_receive = session->hard_stream().m_receive_buffer_size};
     }
 
 private:

@@ -19,6 +19,7 @@
 #include "../engines/Adapter.h"
 #include "../engines/Adapters.h"
 #include "../scheduler/Core.h"
+#include "../scheduler/ThreadGroup.h"
 #include "../utils/Logger.h"
 #include "../utils/StatusError.h"
 #include "context.h"  // IWYU pragma: keep - the body of anira_context
@@ -162,9 +163,11 @@ void set_provider_edge(anira_edge_info& edge,
 anira_init_info query_info(const anira_context& context) {
     anira_init_info info = ANIRA_INIT_INFO_INIT;
     info.log_level = static_cast<uint32_t>(anira::get_log_level());
-    info.num_threads = context.m_config.m_num_threads == ANIRA_THREADS_AUTO
-                           ? anira::Core::default_num_threads()
-                           : context.m_config.m_num_threads;
+    // The threads the context's counts ask for, resolved as the core resolves them.
+    info.realtime_threads =
+        anira::Core::threads_started(context.m_config, anira::scheduler::ThreadGroup::Realtime);
+    info.normal_threads =
+        anira::Core::threads_started(context.m_config, anira::scheduler::ThreadGroup::Normal);
     info.context = &context;
     return info;
 }

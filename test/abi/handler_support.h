@@ -17,6 +17,7 @@
 #include <anira/abi/processor.h>
 #include <anira/abi/status.h>
 #include <anira/abi/tensor.h>
+#include <anira/abi/thread.h>
 #include <gtest/gtest.h>
 
 #include <algorithm>
@@ -33,14 +34,18 @@
 #include <initializer_list>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
 #include <thread>
+#include <type_traits>
+#include <utility>
 #include <vector>
 
 #include "../../extras/models/model_files.h"
 #include "../support/file_contracts.h"
+#include "../support/guarded_host.h"
 #include "../support/log_record_collector.h"
 #include "capi/handler.h"
 #include "capi/handles.h"
@@ -111,13 +116,59 @@ struct Context {
                      uint32_t interval_ms = 10,
                      uint32_t queue_capacity = 0) {
         EXPECT_EQ(anira_context_config_create(&m_config, &m_err), ANIRA_OK) << m_err.message;
-        EXPECT_EQ(anira_context_config_set_threads(m_config, threads, wait), ANIRA_OK);
+        EXPECT_EQ(anira_context_config_set_realtime_threads(m_config, threads), ANIRA_OK);
+        EXPECT_EQ(anira_context_config_set_realtime_idle_wait(m_config, wait), ANIRA_OK);
         EXPECT_EQ(anira_context_config_set_log_level(m_config, level), ANIRA_OK);
         EXPECT_EQ(anira_context_config_set_log_drain(m_config, drain, interval_ms), ANIRA_OK);
         if (queue_capacity > 0) {
             EXPECT_EQ(anira_context_config_set_log_queue_capacity(m_config, queue_capacity),
                       ANIRA_OK);
         }
+        EXPECT_EQ(anira_context_create(m_config, &m_context, &m_err), ANIRA_OK) << m_err.message;
+    }
+
+    /// The two thread groups' counts (a count, 0, ANIRA_THREADS_SHARED or ANIRA_THREADS_AUTO).
+    struct Groups {
+        uint32_t m_realtime = ANIRA_THREADS_AUTO;
+        uint32_t m_normal = ANIRA_THREADS_AUTO;
+        /// The idle waits, left to the platform when empty (a SHARED group refuses a set one).
+        std::optional<anira_wait_strategy> m_realtime_idle_wait{};
+        std::optional<anira_wait_strategy> m_normal_idle_wait{};
+        /// The thread policies, every field AUTO when empty.
+        std::optional<anira_thread_policy> m_realtime_thread_policy{};
+        std::optional<anira_thread_policy> m_normal_thread_policy{};
+    };
+
+    /// A context over the two groups' counts, idle waits and thread policies.
+    explicit Context(Groups groups, anira_log_level level = ANIRA_LOG_ERROR) {
+        EXPECT_EQ(anira_context_config_create(&m_config, &m_err), ANIRA_OK) << m_err.message;
+        EXPECT_EQ(anira_context_config_set_realtime_threads(m_config, groups.m_realtime), ANIRA_OK);
+        EXPECT_EQ(anira_context_config_set_normal_threads(m_config, groups.m_normal), ANIRA_OK);
+        if (groups.m_realtime_idle_wait) {
+            EXPECT_EQ(
+                anira_context_config_set_realtime_idle_wait(m_config, *groups.m_realtime_idle_wait),
+                ANIRA_OK);
+        }
+        if (groups.m_normal_idle_wait) {
+            EXPECT_EQ(
+                anira_context_config_set_normal_idle_wait(m_config, *groups.m_normal_idle_wait),
+                ANIRA_OK);
+        }
+        if (groups.m_realtime_thread_policy) {
+            EXPECT_EQ(
+                anira_context_config_set_realtime_thread_policy(m_config,
+                                                                &*groups.m_realtime_thread_policy),
+                ANIRA_OK);
+        }
+        if (groups.m_normal_thread_policy) {
+            EXPECT_EQ(
+                anira_context_config_set_normal_thread_policy(m_config,
+                                                              &*groups.m_normal_thread_policy),
+                ANIRA_OK);
+        }
+        EXPECT_EQ(anira_context_config_set_log_level(m_config, level), ANIRA_OK);
+        EXPECT_EQ(anira_context_config_set_log_drain(m_config, ANIRA_LOG_DRAIN_MANUAL, 10),
+                  ANIRA_OK);
         EXPECT_EQ(anira_context_create(m_config, &m_context, &m_err), ANIRA_OK) << m_err.message;
     }
     ~Context() {
@@ -130,6 +181,64 @@ struct Context {
     anira_context_config* m_config = nullptr;
     anira_context* m_context = nullptr;
     anira_error m_err = ANIRA_ERROR_INIT;
+};
+
+/// A std::thread joined at the end of its scope, as a std::jthread is without its stop token: the
+/// tests build for iOS deployment targets below 14.0, where std::jthread is unavailable.
+class JoiningThread {
+public:
+    JoiningThread() noexcept = default;
+    template <class Body>
+        requires(!std::is_same_v<std::remove_cvref_t<Body>, JoiningThread>)
+    explicit JoiningThread(Body&& body) : m_thread(std::forward<Body>(body)) {}
+    ~JoiningThread() { join(); }
+    JoiningThread(const JoiningThread&) = delete;
+    JoiningThread& operator=(const JoiningThread&) = delete;
+    JoiningThread(JoiningThread&&) noexcept = default;
+    /// Joins the thread this one ran, then takes the other's.
+    JoiningThread& operator=(JoiningThread&& other) noexcept {
+        if (this != &other) {
+            join();
+            m_thread = std::move(other.m_thread);
+        }
+        return *this;
+    }
+
+    void join() {
+        if (m_thread.joinable()) { m_thread.join(); }
+    }
+
+private:
+    std::thread m_thread;
+};
+
+/// A realtime thread of the host's own on `context` (one without threads of its own, typically)
+/// that the test steps by hand.
+struct HostThread {
+    explicit HostThread(const Context& context) {
+        anira_error err = ANIRA_ERROR_INIT;
+        EXPECT_EQ(anira_inference_thread_create(context.m_context,
+                                                ANIRA_THREAD_REALTIME,
+                                                &m_thread,
+                                                &err),
+                  ANIRA_OK)
+            << err.message;
+    }
+    ~HostThread() { anira_inference_thread_destroy(m_thread); }
+    HostThread(const HostThread&) = delete;
+    HostThread& operator=(const HostThread&) = delete;
+    HostThread(HostThread&&) = delete;
+    HostThread& operator=(HostThread&&) = delete;
+
+    /// Takes every chunk the run list lets it start, on the calling thread: runs it, or passes it
+    /// over (its block already missed). Returns how many it took.
+    size_t take_all() const {
+        size_t taken = 0;
+        while (anira_inference_thread_execute(m_thread) != 0U) { ++taken; }
+        return taken;
+    }
+
+    anira_inference_thread* m_thread = nullptr;
 };
 
 /// The bundled gain model plus the custom row, which a Handler runs on its pass-through (an
@@ -396,6 +505,153 @@ inline size_t elements_of(const anira_tensor& tensor) noexcept {
     return count;
 }
 
+/// Bytes of one element of `dtype` (bits x lanes / 8).
+inline size_t dtype_bytes(anira_dtype dtype) noexcept {
+    return static_cast<size_t>(ANIRA_DTYPE_BITS(dtype)) *
+           static_cast<size_t>(ANIRA_DTYPE_LANES(dtype)) / 8;
+}
+
+/// A packed host tensor of `dtype` and `extents` over `data`.
+inline anira_tensor host_tensor(void* data, anira_dtype dtype, std::span<const int64_t> extents) {
+    anira_tensor tensor{};
+    anira_tensor_init_host(&tensor,
+                           data,
+                           dtype,
+                           static_cast<uint32_t>(extents.size()),
+                           extents.data());
+    return tensor;
+}
+
+/// The empty tensor (a rank of 2 with an extent of 0): a slot an entry leaves out (a job's
+/// discarded output, a State slot, a Static input that takes the handler's store).
+inline anira_tensor empty_tensor() {
+    anira_tensor tensor{};
+    const std::array<int64_t, 2> shape{1, 0};
+    anira_tensor_init_host(&tensor, nullptr, ANIRA_DTYPE_F32, 2, shape.data());
+    return tensor;
+}
+
+/// float32 to float16 (round to nearest, ties to even; finite inputs whose half is normal), what
+/// a host's converting processor computes: anira converts nothing.
+inline uint16_t to_half(float value) {
+    uint32_t bits = 0;
+    std::memcpy(&bits, &value, sizeof(bits));
+    const uint32_t sign = (bits >> 16) & 0x8000U;
+    const uint32_t magnitude = bits & 0x7fffffffU;
+    if (magnitude == 0) { return static_cast<uint16_t>(sign); }
+    const int exponent = static_cast<int>(magnitude >> 23) - 127 + 15;
+    uint32_t mantissa = (magnitude & 0x7fffffU) | 0x800000U;
+    // 24 bits of mantissa to 11: round the 13 dropped bits to nearest, ties to even.
+    const uint32_t dropped = mantissa & 0x1fffU;
+    mantissa >>= 13;
+    if (dropped > 0x1000U || (dropped == 0x1000U && (mantissa & 1U) != 0)) { ++mantissa; }
+    auto half_exponent = static_cast<uint32_t>(exponent);
+    if (mantissa == 0x800U) {
+        mantissa >>= 1;
+        ++half_exponent;
+    }
+    return static_cast<uint16_t>(sign | (half_exponent << 10) | (mantissa & 0x3ffU));
+}
+
+inline float from_half(uint16_t half) {
+    const uint32_t sign = static_cast<uint32_t>(half & 0x8000U) << 16;
+    const uint32_t exponent = (half >> 10) & 0x1fU;
+    const uint32_t mantissa = half & 0x3ffU;
+    uint32_t bits = sign;
+    if (exponent != 0) { bits |= ((exponent - 15 + 127) << 23) | (mantissa << 13); }
+    float value = 0;
+    std::memcpy(&value, &bits, sizeof(value));
+    return value;
+}
+
+/// A small integer as an element of `dtype` (exact in every dtype anira names; bool: nonzero).
+inline void store_value(std::byte* at, anira_dtype dtype, float value) {
+    const auto store = [at](const auto element) { std::memcpy(at, &element, sizeof(element)); };
+    switch (dtype) {
+        case ANIRA_DTYPE_F32: store(value); break;
+        case ANIRA_DTYPE_F64: store(static_cast<double>(value)); break;
+        case ANIRA_DTYPE_F16: store(to_half(value)); break;
+        case ANIRA_DTYPE_BF16: {
+            uint32_t bits = 0;
+            std::memcpy(&bits, &value, sizeof(bits));
+            store(static_cast<uint16_t>(bits >> 16));
+        } break;
+        case ANIRA_DTYPE_I8: store(static_cast<int8_t>(value)); break;
+        case ANIRA_DTYPE_U8: store(static_cast<uint8_t>(value)); break;
+        case ANIRA_DTYPE_I16: store(static_cast<int16_t>(value)); break;
+        case ANIRA_DTYPE_I32: store(static_cast<int32_t>(value)); break;
+        case ANIRA_DTYPE_I64: store(static_cast<int64_t>(value)); break;
+        case ANIRA_DTYPE_BOOL8: store(static_cast<uint8_t>(value != 0.0F ? 1 : 0)); break;
+        default: ADD_FAILURE() << "no store for dtype " << dtype;
+    }
+}
+
+inline float load_value(const std::byte* at, anira_dtype dtype) {
+    const auto load = [at](auto element) {
+        std::memcpy(&element, at, sizeof(element));
+        return element;
+    };
+    switch (dtype) {
+        case ANIRA_DTYPE_F32: return load(0.0F);
+        case ANIRA_DTYPE_F64: return static_cast<float>(load(0.0));
+        case ANIRA_DTYPE_F16: return from_half(load(uint16_t{0}));
+        case ANIRA_DTYPE_BF16: {
+            const uint32_t bits = static_cast<uint32_t>(load(uint16_t{0})) << 16;
+            float value = 0;
+            std::memcpy(&value, &bits, sizeof(value));
+            return value;
+        }
+        case ANIRA_DTYPE_I8: return load(int8_t{0});
+        case ANIRA_DTYPE_U8: return load(uint8_t{0});
+        case ANIRA_DTYPE_I16: return load(int16_t{0});
+        case ANIRA_DTYPE_I32: return static_cast<float>(load(int32_t{0}));
+        case ANIRA_DTYPE_I64: return static_cast<float>(load(int64_t{0}));
+        case ANIRA_DTYPE_BOOL8: return load(uint8_t{0}) != 0 ? 1.0F : 0.0F;
+        default: ADD_FAILURE() << "no load for dtype " << dtype; return 0.0F;
+    }
+}
+
+/// The bundled typed gain models (TypedGainNetwork) and their dtypes.
+inline constexpr std::array<std::pair<const char*, anira_dtype>, 3> k_typed_gain_models{{
+    {k_typed_gain_int16_model_json, ANIRA_DTYPE_I16},
+    {k_typed_gain_int8_model_json, ANIRA_DTYPE_I8},
+    {k_typed_gain_float16_model_json, ANIRA_DTYPE_F16},
+}};
+
+/// An Async contract, REALTIME 50, with the given parallel, window_max and edge cost.
+inline anira::ContractHandle realtime_async_contract(
+    uint32_t parallel = 0,
+    std::optional<int64_t> window_max = {},
+    std::optional<anira_edge_class> edge_cost = {}) {
+    anira::Async async;
+    async.parallel = parallel;
+    async.window_max = window_max;
+    async.edge_cost = edge_cost;
+    async.scheduling = anira::Scheduling{.policy = ANIRA_SCHEDULING_REALTIME, .value = 50};
+    return anira::ContractHandle(async);
+}
+
+/// A float32 Streamed tensor of `channels` channels, [Channel, Time] (`interleaved`: [Time,
+/// Channel]), whose window is [window_min, window_max] with `overlap`, on `quantum`'s grid.
+inline anira::TensorSpec window_stream(const char* name,
+                                       int64_t channels,
+                                       int64_t window_min,
+                                       int64_t window_max,
+                                       int64_t overlap,
+                                       bool interleaved = false,
+                                       int64_t quantum = 0) {
+    anira::TensorSpec spec(name, ANIRA_DTYPE_F32, ANIRA_ROLE_STREAMED);
+    const int64_t time = window_min == window_max ? window_min : ANIRA_DYNAMIC;
+    if (interleaved) {
+        spec.axis(0, ANIRA_AXIS_TIME, time).axis(1, ANIRA_AXIS_CHANNEL, channels);
+    } else {
+        spec.axis(0, ANIRA_AXIS_CHANNEL, channels).axis(1, ANIRA_AXIS_TIME, time);
+    }
+    spec.window(window_min, window_max, overlap);
+    if (quantum > 0) { spec.window_quantum(quantum); }
+    return spec;
+}
+
 /// The C twin of the 2.x pass-through (2.x's BackendBase::process):
 /// output i is a copy of input i when both carry the same element count and dtype, zeros
 /// otherwise; every output beyond the input count is zeros; State and Static slots pair by
@@ -430,17 +686,19 @@ inline anira_status ANIRA_CALL passthrough_process(const anira_engine_ctx* ctx,
 /// The pass-through engine: of the nine slots it fills process alone. load and prepare are
 /// NULL, so loaded and prepared are NULL in every call and a shared and an exclusive call run
 /// the same body; no init, reset, unprepare, unload or release; no providers list
-/// (ANIRA_PROVIDER_CPU alone); flags 0.
-inline anira_engine_desc passthrough_desc() noexcept {
+/// (ANIRA_PROVIDER_CPU alone); `flags` 0 by default. It copies by element count, so it runs a
+/// call at any Time extent: a test of a flexible window declares ANIRA_ENGINE_FLAG_DYNAMIC_TIME.
+inline anira_engine_desc passthrough_desc(uint32_t flags = 0) noexcept {
     anira_engine_desc desc = ANIRA_ENGINE_DESC_INIT;
     desc.process = passthrough_process;
+    desc.flags = flags;
     return desc;
 }
 
-/// A new pass-through engine object under `id` (anira.v2.custom by default); the caller owns
-/// the handle (anira_custom_engine_destroy).
-inline anira_custom_engine* make_passthrough(const char* id = k_custom) {
-    const anira_engine_desc desc = passthrough_desc();
+/// A new pass-through engine object under `id` (anira.v2.custom by default) with the
+/// descriptor's `flags`; the caller owns the handle (anira_custom_engine_destroy).
+inline anira_custom_engine* make_passthrough(const char* id = k_custom, uint32_t flags = 0) {
+    const anira_engine_desc desc = passthrough_desc(flags);
     anira_custom_engine* engine = nullptr;
     anira_error err = ANIRA_ERROR_INIT;
     EXPECT_EQ(anira_custom_engine_create(id, &desc, &engine, &err), ANIRA_OK) << err.message;
@@ -515,7 +773,7 @@ inline anira_processor_desc spinning_processor(const char* id = nullptr,
 /// inference thread inside process, is gone before the object dies; a DestroyFirst declared
 /// after the Handler opens the gate before the handler's destroy drains the in-flight work.
 /// A closed gate holds one inference thread per shared slot of the loaded model inside process;
-/// the jobs beyond them wait on the model's wait list (their threads go back to the queue); a
+/// the chunks beyond them wait on their sessions' rings of the run list (no thread holds one); a
 /// test that needs N calls inside process at once sets max_instances(N).
 class GateEngine {
 public:
@@ -550,10 +808,12 @@ public:
 
     /// One inference: the gate, the failure or run(), the count.
     virtual anira_status process(const anira_engine_ctx& ctx) noexcept {
+        m_in_process.fetch_add(1);
         wait_open();
         anira_status status = failure();
         if (status == ANIRA_OK) { status = run(ctx); }
         m_calls.fetch_add(1);
+        m_in_process.fetch_sub(1);
         return status;
     }
 
@@ -562,6 +822,9 @@ public:
 
     std::atomic<bool> m_open{true};
     std::atomic<int> m_calls{0};
+    std::atomic<int> m_in_process{0};  ///< inferences inside process(): at the gate or running
+    /// Chunks passed over at this gate (copy_oracle.h's pass-over seam), counted once let through.
+    std::atomic<int> m_passed_over{0};
     std::atomic<bool> m_fail{false};                  ///< every inference fails while set
     std::atomic<anira_status> m_fail_next{ANIRA_OK};  ///< the next inference fails with it, once
     uint32_t m_flags = 0;                             ///< the descriptor's, set before engine()
@@ -593,6 +856,43 @@ private:
     }
 
     anira_custom_engine* m_engine = nullptr;
+};
+
+/// The pass-over seam (anira::scheduler::InferenceThread::set_pass_over_seam) of a test whose
+/// engine holds every inference at a gate: a chunk an inference thread passes over (its block
+/// missed, #338) waits at the same gate, inside it as an inference in the engine is (m_in_process),
+/// and is counted once let through (m_passed_over). So it completes no sooner than one that runs,
+/// and what a test reads of the chunks in flight, or of the rings, while the gate is closed does
+/// not depend on whether a thread took a chunk before a miss marked it or after.
+inline void pass_over_at_the_gate(void* gate) noexcept {
+    if (gate == nullptr) { return; }
+    GateEngine& held = *static_cast<GateEngine*>(gate);
+    held.m_in_process.fetch_add(1);
+    while (!held.m_open.load()) { std::this_thread::sleep_for(std::chrono::microseconds(100)); }
+    held.m_passed_over.fetch_add(1);
+    held.m_in_process.fetch_sub(1);
+}
+
+/// Holds every chunk passed over at `gate` while it lives (pass_over_at_the_gate()), and gives the
+/// seam it found back: guards of a test live nested, the last one's gate holding. Declared after
+/// the gate and destroyed after the handler is (its in-flight work drained).
+class PassOversAtTheGate {
+public:
+    explicit PassOversAtTheGate(GateEngine& gate)
+        : m_previous(anira::scheduler::InferenceThread::pass_over_seam()) {
+        anira::scheduler::InferenceThread::set_pass_over_seam(&pass_over_at_the_gate, &gate);
+    }
+    ~PassOversAtTheGate() {
+        anira::scheduler::InferenceThread::set_pass_over_seam(m_previous.m_seam,
+                                                              m_previous.m_context);
+    }
+    PassOversAtTheGate(const PassOversAtTheGate&) = delete;
+    PassOversAtTheGate& operator=(const PassOversAtTheGate&) = delete;
+    PassOversAtTheGate(PassOversAtTheGate&&) = delete;
+    PassOversAtTheGate& operator=(PassOversAtTheGate&&) = delete;
+
+private:
+    anira::scheduler::InferenceThread::PassOverSeam m_previous;
 };
 
 /// The port of test_OneSidedStreaming's ParamFillGeneratorBackend: sleeps m_first_sleep_us on
@@ -738,11 +1038,7 @@ inline void wait_for_available(anira_handler* handler, size_t expected, uint32_t
     }
 }
 
-/// After a process form: the call popped one block and its inference pushes one hop back,
-/// so "available returns to prev" means the block's inference completed and was collected.
-inline void wait_for_block(anira_handler* handler, size_t prev, uint32_t slot = 0) {
-    wait_for_available(handler, prev, slot);
-}
+// After a process form: wait_for_block, below session_of, whose lookup its timeout report reads.
 
 /// After a push: the inference of the pushed block adds one hop to the ring.
 inline void wait_for_push(anira_handler* handler, size_t prev, size_t block) {
@@ -802,10 +1098,12 @@ inline void expect_all(std::span<const float> block, float value, const char* wh
     }
 }
 
-/// White-box: the session the handler's manager holds, found through the core's list.
-inline std::shared_ptr<anira::SessionElement> session_of(const anira_handler* handler) {
+/// White-box: the session the handler's manager holds, found through the core's list, and how
+/// many registered sessions carry its id (matches). Records nothing: session_of checks matches.
+inline std::shared_ptr<anira::SessionElement> find_session(const anira_handler* handler,
+                                                           size_t& matches) {
     std::shared_ptr<anira::SessionElement> found;
-    size_t matches = 0;
+    matches = 0;
     if (handler != nullptr && handler->m_manager != nullptr) {
         const int session_id = handler->m_manager->get_session_id();
         for (const auto& session : anira::Core::get_sessions()) {
@@ -815,8 +1113,96 @@ inline std::shared_ptr<anira::SessionElement> session_of(const anira_handler* ha
             }
         }
     }
+    return found;
+}
+
+/// White-box: the session the handler's manager holds, found through the core's list.
+inline std::shared_ptr<anira::SessionElement> session_of(const anira_handler* handler) {
+    size_t matches = 0;
+    std::shared_ptr<anira::SessionElement> found = find_session(handler, matches);
     EXPECT_EQ(matches, 1U) << "the handler's session is not registered exactly once";
     return found;
+}
+
+/// After a process form: the call popped one block and its inference pushes one hop back, so
+/// "available returns to prev" means the block's inference completed and was collected. It waits
+/// until the ring holds prev samples or more: a block whose inference came back late (after the
+/// wait for it timed out) is collected beside the next block's, and fails the test once, at its
+/// own timeout, not again here. More than prev without such an earlier failure is one.
+///
+/// A timeout says what the scheduler showed meanwhile, so that a recurrence names its mechanism
+/// (lane S's macOS-universal-static leg stalled one CNN block past k_wait_s once, in the x86_64
+/// slice's single-process pass, #349): the realtime run list's units posted, threads asleep and
+/// kernel wakes; the session's chunks on its ring (no thread took them) and in flight (a thread
+/// took them: inside the engine, for a session without a processor), and its chunks done but not
+/// collected; and when, into the wait, a chunk was last seen to go in flight. A chunk on the ring
+/// while a thread sleeps and no unit is posted is a lost wakeup; one in flight since early in the
+/// wait is a slow inference. anira counts no engine calls of a built-in engine: the chunks in
+/// flight stand for the call in progress.
+inline void wait_for_block(anira_handler* handler, size_t prev, uint32_t slot = 0) {
+    using Clock = std::chrono::steady_clock;
+    const auto start = Clock::now();
+    size_t matches = 0;
+    const std::shared_ptr<anira::SessionElement> session = find_session(handler, matches);
+    int in_flight = 0;
+    size_t on_ring = 0;
+    std::optional<Clock::duration> went_in_flight;  // the last 0 -> >0 the wait saw
+    for (;;) {
+        const size_t have = available(handler, slot);
+        if (have >= prev) {
+            if (have != prev && !::testing::Test::HasFailure()) {
+                ADD_FAILURE() << "the ring holds " << have << " samples, more than the " << prev
+                              << " one block's inference returns it to";
+            }
+            return;
+        }
+        const auto now = Clock::now();
+        if (session != nullptr && matches == 1) {
+            const int seen = session->m_active_inferences->load(std::memory_order::relaxed);
+            if (seen > 0 && in_flight == 0) { went_in_flight = now - start; }
+            in_flight = seen;
+            on_ring = session->m_actor.size();
+        }
+        if (now > start + std::chrono::seconds(k_wait_s)) {
+            size_t in_use = 0;
+            size_t done = 0;
+            if (session != nullptr && matches == 1) {
+                for (const auto& chunk : session->m_struct_pool) {
+                    if (chunk->m_free.load(std::memory_order::relaxed)) { continue; }
+                    ++in_use;
+                    if (chunk->m_completion.done()) { ++done; }
+                }
+            }
+            const uint32_t units = anira::Core::num_realtime_units();
+            const uint32_t sleepers = anira::Core::num_realtime_sleepers();
+            const char* verdict = "neither a chunk on the ring nor one in flight";
+            if (on_ring > 0 && in_flight == 0 && units == 0 && sleepers > 0) {
+                verdict =
+                    "a chunk waits on the ring while a thread sleeps and no unit is posted: "
+                    "a lost wakeup";
+            } else if (on_ring > 0 && in_flight == 0) {
+                verdict = "a chunk waits on the ring and no thread runs it";
+            } else if (in_flight > 0) {
+                verdict = "a chunk is in flight: a slow inference, or a thread stalled in it";
+            }
+            const auto ms = [](Clock::duration d) {
+                return std::chrono::duration_cast<std::chrono::milliseconds>(d).count();
+            };
+            FAIL() << "timeout while waiting for " << prev << " available samples (have " << have
+                   << "); realtime run list: " << units << " units posted, " << sleepers
+                   << " threads asleep, " << anira::Core::num_realtime_wake_calls()
+                   << " kernel wakes; the session ("
+                   << (matches == 1 ? "found" : "not found exactly once") << "): " << on_ring
+                   << " chunks on its ring, " << in_flight << " in flight, " << in_use
+                   << " structs in use (" << done << " done, not collected); a chunk went in "
+                   << "flight "
+                   << (went_in_flight.has_value()
+                           ? std::to_string(ms(*went_in_flight)) + " ms into the wait"
+                           : std::string("at no point of the wait"))
+                   << ": " << verdict;
+        }
+        std::this_thread::sleep_for(std::chrono::microseconds(10));
+    }
 }
 
 /// The core freed, so the test starts with no model's figure (Core's figure index, which lives
@@ -987,8 +1373,15 @@ private:
     void one_block(size_t index) {
         // Block 0 of the ramp starts at sample 0, which no factor shows on: the ramp starts
         // at block 1.
-        std::vector<float> block = ramp(index + 1, m_block);
-        const std::vector<float> expected = m_line.next(block);
+        const std::vector<float> input = ramp(index + 1, m_block);
+        const std::vector<float> expected = m_line.next(input);
+        // The call's memory, in place, on guarded pages (#340): writable for the call, read-only
+        // from its return. A write into it from anywhere but the call faults with the writer's
+        // backtrace; a check that reads it differently twice read it wrong, since nothing can
+        // have written it in between (the macOS x86_64 single-process pass saw a block wrong
+        // at the check and right a moment later).
+        GuardedFloats block(m_block, 0.0F);
+        std::ranges::copy(input, block.data());
         const std::array<float*, 1> planes{block.data()};
         const std::array<int64_t, 2> shape{1, static_cast<int64_t>(m_block)};
         anira_tensor io{};
@@ -1009,9 +1402,11 @@ private:
             m_entry == Entry::Process
                 ? anira_handler_process(m_handler, &io, 0, &io, 0, &delivered)
                 : anira_handler_process_wait(m_handler, &io, 0, &io, 0, &delivered, timeout_ms);
+        block.seal();
         m_inside.store(false, std::memory_order_release);
         m_statuses.push_back(status);
-        m_factors.push_back(factor_of(block, expected, index));
+        m_sealed = block.sealed();
+        m_factors.push_back(factor_of({block.data(), block.size()}, expected, index));
         if (m_entry != Entry::Process || status != ANIRA_OK) { return; }
         // The block's inference, collected, before the next call: the stream stays complete.
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(k_wait_s);
@@ -1034,7 +1429,11 @@ private:
         for (size_t i = 0; i < out.size(); ++i) {
             if (expected[i] == 0.0F) {
                 if (out[i] != 0.0F) {
-                    note_break(index, "a sample where the delayed input is silent");
+                    note_bad_block(index,
+                                   "a sample where the delayed input is silent",
+                                   out,
+                                   expected,
+                                   factor);
                     return 0.0F;
                 }
                 continue;
@@ -1044,16 +1443,67 @@ private:
                 factor = out[i] / expected[i];
             }
             if (factor == 0.0F || out[i] != expected[i] * factor) {
-                note_break(index,
-                           factor == 0.0F ? "zeros where the delayed input is not"
-                                          : "not the delayed input times one factor");
+                note_bad_block(index,
+                               factor == 0.0F ? "zeros where the delayed input is not"
+                                              : "not the delayed input times one factor",
+                               out,
+                               expected,
+                               factor);
                 return 0.0F;
             }
         }
         return factor;
     }
 
-    void note_break(size_t index, const char* what) {
+    /// The samples a first break names: enough to tell a run of zeros, the stream of an earlier
+    /// block and a stray value apart.
+    static constexpr size_t k_break_samples = 8;
+
+    /// A block that is no multiple of the delayed input: the first one is described with its
+    /// samples (its first output and delayed input sample, the factor its first non-silent
+    /// sample gave, and every sample that is not the delayed input times that factor, or times 1
+    /// where the factor is 0, as "index: output/expected", the first k_break_samples of them
+    /// beside their count), so that a break seen once on a machine nobody can reproduce it on
+    /// says what went wrong; a later one is counted.
+    void note_bad_block(size_t index,
+                        const char* what,
+                        std::span<const float> out,
+                        std::span<const float> expected,
+                        float factor) {
+        if (m_broken > 0 || out.empty()) {
+            note_break(index, what);
+            return;
+        }
+        const auto value = [](float sample) {
+            std::array<char, 32> text{};
+            std::snprintf(text.data(), text.size(), "%.9g", static_cast<double>(sample));
+            return std::string(text.data());
+        };
+        const float reference = factor != 0.0F ? factor : 1.0F;
+        std::string samples;
+        size_t off = 0;
+        for (size_t i = 0; i < out.size(); ++i) {
+            if (out[i] == expected[i] * reference) { continue; }
+            if (off < k_break_samples) {
+                samples +=
+                    " " + std::to_string(i) + ": " + value(out[i]) + "/" + value(expected[i]);
+            }
+            ++off;
+        }
+        // Read again for this record: on a sealed block nothing can have written it since the
+        // check, so a record that finds no sample off says the check's read went wrong (#340).
+        const char* reread = off == 0 && m_sealed
+                                 ? "; the block was read-only since the call returned: the "
+                                   "check read it wrong"
+                                 : "";
+        note_break(index,
+                   std::string(what) + " (out[0] " + value(out[0]) + ", expected[0] " +
+                       value(expected[0]) + ", factor " + value(factor) + "; " +
+                       std::to_string(off) + " of " + std::to_string(out.size()) +
+                       " samples off:" + samples + ")" + reread);
+    }
+
+    void note_break(size_t index, const std::string& what) {
         if (m_broken++ == 0) { m_first_break = "block " + std::to_string(index) + ": " + what; }
     }
 
@@ -1069,6 +1519,7 @@ private:
     std::atomic<size_t> m_done{0};
     // The thread's own, read by the test while it is parked.
     bool m_stuck = false;
+    bool m_sealed = false;  ///< whether the block being checked is read-only (GuardedFloats)
     std::vector<anira_status> m_statuses;
     std::vector<float> m_factors;
     size_t m_broken = 0;

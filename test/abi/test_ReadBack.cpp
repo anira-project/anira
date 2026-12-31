@@ -3,7 +3,7 @@
 // constant for NULL; the status getters write their out-parameters on success only, after
 // the checks in the order NULL handle, NULL out-parameter, contract kind, index. The suite
 // AbiReadBackCxx reads the same through anira.hpp (SpecView, the ModelConfig getters,
-// ContractHandle::hard()).
+// ContractHandle::hard() and ContractHandle::async()).
 #include <anira/abi/config.h>
 #include <anira/abi/enums.h>
 #include <anira/abi/export.h>
@@ -16,6 +16,7 @@
 #include <anira/anira.hpp>
 #include <array>
 #include <chrono>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -196,6 +197,9 @@ TEST(AbiReadBack, SpecWindowRatioLatencyAndStateSource) {
     EXPECT_EQ(num, 1);
     EXPECT_EQ(den, 2);
     EXPECT_EQ(anira_tensor_spec_latency(spec.m_spec), 512);
+    EXPECT_EQ(anira_tensor_spec_window_quantum(spec.m_spec), 0) << "none until set";
+    ASSERT_EQ(anira_tensor_spec_set_window_quantum(spec.m_spec, 128), ANIRA_OK);
+    EXPECT_EQ(anira_tensor_spec_window_quantum(spec.m_spec), 128);
 
     const Spec state("state_in", ANIRA_DTYPE_F32, ANIRA_ROLE_STATE);
     EXPECT_EQ(anira_tensor_spec_state_source(state.m_spec), nullptr) << "unset";
@@ -216,6 +220,7 @@ TEST(AbiReadBack, SpecWindowRatioLatencyAndStateSource) {
     EXPECT_EQ(anira_tensor_spec_role(nullptr), ANIRA_ROLE_FORCE32);
     EXPECT_EQ(anira_tensor_spec_ndim(nullptr), 0u);
     EXPECT_EQ(anira_tensor_spec_latency(nullptr), 0);
+    EXPECT_EQ(anira_tensor_spec_window_quantum(nullptr), 0);
     EXPECT_EQ(anira_tensor_spec_state_source(nullptr), nullptr);
 }
 
@@ -809,6 +814,83 @@ TEST(AbiReadBack, TheNullAnswersOfTheContract) {
     EXPECT_EQ(anira_contract_edge_cost(nullptr), ANIRA_EDGE_UNKNOWN) << "no limit";
 }
 
+// anira_contract_set_scheduling, common to both kinds as the edge cost: AUTO and 0 until set, a
+// pair read back as stored, each policy's range; a Hard contract refuses NORMAL with CONFIG
+// (a Hard handler is always REALTIME), and a refusal leaves the pair as it was.
+TEST(AbiReadBack, TheSchedulingIsCommonToBothKindsAndHardRefusesNormal) {
+    const Contract hard(1, 1, 1.0);
+    const Contract async_contract;
+    const auto read = [](const anira_contract* contract) {
+        anira_scheduling policy = ANIRA_SCHEDULING_FORCE32;
+        int32_t value = -99;
+        EXPECT_EQ(anira_contract_scheduling(contract, &policy, &value), ANIRA_OK);
+        return std::pair{policy, value};
+    };
+    for (const anira_contract* contract : {hard.m_contract, async_contract.m_contract}) {
+        EXPECT_EQ(read(contract), std::pair(ANIRA_SCHEDULING_AUTO, int32_t{0})) << "never set";
+    }
+
+    // REALTIME on either kind, its priority from 1 to 99; AUTO back again with 0.
+    for (anira_contract* contract : {hard.m_contract, async_contract.m_contract}) {
+        for (const int32_t priority : {1, 60, 99}) {
+            ASSERT_EQ(anira_contract_set_scheduling(contract, ANIRA_SCHEDULING_REALTIME, priority),
+                      ANIRA_OK);
+            EXPECT_EQ(read(contract), std::pair(ANIRA_SCHEDULING_REALTIME, priority));
+        }
+        for (const int32_t priority : {0, 100, -1}) {
+            EXPECT_EQ(anira_contract_set_scheduling(contract, ANIRA_SCHEDULING_REALTIME, priority),
+                      ANIRA_ERROR_INVALID_ARGUMENT)
+                << priority;
+        }
+        EXPECT_EQ(anira_contract_set_scheduling(contract, ANIRA_SCHEDULING_AUTO, 80),
+                  ANIRA_ERROR_INVALID_ARGUMENT)
+            << "AUTO takes 0";
+        EXPECT_EQ(anira_contract_set_scheduling(contract, ANIRA_SCHEDULING_FORCE32, 0),
+                  ANIRA_ERROR_INVALID_ARGUMENT)
+            << "a value anira_scheduling does not name";
+        EXPECT_EQ(read(contract), std::pair(ANIRA_SCHEDULING_REALTIME, int32_t{99}))
+            << "a refusal leaves the pair as it was";
+        ASSERT_EQ(anira_contract_set_scheduling(contract, ANIRA_SCHEDULING_AUTO, 0), ANIRA_OK);
+        EXPECT_EQ(read(contract), std::pair(ANIRA_SCHEDULING_AUTO, int32_t{0}));
+    }
+
+    // NORMAL: an Async contract's, its nice value from -20 to 19.
+    for (const int32_t nice : {-20, 0, 19}) {
+        ASSERT_EQ(
+            anira_contract_set_scheduling(async_contract.m_contract, ANIRA_SCHEDULING_NORMAL, nice),
+            ANIRA_OK);
+        EXPECT_EQ(read(async_contract.m_contract), std::pair(ANIRA_SCHEDULING_NORMAL, nice));
+    }
+    for (const int32_t nice : {-21, 20}) {
+        EXPECT_EQ(
+            anira_contract_set_scheduling(async_contract.m_contract, ANIRA_SCHEDULING_NORMAL, nice),
+            ANIRA_ERROR_INVALID_ARGUMENT)
+            << nice;
+    }
+    // A Hard contract refuses NORMAL whatever its value, a legal nice included.
+    ASSERT_EQ(anira_contract_set_scheduling(hard.m_contract, ANIRA_SCHEDULING_REALTIME, 70),
+              ANIRA_OK);
+    for (const int32_t nice : {0, -20, 19, 40}) {
+        EXPECT_EQ(anira_contract_set_scheduling(hard.m_contract, ANIRA_SCHEDULING_NORMAL, nice),
+                  ANIRA_ERROR_CONFIG)
+            << nice;
+    }
+    EXPECT_EQ(read(hard.m_contract), std::pair(ANIRA_SCHEDULING_REALTIME, int32_t{70}));
+
+    // The NULL answers: nothing written.
+    anira_scheduling policy = ANIRA_SCHEDULING_NORMAL;
+    int32_t value = 7;
+    EXPECT_EQ(anira_contract_set_scheduling(nullptr, ANIRA_SCHEDULING_AUTO, 0),
+              ANIRA_ERROR_INVALID_ARGUMENT);
+    EXPECT_EQ(anira_contract_scheduling(nullptr, &policy, &value), ANIRA_ERROR_INVALID_ARGUMENT);
+    EXPECT_EQ(anira_contract_scheduling(hard.m_contract, nullptr, &value),
+              ANIRA_ERROR_INVALID_ARGUMENT);
+    EXPECT_EQ(anira_contract_scheduling(hard.m_contract, &policy, nullptr),
+              ANIRA_ERROR_INVALID_ARGUMENT);
+    EXPECT_EQ(policy, ANIRA_SCHEDULING_NORMAL);
+    EXPECT_EQ(value, 7);
+}
+
 TEST(AbiReadBack, ALoadedContractFileAnswersTheSame) {
     const Contract hard(anira_test::k_contract_hard_v3);
     ASSERT_EQ(hard.m_status, ANIRA_OK) << hard.m_err.message;
@@ -865,6 +947,135 @@ TEST(AbiReadBack, ALoadedContractFileAnswersTheSame) {
     EXPECT_EQ(anira_contract_hard_on_miss(async_contract.m_contract, &policy),
               ANIRA_ERROR_WRONG_CONTRACT);
     EXPECT_EQ(anira_contract_edge_cost(async_contract.m_contract), ANIRA_EDGE_ZERO_COPY);
+    double deadline_ms = 0.0;
+    EXPECT_EQ(anira_contract_async_deadline(async_contract.m_contract, &deadline_ms), ANIRA_OK);
+    EXPECT_EQ(deadline_ms, 33.3);
+    anira_late_policy on_late = ANIRA_LATE_FINISH;
+    uint32_t parallel = 0;
+    uint32_t max_tickets = 0;
+    EXPECT_EQ(
+        anira_contract_async_policy(async_contract.m_contract, &on_late, &parallel, &max_tickets),
+        ANIRA_OK);
+    EXPECT_EQ(on_late, ANIRA_LATE_DROP);
+    EXPECT_EQ(parallel, 2u);
+    EXPECT_EQ(max_tickets, 3u);
+    int64_t window_max = 0;
+    EXPECT_EQ(anira_contract_async_window_max(async_contract.m_contract, &window_max), ANIRA_OK);
+    EXPECT_EQ(window_max, 48000);
+    // A file without the keys answers the defaults, as a contract made in code does.
+    const Contract offline(R"({ "async": {} })");
+    ASSERT_EQ(offline.m_status, ANIRA_OK) << offline.m_err.message;
+    EXPECT_EQ(anira_contract_async_deadline(offline.m_contract, &deadline_ms), ANIRA_OK);
+    EXPECT_EQ(deadline_ms, -1.0);
+    EXPECT_EQ(anira_contract_async_policy(offline.m_contract, &on_late, &parallel, &max_tickets),
+              ANIRA_OK);
+    EXPECT_EQ(on_late, ANIRA_LATE_FINISH);
+    EXPECT_EQ(parallel, 0u);
+    EXPECT_EQ(max_tickets, 0u);
+    EXPECT_EQ(anira_contract_async_window_max(offline.m_contract, &window_max), ANIRA_OK);
+    EXPECT_EQ(window_max, ANIRA_UNBOUNDED);
+    EXPECT_EQ(anira_contract_edge_cost(offline.m_contract), ANIRA_EDGE_UNKNOWN);
+}
+
+// The Async read-back (anira_contract_async_deadline, anira_contract_async_policy): the defaults
+// of a fresh contract (no deadline, FINISH, parallel and max_tickets auto), then every setter and
+// its getter; a refused set leaves what was stored.
+TEST(AbiReadBack, AsyncContractAnswersEverySetter) {
+    const Contract async_contract;
+    double deadline_ms = 0.0;
+    anira_late_policy on_late = ANIRA_LATE_DROP;
+    uint32_t parallel = 7;
+    uint32_t max_tickets = 7;
+    EXPECT_EQ(anira_contract_async_deadline(async_contract.m_contract, &deadline_ms), ANIRA_OK);
+    EXPECT_EQ(deadline_ms, -1.0) << "none: the offline posture";
+    EXPECT_EQ(
+        anira_contract_async_policy(async_contract.m_contract, &on_late, &parallel, &max_tickets),
+        ANIRA_OK);
+    EXPECT_EQ(on_late, ANIRA_LATE_FINISH);
+    EXPECT_EQ(parallel, 0u) << "auto, stored as 0";
+    EXPECT_EQ(max_tickets, 0u) << "auto, stored as 0";
+    int64_t window_max = 7;
+    EXPECT_EQ(anira_contract_async_window_max(async_contract.m_contract, &window_max), ANIRA_OK);
+    EXPECT_EQ(window_max, ANIRA_UNBOUNDED) << "no limit";
+
+    ASSERT_EQ(anira_contract_async_set_deadline(async_contract.m_contract, 16.6), ANIRA_OK);
+    ASSERT_EQ(anira_contract_async_set_policy(async_contract.m_contract, ANIRA_LATE_DROP, 4, 9),
+              ANIRA_OK);
+    ASSERT_EQ(anira_contract_async_set_window_max(async_contract.m_contract, 48000), ANIRA_OK);
+    EXPECT_EQ(anira_contract_async_window_max(async_contract.m_contract, &window_max), ANIRA_OK);
+    EXPECT_EQ(window_max, 48000);
+    EXPECT_EQ(anira_contract_async_deadline(async_contract.m_contract, &deadline_ms), ANIRA_OK);
+    EXPECT_EQ(deadline_ms, 16.6);
+    EXPECT_EQ(
+        anira_contract_async_policy(async_contract.m_contract, &on_late, &parallel, &max_tickets),
+        ANIRA_OK);
+    EXPECT_EQ(on_late, ANIRA_LATE_DROP);
+    EXPECT_EQ(parallel, 4u);
+    EXPECT_EQ(max_tickets, 9u);
+
+    // Refusals leave what was stored.
+    EXPECT_EQ(anira_contract_async_set_deadline(async_contract.m_contract, std::nan("")),
+              ANIRA_ERROR_INVALID_ARGUMENT);
+    // NOLINTNEXTLINE(clang-analyzer-optin.core.EnumCastOutOfRange): the value past the last
+    const auto unnamed = static_cast<anira_late_policy>(2);
+    EXPECT_EQ(anira_contract_async_set_policy(async_contract.m_contract, unnamed, 1, 1),
+              ANIRA_ERROR_INVALID_ARGUMENT);
+    EXPECT_EQ(anira_contract_async_deadline(async_contract.m_contract, &deadline_ms), ANIRA_OK);
+    EXPECT_EQ(deadline_ms, 16.6);
+    EXPECT_EQ(
+        anira_contract_async_policy(async_contract.m_contract, &on_late, &parallel, &max_tickets),
+        ANIRA_OK);
+    EXPECT_EQ(parallel, 4u);
+    EXPECT_EQ(max_tickets, 9u);
+    EXPECT_EQ(anira_contract_async_set_window_max(async_contract.m_contract, 0),
+              ANIRA_ERROR_INVALID_ARGUMENT);
+    EXPECT_EQ(anira_contract_async_window_max(async_contract.m_contract, &window_max), ANIRA_OK);
+    EXPECT_EQ(window_max, 48000);
+
+    // A negative deadline is none, read back as stored.
+    ASSERT_EQ(anira_contract_async_set_deadline(async_contract.m_contract, -5.0), ANIRA_OK);
+    EXPECT_EQ(anira_contract_async_deadline(async_contract.m_contract, &deadline_ms), ANIRA_OK);
+    EXPECT_EQ(deadline_ms, -5.0);
+}
+
+// The Async getters on a Hard contract are WRONG_CONTRACT, as the Hard family is on an Async one;
+// a NULL handle, then a NULL out-parameter, is INVALID_ARGUMENT before the kind. Nothing is
+// written on any refusal.
+TEST(AbiReadBack, TheAsyncFamilyIsWrongContractOnHard) {
+    const Contract hard(512, 512, 48000.0);
+    double deadline_ms = 7.0;
+    anira_late_policy on_late = ANIRA_LATE_DROP;
+    uint32_t parallel = 7;
+    uint32_t max_tickets = 7;
+    int64_t window_max = 7;
+    const anira_contract* c = hard.m_contract;
+    EXPECT_EQ(anira_contract_async_deadline(c, &deadline_ms), ANIRA_ERROR_WRONG_CONTRACT);
+    EXPECT_EQ(anira_contract_async_policy(c, &on_late, &parallel, &max_tickets),
+              ANIRA_ERROR_WRONG_CONTRACT);
+    EXPECT_EQ(anira_contract_async_window_max(c, &window_max), ANIRA_ERROR_WRONG_CONTRACT);
+    EXPECT_EQ(anira_contract_async_set_window_max(hard.m_contract, 1), ANIRA_ERROR_WRONG_CONTRACT);
+    EXPECT_EQ(anira_contract_async_window_max(nullptr, &window_max), ANIRA_ERROR_INVALID_ARGUMENT);
+    EXPECT_EQ(anira_contract_async_window_max(c, nullptr), ANIRA_ERROR_INVALID_ARGUMENT)
+        << "the NULL out-parameter before the kind";
+    EXPECT_EQ(anira_contract_async_set_deadline(hard.m_contract, 1.0), ANIRA_ERROR_WRONG_CONTRACT);
+    EXPECT_EQ(anira_contract_async_set_policy(hard.m_contract, ANIRA_LATE_DROP, 1, 1),
+              ANIRA_ERROR_WRONG_CONTRACT);
+    EXPECT_EQ(anira_contract_async_deadline(nullptr, &deadline_ms), ANIRA_ERROR_INVALID_ARGUMENT);
+    EXPECT_EQ(anira_contract_async_deadline(c, nullptr), ANIRA_ERROR_INVALID_ARGUMENT)
+        << "the NULL out-parameter before the kind";
+    EXPECT_EQ(anira_contract_async_policy(nullptr, &on_late, &parallel, &max_tickets),
+              ANIRA_ERROR_INVALID_ARGUMENT);
+    EXPECT_EQ(anira_contract_async_policy(c, nullptr, &parallel, &max_tickets),
+              ANIRA_ERROR_INVALID_ARGUMENT);
+    EXPECT_EQ(anira_contract_async_policy(c, &on_late, nullptr, &max_tickets),
+              ANIRA_ERROR_INVALID_ARGUMENT);
+    EXPECT_EQ(anira_contract_async_policy(c, &on_late, &parallel, nullptr),
+              ANIRA_ERROR_INVALID_ARGUMENT);
+    EXPECT_EQ(deadline_ms, 7.0);
+    EXPECT_EQ(on_late, ANIRA_LATE_DROP);
+    EXPECT_EQ(parallel, 7u);
+    EXPECT_EQ(max_tickets, 7u);
+    EXPECT_EQ(window_max, 7);
 }
 
 // The state of a variant switch (anira_contract_hard_set_variant_state): FRESH unless set, by the
@@ -934,16 +1145,32 @@ TEST(AbiReadBack, TheVariantStateIsFreshUnlessSet) {
 
 TEST(AbiReadBack, ContextConfigThreadsAndLog) {
     const ContextConfig config;
-    uint32_t num_threads = 0;
-    anira_wait_strategy wait = ANIRA_WAIT_STRATEGY_FORCE32;
-    EXPECT_EQ(anira_context_config_threads(config.m_config, &num_threads, &wait), ANIRA_OK);
-    EXPECT_EQ(num_threads, ANIRA_THREADS_AUTO) << "unset";
-    EXPECT_EQ(wait, ANIRA_WAIT_BLOCKING) << "unset: the native default (#302)";
-    ASSERT_EQ(anira_context_config_set_threads(config.m_config, 3, ANIRA_WAIT_SPIN_BACKOFF),
-              ANIRA_OK);
-    EXPECT_EQ(anira_context_config_threads(config.m_config, &num_threads, &wait), ANIRA_OK);
-    EXPECT_EQ(num_threads, 3u);
-    EXPECT_EQ(wait, ANIRA_WAIT_SPIN_BACKOFF);
+    // Each group's count and idle wait, unset, then set, then read back.
+    for (const bool realtime : {true, false}) {
+        SCOPED_TRACE(realtime ? "realtime" : "normal");
+        const auto threads = [&] {
+            return realtime ? anira_context_config_realtime_threads(config.m_config)
+                            : anira_context_config_normal_threads(config.m_config);
+        };
+        const auto idle_wait = [&] {
+            return realtime ? anira_context_config_realtime_idle_wait(config.m_config)
+                            : anira_context_config_normal_idle_wait(config.m_config);
+        };
+        EXPECT_EQ(threads(), ANIRA_THREADS_AUTO) << "unset";
+        EXPECT_EQ(idle_wait(), ANIRA_WAIT_BLOCKING) << "unset: the native default (#302)";
+        for (const uint32_t count : {3u, 0u, ANIRA_THREADS_SHARED, ANIRA_THREADS_AUTO}) {
+            ASSERT_EQ(realtime ? anira_context_config_set_realtime_threads(config.m_config, count)
+                               : anira_context_config_set_normal_threads(config.m_config, count),
+                      ANIRA_OK);
+            EXPECT_EQ(threads(), count);
+        }
+        for (const anira_wait_strategy set : {ANIRA_WAIT_SPIN_BACKOFF, ANIRA_WAIT_BLOCKING}) {
+            ASSERT_EQ(realtime ? anira_context_config_set_realtime_idle_wait(config.m_config, set)
+                               : anira_context_config_set_normal_idle_wait(config.m_config, set),
+                      ANIRA_OK);
+            EXPECT_EQ(idle_wait(), set);
+        }
+    }
 
     // The defaults read back as the record's initializer spells them.
     anira_log_desc desc = ANIRA_LOG_DESC_INIT;
@@ -995,24 +1222,109 @@ TEST(AbiReadBack, ContextConfigThreadsAndLog) {
     EXPECT_EQ(anira_context_config_log(config.m_config, &tiny), ANIRA_ERROR_INVALID_ARGUMENT);
     EXPECT_EQ(anira_context_config_log(config.m_config, nullptr), ANIRA_ERROR_INVALID_ARGUMENT);
     EXPECT_EQ(anira_context_config_log(nullptr, &got), ANIRA_ERROR_INVALID_ARGUMENT);
-    num_threads = 11;
-    EXPECT_EQ(anira_context_config_threads(config.m_config, nullptr, &wait),
+    EXPECT_EQ(anira_context_config_realtime_threads(nullptr), 0U);
+    EXPECT_EQ(anira_context_config_normal_threads(nullptr), 0U);
+    EXPECT_EQ(anira_context_config_realtime_idle_wait(nullptr), ANIRA_WAIT_STRATEGY_FORCE32);
+    EXPECT_EQ(anira_context_config_normal_idle_wait(nullptr), ANIRA_WAIT_STRATEGY_FORCE32);
+    EXPECT_EQ(anira_context_config_set_realtime_threads(nullptr, 2), ANIRA_ERROR_INVALID_ARGUMENT);
+    EXPECT_EQ(anira_context_config_set_normal_threads(nullptr, 2), ANIRA_ERROR_INVALID_ARGUMENT);
+    EXPECT_EQ(anira_context_config_set_realtime_idle_wait(nullptr, ANIRA_WAIT_BLOCKING),
               ANIRA_ERROR_INVALID_ARGUMENT);
-    EXPECT_EQ(anira_context_config_threads(config.m_config, &num_threads, nullptr),
+    EXPECT_EQ(anira_context_config_set_normal_idle_wait(nullptr, ANIRA_WAIT_BLOCKING),
               ANIRA_ERROR_INVALID_ARGUMENT);
-    EXPECT_EQ(anira_context_config_threads(nullptr, &num_threads, &wait),
+}
+
+// Each group's thread policy: every field AUTO unset, then each field back as set (unresolved:
+// the setter checks nothing but the record's size), NULL back to AUTO, a shorter record read and
+// written within its struct_size, and a record below its fields refused.
+TEST(AbiReadBack, ContextConfigThreadPolicies) {
+    const ContextConfig config;
+    for (const bool realtime : {true, false}) {
+        SCOPED_TRACE(realtime ? "realtime" : "normal");
+        const auto set = [&](const anira_thread_policy* policy) {
+            return realtime
+                       ? anira_context_config_set_realtime_thread_policy(config.m_config, policy)
+                       : anira_context_config_set_normal_thread_policy(config.m_config, policy);
+        };
+        const auto get = [&](anira_thread_policy* out) {
+            return realtime ? anira_context_config_realtime_thread_policy(config.m_config, out)
+                            : anira_context_config_normal_thread_policy(config.m_config, out);
+        };
+        anira_thread_policy got = ANIRA_THREAD_POLICY_INIT;
+        got.priority = ANIRA_THREAD_PRIORITY_HIGH;
+        ASSERT_EQ(get(&got), ANIRA_OK);
+        EXPECT_EQ(got.struct_size, sizeof(anira_thread_policy));
+        EXPECT_EQ(got.priority, static_cast<uint32_t>(ANIRA_THREAD_PRIORITY_AUTO)) << "unset";
+        EXPECT_EQ(got.linux_fifo_priority, 0);
+        EXPECT_EQ(got.linux_nice, ANIRA_NICE_AUTO);
+        EXPECT_EQ(got.apple_computation_ms, 0.0);
+        EXPECT_EQ(got.apple_constraint_ms, 0.0);
+        EXPECT_EQ(got.apple_period_ms, 0.0);
+        EXPECT_EQ(got.apple_relative_priority, 0);
+
+        anira_thread_policy policy = ANIRA_THREAD_POLICY_INIT;
+        policy.priority = ANIRA_THREAD_PRIORITY_REALTIME;
+        policy.linux_fifo_priority = 7;
+        policy.linux_nice = -3;
+        policy.apple_computation_ms = 2.5;
+        policy.apple_constraint_ms = 5.0;
+        policy.apple_period_ms = 10.0;
+        policy.apple_relative_priority = -200;  // stored as set: anira_context_create refuses it
+        ASSERT_EQ(set(&policy), ANIRA_OK);
+        got = ANIRA_THREAD_POLICY_INIT;
+        ASSERT_EQ(get(&got), ANIRA_OK);
+        EXPECT_EQ(got.priority, static_cast<uint32_t>(ANIRA_THREAD_PRIORITY_REALTIME));
+        EXPECT_EQ(got.linux_fifo_priority, 7);
+        EXPECT_EQ(got.linux_nice, -3);
+        EXPECT_EQ(got.apple_computation_ms, 2.5);
+        EXPECT_EQ(got.apple_constraint_ms, 5.0);
+        EXPECT_EQ(got.apple_period_ms, 10.0);
+        EXPECT_EQ(got.apple_relative_priority, -200);
+
+        // A shorter getter record is written within its struct_size, which it keeps.
+        anira_thread_policy shorter = ANIRA_THREAD_POLICY_INIT;
+        shorter.struct_size = static_cast<uint32_t>(offsetof(anira_thread_policy, reserved));
+        shorter.reserved = 99U;
+        ASSERT_EQ(get(&shorter), ANIRA_OK);
+        EXPECT_EQ(shorter.struct_size, offsetof(anira_thread_policy, reserved));
+        EXPECT_EQ(shorter.apple_relative_priority, -200);
+        EXPECT_EQ(shorter.reserved, 99U) << "past struct_size";
+
+        // NULL is every field AUTO again.
+        ASSERT_EQ(set(nullptr), ANIRA_OK);
+        got = ANIRA_THREAD_POLICY_INIT;
+        got.linux_nice = 1;
+        ASSERT_EQ(get(&got), ANIRA_OK);
+        EXPECT_EQ(got.linux_nice, ANIRA_NICE_AUTO);
+        EXPECT_EQ(got.priority, static_cast<uint32_t>(ANIRA_THREAD_PRIORITY_AUTO));
+
+        // A record below its fields, either way, and the NULL answers.
+        anira_thread_policy tiny = ANIRA_THREAD_POLICY_INIT;
+        tiny.struct_size =
+            static_cast<uint32_t>(offsetof(anira_thread_policy, apple_relative_priority));
+        EXPECT_EQ(set(&tiny), ANIRA_ERROR_INVALID_ARGUMENT);
+        EXPECT_EQ(get(&tiny), ANIRA_ERROR_INVALID_ARGUMENT);
+        EXPECT_EQ(get(nullptr), ANIRA_ERROR_INVALID_ARGUMENT);
+    }
+    anira_thread_policy policy = ANIRA_THREAD_POLICY_INIT;
+    EXPECT_EQ(anira_context_config_set_realtime_thread_policy(nullptr, &policy),
               ANIRA_ERROR_INVALID_ARGUMENT);
-    EXPECT_EQ(num_threads, 11u);
+    EXPECT_EQ(anira_context_config_set_normal_thread_policy(nullptr, &policy),
+              ANIRA_ERROR_INVALID_ARGUMENT);
+    EXPECT_EQ(anira_context_config_realtime_thread_policy(nullptr, &policy),
+              ANIRA_ERROR_INVALID_ARGUMENT);
+    EXPECT_EQ(anira_context_config_normal_thread_policy(nullptr, &policy),
+              ANIRA_ERROR_INVALID_ARGUMENT);
 }
 
 TEST(AbiReadBack, ALoadedContextFileAnswersTheSame) {
     const ContextConfig config(anira_test::k_context_v3);
     ASSERT_EQ(config.m_status, ANIRA_OK) << config.m_err.message;
-    uint32_t num_threads = 99;
-    anira_wait_strategy wait = ANIRA_WAIT_BLOCKING;
-    EXPECT_EQ(anira_context_config_threads(config.m_config, &num_threads, &wait), ANIRA_OK);
-    EXPECT_EQ(num_threads, 0u) << "0 = bring your own threads, as the file says";
-    EXPECT_EQ(wait, ANIRA_WAIT_SPIN_BACKOFF);
+    EXPECT_EQ(anira_context_config_realtime_threads(config.m_config), 0u)
+        << "0 = bring your own threads, as the file says";
+    EXPECT_EQ(anira_context_config_realtime_idle_wait(config.m_config), ANIRA_WAIT_SPIN_BACKOFF);
+    EXPECT_EQ(anira_context_config_normal_threads(config.m_config), ANIRA_THREADS_SHARED)
+        << "the file's \"shared\"";
     anira_log_desc desc = ANIRA_LOG_DESC_INIT;
     EXPECT_EQ(anira_context_config_log(config.m_config, &desc), ANIRA_OK);
     EXPECT_EQ(desc.level, static_cast<uint32_t>(ANIRA_LOG_WARNING));
@@ -1023,9 +1335,11 @@ TEST(AbiReadBack, ALoadedContextFileAnswersTheSame) {
     // The version 2 spelling the loader shim reads: the context_config root.
     const ContextConfig upgraded(anira_test::k_rave_v2);
     ASSERT_EQ(upgraded.m_status, ANIRA_SUCCESS_UPGRADED) << upgraded.m_err.message;
-    EXPECT_EQ(anira_context_config_threads(upgraded.m_config, &num_threads, &wait), ANIRA_OK);
-    EXPECT_EQ(num_threads, 2u);
-    EXPECT_EQ(wait, ANIRA_WAIT_BLOCKING);
+    EXPECT_EQ(anira_context_config_realtime_threads(upgraded.m_config), 2u)
+        << "2.x's pool is the realtime threads";
+    EXPECT_EQ(anira_context_config_realtime_idle_wait(upgraded.m_config), ANIRA_WAIT_BLOCKING);
+    EXPECT_EQ(anira_context_config_normal_threads(upgraded.m_config), ANIRA_THREADS_AUTO)
+        << "2.x has no normal threads to set";
     EXPECT_EQ(anira_context_config_log(upgraded.m_config, &desc), ANIRA_OK);
     EXPECT_EQ(desc.level, static_cast<uint32_t>(ANIRA_LOG_ERROR));
 }
@@ -1066,9 +1380,11 @@ TEST(AbiReadBackCxx, SpecViewOverATensorSpecBeingBuilt) {
     spec.axis(0, ANIRA_AXIS_BATCH, 1)
         .axis(2, ANIRA_AXIS_TIME, ANIRA_DYNAMIC)
         .window(2048, ANIRA_UNBOUNDED, 1024)
+        .window_quantum(128)
         .time_ratio(1, 2)
         .latency(512);
     EXPECT_EQ(view.ndim(), 3u);
+    EXPECT_EQ(view.window_quantum(), 128);
     EXPECT_EQ(view.axis(0).tag, ANIRA_AXIS_BATCH);
     EXPECT_EQ(view.axis(0).extent, 1);
     EXPECT_EQ(view.axis(1).tag, ANIRA_AXIS_ANY) << "a hole";
@@ -1094,6 +1410,9 @@ TEST(AbiReadBackCxx, SpecViewOverATensorSpecBeingBuilt) {
     EXPECT_EQ(none.role(), ANIRA_ROLE_FORCE32);
     EXPECT_EQ(none.axis(0).extent, 0);
     EXPECT_EQ(none.window().max, 0);
+    EXPECT_EQ(none.window_quantum(), 0);
+    EXPECT_EQ(status_of([&] { spec.window_quantum(-1); }), ANIRA_ERROR_INVALID_ARGUMENT);
+    EXPECT_EQ(view.window_quantum(), 128) << "a refused quantum leaves the stored one";
 }
 
 TEST(AbiReadBackCxx, ModelConfigGettersOverALoadedConfig) {
@@ -1175,7 +1494,7 @@ TEST(AbiReadBackCxx, HardRoundTripsFieldByField) {
     const anira::Hard hard{
         .host_block_min = 64,
         .host_block_max = 2048,
-        .host_block_step = 64,
+        .host_block_quantum = 64,
         .host_rate = 44100.0,
         .budget = std::chrono::microseconds{2500},
         .warmup = ANIRA_WARMUP_FIXED,
@@ -1188,11 +1507,12 @@ TEST(AbiReadBackCxx, HardRoundTripsFieldByField) {
         .latencies = {{"mask_out", 4096}},
         .variant_state = ANIRA_VARIANT_STATE_KEEP,
         .edge_cost = ANIRA_EDGE_ZERO_COPY,
+        .scheduling = {.policy = ANIRA_SCHEDULING_REALTIME, .value = 60},
     };
     const anira::Hard back = anira::ContractHandle(hard).hard();
     EXPECT_EQ(back.host_block_min, hard.host_block_min);
     EXPECT_EQ(back.host_block_max, hard.host_block_max);
-    EXPECT_EQ(back.host_block_step, hard.host_block_step);
+    EXPECT_EQ(back.host_block_quantum, hard.host_block_quantum);
     EXPECT_EQ(back.host_rate, hard.host_rate);
     EXPECT_EQ(back.budget, hard.budget);
     EXPECT_EQ(back.warmup, hard.warmup);
@@ -1205,11 +1525,32 @@ TEST(AbiReadBackCxx, HardRoundTripsFieldByField) {
     EXPECT_EQ(back.latencies, hard.latencies);
     EXPECT_EQ(back.variant_state, hard.variant_state);
     EXPECT_EQ(back.edge_cost, hard.edge_cost);
+    EXPECT_EQ(back.scheduling, hard.scheduling);
 
     // The handle setters patch what hard() reads, a loaded contract's included.
     anira::ContractHandle loaded = anira::ContractHandle::from_json(anira_test::k_contract_hard_v3);
-    loaded.hard_ring_dtype("audio_in", ANIRA_DTYPE_I16).hard_latency("mask_out", 1024);
+    EXPECT_EQ(loaded.hard().scheduling, anira::Scheduling{}) << "no key: AUTO and 0";
+    loaded.hard_ring_dtype("audio_in", ANIRA_DTYPE_I16)
+        .hard_latency("mask_out", 1024)
+        .scheduling({.policy = ANIRA_SCHEDULING_REALTIME, .value = 90});
     const anira::Hard patched = loaded.hard();
+    EXPECT_EQ(patched.scheduling,
+              (anira::Scheduling{.policy = ANIRA_SCHEDULING_REALTIME, .value = 90}));
+    // A Hard handler is always REALTIME; a refusal leaves the pair as it was.
+    EXPECT_EQ(status_of([&] { loaded.scheduling({.policy = ANIRA_SCHEDULING_NORMAL}); }),
+              ANIRA_ERROR_CONFIG);
+    EXPECT_EQ(status_of([&] {
+                  (void)anira::ContractHandle(
+                      anira::Hard{.budget = anira::Budget::measured(),
+                                  .scheduling = {.policy = ANIRA_SCHEDULING_NORMAL, .value = 0}});
+              }),
+              ANIRA_ERROR_CONFIG)
+        << "minting refuses it too";
+    EXPECT_EQ(status_of([&] { loaded.scheduling({.policy = ANIRA_SCHEDULING_REALTIME}); }),
+              ANIRA_ERROR_INVALID_ARGUMENT)
+        << "a priority of 0";
+    EXPECT_EQ(loaded.hard().scheduling,
+              (anira::Scheduling{.policy = ANIRA_SCHEDULING_REALTIME, .value = 90}));
     EXPECT_EQ(patched.host_block_min, 512u);
     EXPECT_EQ(patched.host_rate, 48000.0);
     EXPECT_EQ(patched.budget.kind(), ANIRA_BUDGET_MEASURED);
@@ -1273,5 +1614,161 @@ TEST(AbiReadBackCxx, HardOfAFileAsyncAndEmptyHandle) {
     const anira::ContractHandle taker(std::move(moved));
     // NOLINTNEXTLINE(bugprone-use-after-move,clang-analyzer-cplusplus.Move): the empty handle
     EXPECT_EQ(status_of([&] { (void)moved.hard(); }), ANIRA_ERROR_INVALID_ARGUMENT);
+    EXPECT_FALSE(taker.empty());
+}
+
+namespace {
+
+// Every field of two Async aggregates (the aggregate has no operator==, as Hard has none).
+void expect_same_async(const anira::Async& back, const anira::Async& async) {
+    EXPECT_EQ(back.deadline, async.deadline);
+    EXPECT_EQ(back.on_late, async.on_late);
+    EXPECT_EQ(back.parallel, async.parallel);
+    EXPECT_EQ(back.max_tickets, async.max_tickets);
+    EXPECT_EQ(back.window_max, async.window_max);
+    EXPECT_EQ(back.host_block_max, async.host_block_max);
+    EXPECT_EQ(back.edge_cost, async.edge_cost);
+    EXPECT_EQ(back.scheduling, async.scheduling);
+}
+
+}  // namespace
+
+// Minting what async() reads back gives an equal contract: from an aggregate, from the
+// defaults, and after the handle's setters patched it.
+TEST(AbiReadBackCxx, AsyncRoundTripsFieldByField) {
+    const anira::Async async{
+        .deadline = std::chrono::microseconds{16600},
+        .on_late = ANIRA_LATE_DROP,
+        .parallel = 3,
+        .max_tickets = 8,
+        .window_max = 48000,
+        .host_block_max = 1024,
+        .edge_cost = ANIRA_EDGE_ZERO_COPY,
+        .scheduling = {.policy = ANIRA_SCHEDULING_NORMAL, .value = 5},
+    };
+    const anira::Async back = anira::ContractHandle(async).async();
+    expect_same_async(back, async);
+    expect_same_async(anira::ContractHandle(back).async(), async);
+
+    const anira::Async defaults = anira::ContractHandle(anira::Async{}).async();
+    expect_same_async(defaults, anira::Async{});
+    EXPECT_FALSE(defaults.deadline.has_value()) << "none: the offline posture";
+    EXPECT_EQ(defaults.on_late, ANIRA_LATE_FINISH);
+    EXPECT_EQ(defaults.parallel, 0u) << "auto";
+    EXPECT_EQ(defaults.max_tickets, 0u) << "auto";
+    EXPECT_FALSE(defaults.window_max.has_value()) << "no limit";
+    EXPECT_FALSE(defaults.host_block_max.has_value()) << "none";
+    EXPECT_FALSE(defaults.edge_cost.has_value()) << "no limit";
+
+    anira::ContractHandle patched(anira::Async{});
+    patched.async_deadline(std::chrono::milliseconds{40})
+        .async_policy(ANIRA_LATE_DROP, 1, 2)
+        .async_window_max(4096)
+        .edge_cost(ANIRA_EDGE_COPY);
+    const anira::Async read = patched.async();
+    EXPECT_EQ(read.deadline, std::chrono::nanoseconds{std::chrono::milliseconds{40}});
+    EXPECT_EQ(read.on_late, ANIRA_LATE_DROP);
+    EXPECT_EQ(read.parallel, 1u);
+    EXPECT_EQ(read.max_tickets, 2u);
+    EXPECT_EQ(read.window_max, std::optional<int64_t>(4096));
+    EXPECT_EQ(read.edge_cost, std::optional<anira_edge_class>(ANIRA_EDGE_COPY));
+    patched.async_deadline(std::nullopt);
+    EXPECT_FALSE(patched.async().deadline.has_value()) << "none again";
+    patched.async_window_max(std::nullopt);
+    EXPECT_FALSE(patched.async().window_max.has_value()) << "no limit again";
+    // A limit not above 0 is refused, minted or set, and a refused set leaves the stored one.
+    EXPECT_EQ(status_of([] { const anira::ContractHandle refused(anira::Async{.window_max = 0}); }),
+              ANIRA_ERROR_INVALID_ARGUMENT);
+    patched.async_window_max(512);
+    EXPECT_EQ(status_of([&] { patched.async_window_max(-3); }), ANIRA_ERROR_INVALID_ARGUMENT);
+    // No limit has one spelling, std::nullopt: ANIRA_UNBOUNDED as a value is refused like 0.
+    EXPECT_EQ(status_of([&] { patched.async_window_max(ANIRA_UNBOUNDED); }),
+              ANIRA_ERROR_INVALID_ARGUMENT);
+    EXPECT_EQ(status_of([] {
+                  const anira::ContractHandle refused(anira::Async{.window_max = ANIRA_UNBOUNDED});
+              }),
+              ANIRA_ERROR_INVALID_ARGUMENT);
+    // The bound, 2^53 - 1, is taken and reads back; past it the limit is refused.
+    EXPECT_EQ(status_of([&] { patched.async_window_max(int64_t{1} << 53); }),
+              ANIRA_ERROR_INVALID_ARGUMENT);
+    EXPECT_EQ(patched.async().window_max, std::optional<int64_t>(512));
+    patched.async_window_max((int64_t{1} << 53) - 1);
+    EXPECT_EQ(patched.async().window_max, std::optional<int64_t>((int64_t{1} << 53) - 1));
+    patched.async_window_max(512);
+    anira::ContractHandle hard(anira::Hard{.budget = anira::Budget::measured()});
+    EXPECT_EQ(status_of([&] { hard.async_window_max(512); }), ANIRA_ERROR_WRONG_CONTRACT);
+    // A negative deadline the C setter stored is none, and mints as none.
+    ASSERT_EQ(anira_contract_async_set_deadline(patched.native(), -5.0), ANIRA_OK);
+    EXPECT_FALSE(patched.async().deadline.has_value());
+    // The host's block maximum: set, read back, none again; std::nullopt is its one spelling of
+    // none (a value not above 0 is refused, minted or set).
+    patched.async_host_block_max(1024);
+    EXPECT_EQ(patched.async().host_block_max, std::optional<int64_t>(1024));
+    EXPECT_EQ(status_of([&] { patched.async_host_block_max(0); }), ANIRA_ERROR_INVALID_ARGUMENT);
+    EXPECT_EQ(
+        status_of([] { const anira::ContractHandle refused(anira::Async{.host_block_max = 0}); }),
+        ANIRA_ERROR_INVALID_ARGUMENT);
+    EXPECT_EQ(patched.async().host_block_max, std::optional<int64_t>(1024)) << "left as it was";
+    patched.async_host_block_max(std::nullopt);
+    EXPECT_FALSE(patched.async().host_block_max.has_value());
+    EXPECT_EQ(status_of([&] { hard.async_host_block_max(1024); }), ANIRA_ERROR_WRONG_CONTRACT);
+}
+
+// The handle stores the deadline as double milliseconds, read back rounded to the nanosecond,
+// as the budget (TheBudgetRoundTripsToTheNanosecond, whose list proves the rounding).
+TEST(AbiReadBackCxx, TheDeadlineRoundTripsToTheNanosecond) {
+    using std::chrono::nanoseconds;
+    for (const nanoseconds value : {nanoseconds{42660000},
+                                    nanoseconds{8200000},
+                                    nanoseconds{33300000},
+                                    nanoseconds{1000001},
+                                    nanoseconds{0}}) {
+        const anira::ContractHandle handle(anira::Async{.deadline = value});
+        EXPECT_EQ(handle.async().deadline, std::optional<nanoseconds>(value)) << value.count();
+    }
+    // A deadline past the bound (std::chrono::nanoseconds::max() is 9223372036854.775807 ms) is
+    // refused by the handle, minted or set.
+    EXPECT_EQ(status_of([] {
+                  const anira::ContractHandle refused(anira::Async{.deadline = nanoseconds::max()});
+              }),
+              ANIRA_ERROR_INVALID_ARGUMENT);
+    anira::ContractHandle set(anira::Async{});
+    EXPECT_EQ(status_of([&] { set.async_deadline(nanoseconds::max()); }),
+              ANIRA_ERROR_INVALID_ARGUMENT);
+    EXPECT_FALSE(set.async().deadline.has_value()) << "the refusal left none";
+    // The largest deadline the setter takes reads back within the duration's range: positive, and
+    // within the double's spacing there (2048 ns) of the figure.
+    anira::ContractHandle largest(anira::Async{});
+    ASSERT_EQ(anira_contract_async_set_deadline(largest.native(), 9223372036854.0), ANIRA_OK);
+    const std::optional<nanoseconds> back = largest.async().deadline;
+    ASSERT_TRUE(back.has_value());
+    EXPECT_NEAR(static_cast<double>(back.value_or(nanoseconds{}).count()),
+                9.223372036854e18,
+                2048.0);
+}
+
+// A contract file reads back into the aggregate, and minting that gives an equal contract; a
+// Hard handle is WRONG_CONTRACT, an empty one INVALID_ARGUMENT.
+TEST(AbiReadBackCxx, AsyncOfAFileHardAndEmptyHandle) {
+    const anira::Async loaded =
+        anira::ContractHandle::from_json(anira_test::k_contract_async_v3).async();
+    EXPECT_EQ(loaded.deadline,
+              std::optional<std::chrono::nanoseconds>(std::chrono::microseconds{33300}))
+        << "33.3 ms, rounded";
+    EXPECT_EQ(loaded.on_late, ANIRA_LATE_DROP);
+    EXPECT_EQ(loaded.parallel, 2u);
+    EXPECT_EQ(loaded.max_tickets, 3u);
+    EXPECT_EQ(loaded.window_max, std::optional<int64_t>(48000));
+    EXPECT_EQ(loaded.edge_cost, std::optional<anira_edge_class>(ANIRA_EDGE_ZERO_COPY));
+    expect_same_async(anira::ContractHandle(loaded).async(), loaded);
+    const anira::Async offline = anira::ContractHandle::from_json(R"({"async": {}})").async();
+    expect_same_async(offline, anira::Async{});
+
+    const anira::ContractHandle hard(anira::Hard{.budget = anira::Budget::measured()});
+    EXPECT_EQ(status_of([&] { (void)hard.async(); }), ANIRA_ERROR_WRONG_CONTRACT);
+    anira::ContractHandle moved(anira::Async{});
+    const anira::ContractHandle taker(std::move(moved));
+    // NOLINTNEXTLINE(bugprone-use-after-move,clang-analyzer-cplusplus.Move): the empty handle
+    EXPECT_EQ(status_of([&] { (void)moved.async(); }), ANIRA_ERROR_INVALID_ARGUMENT);
     EXPECT_FALSE(taker.empty());
 }

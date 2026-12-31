@@ -85,8 +85,8 @@ way forward, and the header lets that happen one class at a time
 - ``HostConfig::resolve_reference``, ``get_reference_size`` and the relative size and rate
   getters;
 - ``Context`` beyond those five statics (``get_instance``, ``make_inference_thread``, the
-  session statics; an :cpp:class:`anira::InferenceThread` on a ``threads(0)`` context is the
-  successor of ``make_inference_thread``);
+  session statics; an :cpp:class:`anira::InferenceThread` of ``ANIRA_THREAD_REALTIME`` on a
+  ``realtime_threads(0)`` context is the successor of ``make_inference_thread``);
 - the ``InferenceConfig`` setters, ``get_tensor_shape(backend)``, ``clear_processing_spec`` /
   ``update_processing_spec`` and ``Defaults::m_num_parallel_processors`` (the function
   ``Defaults::num_parallel_processors()``);
@@ -107,10 +107,12 @@ single forms carry one slot per side; a block above the ``HostConfig`` buffer si
 ``pop_data`` with a deadline also waits on a handler without a blocking ratio, and every
 wait sleeps on the inference's semaphore (the contract's ``driver_wait``, :ref:`usage-driver-wait`);
 ``process`` under a blocking ratio and ``pop_data`` with a deadline wait for their own
-block alone, timed from the start of the call;
+block alone (over a range whose calls collect what they submit, also for the inferences in
+flight, :ref:`usage-wait`), timed from the start of the call;
 ``set_non_realtime`` is never refused (a waiting call without an inference loop fails instead);
 ``set_inference_backend`` of a backend without a plan logs and keeps the selection;
-``get_num_inference_threads`` is the pool size, 0 until the first ``prepare``;
+``get_num_inference_threads`` is the pool size, 3.x's realtime threads, 0 until the first
+``prepare``;
 ``Context::shutdown()`` is refused while a handler lives; a processor that throws fails its chunk;
 a Static input a custom processor leaves alone reads zeros; the ``JsonConfigLoader`` has no
 leniency, resolves relative paths against the document's directory and keeps rows of engines
@@ -197,7 +199,10 @@ What differs from 2.x:
   ``default_num_threads()`` and ``default_log_level()``).
 - **ContextConfig** defaults its thread count to ``ContextConfig::k_threads_auto``, the sentinel
   anira resolves (half the hardware threads, at least one), where 2.x stored the resolved
-  count; ``to_context_config()`` mints the ``anira::ContextConfig``.
+  count; ``to_context_config()`` mints the ``anira::ContextConfig``: 2.x's one pool is 3.x's
+  realtime threads, so ``m_num_threads`` and ``m_wait_strategy`` are their count and idle wait
+  (``realtime_threads``, ``realtime_idle_wait``), and the normal threads keep their default (no
+  2.x work runs on them).
 - **HostConfig** keeps its fields and ``operator==``; the session's arithmetic of 2.x
   (``resolve_reference``, ``get_reference_size``, the relative size and rate getters) is not
   declared.
@@ -231,7 +236,7 @@ What differs from 2.x:
   reached the host. A Static input a custom ``pre_process`` leaves alone reads zeros.
 - **Context::shutdown()** returns ``ANIRA_ERROR_INVALID_STATE`` while a context or a handler
   lives (2.x stopped the pool regardless), and ``get_num_inference_threads()`` is the pool
-  size, 0 until the first handler is prepared.
+  size (``anira_num_realtime_threads``), 0 until the first handler is prepared.
 - **The engine code is the host's.** The header is compiled into the host, so the
   ``PassthroughEngine`` and every 2.x custom engine run code of the module that includes it,
   where 2.x ran its pass-through inside libanira: destroy the handler before that module
@@ -273,8 +278,9 @@ What differs from 2.x:
   models again; another reference tensor (``m_tensor_index``, ``m_tensor_is_input``) rebuilds
   the C handler, whose ``native()`` changes, and loads again. A fractional ``m_buffer_size``
   works as in 2.x (``samplesPerBlock / 2048.f`` for a control-rate reference): it becomes the
-  Hard host block as it is (``host_block_min`` is half of it when smaller blocks come and it is one
-  sample or less); a block that is not finite and above 0 is ``ANIRA_ERROR_CONFIG``.
+  Hard host block as it is (when smaller blocks come, the range starts at one sample of the finest
+  stream, its quantum, or is the block alone where that is no larger); a block that is not finite
+  and above 0 is ``ANIRA_ERROR_CONFIG``.
 - **Custom latencies:** the two ``prepare`` forms declare the stream latency of an output on the
   contract (``anira_contract_hard_set_latency``), raised to the model's internal latency with a
   Warning as in 2.x; an index out of range, or a figure on a non-streamable output, is
@@ -287,14 +293,20 @@ What differs from 2.x:
   ``ANIRA_ERROR_INVALID_ARGUMENT`` in ``rt_error()``, as every Hard entry of the C handler does
   (:ref:`usage-fractional-blocks`). 2.x took any count and kept the tail of a
   push larger than its ring. Prepare with the largest block the host passes, with
-  ``m_allow_smaller_buffers`` for the smaller ones.
+  ``m_allow_smaller_buffers`` for the smaller ones: the Hard contract's range then starts at one
+  sample of the finest stream, which is also its quantum (``host_block_min`` and
+  ``host_block_quantum``), so the latency counts every smaller block 2.x counted, and every
+  sequence of them besides, which 2.x did not (:ref:`latency-sequences`): where an inference does
+  not fit the smallest block's wait, the figure holds at least one hop and a whole buffer, more
+  than 2.x reported for the same configuration.
 - **Waits:** ``push_data`` never waits (2.x waited under ``set_non_realtime``); ``pop_data`` with
   a deadline also waits on a handler without a blocking ratio (2.x neither waited nor
   collected), and every wait sleeps on the inference's semaphore as 2.x's blocking wait did
   (the contract's ``driver_wait``, ``ANIRA_WAIT_BLOCKING`` by default, :ref:`usage-driver-wait`);
   ``process`` under a blocking ratio and ``pop_data`` with a deadline wait for their own block
-  alone, at most to the deadline, which counts from the start of the call: 2.x waited for
-  every inference in flight, timed from after the call's submit. An inference the block does
+  alone (over a range whose calls collect what they submit, also for the inferences in flight,
+  :ref:`usage-wait`), at most to the deadline, which counts from the start of the call: 2.x
+  waited for every inference in flight, timed from after the call's submit. An inference the block does
   not need is collected by a later call, and a Static output it captures arrives there,
   unless it is done by the time the block is (the call collects it then);
   ``set_non_realtime(true)`` is never refused, and without an inference loop each waiting call
@@ -307,8 +319,9 @@ What differs from 2.x:
   C handler they read, the rule ``anira_handler_set_plan`` states. 2.x promised the switch while
   audio runs, never alongside ``prepare``; a host that switches from a UI thread and re-prepares
   from another serialises the two itself.
-- **get_num_inference_threads()** is the pool size, 0 until the first ``prepare`` in the
-  process; ``drain_log()`` drains the process's queue.
+- **get_num_inference_threads()** is the pool size, the realtime threads
+  (``anira_num_realtime_threads``), 0 until the first ``prepare`` in the process; ``drain_log()``
+  drains the process's queue.
 - **The real-time attribute:** ``reset``, ``get_latency``, ``get_available_samples``,
   ``set_inference_backend``, ``get_inference_backend`` and ``rt_error`` carry
   ``ANIRA_NONBLOCKING``; the ``process``, ``push_data`` and ``pop_data`` forms do not (a blocking

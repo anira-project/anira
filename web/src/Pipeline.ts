@@ -52,7 +52,8 @@ export type EngineOptions = {
   edge?: EngineEdges
 }
 
-// anira_engine_edge on wasm32 (anira/abi/engine.h): struct_size, edge_class, reason.
+// anira_engine_edge on wasm32 (anira/abi/engine.h): struct_size, edge_class, reason;
+// test/abi/em_pool.c pins it (docs/anira-v3-architecture.md invariant 11).
 const ENGINE_EDGE = { size: 12, edgeClass: 4, reason: 8 }
 
 /** The JavaScript processor of the pipeline (`anira_em_pipeline_add_js_processor`). */

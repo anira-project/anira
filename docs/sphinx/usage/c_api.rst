@@ -8,7 +8,8 @@ includes them all), the binary promise that ``anira/anira.hpp`` and the TypeScri
 written over. ``anira.hpp`` is C++20 and header-only: compiled into your binary, it is not part of
 the binary promise, needs no anira define, and can be included beside ``<anira/anira.h>``. Each C++ method is one C function named ``anira_<handle>_<verb>``:
 ``ModelConfig::tensor_layout`` is ``anira_model_config_set_tensor_layout``, ``TensorSpec::axis``
-``anira_tensor_spec_set_axis``, ``ContextConfig::threads`` ``anira_context_config_set_threads``.
+``anira_tensor_spec_set_axis``, ``ContextConfig::realtime_threads``
+``anira_context_config_set_realtime_threads``.
 
 .. code-block:: c
 
@@ -49,10 +50,13 @@ The conventions every entry follows:
 - **Handles** are opaque and single-owner: every ``*_create`` has a ``*_destroy`` (NULL-safe), and
   what you pass into another handle is copied.
 - **Getters** are named after the field (``anira_tensor_spec_axis``, ``anira_model_config_input``,
-  ``anira_contract_hard_budget``, ``anira_context_config_threads``). A count, a pointer or an enum is
-  the return value, with a no-value answer for a ``NULL`` handle (0, ``NULL``, ``ANIRA_ENGINE_NONE``,
-  a ``_FORCE32`` constant); anything else comes through out-parameters behind a status, written on
-  success only (the Hard getters answer ``ANIRA_ERROR_WRONG_CONTRACT`` on an Async contract). What
+  ``anira_contract_hard_budget``, ``anira_context_config_realtime_threads``). A count, a pointer or
+  an enum is the return value, with a no-value answer for a ``NULL`` handle (0, ``NULL``,
+  ``ANIRA_ENGINE_NONE``, a ``_FORCE32`` constant); anything else comes through out-parameters behind
+  a status, written on success only (the Hard getters answer ``ANIRA_ERROR_WRONG_CONTRACT`` on an
+  Async contract, and the Async getters, ``anira_contract_async_deadline``,
+  ``anira_contract_async_policy``, ``anira_contract_async_window_max`` and
+  ``anira_contract_async_host_block_max``, on a Hard one). What
   comes back is the handle's: a spec pointer from ``anira_model_config_input`` lives until the
   config's next ``add_input`` or ``add_output``.
 - **Enumerations** (the plan report's rows, the capabilities, the latencies) are stride-explicit:
@@ -160,7 +164,9 @@ three such ``anira_model_config`` handles:
 - ``anira_handler_plan_report`` returns the newest report after either call. A report pointer
   taken earlier stays valid, with the rows it had, until the next prepare or destroy.
 - ``anira_plan_info.state`` is a tail field, and so are the fields behind it: the hook fields
-  (``before_inference_ms``, ``after_inference_ms``, ``hook_source``), ``execution`` and
-  ``pickup_margin_ms``, which ends the row (136 bytes on a 64-bit target and on wasm32): a caller
+  (``before_inference_ms``, ``after_inference_ms``, ``hook_source``), ``execution``,
+  ``pickup_margin_ms`` and the measured points (``measured_low_window``,
+  ``measured_mid_window``, ``measured_high_window``, ``measured_low_ms``, ``measured_mid_ms``,
+  ``measured_high_ms``), which end the row (184 bytes on a 64-bit target and on wasm32): a caller
   compiled against a header that ends before one of them gets its rows without it, by the stride
   rule above.

@@ -21,6 +21,7 @@
 #include <anira/abi/processor.h>
 #include <anira/abi/engine.h>
 #include <anira/abi/handler.h>
+#include <anira/abi/ticket.h>
 #include <anira/abi/draft/tensor_platform.h>
 
 _Static_assert(sizeof(anira_status) == 4, "anira_status is a 32-bit enum");
@@ -69,10 +70,8 @@ _Static_assert(sizeof(anira_execution) == 4, "anira_execution is a 32-bit enum")
 _Static_assert(ANIRA_EXECUTION_FORCE32 == 0x7fffffff, "anira_execution terminator");
 _Static_assert(sizeof(anira_late_policy) == 4, "anira_late_policy is a 32-bit enum");
 _Static_assert(ANIRA_LATE_POLICY_FORCE32 == 0x7fffffff, "anira_late_policy terminator");
-_Static_assert(sizeof(anira_priority) == 4, "anira_priority is a 32-bit enum");
-_Static_assert(ANIRA_PRIORITY_FORCE32 == 0x7fffffff, "anira_priority terminator");
-_Static_assert(sizeof(anira_delivery) == 4, "anira_delivery is a 32-bit enum");
-_Static_assert(ANIRA_DELIVERY_FORCE32 == 0x7fffffff, "anira_delivery terminator");
+_Static_assert(sizeof(anira_scheduling) == 4, "anira_scheduling is a 32-bit enum");
+_Static_assert(ANIRA_SCHEDULING_FORCE32 == 0x7fffffff, "anira_scheduling terminator");
 _Static_assert(sizeof(anira_ownership) == 4, "anira_ownership is a 32-bit enum");
 _Static_assert(ANIRA_OWNERSHIP_FORCE32 == 0x7fffffff, "anira_ownership terminator");
 _Static_assert(sizeof(anira_exec_policy) == 4, "anira_exec_policy is a 32-bit enum");
@@ -81,6 +80,8 @@ _Static_assert(sizeof(anira_gl_threads) == 4, "anira_gl_threads is a 32-bit enum
 _Static_assert(ANIRA_GL_THREADS_FORCE32 == 0x7fffffff, "anira_gl_threads terminator");
 _Static_assert(sizeof(anira_wait_strategy) == 4, "anira_wait_strategy is a 32-bit enum");
 _Static_assert(ANIRA_WAIT_STRATEGY_FORCE32 == 0x7fffffff, "anira_wait_strategy terminator");
+_Static_assert(sizeof(anira_thread_priority) == 4, "anira_thread_priority is a 32-bit enum");
+_Static_assert(ANIRA_THREAD_PRIORITY_FORCE32 == 0x7fffffff, "anira_thread_priority terminator");
 _Static_assert(sizeof(anira_log_level) == 4, "anira_log_level is a 32-bit enum");
 _Static_assert(ANIRA_LOG_LEVEL_FORCE32 == 0x7fffffff, "anira_log_level terminator");
 _Static_assert(sizeof(anira_log_drain) == 4, "anira_log_drain is a 32-bit enum");
@@ -101,6 +102,8 @@ _Static_assert(sizeof(anira_ticket_status) == 4, "anira_ticket_status is a 32-bi
 _Static_assert(ANIRA_TICKET_STATUS_FORCE32 == 0x7fffffff, "anira_ticket_status terminator");
 _Static_assert(sizeof(anira_pad_policy) == 4, "anira_pad_policy is a 32-bit enum");
 _Static_assert(ANIRA_PAD_POLICY_FORCE32 == 0x7fffffff, "anira_pad_policy terminator");
+_Static_assert(sizeof(anira_job_stream) == 4, "anira_job_stream is a 32-bit enum");
+_Static_assert(ANIRA_JOB_STREAM_FORCE32 == 0x7fffffff, "anira_job_stream terminator");
 _Static_assert(sizeof(anira_engine) == 4, "anira_engine is a 32-bit enum");
 _Static_assert(ANIRA_ENGINE_FORCE32 == 0x7fffffff, "anira_engine terminator");
 _Static_assert(sizeof(anira_provider) == 4, "anira_provider is a 32-bit enum");
@@ -325,6 +328,19 @@ _Static_assert(offsetof(anira_d3d12_desc, struct_size) == 0, "anira_d3d12_desc.s
 
 _Static_assert(offsetof(anira_webgpu_desc, struct_size) == 0, "anira_webgpu_desc.struct_size first");
 
+_Static_assert(offsetof(anira_thread_policy, struct_size) == 0, "anira_thread_policy.struct_size first");
+_Static_assert(sizeof(anira_thread_policy) ==
+                   sizeof(((const anira_thread_policy*)0)->struct_size) +
+                   sizeof(((const anira_thread_policy*)0)->priority) +
+                   sizeof(((const anira_thread_policy*)0)->linux_fifo_priority) +
+                   sizeof(((const anira_thread_policy*)0)->linux_nice) +
+                   sizeof(((const anira_thread_policy*)0)->apple_computation_ms) +
+                   sizeof(((const anira_thread_policy*)0)->apple_constraint_ms) +
+                   sizeof(((const anira_thread_policy*)0)->apple_period_ms) +
+                   sizeof(((const anira_thread_policy*)0)->apple_relative_priority) +
+                   sizeof(((const anira_thread_policy*)0)->reserved),
+               "anira_thread_policy has no implicit padding");
+
 _Static_assert(offsetof(anira_backend_id, struct_size) == 0, "anira_backend_id.struct_size first");
 
 _Static_assert(offsetof(anira_edge_info, struct_size) == 0, "anira_edge_info.struct_size first");
@@ -333,8 +349,8 @@ _Static_assert(offsetof(anira_init_info, struct_size) == 0, "anira_init_info.str
 _Static_assert(sizeof(anira_init_info) ==
                    sizeof(((const anira_init_info*)0)->struct_size) +
                    sizeof(((const anira_init_info*)0)->log_level) +
-                   sizeof(((const anira_init_info*)0)->num_threads) +
-                   sizeof(((const anira_init_info*)0)->reserved) +
+                   sizeof(((const anira_init_info*)0)->realtime_threads) +
+                   sizeof(((const anira_init_info*)0)->normal_threads) +
                    sizeof(((const anira_init_info*)0)->context),
                "anira_init_info has no implicit padding");
 
@@ -437,8 +453,8 @@ _Static_assert(offsetof(anira_engine_ctx, ticket) == 16, "anira_engine_ctx.ticke
 _Static_assert(sizeof(((const anira_engine_ctx*)0)->ticket) == 4, "anira_engine_ctx.ticket size");
 _Static_assert(offsetof(anira_engine_ctx, flags) == 20, "anira_engine_ctx.flags offset");
 _Static_assert(sizeof(((const anira_engine_ctx*)0)->flags) == 4, "anira_engine_ctx.flags size");
-_Static_assert(offsetof(anira_engine_ctx, reserved0) == 24, "anira_engine_ctx.reserved0 offset");
-_Static_assert(sizeof(((const anira_engine_ctx*)0)->reserved0) == 4, "anira_engine_ctx.reserved0 size");
+_Static_assert(offsetof(anira_engine_ctx, sequence) == 24, "anira_engine_ctx.sequence offset");
+_Static_assert(sizeof(((const anira_engine_ctx*)0)->sequence) == 4, "anira_engine_ctx.sequence size");
 _Static_assert(offsetof(anira_engine_ctx, reserved1) == 28, "anira_engine_ctx.reserved1 offset");
 _Static_assert(sizeof(((const anira_engine_ctx*)0)->reserved1) == 4, "anira_engine_ctx.reserved1 size");
 _Static_assert(offsetof(anira_engine_ctx, inputs) == 32, "anira_engine_ctx.inputs offset");
@@ -489,6 +505,43 @@ _Static_assert(offsetof(anira_plan_ext, struct_size) == 0, "anira_plan_ext.struc
 _Static_assert(offsetof(anira_plan_info, struct_size) == 0, "anira_plan_info.struct_size first");
 
 _Static_assert(offsetof(anira_plan_query, struct_size) == 0, "anira_plan_query.struct_size first");
+
+_Static_assert(offsetof(anira_ticket_info, struct_size) == 0, "anira_ticket_info.struct_size first");
+_Static_assert(sizeof(anira_ticket_info) ==
+                   sizeof(((const anira_ticket_info*)0)->struct_size) +
+                   sizeof(((const anira_ticket_info*)0)->status) +
+                   sizeof(((const anira_ticket_info*)0)->plan) +
+                   sizeof(((const anira_ticket_info*)0)->chunks) +
+                   sizeof(((const anira_ticket_info*)0)->chunks_done) +
+                   sizeof(((const anira_ticket_info*)0)->chunks_in_order) +
+                   sizeof(((const anira_ticket_info*)0)->input_copies) +
+                   sizeof(((const anira_ticket_info*)0)->output_copies) +
+                   sizeof(((const anira_ticket_info*)0)->submit_ms) +
+                   sizeof(((const anira_ticket_info*)0)->start_ms) +
+                   sizeof(((const anira_ticket_info*)0)->end_ms) +
+                   sizeof(((const anira_ticket_info*)0)->deadline_ms) +
+                   sizeof(((const anira_ticket_info*)0)->sequence) +
+                   sizeof(((const anira_ticket_info*)0)->discontinuity),
+               "anira_ticket_info has no implicit padding");
+
+_Static_assert(offsetof(anira_job_counts, struct_size) == 0, "anira_job_counts.struct_size first");
+_Static_assert(sizeof(anira_job_counts) ==
+                   sizeof(((const anira_job_counts*)0)->struct_size) +
+                   sizeof(((const anira_job_counts*)0)->submitted) +
+                   sizeof(((const anira_job_counts*)0)->refused) +
+                   sizeof(((const anira_job_counts*)0)->open) +
+                   sizeof(((const anira_job_counts*)0)->pending) +
+                   sizeof(((const anira_job_counts*)0)->done) +
+                   sizeof(((const anira_job_counts*)0)->late) +
+                   sizeof(((const anira_job_counts*)0)->cancelled) +
+                   sizeof(((const anira_job_counts*)0)->failed),
+               "anira_job_counts has no implicit padding");
+
+_Static_assert(offsetof(anira_ext_job_variant, header) == 0, "anira_ext_job_variant.header (an anira_ext_header) first");
+_Static_assert(offsetof(anira_ext_job_variant, header.struct_size) == 0, "anira_ext_job_variant: struct_size first through the header");
+
+_Static_assert(offsetof(anira_ext_job_backend, header) == 0, "anira_ext_job_backend.header (an anira_ext_header) first");
+_Static_assert(offsetof(anira_ext_job_backend, header.struct_size) == 0, "anira_ext_job_backend: struct_size first through the header");
 
 int main(void) {
     printf("struct anira_error size %u align %u\n", (unsigned)sizeof(anira_error), (unsigned)_Alignof(anira_error));
@@ -594,7 +647,7 @@ int main(void) {
     printf("field anira_engine_ctx.num_outputs offset %u size %u\n", (unsigned)offsetof(anira_engine_ctx, num_outputs), (unsigned)sizeof(((const anira_engine_ctx*)0)->num_outputs));
     printf("field anira_engine_ctx.ticket offset %u size %u\n", (unsigned)offsetof(anira_engine_ctx, ticket), (unsigned)sizeof(((const anira_engine_ctx*)0)->ticket));
     printf("field anira_engine_ctx.flags offset %u size %u\n", (unsigned)offsetof(anira_engine_ctx, flags), (unsigned)sizeof(((const anira_engine_ctx*)0)->flags));
-    printf("field anira_engine_ctx.reserved0 offset %u size %u\n", (unsigned)offsetof(anira_engine_ctx, reserved0), (unsigned)sizeof(((const anira_engine_ctx*)0)->reserved0));
+    printf("field anira_engine_ctx.sequence offset %u size %u\n", (unsigned)offsetof(anira_engine_ctx, sequence), (unsigned)sizeof(((const anira_engine_ctx*)0)->sequence));
     printf("field anira_engine_ctx.reserved1 offset %u size %u\n", (unsigned)offsetof(anira_engine_ctx, reserved1), (unsigned)sizeof(((const anira_engine_ctx*)0)->reserved1));
     printf("field anira_engine_ctx.inputs offset %u size %u\n", (unsigned)offsetof(anira_engine_ctx, inputs), 8u);
     printf("field anira_engine_ctx.outputs offset %u size %u\n", (unsigned)offsetof(anira_engine_ctx, outputs), 8u);

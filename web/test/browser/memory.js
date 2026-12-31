@@ -46,7 +46,7 @@ const run = async () => {
   const context =
     asked === 'auto'
       ? Context.create(anira)
-      : Context.create(anira, { threads: asked === null ? 2 : Number(asked) })
+      : Context.create(anira, { realtimeThreads: asked === null ? 2 : Number(asked) })
   const model = await ModelConfig.fromUrl(
     anira,
     new URL(`${MODELS}gain.model.json`, location.href)
@@ -63,7 +63,7 @@ const run = async () => {
   await context.ready(30000)
   const prepared = heapTop(anira)
   const grown = anira.memory.buffer.byteLength
-  const threads = context.numInferenceThreads()
+  const threads = context.numRealtimeThreads()
 
   check(
     true,

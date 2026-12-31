@@ -12,6 +12,7 @@
 #include <anira/abi/config.h>
 #include <anira/abi/enums.h>
 #include <anira/abi/log.h>
+#include <anira/abi/ticket.h>
 
 #include <array>
 #include <cassert>
@@ -110,12 +111,12 @@ struct ModelEntry {
     }
 };
 
-/// The platform's default wait strategy, of both waits: an idle inference thread's for work (the
-/// context's, anira_context_config_create stores it) and the driver thread's for a result
-/// (driver_wait, anira_contract_create_hard stores it). BLOCKING natively (#302: the backoff's
-/// spin, then a sleep on a semaphore); SPIN_BACKOFF on WebAssembly, where the driver thread (the
-/// audio worklet, the page's main thread) may not block and an idle Wasm Worker parks on the
-/// core's wake word under either.
+/// The platform's default wait strategy, of every wait: an idle inference thread's for work (its
+/// thread group's idle wait, what a context config that sets none answers) and the driver thread's
+/// for a result (driver_wait, anira_contract_create_hard stores it). BLOCKING natively (#302: the
+/// backoff's spin, then a sleep on a semaphore); SPIN_BACKOFF on WebAssembly, where the driver
+/// thread (the audio worklet, the page's main thread) may not block and an idle Wasm Worker parks
+/// on the core's wake word under either.
 #ifdef __EMSCRIPTEN__
 inline constexpr anira_wait_strategy k_default_wait = ANIRA_WAIT_SPIN_BACKOFF;
 #else
@@ -132,13 +133,13 @@ struct HardContract {
     /// fractional ones included (host_blocks_refusal).
     double m_host_block_min = 0.0;
     double m_host_block_max = 0.0;
-    /// The step between two blocks of the host block range, in elements of the anchor tensor
-    /// (anira_contract_hard_set_host_block_step, the JSON key "host_block_step"): 0, the default,
-    /// declares none, and a range's blocks are whole samples of the finest stream as before the
-    /// step existed; above 0 they are the range's two ends and every block host_block_min +
-    /// k * step between them (LatencyCalculator::block_grid). A fixed contract's one block is
-    /// what it is, whatever the step (host_block_step_refusal).
-    double m_host_block_step = 0.0;
+    /// The quantum of the host block range, in elements of the anchor tensor
+    /// (anira_contract_hard_set_host_block_quantum, the JSON key "host_block_quantum"): 0, the
+    /// default, declares none: the quantum is one anchor element, or host_block_min where that is
+    /// smaller. A range's blocks are its two ends and every multiple of the quantum between them
+    /// (LatencyCalculator::block_grid). A fixed contract's one block is what it is, whatever the
+    /// quantum (host_block_quantum_refusal).
+    double m_host_block_quantum = 0.0;
     double m_host_rate = 0.0;
     anira_budget_kind m_budget = ANIRA_BUDGET_MEASURED;
     double m_budget_ms = 0.0;
@@ -208,19 +209,50 @@ struct HardContract {
 /// legal.
 std::string host_blocks_refusal(double host_block_min, double host_block_max, double host_rate);
 
-/// The host_block_step rule of anira_contract_hard_set_host_block_step, shared by the C setter,
-/// the JSON loader and the validator: 0 (no step declared), or finite and > 0 and, where the host
-/// blocks are set and form a range (host_block_min < host_block_max), at most its width,
-/// host_block_max - host_block_min. The broken rule as a message naming the values (without a
-/// "contract: " prefix), or the empty string when the step is legal beside those blocks.
-std::string host_block_step_refusal(double host_block_min,
-                                    double host_block_max,
-                                    double host_block_step);
+/// A host block, quantum or rate in a refusal's words: %g names NaN, inf and every fraction a host
+/// can have meant (0.25, 0.333333, 1e+300).
+std::string figure_text(double value);
+
+/// The host_block_quantum rule of anira_contract_hard_set_host_block_quantum, shared by the C
+/// setter and the JSON loader: 0 (no quantum declared), or finite and > 0, whatever the host
+/// blocks (the ends need not be multiples, and a quantum at or above host_block_max leaves the two
+/// ends alone). The broken rule as a message naming the value (without a "contract: " prefix), or
+/// the empty string when the quantum is legal.
+std::string host_block_quantum_refusal(double host_block_quantum);
 
 /// The driver_ratio rule of anira_contract_hard_set_driver_ratio, shared by the C setter, the
 /// JSON loader and the validator: ANIRA_DRIVER_RATIO_AUTO, or a share from 0 to 1 (NaN is
 /// neither).
 bool valid_driver_ratio(double ratio) noexcept;
+
+/// The largest Async deadline in milliseconds: the range of a signed 64-bit count of nanoseconds
+/// (std::chrono::nanoseconds, which anira::ContractHandle::async() reads a deadline back into),
+/// about 292 years.
+inline constexpr double k_max_async_deadline_ms = 9223372036854.0;
+
+/// The deadline rule of anira_contract_async_set_deadline, shared by the C setter and the JSON
+/// loader: a negative value (none) or a finite one up to k_max_async_deadline_ms; NaN and the
+/// infinities are refused, since no read-back could mint them again.
+bool valid_async_deadline(double deadline_ms) noexcept;
+
+/// The largest Async window_max in anchor elements, 2^53 - 1: the largest integer a JavaScript
+/// number holds exactly, so the TypeScript read-back (ContractHandle.async()) mints every stored
+/// limit again, as the C++ one does (about 5900 years of a 48 kHz anchor).
+inline constexpr int64_t k_max_async_window_max = (int64_t{1} << 53) - 1;
+
+/// The window_max rule of anira_contract_async_set_window_max, shared by the C setter and the
+/// JSON loader: a positive count of anchor elements up to k_max_async_window_max, or
+/// ANIRA_UNBOUNDED for no limit.
+constexpr bool valid_async_window_max(int64_t window_max) noexcept {
+    return (window_max > 0 && window_max <= k_max_async_window_max) ||
+           window_max == ANIRA_UNBOUNDED;
+}
+
+/// The host_block_max rule of anira_contract_async_set_host_block_max, shared by the C setter
+/// and the JSON loader: a count of anchor elements up to k_max_async_window_max, 0 for none.
+constexpr bool valid_async_host_block_max(int64_t host_block_max) noexcept {
+    return host_block_max >= 0 && host_block_max <= k_max_async_window_max;
+}
 
 /// What a prepare resolves a contract's driver_ratio to under the execution it resolved, the
 /// value its snapshot holds: an explicit share as it is; ANIRA_DRIVER_RATIO_AUTO 0 under worker
@@ -262,7 +294,7 @@ inline bool runs_on_driver_thread(anira_execution execution) noexcept {
 /// Whether a resolved execution runs its handler's inferences on the inference threads: worker
 /// execution, all of them, and hybrid execution, the chunks of a call they take (GLOSSARY.md).
 /// What the session's uses_inference_threads() and the handler's prepare read: such a session
-/// has room in the inference queue and starts the pool (Core::prepare_session), its latency is
+/// is on the run list and starts the pool (Core::prepare_session), its latency is
 /// sized for an inference time (a queue term), and a stateless one's plans' loaded models have
 /// shared slots. An inline session has none of it: its call collects every chunk it forms. A
 /// plain read, safe on the driver thread.
@@ -278,25 +310,71 @@ inline bool uses_inference_threads(anira_execution execution) noexcept {
     return true;
 }
 
-/// The rule of an anira_wait_strategy, shared by the two setters that take one (the context's,
-/// anira_context_config_set_threads, and anira_contract_hard_set_driver_wait) and the validator:
-/// SPIN_BACKOFF or BLOCKING. The context and contract files spell the same two strategies by
-/// word (json.cpp's k_waits), so a file holds nothing else.
+/// The rule of an anira_wait_strategy, shared by the setters that take one (the two thread
+/// groups' idle waits, anira_context_config_set_realtime_idle_wait and
+/// anira_context_config_set_normal_idle_wait, and anira_contract_hard_set_driver_wait) and the
+/// validator: SPIN_BACKOFF or BLOCKING. The context and contract files spell the same two
+/// strategies by word (json.cpp's k_waits), so a file holds nothing else.
 bool valid_wait_strategy(anira_wait_strategy wait) noexcept;
+
+/// Why a context config's two thread groups cannot run, or empty: both groups
+/// ANIRA_THREADS_SHARED (no thread at all; 0 and 0 is how a host brings every thread), an idle
+/// wait or a thread policy set for a group set to SHARED (no thread of its own waits or takes
+/// it), on WebAssembly a realtime SHARED beside the normal group's ANIRA_THREADS_AUTO, which is
+/// SHARED there, a thread policy out of its ranges (thread_policy_refusal), and a realtime
+/// level not strictly above the normal level. What anira_context_create
+/// and the context file's parser refuse with ANIRA_ERROR_CONFIG; the text names the settings.
+std::string thread_groups_refusal(const anira_context_config& config);
 
 /// What a prepare resolves a contract's driver_wait to, the value its snapshot holds: the
 /// contract's strategy as it is natively; SPIN_BACKOFF on WebAssembly, where the driver thread
 /// may not block (a BLOCKING there is always one the host set: the prepare logs it as Info).
 anira_wait_strategy resolved_driver_wait(anira_wait_strategy wait) noexcept;
 
-/// The Async half of a contract.
+/// A handler's scheduling class and its value (anira_scheduling, anira_contract_set_scheduling):
+/// the priority under REALTIME, the nice value under NORMAL, 0 under AUTO. Eight bytes, so that a
+/// prepared handler publishes its resolved pair as one atomic word (anira_handler::m_scheduling).
+struct Scheduling {
+    anira_scheduling m_policy = ANIRA_SCHEDULING_AUTO;
+    int32_t m_value = 0;
+};
+
+/// The priority AUTO resolves a Hard handler to (D15): REALTIME 80, above an Async handler with a
+/// deadline (k_auto_async_deadline_priority), so that a host leaves room on either side.
+inline constexpr int32_t k_auto_hard_priority = 80;
+/// The priority AUTO resolves an Async handler with a deadline to: REALTIME 50 (D15).
+inline constexpr int32_t k_auto_async_deadline_priority = 50;
+
+/// Why a scheduling class and value are refused for a contract of the kind `hard` (true: a Hard
+/// contract), the rule of anira_contract_set_scheduling, shared by the C setter and the contract
+/// file's parser: the status (ANIRA_ERROR_CONFIG for NORMAL on a Hard contract, which is always
+/// REALTIME; ANIRA_ERROR_INVALID_ARGUMENT for a policy anira_scheduling does not name or a value
+/// outside the policy's range) and a message naming the value, or ANIRA_OK and an empty message.
+struct SchedulingRefusal {
+    anira_status m_status = ANIRA_OK;
+    std::string m_why;
+};
+SchedulingRefusal scheduling_refusal(bool hard, Scheduling scheduling);
+
+/// What a prepare resolves a contract's scheduling to (D15), from the contract alone: a set pair as
+/// it is; AUTO to REALTIME 80 for a Hard contract, to REALTIME 50 for an Async one with a deadline
+/// (AsyncContract::m_deadline_ms not negative) and to NORMAL 0 for one without. What the handler's
+/// snapshot holds, its prepare's Info record names and anira_handler_get_scheduling answers.
+Scheduling resolved_scheduling(const anira_contract& contract) noexcept;
+
+/// The Async half of a contract (anira_contract_async_set_deadline and
+/// anira_contract_async_set_policy, the contract file's "async" object); read back as stored.
 struct AsyncContract {
-    double m_deadline_ms = -1.0;
+    double m_deadline_ms = -1.0;  ///< relative, from submit; negative = none
     anira_late_policy m_on_late = ANIRA_LATE_FINISH;
-    anira_priority m_priority = ANIRA_PRIORITY_AUTO;
-    uint32_t m_lanes = 0;
-    uint32_t m_max_in_flight = 0;
-    anira_delivery m_delivery = ANIRA_DELIVERY_POLLED;
+    uint32_t m_parallel = 0;     ///< 0 = auto, resolved at prepare
+    uint32_t m_max_tickets = 0;  ///< 0 = auto, resolved at prepare
+    /// The host's limit on one inference, in anchor elements (anira_contract_async_set_window_max,
+    /// the JSON key "window_max"): > 0, or ANIRA_UNBOUNDED for none.
+    int64_t m_window_max = ANIRA_UNBOUNDED;
+    /// The host's block maximum, the longest continued job, in anchor elements
+    /// (anira_contract_async_set_host_block_max, the JSON key "host_block_max"): 0 for none.
+    int64_t m_host_block_max = 0;
 };
 
 }  // namespace anira::capi
@@ -315,6 +393,9 @@ struct anira_tensor_spec {
     int64_t m_window_min = 0;
     int64_t m_window_max = 0;
     int64_t m_overlap = 0;
+    /// The legal windows are the multiples of it inside the window
+    /// (anira_tensor_spec_set_window_quantum, the JSON key "window_quantum"); 0 declares none.
+    int64_t m_window_quantum = 0;
     int64_t m_ratio_num = 0;
     int64_t m_ratio_den = 0;
     int64_t m_latency = 0;
@@ -335,6 +416,11 @@ struct anira_contract {
     /// key "edge_cost"), common to both kinds; prepare drops a plan above it. The default,
     /// ANIRA_EDGE_UNKNOWN, is no limit: every edge, an unknown one included.
     anira_edge_class m_edge_cost = ANIRA_EDGE_UNKNOWN;
+    /// The handler's scheduling class and value (anira_contract_set_scheduling, the JSON key
+    /// "scheduling"), common to both kinds: AUTO and 0, the default, or a pair the rule
+    /// (scheduling_refusal) admits for the kind. The handler's snapshot holds it resolved
+    /// (resolved_scheduling), which anira_handler_get_scheduling answers.
+    anira::capi::Scheduling m_scheduling;
     /// The declared host-end domain per tensor, by canonical name, common to both kinds
     /// (anira_contract_set_host_domain, the JSON key "host_domains"): the domain the ring, the
     /// model tensor, the Static store and the state buffers of the slot live in and every processor
@@ -376,8 +462,8 @@ struct anira_model_config {
     std::string m_default_provider_id;
     anira_model_state m_state = ANIRA_MODEL_STATELESS;
     /// The shared instances of a stateless model: a count of at least 1, or
-    /// ANIRA_INSTANCES_AUTO (the default), which Core::create_session resolves to the inference
-    /// pool's thread count when the handler is prepared.
+    /// ANIRA_INSTANCES_AUTO (the default), which Core::create_session resolves to the thread count
+    /// of the group that runs the handler's work when the handler is prepared.
     uint32_t m_max_instances = ANIRA_INSTANCES_AUTO;
     std::string m_anchor;  ///< canonical name of the clock tensor; empty = the first streamed
     anira::capi::ExtBag m_ext;
@@ -386,8 +472,25 @@ struct anira_model_config {
 };
 
 struct anira_context_config {
-    uint32_t m_num_threads = ANIRA_THREADS_AUTO;
-    anira_wait_strategy m_wait = anira::capi::k_default_wait;  ///< the platform's default
+    /// The two thread groups' counts as set (anira_context_config_set_realtime_threads,
+    /// anira_context_config_set_normal_threads): a count, 0, ANIRA_THREADS_SHARED or
+    /// ANIRA_THREADS_AUTO (the default), which the core resolves (Core::sanitize_config).
+    uint32_t m_realtime_threads = ANIRA_THREADS_AUTO;
+    uint32_t m_normal_threads = ANIRA_THREADS_AUTO;
+    /// The two groups' idle waits as set (anira_context_config_set_realtime_idle_wait,
+    /// anira_context_config_set_normal_idle_wait); empty = the platform's default
+    /// (k_default_wait), which the getters answer and the core resolves. Kept apart from a set
+    /// default: a group set to ANIRA_THREADS_SHARED refuses a set idle wait
+    /// (thread_groups_refusal).
+    std::optional<anira_wait_strategy> m_realtime_idle_wait;
+    std::optional<anira_wait_strategy> m_normal_idle_wait;
+    /// The two groups' OS policies as set (anira_context_config_set_realtime_thread_policy,
+    /// anira_context_config_set_normal_thread_policy), AUTO fields unresolved; empty = never set,
+    /// every field AUTO (ANIRA_THREAD_POLICY_INIT, which the getters answer). Kept apart from a
+    /// set one, as the idle waits are: a group set to ANIRA_THREADS_SHARED refuses a set policy
+    /// (thread_groups_refusal). The core resolves them (capi::resolved_policy).
+    std::optional<anira_thread_policy> m_realtime_thread_policy;
+    std::optional<anira_thread_policy> m_normal_thread_policy;
     anira_log_level m_log_level = ANIRA_LOG_WARNING;
     anira_log_drain m_log_drain = ANIRA_LOG_DRAIN_THREAD;
     uint32_t m_drain_interval_ms = 10;
@@ -409,13 +512,30 @@ struct anira_context_config {
 #endif
 };
 
+namespace anira::capi {
+
+/// A record anira_job_options_set_ext borrowed, beside its kind's name, copied: a later set of a
+/// kind compares names and never reads a record the host may have let go since its submits
+/// returned.
+struct BorrowedExt {
+    std::string m_kind;
+    const anira_ext_header* m_header = nullptr;
+};
+
+}  // namespace anira::capi
+
 struct anira_job_options {
     std::vector<int64_t> m_head_trim;
-    bool m_tail_flush = true;
-    anira_pad_policy m_below_min = ANIRA_PAD_REJECT;
-    std::vector<const anira_ext_header*> m_borrowed_ext;  ///< set_ext: borrowed until submit
-                                                          ///< returns
-    anira::capi::ExtBag m_json_ext;                       ///< set_ext_json: owned
+    /// set_tail_flush; unset, the job's stream decides: a NEW job flushes, a CONTINUE one not.
+    std::optional<bool> m_tail_flush;
+    anira_pad_policy m_pad = ANIRA_PAD_REJECT;
+    anira_job_stream m_stream = ANIRA_JOB_STREAM_NEW;
+    /// The wake of the end of every job submitted with these options (set_on_end).
+    anira_job_end_fn m_on_end = nullptr;
+    void* m_on_end_user_data = nullptr;
+    /// set_ext: the records, borrowed until every submit that reads them has returned.
+    std::vector<anira::capi::BorrowedExt> m_borrowed_ext;
+    anira::capi::ExtBag m_json_ext;  ///< set_ext_json: owned
 };
 
 // NOLINTEND(readability-identifier-naming)

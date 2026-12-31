@@ -31,6 +31,7 @@
 #include <algorithm>
 #include <anira/anira.hpp>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -38,6 +39,7 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -48,7 +50,9 @@
 #include "copy_path_oracle_golden.h"
 #include "gtest/gtest.h"
 #include "scheduler/Core.h"
+#include "scheduler/HardStream.h"
 #include "scheduler/InferenceManager.h"
+#include "scheduler/RunList.h"
 #include "scheduler/SessionElement.h"
 #include "scheduler/TensorRun.h"
 #include "utils/RingBuffer.h"
@@ -342,6 +346,19 @@ struct Layouts {
     Layout m_out = Layout::Planar;  ///< every output block
 };
 
+/// Whether every pick of the inference threads waits (Rig::hold_picks_through).
+std::atomic<bool> g_picks_held{false};
+
+/// RunList's pick seam (a build with tests): a pick whose scan chose a session waits there, before
+/// it holds, claims or pops anything, while the picks are held.
+void hold_at_the_choice(void* /*context*/, scheduler::RunList::PickSeamPoint point) noexcept {
+    if (point != scheduler::RunList::PickSeamPoint::Chosen) { return; }
+    while (g_picks_held.load()) { std::this_thread::sleep_for(std::chrono::microseconds(20)); }
+}
+
+/// The instances of a rig's model: one per inference thread of the oracle's context.
+constexpr size_t k_rig_instances = 2;
+
 /// The ManagerRig of test_CopyPathOracle.cpp over either face: the same calls, the same
 /// transcript, stem for stem (the 2.x dispatcher and the deadline form of pop_data have their
 /// tensor forms). A tensor stem returns the manager's own array of delivered counts, so on the
@@ -385,13 +402,31 @@ public:
     Rig& operator=(const Rig&) = delete;
     Rig(Rig&&) = delete;
     Rig& operator=(Rig&&) = delete;
-    ~Rig() = default;
+    ~Rig() {
+        if (!m_seam) { return; }
+        g_picks_held.store(false);
+        scheduler::RunList::set_pick_seam(nullptr, nullptr);
+    }
+
+    /// The inference threads take no chunk until call `call` (a call, a push or a reset, counted
+    /// from 1) has returned, but inside a settle, which needs them; then they take what they can
+    /// before the next call (quiesce()). So a chunk formed by a call up to `call` and not settled
+    /// is first taken behind every miss up to then, which marked what it could (#338). Before the
+    /// first call.
+    void hold_picks_through(size_t call) {
+        m_hold_through = call;
+        m_seam = true;
+        g_picks_held.store(true);
+        scheduler::RunList::set_pick_seam(&hold_at_the_choice, nullptr);
+    }
 
     InferenceManager& manager() { return *m_manager; }
     PlanarFloatAdapter& adapter() { return m_adapter; }
     SessionElement& session() { return *m_session; }
     bool ready() const { return m_session != nullptr; }
     const oracle::Transcript& transcript() const { return m_transcript; }
+    /// The chunks the inference threads passed over, unrun, at the gate (pass_over_at_the_gate).
+    int passed_over() const { return m_handler.gate().m_passed_over.load(); }
 
     /// A process or a pop stem; a pop takes no input counts.
     void call(Stem stem,
@@ -513,6 +548,7 @@ public:
                     << "call " << call_number << ": input " << slot << ", channel " << channel;
             }
         }
+        release_picks_after(call_number);
         if (options.m_settle) { settle(); }
     }
 
@@ -553,6 +589,7 @@ public:
         m_transcript.add(header + " -> in=" + oracle::format_counts(num_in) + " " +
                          oracle::format_rings(*m_session));
         for (const HostBlock<float>& block : inputs) { EXPECT_TRUE(block.slack_untouched()); }
+        release_picks_after(call_number);
         if (options.m_settle) { settle(); }
     }
 
@@ -561,12 +598,17 @@ public:
         m_manager->reset();
         m_transcript.add("#" + std::to_string(++m_calls) + " reset " +
                          oracle::format_rings(*m_session));
+        release_picks_after(m_calls);
     }
 
     /// Opens the gate until every submitted inference is collected. In Mode::Waiting the one
     /// collection waits by itself.
     void settle() {
         if (m_session == nullptr) { return; }
+        // A settle needs the threads: held picks are let through for it, and held again behind
+        // it while the hold's last call is still to come.
+        const bool held = g_picks_held.load();
+        if (held) { g_picks_held.store(false); }
         if (m_mode == Mode::Clocked) {
             oracle::settle(m_handler.gate(), *m_session, [this] {
                 m_manager->get_available_samples(0, 0);
@@ -574,10 +616,42 @@ public:
         } else {
             m_manager->get_available_samples(0, 0);
         }
+        if (held && m_calls < m_hold_through) { g_picks_held.store(true); }
         m_transcript.add("  settled: " + oracle::format_rings(*m_session));
     }
 
 private:
+    /// Releases held picks once call `call_number` reached the hold's end, and waits until the
+    /// threads took what they could (quiesce()).
+    void release_picks_after(size_t call_number) {
+        if (!g_picks_held.load() || !m_seam || call_number < m_hold_through) { return; }
+        g_picks_held.store(false);
+        quiesce();
+    }
+
+    /// Waits until every chunk in flight is done (run, or passed over), inside the engine (at
+    /// its gate), or queued on the session's ring while every instance is inside: the threads
+    /// took what they could, and the next call finds them where the gate holds them.
+    void quiesce() {
+        const auto until =
+            std::chrono::steady_clock::now() + std::chrono::seconds(anira_test::k_wait_s);
+        while (true) {
+            size_t open = 0;
+            for (const std::shared_ptr<SessionElement::ThreadSafeStruct>& chunk :
+                 m_session->m_struct_pool) {
+                if (!chunk->m_free.load() && !chunk->m_completion.done()) { ++open; }
+            }
+            const size_t queued = m_session->m_actor.size();
+            const auto inside = static_cast<size_t>(m_handler.gate().m_in_process.load());
+            if (open == queued + inside && (queued == 0 || inside == k_rig_instances)) { return; }
+            if (std::chrono::steady_clock::now() > until) {
+                ADD_FAILURE() << "the inference threads did not settle after the picks' release";
+                return;
+            }
+            std::this_thread::sleep_for(std::chrono::microseconds(20));
+        }
+    }
+
     Layout in_layout() const { return m_face == Face::Tensor ? m_layouts.m_in : Layout::Planar; }
     Layout out_layout() const { return m_face == Face::Tensor ? m_layouts.m_out : Layout::Planar; }
 
@@ -669,6 +743,8 @@ private:
     std::vector<size_t> m_positions;                ///< per input slot, the samples pushed so far
     size_t m_calls = 0;
     oracle::Transcript m_transcript;
+    bool m_seam = false;        ///< hold_picks_through() installed the pick seam
+    size_t m_hold_through = 0;  ///< the call behind which the held picks are released
 };
 
 // ---- the scenarios of test_CopyPathOracle.cpp --------------------------------------------------
@@ -996,6 +1072,92 @@ TEST(TensorStems, WaitingStemsReproduceTheRecording) {
                      0.5);
 }
 
+// The three recordings' scenarios with late picks: the inference threads take nothing until call
+// k has returned, for every k, so the first chunk they take is taken behind every miss of the
+// calls up to then, and a chunk such a miss made undeliverable is passed over, unrun, where a
+// prompt thread would have run it into the closed gate. The gate holds a passed-over chunk as it
+// holds a run one, and a passed-over chunk leaves what a run one leaves (its hop at its position,
+// whose samples the catch-up discards): the transcript is the recording's whatever k (#338).
+TEST(TensorStems, LatePicksReproduceTheRecordings) {
+    struct Recording {
+        const char* m_name;
+        anira::ModelConfig m_model;
+        anira_miss_policy m_policy;
+        Script m_script;
+        std::string_view m_golden;
+        Model m_engine;
+    };
+    // The scenarios whose gated calls miss blocks, and so pass chunks over.
+    int passed_over = 0;
+    const std::array<Recording, 7> recordings{{
+        {.m_name = "starved, zeros",
+         .m_model = oracle::stereo_model(),
+         .m_policy = ANIRA_MISS_ZEROS,
+         .m_script = starved_blocks_script,
+         .m_golden = oracle::k_manager_starved_zeros,
+         .m_engine = Model::PassThrough},
+        {.m_name = "starved, hold last",
+         .m_model = oracle::stereo_model(),
+         .m_policy = ANIRA_MISS_HOLD_LAST,
+         .m_script = starved_blocks_script,
+         .m_golden = oracle::k_manager_starved_hold_last,
+         .m_engine = Model::PassThrough},
+        {.m_name = "starved, bypass",
+         .m_model = oracle::stereo_model(),
+         .m_policy = ANIRA_MISS_BYPASS,
+         .m_script = starved_blocks_script,
+         .m_golden = oracle::k_manager_starved_bypass,
+         .m_engine = Model::PassThrough},
+        {.m_name = "block sizes, zeros",
+         .m_model = oracle::stereo_model(),
+         .m_policy = ANIRA_MISS_ZEROS,
+         .m_script = block_sizes_script,
+         .m_golden = oracle::k_manager_block_sizes_zeros,
+         .m_engine = Model::PassThrough},
+        {.m_name = "block sizes, hold last",
+         .m_model = oracle::stereo_model(),
+         .m_policy = ANIRA_MISS_HOLD_LAST,
+         .m_script = block_sizes_script,
+         .m_golden = oracle::k_manager_block_sizes_hold_last,
+         .m_engine = Model::PassThrough},
+        {.m_name = "block sizes, bypass",
+         .m_model = oracle::stereo_model(),
+         .m_policy = ANIRA_MISS_BYPASS,
+         .m_script = block_sizes_script,
+         .m_golden = oracle::k_manager_block_sizes_bypass,
+         .m_engine = Model::PassThrough},
+        {.m_name = "mono to stereo, bypass",
+         .m_model = oracle::mono_to_stereo_model(),
+         .m_policy = ANIRA_MISS_BYPASS,
+         .m_script = mono_to_stereo_script,
+         .m_golden = oracle::k_manager_mono_to_stereo_bypass,
+         .m_engine = Model::FanOut},
+    }};
+    for (const Recording& recording : recordings) {
+        const std::vector<std::string_view> expected = oracle::split_lines(recording.m_golden);
+        // Every call of the script ends a hold once, and one beyond its last call holds until
+        // its first settle.
+        for (size_t through = 1; through <= expected.size(); ++through) {
+            Rig rig(recording.m_model,
+                    recording.m_policy,
+                    Face::Tensor,
+                    {},
+                    Mode::Clocked,
+                    recording.m_engine);
+            ASSERT_TRUE(rig.ready());
+            rig.hold_picks_through(through);
+            recording.m_script(rig);
+            expect_transcript(std::string(recording.m_name) + ", picks held through call " +
+                                  std::to_string(through),
+                              expected,
+                              rig.transcript());
+            passed_over += rig.passed_over();
+            if (::testing::Test::HasFailure()) { return; }
+        }
+    }
+    EXPECT_GT(passed_over, 0) << "no schedule passed a chunk over: the test shows nothing";
+}
+
 // ---- (2) the float adapter against the tensor stems, for every channel count -------------------
 
 // The same scenario through the float adapter (channel pointers presented as planar float32
@@ -1057,12 +1219,12 @@ TEST(TensorStems, APushLandsEveryChannelInItsRingUnderEveryDescription) {
             const anira_tensor input = block.tensor(k_count, ANIRA_DTYPE_F32, true);
             rig.manager().push_data(&input);
             for (size_t channel = 0; channel < channels; ++channel) {
-                ASSERT_EQ(rig.session().send_ring(0).available(channel), k_count);
+                ASSERT_EQ(rig.session().hard_stream().send_ring(0).available(channel), k_count);
                 std::array<float, k_count> ring{};
-                rig.session().send_ring(0).pop_block(channel,
-                                                     ring.data(),
-                                                     ANIRA_DTYPE_F32,
-                                                     k_count);
+                rig.session().hard_stream().send_ring(0).pop_block(channel,
+                                                                   ring.data(),
+                                                                   ANIRA_DTYPE_F32,
+                                                                   k_count);
                 for (size_t i = 0; i < k_count; ++i) {
                     EXPECT_EQ(ring[i], oracle::stream_value(0, channel, i))
                         << channels << " channels, " << name_of(layout) << ", channel " << channel
@@ -1231,7 +1393,7 @@ TEST(TensorStems, EmptyAndZeroedTensorsAreNotTouched) {
     EXPECT_EQ(delivered[0], 0U);
     EXPECT_EQ(delivered[1], 0U);
     EXPECT_FALSE(rig.manager().last_block_missed());
-    EXPECT_EQ(rig.session().send_ring(0).available(0), 0U);
+    EXPECT_EQ(rig.session().hard_stream().send_ring(0).available(0), 0U);
 
     // The stream slot carried, the Static slot zeroed on both sides.
     HostBlock<float> in = ramp_block(Layout::Interleaved, 3, 5, 0);
@@ -1246,7 +1408,7 @@ TEST(TensorStems, EmptyAndZeroedTensorsAreNotTouched) {
     EXPECT_EQ(delivered[0], 5U);  // the latency's zeros
     EXPECT_EQ(delivered[1], 0U);
     for (size_t channel = 0; channel < 3; ++channel) {
-        EXPECT_EQ(rig.session().send_ring(0).available(channel), 5U);
+        EXPECT_EQ(rig.session().hard_stream().send_ring(0).available(channel), 5U);
         for (size_t i = 0; i < 5; ++i) { EXPECT_EQ(out.at(channel, i), 0.F); }
     }
     EXPECT_TRUE(out.slack_untouched());
@@ -1260,7 +1422,7 @@ TEST(TensorStems, AnOversizedInterleavedPushKeepsTheTail) {
     constexpr size_t k_count = 3 * k_hop;
     Rig rig(oracle::pass_through_model(k_channels), ANIRA_MISS_ZEROS, Face::Tensor);
     ASSERT_TRUE(rig.ready());
-    const size_t capacity = rig.session().send_ring(0).capacity();
+    const size_t capacity = rig.session().hard_stream().send_ring(0).capacity();
     ASSERT_LT(capacity, k_count);
     ASSERT_GT(capacity, k_hop);
     HostBlock<float> block = ramp_block(Layout::Interleaved, k_channels, k_count, 0);
@@ -1268,9 +1430,12 @@ TEST(TensorStems, AnOversizedInterleavedPushKeepsTheTail) {
     rig.manager().push_data(&input);
     const size_t left = capacity - k_hop;
     for (size_t channel = 0; channel < k_channels; ++channel) {
-        ASSERT_EQ(rig.session().send_ring(0).available(channel), left);
+        ASSERT_EQ(rig.session().hard_stream().send_ring(0).available(channel), left);
         std::vector<float> ring(left, 0.F);
-        rig.session().send_ring(0).pop_block(channel, ring.data(), ANIRA_DTYPE_F32, left);
+        rig.session().hard_stream().send_ring(0).pop_block(channel,
+                                                           ring.data(),
+                                                           ANIRA_DTYPE_F32,
+                                                           left);
         for (size_t i = 0; i < left; ++i) {
             EXPECT_EQ(ring[i], oracle::stream_value(0, channel, k_count - left + i))
                 << "channel " << channel << ", sample " << i;
@@ -1298,8 +1463,8 @@ TEST(TensorStems, Int16TensorsCopyIntoAndOutOfInt16Rings) {
                 0.0,
                 ANIRA_DTYPE_I16);
         ASSERT_TRUE(rig.ready());
-        RingBuffer& send = rig.session().send_ring(0);
-        RingBuffer& receive = rig.session().receive_ring(0);
+        RingBuffer& send = rig.session().hard_stream().send_ring(0);
+        RingBuffer& receive = rig.session().hard_stream().receive_ring(0);
         ASSERT_EQ(send.dtype(), ANIRA_DTYPE_I16);
         ASSERT_EQ(receive.dtype(), ANIRA_DTYPE_I16);
 
@@ -1414,13 +1579,13 @@ TEST(TensorStems, ATensorOfAnotherDtypeIsNotCopied) {
     HostBlock<int16_t> out(Layout::Interleaved, 2, k_hop, k_untouched_i16);
     const anira_tensor input = in.tensor(k_hop, ANIRA_DTYPE_I16, true);
     const anira_tensor output = out.tensor(k_hop, ANIRA_DTYPE_I16, false);
-    const size_t available = rig.session().receive_ring(0).available(0);
+    const size_t available = rig.session().hard_stream().receive_ring(0).available(0);
     const size_t* delivered =
         rig.manager().process_nowait(&input, &output, nullptr, rig.manager().shares_call());
     EXPECT_EQ(delivered[0], 0U);
     EXPECT_FALSE(rig.manager().last_block_missed());
-    EXPECT_EQ(rig.session().send_ring(0).available(0), 0U);
-    EXPECT_EQ(rig.session().receive_ring(0).available(0), available);
+    EXPECT_EQ(rig.session().hard_stream().send_ring(0).available(0), 0U);
+    EXPECT_EQ(rig.session().hard_stream().receive_ring(0).available(0), available);
     for (size_t channel = 0; channel < 2; ++channel) {
         for (size_t i = 0; i < k_hop; ++i) { EXPECT_EQ(out.at(channel, i), 0); }
         for (size_t i = k_hop; i < out.run_length(); ++i) {
@@ -1452,7 +1617,7 @@ TEST(TensorStems, TheFloatAdapterOnAnInt16RingCopiesNothing) {
     const std::array<float* const*, 1> out_planes{out.planes()};
     const std::array<size_t, 1> num_in{k_hop};
     std::array<size_t, 1> num_out{k_hop};
-    const size_t available = rig.session().receive_ring(0).available(0);
+    const size_t available = rig.session().hard_stream().receive_ring(0).available(0);
     const anira_tensor* inputs = rig.adapter().present_inputs(in_planes.data(), num_in.data());
     const anira_tensor* outputs = rig.adapter().present_outputs(out_planes.data(), num_out.data());
     const size_t* delivered = rig.adapter().deliver_counts(
@@ -1461,8 +1626,8 @@ TEST(TensorStems, TheFloatAdapterOnAnInt16RingCopiesNothing) {
     EXPECT_EQ(delivered, num_out.data());
     EXPECT_EQ(num_out[0], 0U);
     EXPECT_EQ(inputs[0].shape[1], static_cast<int64_t>(k_hop)) << "a descriptor is never written";
-    EXPECT_EQ(rig.session().send_ring(0).available(0), 0U);
-    EXPECT_EQ(rig.session().receive_ring(0).available(0), available);
+    EXPECT_EQ(rig.session().hard_stream().send_ring(0).available(0), 0U);
+    EXPECT_EQ(rig.session().hard_stream().receive_ring(0).available(0), available);
     for (size_t channel = 0; channel < 2; ++channel) {
         for (size_t i = 0; i < k_hop; ++i) { EXPECT_EQ(out.at(channel, i), 0.F); }
     }

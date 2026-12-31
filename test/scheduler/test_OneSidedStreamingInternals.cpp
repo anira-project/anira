@@ -29,6 +29,7 @@
 #include "../abi/handler_support.h"
 #include "gtest/gtest.h"
 #include "scheduler/Core.h"
+#include "scheduler/HardStream.h"
 #include "scheduler/InferenceManager.h"
 #include "scheduler/SessionElement.h"
 #include "tanh/core/Logger.h"
@@ -165,7 +166,7 @@ TEST(OneSidedStreamingInternals, GeneratorPushDataNeverSubmits) {
     // The struct pool must be untouched: every struct free, no pending timestamps.
     auto const sessions = Core::get_sessions();
     ASSERT_EQ(sessions.size(), 1u);
-    EXPECT_TRUE(sessions[0]->m_time_stamps.empty());
+    EXPECT_TRUE(sessions[0]->hard_stream().m_time_stamps.empty());
     for (const auto& ts_struct : sessions[0]->m_struct_pool) {
         EXPECT_TRUE(ts_struct->m_free.load());
     }
@@ -253,7 +254,7 @@ TEST(OneSidedStreamingInternals, TwoSidedPushWithoutPopIsGatedNotOverwritten) {
     const SessionElement& session = *sessions[0];
     size_t const num_structs = session.m_num_structs;
     ASSERT_EQ(session.m_struct_pool.size(), num_structs);
-    RingBuffer& ring = session.receive_ring(0);
+    RingBuffer& ring = session.hard_stream().receive_ring(0);
     size_t const ring_capacity = ring.capacity();
     ASSERT_EQ(ring_capacity, static_cast<size_t>(latency) + num_structs * k_hop)
         << "The receive ring holds the latency pre-fill plus one hop per struct.";

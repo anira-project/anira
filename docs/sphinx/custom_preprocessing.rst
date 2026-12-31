@@ -85,11 +85,12 @@ A chunk is one inference's worth of data, one hop of every Streamed tensor. In o
 1. materialise the Static inputs into their model tensors;
 2. ``pre_process``, on the thread that produces the host end (the one that drives the Hard entries;
    under Async an inference thread): every input slot's host end to its model tensor. One call forms
-   exactly one chunk; a host block of several hops forms several;
+   exactly one chunk; a host block of several hops forms several (where the calls vary in length,
+   one per window the call runs);
 3. on an inference thread, or under inline execution (:ref:`usage-execution`) on the driver
    thread once every chunk of the call is formed: bind the State pairs, ``before_inference``, the
    edge into the engine's domain, the engine, the edge back, ``after_inference``, flip the State
-   pairs. Under hybrid execution (:ref:`usage-hybrid`) both: the driver thread runs this step for
+   pairs. Under :ref:`hybrid execution <usage-hybrid>` both: the driver thread runs this step for
    some chunks of a call while the inference threads run it for others, at the same time, so the
    two hooks of one handler may run concurrently on different chunks;
 4. ``post_process``, on the thread that consumes the host end: every output slot's model tensor to
@@ -119,7 +120,12 @@ Every phase receives an ``anira_processor_ctx`` (C++ :cpp:class:`anira::Processo
 on anira's stack for the call: ``phase``, the plan's ``engine`` and ``provider`` (whole through
 ``anira_processor_engine`` / ``_provider``, ``ctx.engine()`` / ``ctx.provider()``), ``variant``, the
 two lists' lengths, ``ticket`` (``ANIRA_TICKET_INVALID`` under Hard), ``entry`` and an opaque
-``frame``. ``variant`` (``ctx.variant()``) is the variant of the chunk's plan, its index in the
+``frame``. The chunk's continuity comes through ``anira_processor_continuity`` (``ctx.continuity()``,
+an ``anira::Continuity``): its index in its stream and whether a break comes ahead of it, chunks
+of its stream that did not run (hops a Hard session dropped under overload, a Hard chunk completed
+as zeros, the windows of a continued Async job that was cancelled or failed,
+:ref:`usage-async-continued`), for a processor that starts its own state over at a break; the
+declared State pairs carry on across it as the chunks that ran left them. ``variant`` (``ctx.variant()``) is the variant of the chunk's plan, its index in the
 inference stage (:ref:`usage-variants`): the same in every phase of a chunk, also when the
 selection moves while the chunk is in flight. The variants of a stage have one form, so every
 tensor and every ring is the same under each of them, and one prepared object serves them all; a
@@ -167,7 +173,10 @@ moves nothing, returns 0 and records ``ANIRA_ERROR_CONFIG`` (a channel out of ra
 when the processor fills the phase that moves that ring; its channel count and domain never do.
 
 **The hop rule.** After ``pre_process`` every Streamed input ring must have given up exactly its hop
-per channel, after ``post_process`` every Streamed output ring gained exactly its hop. A shortfall
+per channel, after ``post_process`` every Streamed output ring gained exactly its hop. The hop is the
+chunk's: under a flexible window each call runs the largest legal windows its elements allow
+(:ref:`usage-flexible-windows`), so a slot's hop varies from chunk to chunk, and it is the slot's
+model tensor's Time extent in that chunk less its overlap; a processor reads it there. A shortfall
 is repaired (missing elements discarded from an input ring, an output topped up with zeros), an
 excess cannot be undone; either way ``rt_error()`` reads ``ANIRA_ERROR_CONFIG`` and one record names
 the phase, the tensor and both counts.
@@ -179,6 +188,60 @@ stream position. A failed ``pre_process`` is not submitted; a failed hook skips 
 the model outputs (the State outputs are not captured, so the state keeps its last good value); after
 a failed ``post_process`` anira tops every Streamed output up to the hop with zeros.
 
+.. _usage-processing-async:
+
+Under an Async contract: views
+------------------------------
+
+An Async job has no rings: a chunk is one window of the job (:ref:`usage-async-windows`), and all
+four phases run on the inference thread that runs it. Its host ends are **views** of the job's
+memory, handed out by ``anira_processor_input_view`` in ``pre_process`` and
+``anira_processor_output_view`` in ``post_process`` (C++ ``ctx.input_view(slot, view, offset)`` and
+``ctx.output_view(slot, view, offset)``); a ring asked for there is ``ANIRA_ERROR_INVALID_STATE``.
+
+- An input's view is the part of the job's tensor the window reads: a Streamed slot's window (its
+  overlap ahead of its hop) clipped to the job, or a Buffer slot's whole tensor in a model without a
+  Streamed tensor. ``offset`` is the index along the model end's Time axis that the view's first
+  element answers: above 0 for a job's first window, whose history lies ahead of the job. A
+  continued job's (``ANIRA_JOB_STREAM_CONTINUE``, :ref:`usage-async-continued`) is the window's span
+  of its stream's ring instead, anira's memory, clipped to the stream: the windows of other jobs
+  read it too, so ``pre_process`` reads an input's view and never writes it. The model end is zeros
+  outside the view's part when ``pre_process`` starts.
+- An output's view is the part of the job's destination the window writes: the newest hop of a
+  Streamed slot's model end at the window's stream position, past the job's head trim and inside the
+  destination (possibly empty: a Time extent of 0), or a Buffer slot's whole destination.
+- A view carries the host's own memory and dtype, its strides written out; it is borrowed for the
+  callback. A Static slot, a State slot and a Buffer slot beside a Streamed tensor have no view: anira
+  materialises them into every window and captures them from the job's last one.
+
+The default bodies copy each view into its model end (``pre_process``) and back (``post_process``),
+a window the engine reads or writes in place excepted. A processor that fills ``pre_process``
+(``post_process``) owns every slot with a view on that side: none of them is bound in place, every
+window is staged (``anira_ticket_info``'s copies count it), and a job's tensor of such a slot may
+carry another dtype than the spec's: the processor converts, anira never does, and the default body
+returns ``ANIRA_ERROR_CONFIG`` for a view of another dtype, touching nothing.
+
+.. code-block:: c
+
+    /* pre_process of an int16 host stream into a float model: the view into the model end */
+    static anira_status ANIRA_CALL to_float(const anira_processor_ctx* ctx, void* prepared,
+                                            void* user_data) {
+        anira_tensor view, model;
+        int64_t offset = 0;
+        anira_processor_input_view(ctx, 0, &view, &offset);
+        anira_processor_input_tensor(ctx, 0, &model);
+        const int16_t* x = (const int16_t*) ((const char*) view.handle.host.ptr + view.byte_offset);
+        float* y = anira_tensor_data_f32(&model);
+        for (int64_t i = 0; i < view.shape[1]; ++i) {  /* a [1, T] view: one run */
+            y[offset + i] = (float) x[i] / 32768.0f;
+        }
+        return ANIRA_OK;
+    }
+
+A stateless model's windows may run on several threads at once, each window's phases with its own
+``entry``; a stateful model's run one at a time, in order, and its processor's ``reset`` runs ahead
+of a NEW job's first window.
+
 .. _processor-promise:
 
 The real-time promise
@@ -188,13 +251,13 @@ Whether a body is real-time is the processor's own promise, per phase, its ``rea
 (C++ ``realtime_phases()``): the bit of a phase, ``ANIRA_PHASE_BIT(ANIRA_PHASE_PRE_PROCESS)`` in C
 and ``k_pre_process`` in C++, the bits of ``phases()``, says that phase allocates nothing, locks
 nothing and blocks on nothing; 0 promises nothing. A real-time body calls only the
-``[callback-safe]`` entries of anira. A phase that runs inside a driver-thread entry is refused
-every control entry of its handler (``ANIRA_ERROR_INVALID_STATE``; ``destroy`` does nothing,
-:ref:`usage-variant-set`). Every filled phase that the contract runs on the driver
-thread must carry its bit, else prepare is ``ANIRA_ERROR_CONFIG``, naming the phase and
-``realtime_phases``. Under a Hard contract those are ``pre_process``, ``post_process`` and
-``reset``, so a processor of ``before_inference`` and ``after_inference`` alone needs no promise,
-unless the contract runs the handler inline or hybrid (``ANIRA_EXECUTION_INLINE``,
+``[callback-safe]`` entries of anira. A phase that runs inside a driver-thread entry, or on an
+inference thread inside a chunk of its handler's session, is refused every control entry of its
+handler (``ANIRA_ERROR_INVALID_STATE``; ``destroy`` does nothing, :ref:`usage-variant-set`).
+Every filled phase that the contract runs on the driver thread must carry its bit, else prepare is
+``ANIRA_ERROR_CONFIG``, naming the phase and ``realtime_phases``. Under a Hard contract those are
+``pre_process``, ``post_process`` and ``reset``, so a processor of ``before_inference`` and
+``after_inference`` alone needs no promise, unless the contract runs the handler inline or hybrid (``ANIRA_EXECUTION_INLINE``,
 ``ANIRA_EXECUTION_HYBRID``), which puts the two hooks on the driver thread and needs their bits
 too; under ``ANIRA_EXECUTION_AUTO`` a filled hook without
 its bit is no error but keeps the handler on worker (:ref:`usage-execution`); under Async none. A promised phase that is not filled is no error, so a processor whose bodies are
@@ -224,17 +287,17 @@ more (:doc:`custom_engines`).
    * - ``init(info)``
      - Once per registration, at the first prepare of a handler of the pipeline, on the caller of
        that prepare and before it, with an ``anira_init_info`` (``anira/abi/lifecycle.h``,
-       :cpp:class:`anira::InitInfo`: the log level, the pool's size, 0 when the context brought its
-       own threads, and the handler's context, whose capabilities it may query). Build what the
-       processor keeps for its whole registration (behind ``user_data`` in C, which the caller may
-       also fill before ``anira_pipeline_add_processor``; as members in C++). It may allocate and
-       log, never call an entry that takes the lifecycle lock. A refusal
-       fails that prepare (``the processor refused init``) and the next prepare calls ``init`` again.
+       :cpp:class:`anira::InitInfo`: the log level, the sizes of the two thread groups, 0 for a
+       group whose threads the host brings, and the handler's context, whose capabilities it may
+       query). Build what the processor keeps for its whole registration (behind ``user_data`` in C,
+       which the caller may also fill before ``anira_pipeline_add_processor``; as members in C++).
+       It may allocate and log, never call an entry that takes the lifecycle lock. A refusal fails
+       that prepare (``the processor refused init``) and the next prepare calls ``init`` again.
    * - ``prepare(info)``
      - Once per prepare of each handler, on its caller, after the plan report is built, with an
        ``anira_prepare_info`` (:cpp:class:`anira::PrepareInfo`: ``handler()``, ``report()``,
        ``num_entries()``, a template of every slot's model end (the spec's dtype and shape at the
-       pinned window, the host domain, all-zero strides, no memory), the canonical names,
+       window in use, the host domain, all-zero strides, no memory), the canonical names,
        ``flags()`` / ``exclusive()``: ``ANIRA_PREPARE_EXCLUSIVE`` when the inferences run one at a
        time and in order, and ``own_executor()``: ``ANIRA_PREPARE_OWN_EXECUTOR`` when an engine
        builds an executor of its own for the handler, both informational for a processor). Size the per-entry scratch here and hand
