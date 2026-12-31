@@ -3,10 +3,10 @@
 
 // The configuration files of the bundled models: one model file (section 1.5 of the usage
 // guide: the model entries with paths relative to the file, the tensor specs, the state) and
-// one contract file (the budget and the warm-up; the host blocks are patched in at prepare)
-// per model, next to the model directories they name. ANIRA_EXTRAS_MODELS_DIR is the root of
-// that tree at run time (extras/CMakeLists.txt; the one compile definition of the tests and
-// examples).
+// one contract file per model (a Hard contract's budget and warm-up, the host blocks patched in
+// at prepare; tiny_image's is an Async contract), next to the model directories they name.
+// ANIRA_EXTRAS_MODELS_DIR is the root of that tree at run time (extras/CMakeLists.txt; the one
+// compile definition of the tests and examples).
 //
 // Every example and test loads a model the same way:
 //
@@ -17,7 +17,8 @@
 //     anira::InferenceHandler handler(context, pipeline);
 //     handler.prepare(contract.hard_host_blocks(block, block, host_rate));
 //
-// (or anira_model_config_from_json_file / anira_contract_from_json from C). The files set no
+// (an Async contract file prepares as it is: handler.prepare(contract); from C,
+// anira_model_config_from_json_file / anira_contract_from_json). The files set no
 // instance ceiling, so the count is the inference pool's (ANIRA_INSTANCES_AUTO); a config that
 // wants fewer parallel instances says so with max_instances.
 

@@ -7,7 +7,9 @@
 
 #include <anira/abi/context.h>
 #include <anira/abi/enums.h>
+#include <anira/abi/handler.h>
 #include <anira/abi/status.h>
+#include <anira/abi/ticket.h>
 #include <gtest/gtest.h>
 
 #include <algorithm>
@@ -685,6 +687,80 @@ TEST(ExtrasFixtures, TinyImage) {
     EXPECT_EQ(async->m_max_tickets, 0U);
     EXPECT_EQ(async->m_window_max, ANIRA_UNBOUNDED);
     EXPECT_EQ(contract.native()->m_edge_cost, ANIRA_EDGE_UNKNOWN) << "no limit";
+}
+
+// The TinyImage files run: one 8-bit image as one Buffer job on ONNX Runtime, both tensors
+// anira's (allocate_input, allocate_output, in the specs' shapes) and bound in place, so the
+// ticket counts no staged copy, the output equal to the model's closed form exactly (every weight
+// a power of two). The image job example runs the same job on CI's examples legs.
+TEST(ExtrasFixtures, TinyImageRunsAsOneJobBoundInPlace) {
+    if (usable(std::array{ANIRA_ENGINE_ONNXRUNTIME}).empty()) {
+        GTEST_SKIP() << "no ONNX Runtime in this build";
+    }
+    anira::Context context{anira::ContextConfig{}.log_level(ANIRA_LOG_ERROR)};
+    anira::Pipeline pipeline;
+    pipeline.add_inference(anira::ModelConfig::from_file(k_tiny_image_model_json));
+    anira::InferenceHandler handler(context, pipeline);
+    const anira::PlanReport report =
+        handler.prepare(anira::ContractHandle::from_file(k_tiny_image_contract_json));
+    for (const bool inputs : {true, false}) {
+        for (const anira_plan_slot& slot : report.slots(0, inputs)) {
+            EXPECT_EQ(slot.edge_class, static_cast<uint32_t>(ANIRA_EDGE_ZERO_COPY))
+                << (inputs ? "input " : "output ") << slot.slot;
+        }
+    }
+
+    anira::Tensor image = handler.allocate_input(0);
+    anira::Tensor luma = handler.allocate_output(0);
+    ASSERT_EQ(image.ndim, 4U);
+    ASSERT_EQ(luma.ndim, 4U);
+    EXPECT_EQ((std::array{image.shape[0], image.shape[1], image.shape[2], image.shape[3]}),
+              (std::array<int64_t, 4>{1, 3, 32, 32}));
+    EXPECT_EQ((std::array{luma.shape[0], luma.shape[1], luma.shape[2], luma.shape[3]}),
+              (std::array<int64_t, 4>{1, 1, 16, 16}));
+    const auto pixel = [](int64_t c, int64_t y, int64_t x) {
+        return static_cast<float>((c * 85 + y * 7 + x * 5) % 256);
+    };
+    const std::span<float> pixels(image.data_f32(), image.num_elements());
+    ASSERT_EQ(pixels.size(), 3U * 32U * 32U);
+    for (int64_t c = 0; c < 3; ++c) {
+        for (int64_t y = 0; y < 32; ++y) {
+            for (int64_t x = 0; x < 32; ++x) {
+                pixels[static_cast<size_t>(((c * 32) + y) * 32 + x)] = pixel(c, y, x);
+            }
+        }
+    }
+
+    {
+        const std::array inputs{image};
+        const std::array outputs{luma};
+        anira::Ticket ticket;
+        ASSERT_EQ(handler.submit(inputs, outputs, ticket), ANIRA_OK);
+        ASSERT_EQ(ticket.wait(), ANIRA_TICKET_DONE);
+        anira_ticket_info info{};
+        ASSERT_EQ(ticket.info(info), ANIRA_OK);
+        EXPECT_EQ(info.chunks, 1U) << "one Buffer job, one inference";
+        EXPECT_EQ(info.input_copies, 0U) << "anira's tensor binds in place";
+        EXPECT_EQ(info.output_copies, 0U) << "anira's tensor binds in place";
+    }
+
+    const std::span<const float> out(luma.data_f32(), luma.num_elements());
+    ASSERT_EQ(out.size(), 16U * 16U);
+    for (int64_t y = 0; y < 16; ++y) {
+        for (int64_t x = 0; x < 16; ++x) {
+            float sum = 0.0F;
+            for (int64_t dy = 0; dy < 2; ++dy) {
+                for (int64_t dx = 0; dx < 2; ++dx) {
+                    sum += 0.25F * pixel(0, 2 * y + dy, 2 * x + dx) +
+                           0.5F * pixel(1, 2 * y + dy, 2 * x + dx) +
+                           0.25F * pixel(2, 2 * y + dy, 2 * x + dx);
+                }
+            }
+            EXPECT_EQ(out[static_cast<size_t>(y * 16 + x)], 0.25F * sum) << y << ", " << x;
+        }
+    }
+    EXPECT_EQ(handler.free_tensor(image), ANIRA_OK);
+    EXPECT_EQ(handler.free_tensor(luma), ANIRA_OK);
 }
 
 TEST(ExtrasFixtures, RaveFunkDrum) {

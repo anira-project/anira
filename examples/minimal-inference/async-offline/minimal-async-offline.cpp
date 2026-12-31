@@ -23,6 +23,7 @@
 #include <anira/abi/status.h>
 #include <anira/abi/ticket.h>
 
+#include <algorithm>
 #include <anira/anira.hpp>
 #include <array>
 #include <cmath>
@@ -32,6 +33,7 @@
 #include <exception>
 #include <iostream>
 #include <random>
+#include <span>
 #include <vector>
 
 #include "../../../extras/models/model_files.h"
@@ -64,8 +66,11 @@ int main() {
         anira::Context context{anira::ContextConfig{}};
 
         // The model: RAVE funk drum (LibTorch), one mono Streamed tensor each way,
-        // [batch, channel, time] with a fixed window of 2048 samples, the output's latency 2048.
+        // [batch, channel, time] with a fixed window of 2048 samples. The output's spec declares
+        // the model's own latency, the samples by which its output lags its input.
         const anira::ModelConfig model = anira::ModelConfig::from_file(k_rave_funk_drum_model_json);
+        const int64_t latency = model.output_spec(0).latency();
+        std::cout << "the model's latency: " << latency << " samples\n";
 
         anira::Pipeline pipeline;
         pipeline.add_inference(model);
@@ -113,13 +118,20 @@ int main() {
             return EXIT_FAILURE;
         }
 
-        // The job's windows: the input's 96000 samples and the latency's 2048 behind the trim,
-        // 2048 per window, the last padded with the stream's zeros.
+        // The job's windows: the input's samples and the latency's behind the trim, 2048 per
+        // window, the last padded with the stream's zeros. And what anira staged, copied between
+        // the host's memory and its own (the edges guide): LibTorch returns tensors of its own, so
+        // its output row is a copy and every window that writes the destination is staged; an
+        // input window is bound in place where the vector's data starts on the plan's 64-byte
+        // boundary, which a std::vector does not promise, and staged where it reaches past the
+        // input's end.
         if (ticket.info(info) != ANIRA_OK) { return EXIT_FAILURE; }
         std::cout << "done: " << info.chunks << " windows in " << (info.end_ms - info.start_ms)
-                  << " ms\n";
+                  << " ms; staged " << info.input_copies << " input and " << info.output_copies
+                  << " output windows\n";
 
-        // The destination is aligned with the input and complete to its last sample.
+        // The destination: every sample finite, and its last `latency` samples rendered by the
+        // flush (without it no window would reach them, and they would stay zeros).
         double energy = 0.0;
         bool finite = true;
         for (const float sample : output) {
@@ -127,9 +139,13 @@ int main() {
             energy += static_cast<double>(sample) * static_cast<double>(sample);
         }
         const double rms = std::sqrt(energy / static_cast<double>(output.size()));
-        std::cout << "output: " << output.size() << " samples, RMS " << rms << '\n';
+        const bool tail_rendered =
+            std::ranges::any_of(std::span(output).last(static_cast<size_t>(latency)),
+                                [](float sample) { return sample != 0.0F; });
+        std::cout << "output: " << output.size() << " samples, RMS " << rms << "; the last "
+                  << latency << (tail_rendered ? " rendered" : " zeros") << '\n';
 
-        const bool rendered = finite && rms > 0.0 && info.chunks_in_order == info.chunks;
+        const bool rendered = finite && tail_rendered && info.chunks_in_order == info.chunks;
         std::cout << (rendered ? "the whole buffer rendered in one job"
                                : "the render is incomplete")
                   << '\n';
