@@ -6028,7 +6028,8 @@ void remove_variant_live(anira_handler& handler, size_t variant) {
         ANIRA_LOG_INFO(anira::log_group::k_capi,
                        "anira_handler_remove_variant: variants[%zu] removed with its %zu plan%s "
                        "and %u queued job%s, ended ANIRA_TICKET_CANCELLED with "
-                       "ANIRA_ERROR_NOT_FOUND; the handler has %zu variant%s",
+                       "ANIRA_ERROR_NOT_FOUND (one an earlier cancel or failure decided keeps "
+                       "it); the handler has %zu variant%s",
                        variant,
                        plans.size(),
                        plans.size() == 1 ? "" : "s",

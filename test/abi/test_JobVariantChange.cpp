@@ -381,6 +381,82 @@ TEST(AbiJobVariantChange, OtherVariantsJobsRunWhileTheRemovalWaits) {
     EXPECT_EQ(rig.m_engine.calls_of(k_removed_factor), 2) << "the two held inferences alone";
 }
 
+// A removal keeps a queued job's first cause, as a job's end keeps it everywhere: a job of the
+// variant the host had cancelled while it was queued ends CANCELLED with the host's ANIRA_OK
+// ("cancelled"), one whose options carry an extension nothing consumes FAILED with
+// ANIRA_ERROR_EXTENSION_UNCONSUMED, as its start would have ended each; a job the removal is the
+// first to end ends CANCELLED with ANIRA_ERROR_NOT_FOUND. None of them runs or is woken.
+TEST(AbiJobVariantChange, ARemovalKeepsAQueuedJobsFirstCause) {
+    Rig rig(/*parallel=*/1, /*max_tickets=*/16);
+    ASSERT_EQ(rig.m_status, ANIRA_OK) << rig.m_message;
+    Wakes wakes;
+    const Options removed_variant(1U, &wakes);
+    // The variant's options with an extension nothing consumes beside the variant's choice.
+    anira_job_options* unconsumed = nullptr;
+    ASSERT_EQ(anira_job_options_create(&unconsumed, nullptr), ANIRA_OK);
+    anira_ext_job_variant choice = ANIRA_EXT_JOB_VARIANT_INIT;
+    choice.variant = 1;
+    anira_ext_entry entry = ANIRA_EXT_ENTRY_INIT;
+    entry.name = "forward";
+    ASSERT_EQ(anira_job_options_set_ext(unconsumed, &choice.header), ANIRA_OK);
+    ASSERT_EQ(anira_job_options_set_ext(unconsumed, &entry.header), ANIRA_OK);
+    ASSERT_EQ(anira_job_options_set_on_end(unconsumed, count_wake, &wakes), ANIRA_OK);
+
+    rig.m_engine.m_gate_open.store(false);
+    rig.m_engine.m_gated_factor.store(k_removed_factor);
+    Job running;
+    ASSERT_EQ(submit(rig.h(), running, removed_variant), ANIRA_OK);
+    ASSERT_TRUE(eventually([&] { return rig.m_engine.m_at_gate.load() == 1; }));
+    Job cancelled;
+    ASSERT_EQ(submit(rig.h(), cancelled, removed_variant), ANIRA_OK);
+    ASSERT_EQ(anira_handler_ticket_cancel(rig.h(), cancelled.m_ticket), ANIRA_OK);
+    Job failed;
+    failed.m_in.fill(1.0F);
+    failed.m_out.fill(-1.0F);
+    const anira_tensor input = row(failed.m_in.data(), k_n);
+    const anira_tensor output = row(failed.m_out.data(), k_n);
+    ASSERT_EQ(anira_handler_submit(rig.h(),
+                                   &input,
+                                   1,
+                                   &output,
+                                   1,
+                                   unconsumed,
+                                   -1.0,
+                                   nullptr,
+                                   &failed.m_ticket),
+              ANIRA_OK);
+    Job removed;
+    ASSERT_EQ(submit(rig.h(), removed, removed_variant), ANIRA_OK);
+
+    std::thread remover(
+        [&] { EXPECT_EQ(anira_handler_remove_variant(rig.h(), 1, nullptr), ANIRA_OK); });
+    EXPECT_TRUE(eventually([&] {
+        return anira_handler_ticket_status(rig.h(), removed.m_ticket) != ANIRA_TICKET_PENDING;
+    })) << "the removal did not end the queued jobs";
+    rig.m_engine.m_gate_open.store(true);
+    remover.join();
+    EXPECT_EQ(wait_ended(rig.h(), running.m_ticket), ANIRA_TICKET_DONE);
+
+    EXPECT_EQ(anira_handler_ticket_status(rig.h(), cancelled.m_ticket), ANIRA_TICKET_CANCELLED);
+    const anira_error cancel = error_of(rig.h(), cancelled.m_ticket);
+    EXPECT_EQ(cancel.status, ANIRA_OK) << "the host's cancel came first";
+    EXPECT_STREQ(cancel.message, "cancelled");
+    EXPECT_EQ(anira_handler_ticket_status(rig.h(), failed.m_ticket), ANIRA_TICKET_FAILED);
+    EXPECT_EQ(error_of(rig.h(), failed.m_ticket).status, ANIRA_ERROR_EXTENSION_UNCONSUMED)
+        << "the submit's failure came first";
+    EXPECT_EQ(anira_handler_ticket_status(rig.h(), removed.m_ticket), ANIRA_TICKET_CANCELLED);
+    EXPECT_EQ(error_of(rig.h(), removed.m_ticket).status, ANIRA_ERROR_NOT_FOUND);
+    for (const Job* job : {&cancelled, &failed, &removed}) {
+        EXPECT_EQ(job->factor(), -1.0F) << "no inference";
+        EXPECT_EQ(wakes.m_of_slot.at(job->m_ticket & 0xffffU).load(), 0) << "no wake";
+    }
+    EXPECT_EQ(rig.m_engine.calls_of(k_removed_factor), 1);
+    const anira_job_counts counts = counts_of(rig.h());
+    EXPECT_EQ(counts.cancelled, 2U);
+    EXPECT_EQ(counts.failed, 1U);
+    anira_job_options_destroy(unconsumed);
+}
+
 // A NORMAL handler's removal (its jobs on the NORMAL run list, in its fair share) alike: the
 // backlog ends while the removal waits for the one running inference, and the other variant's job
 // runs behind it.

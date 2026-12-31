@@ -687,8 +687,9 @@ change, and neither does the latency: the handler reports what its last prepare 
 when the removed variant had the largest internal latency.
 
 On a handler prepared under an Async contract the call ends the variant's queued jobs
-``ANIRA_TICKET_CANCELLED`` with ``ANIRA_ERROR_NOT_FOUND`` and takes them off the run list without a
-wake, between steps 2 and 3, so step 3 waits for the variant's running jobs alone, one inference
+``ANIRA_TICKET_CANCELLED`` with ``ANIRA_ERROR_NOT_FOUND`` (a job's first cause stands: one the host
+had cancelled keeps its cancel, one already failed its failure) and takes them off the run list
+without a wake, between steps 2 and 3, so step 3 waits for the variant's running jobs alone, one inference
 each, never for a backlog; the other variants' jobs keep their order (:ref:`usage-job-variants`).
 
 **Indices are stable between two prepares.**

@@ -5408,11 +5408,12 @@ public:
      *
      * On an Async handler (prepared under an Async contract) every queued job of the variant
      * ends ANIRA_TICKET_CANCELLED with ANIRA_ERROR_NOT_FOUND (Ticket::error: the variant was
-     * removed) and leaves the run list without its on_end wake; its ticket stays open, listed by
-     * ended() and for_each_ended(), until it is closed. The call waits for the variant's running
-     * jobs alone, one inference each, never for its queued ones; the other variants' jobs keep
-     * their order and run, while the call waits too. A later job whose options choose the variant
-     * is refused at submit (ANIRA_ERROR_NOT_FOUND).
+     * removed; a job's first cause stands: one the host had cancelled keeps its cancel, one whose
+     * extension nothing consumes ends FAILED) and leaves the run list without its on_end wake; its
+     * ticket stays open, listed by ended() and for_each_ended(), until it is closed. The call waits
+     * for the variant's running jobs alone, one inference each, never for its queued ones; the
+     * other variants' jobs keep their order and run, while the call waits too. A later job whose
+     * options choose the variant is refused at submit (ANIRA_ERROR_NOT_FOUND).
      * @throws Error with the handler as it was: ANIRA_ERROR_NOT_FOUND for an index that names
      * no variant of the handler, or one that was removed; ANIRA_ERROR_INVALID_STATE for the
      * last variant the handler has, for the variant of the selected plan (select a plan of

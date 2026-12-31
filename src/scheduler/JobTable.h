@@ -21,8 +21,9 @@
  *   frees the slot (a detached ticket)
  *   QUEUED / RUNNING --cancel--> the same state, CANCEL set (read when a thread starts the job)
  *   QUEUED --the control thread ends it, its reference off the ring (a prepare, a destroy, a
- *   removal of its variant: end_unstarted())--> ENDED (CANCELLED), or FREE, generation + 1, for a
- *   ticket the host closed while it was pending
+ *   removal of its variant: end_unstarted())--> ENDED (CANCELLED, or FAILED for a job its submit
+ *   found failed, at a removal), or FREE, generation + 1, for a ticket the host closed while it
+ *   was pending
  *
  * The free slots are a stack (a tagged head: a slot's index and a count that every change bumps,
  * so a slot popped and pushed back between a reader's two looks fails its compare-and-swap).
@@ -433,9 +434,10 @@ public:
      * By a quiesce (a prepare or a destroy of the handler, `why` Quiesced:
      * ANIRA_ERROR_INVALID_STATE; its ticket goes stale with that call) or by a removal of its
      * variant (`why` Removed: ANIRA_ERROR_NOT_FOUND; its ticket stays open, ended, until the host
-     * closes it). CANCELLED with the cause's reason, a job the host cancelled and one its submit
-     * found failed (an extension nothing consumes) alike: it never starts, where those would have
-     * ended it. Its count on its plan slot given back, the end signalled to the
+     * closes it, so the job's first cause stands: a job the host cancelled keeps the host's
+     * ANIRA_OK, and one its submit found failed, an extension nothing consumes, ends FAILED with
+     * its own error, as the job's start would have ended each). CANCELLED with the cause's reason
+     * otherwise. Its count on its plan slot given back, the end signalled to the
      * waiters (end_record()), without its on_end: the control thread runs no function of the
      * host's, and the call that cancels the job is the host's own. Nothing for a job of another
      * generation, or one not queued.
