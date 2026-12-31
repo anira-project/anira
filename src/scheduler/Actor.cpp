@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cassert>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -111,6 +112,7 @@ bool Actor::peek(uint64_t& head, ChunkRef& ref) const noexcept ANIRA_NONBLOCKING
 }
 
 bool Actor::still_head(uint64_t head) const noexcept ANIRA_NONBLOCKING {
+    assert(m_multi_producer && "still_head pairs with push_shared's fence alone");
     // Acquire: the entry's reads above (peek) are ordered before the head's load, so a read of
     // the next lap's entry (behind push_shared()'s release fence) makes the load read the pop.
     std::atomic_thread_fence(std::memory_order::acquire);

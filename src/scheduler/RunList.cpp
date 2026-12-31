@@ -80,7 +80,7 @@ bool head_may_start(const SessionElement& session,
 /// windows it claimed beside the chunk the pick claimed for it.
 Taken taken_job(SessionElement* session,
                 const ChunkRef& ref,
-                const JobTable::WindowClaim& windows,
+                const WindowClaim& windows,
                 uint32_t chunk,
                 engine::Loaded* model,
                 uint32_t instance,
@@ -102,12 +102,8 @@ Taken taken_job(SessionElement* session,
 /// it: the next one of a job of several (ChunkRef::k_several_windows, JobTable::claim_windows), the
 /// one window of every other job. A claim of none takes nothing (the job's last window went to
 /// another pick, which pops it).
-JobTable::WindowClaim claim_windows(SessionElement& session,
-                                    const ChunkRef& ref,
-                                    uint32_t chunk) noexcept {
-    if (!ref.several_windows()) {
-        return JobTable::WindowClaim{.m_first = 0, .m_count = 1, .m_last = true};
-    }
+WindowClaim claim_windows(SessionElement& session, const ChunkRef& ref, uint32_t chunk) noexcept {
+    if (!ref.several_windows()) { return WindowClaim{.m_first = 0, .m_count = 1, .m_last = true}; }
     return session.jobs().claim_windows(ref.m_entry,
                                         ref.generation(),
                                         *session.m_struct_pool[chunk]);
@@ -494,7 +490,7 @@ bool RunList::take(Reader reader, Taken& out, Reserve* reserve) noexcept {
             }
             // A job's next window (this thread alone claims windows of the held session, so one
             // is left: the scan read the job at the head); the claim of its last one pops it.
-            JobTable::WindowClaim windows{.m_first = 0, .m_count = 1, .m_last = true};
+            WindowClaim windows{.m_first = 0, .m_count = 1, .m_last = true};
             if (chosen_ref.job()) {
                 windows = claim_windows(*chosen, chosen_ref, job_chunk);
                 if (windows.m_count == 0) {
@@ -583,7 +579,7 @@ bool RunList::take(Reader reader, Taken& out, Reserve* reserve) noexcept {
         // look proves the scan read the head's reference whole (its job, its model). A head moved
         // on, or a claim of none (the last window went to another pick, which pops the job), lost
         // its race: taken nothing, as behind a lost pop.
-        JobTable::WindowClaim windows{.m_first = 0, .m_count = 1, .m_last = true};
+        WindowClaim windows{.m_first = 0, .m_count = 1, .m_last = true};
         if (chosen_ref.several_windows() && !actor.still_head(chosen_head)) {
             windows.m_count = 0;
         } else if (chosen_ref.job()) {

@@ -1308,18 +1308,16 @@ CallAnchorHops call_anchor_hops(const Derived& derived, const HardContract& hard
         anira::LatencyCalculator::rationalize(hard.m_host_block_max);
     const int64_t brought = (block.m_numerator / block.m_denominator) +
                             (block.m_numerator % block.m_denominator != 0 ? 1 : 0);
-    const int64_t bound = std::min(hops.m_last, held_by_call(hops.m_first, brought));
-    calls.m_largest = hops.m_first + ((bound - hops.m_first) / hops.m_step * hops.m_step);
+    calls.m_largest = hops.at_or_below(held_by_call(hops.m_first, brought));
     calls.m_step = calls.varies() ? hops.m_step : 0;
     return calls;
 }
 
 int64_t CallAnchorHops::next_hop(int64_t available) const noexcept {
-    if (m_smallest <= 0 || available < m_smallest) { return 0; }
-    if (!varies()) { return m_smallest; }
-    // The legal anchor hops are m_smallest + i * m_step: the largest of them at or below both.
-    const int64_t bound = std::min(available, m_largest);
-    return m_smallest + ((bound - m_smallest) / m_step * m_step);
+    // The legal anchor hops are m_smallest + i * m_step up to m_largest: the largest of them at or
+    // below what is available (AnchorHops' one round-down).
+    return AnchorHops{.m_first = m_smallest, .m_step = m_step, .m_last = m_largest}.at_or_below(
+        available);
 }
 
 int64_t CallAnchorHops::windows_over(int64_t available, int64_t at_most) const noexcept {

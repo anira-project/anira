@@ -3853,7 +3853,7 @@ void streamed_job_form(const anira_model_config& model,
         }
     }
     const int64_t largest = form.m_hops.m_last;
-    const bool unbounded = largest == INT64_MAX;
+    const bool unbounded = form.m_hops.unbounded();
     const bool varies = form.m_hops.varies();
 
     const auto side = [&](bool is_input) {

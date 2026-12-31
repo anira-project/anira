@@ -103,6 +103,7 @@
 #include "../capi/validate.h"
 #include "../utils/Backoff.h"
 #include "../utils/RcuReaderSlot.h"
+#include "Actor.h"
 #include "SessionElement.h"
 
 #if !defined(__EMSCRIPTEN__)
@@ -241,6 +242,16 @@ struct JobSlot {
     int64_t at_anchor(int64_t anchor) const noexcept {
         return (anchor / m_ratio_den) * m_ratio_num;
     }
+    /// The slot's elements in `anchor` elements of the anchor by its time ratio, rounded up (one
+    /// per hop the anchor starts, for a ratio of 1/hop); -1 past int64.
+    int64_t at_anchor_rounded_up(int64_t anchor) const noexcept ANIRA_NONBLOCKING {
+        return capi::ceil_scaled(anchor, m_ratio_num, m_ratio_den);
+    }
+    /// The anchor elements `elements` of the slot take (the ratio's inverse), rounded up; -1 past
+    /// int64.
+    int64_t anchor_elements(int64_t elements) const noexcept ANIRA_NONBLOCKING {
+        return capi::ceil_scaled(elements, m_ratio_den, m_ratio_num);
+    }
 };
 
 /// What the jobs of an Async session are, fixed at prepare.
@@ -319,6 +330,7 @@ enum class JobError : uint32_t {
     Capacity,             ///< a data-dependent output past its destination's capacity
     ExtensionUnconsumed,  ///< an extension of the job's options that nothing consumes
     NoPlan,               ///< the job's plan has no prepared handle (anira's own bug)
+    Unstaged,             ///< a window anira could not stage: past its storage (anira's own bug)
 };
 
 /**
@@ -345,10 +357,12 @@ struct JobRecord {
     std::unique_ptr<int64_t[]> m_input_run;   // NOLINT(modernize-avoid-c-arrays)
     std::unique_ptr<int64_t[]> m_output_run;  // NOLINT(modernize-avoid-c-arrays)
     /// A job of a Streamed anchor (JobForm::m_streamed): the anchor's extent in the job (an
-    /// input's, or a generator's destination's), the anchor hop of every window but the last and
-    /// the last one's, and per output the head trim in effect (a Streamed output's, its latency
-    /// for -1; 0 for every other one).
+    /// input's, or a generator's destination's), the stream's (that extent and the tail flush:
+    /// a destination's elements past it are zeros), the anchor hop of every window but the last
+    /// and the last one's, and per output the head trim in effect (a Streamed output's, its
+    /// latency for -1; 0 for every other one).
     int64_t m_anchor_extent = 0;
+    int64_t m_stream_extent = 0;
     int64_t m_full_hop = 0;
     int64_t m_last_hop = 0;
     std::unique_ptr<int64_t[]> m_trim;  // NOLINT(modernize-avoid-c-arrays)
@@ -521,9 +535,6 @@ public:
     /// ChunkRef::k_several_windows.
     void open_windows(uint32_t slot, uint32_t count) noexcept ANIRA_NONBLOCKING;
 
-    /// What a pick claimed of a job of several windows.
-    using WindowClaim = scheduler::WindowClaim;
-
     /**
      * @brief The pick's claim of the next window of the job of `slot` and `generation`, which it
      * runs on `chunk` (a chunk of the session's pool it claimed)
@@ -591,9 +602,9 @@ public:
 
     /// The done prefix of an open job (anira_ticket_info.chunks_in_order): every window below it
     /// ran. `pool` is the session's chunks, read for the windows claimed and not ended.
-    uint32_t chunks_in_order(uint32_t slot,
-                             const std::vector<std::shared_ptr<SessionElement::ThreadSafeStruct>>&
-                                 pool) const noexcept ANIRA_NONBLOCKING;
+    uint32_t windows_in_order(uint32_t slot,
+                              const std::vector<std::shared_ptr<SessionElement::ThreadSafeStruct>>&
+                                  pool) const noexcept ANIRA_NONBLOCKING;
 
     // ---- the host's entries -------------------------------------------------------------------
 

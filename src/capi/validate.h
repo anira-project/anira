@@ -24,6 +24,7 @@
 
 #include <anira/abi/context.h>
 #include <anira/abi/enums.h>
+#include <anira/abi/export.h>
 
 #include <cstddef>
 #include <cstdint>
@@ -43,12 +44,23 @@ struct CustomLatencies;
 namespace anira::capi {
 
 /// ceil(a / b) for a >= 0, b > 0.
-inline int64_t ceil_div(int64_t a, int64_t b) noexcept {
+inline int64_t ceil_div(int64_t a, int64_t b) noexcept ANIRA_NONBLOCKING {
     return (a / b) + (a % b != 0 ? 1 : 0);
 }
 
+/// ceil(value * num / den) for value >= 0 and num, den > 0, without a product past int64 on the
+/// way; -1 where the result passes int64. A count scaled by a time ratio and rounded up.
+inline int64_t ceil_scaled(int64_t value, int64_t num, int64_t den) noexcept ANIRA_NONBLOCKING {
+    const int64_t whole = value / den;
+    const int64_t rest = value % den;
+    if (whole > INT64_MAX / num || rest > INT64_MAX / num) { return -1; }
+    const int64_t covered = whole * num;
+    const int64_t more = ceil_div(rest * num, den);
+    return covered > INT64_MAX - more ? -1 : covered + more;
+}
+
 /// a * b of non-negative operands; nothing where it passes int64.
-inline std::optional<int64_t> checked_product(int64_t a, int64_t b) noexcept {
+inline std::optional<int64_t> checked_product(int64_t a, int64_t b) noexcept ANIRA_NONBLOCKING {
     if (a != 0 && b > INT64_MAX / a) { return std::nullopt; }
     return a * b;
 }
@@ -99,16 +111,20 @@ struct AnchorHops {
     int64_t m_last = 0;   ///< the largest; INT64_MAX where no window bounds it
 
     /// Whether more than one anchor hop is legal: the windows that follow it vary per call.
-    bool varies() const noexcept { return m_last > m_first; }
+    bool varies() const noexcept ANIRA_NONBLOCKING { return m_last > m_first; }
+
+    /// Whether no window bounds the hops (m_last INT64_MAX): under an Async contract a
+    /// pass-through, every job one window at its own extent.
+    bool unbounded() const noexcept ANIRA_NONBLOCKING { return m_last == INT64_MAX; }
 
     /// Whether `hop` is a legal anchor hop: on the grid, from m_first to m_last.
-    bool legal(int64_t hop) const noexcept {
+    bool legal(int64_t hop) const noexcept ANIRA_NONBLOCKING {
         if (m_first <= 0 || hop < m_first || hop > m_last) { return false; }
         return m_step <= 0 ? hop == m_first : (hop - m_first) % m_step == 0;
     }
 
     /// The largest legal anchor hop at or below `bound`; 0 below m_first.
-    int64_t at_or_below(int64_t bound) const noexcept {
+    int64_t at_or_below(int64_t bound) const noexcept ANIRA_NONBLOCKING {
         if (m_first <= 0 || bound < m_first) { return 0; }
         if (m_step <= 0) { return m_first; }
         const int64_t top = bound < m_last ? bound : m_last;
@@ -116,7 +132,7 @@ struct AnchorHops {
     }
 
     /// The smallest legal anchor hop at or above `hop`; 0 where none is (above m_last).
-    int64_t at_or_above(int64_t hop) const noexcept {
+    int64_t at_or_above(int64_t hop) const noexcept ANIRA_NONBLOCKING {
         if (m_first <= 0 || hop > m_last) { return 0; }
         if (hop <= m_first) { return m_first; }
         if (m_step <= 0) { return 0; }
@@ -129,7 +145,7 @@ struct AnchorHops {
     /// These hops under a cap of `cap`: the largest legal at or below it the last (an Async
     /// contract's window_max on the anchor's hop, D3's effective maximum); a cap below m_first
     /// leaves no hop (all 0).
-    AnchorHops capped(int64_t cap) const noexcept {
+    AnchorHops capped(int64_t cap) const noexcept ANIRA_NONBLOCKING {
         const int64_t last = at_or_below(cap);
         if (last == 0) { return {}; }
         return {.m_first = m_first, .m_step = last > m_first ? m_step : 0, .m_last = last};

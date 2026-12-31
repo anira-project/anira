@@ -151,7 +151,9 @@ public:
     /// read there whole without a pop: the producer of the slot's next lap writes it only behind a
     /// pop of `head` (an acquire fence ahead of the head's load, against push_shared()'s release
     /// fence ahead of the entry's stores: a read of a later lap's entry reads the head moved). For
-    /// a reference that stays at the head while several picks take it (ChunkRef::several_windows).
+    /// a reference that stays at the head while several picks take it (ChunkRef::several_windows),
+    /// which only a ring of several producers (an Async session's) holds: push() has no such fence,
+    /// and peek() reads no sequence there.
     bool still_head(uint64_t head) const noexcept ANIRA_NONBLOCKING;
 
     /// Whether the ring holds no chunk (sequentially consistent: the run list's posts pair it
