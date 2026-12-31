@@ -57,8 +57,9 @@ const JOB_COUNTS_SIZE = 4 * (1 + JOB_COUNTS_FIELDS.length)
  * `setStaticInput` throws an `AniraError` where `set_static_input` returns its status (`setPlan`,
  * `setVariant`, `setBackend` and `rtError` return theirs, as in C++), and the handler is
  * destroyed with `destroy()` (no RAII): its audio nodes first, then the handler. `prepare`,
- * `addVariant`, `removeVariant` and `destroy` are the handler's control entries: each runs on
- * the main thread and blocks it until it is done. `addVariant` and `removeVariant` are made to
+ * `addVariant`, `removeVariant`, `destroy` and the `prepare` of an audio node of
+ * `createAudioNode` are the handler's control entries: each runs on the main thread and blocks
+ * it until it is done. `addVariant` and `removeVariant` are made to
  * run while an audio node streams through the handler (the worklet's render callback is the
  * driver thread); `prepare` is refused then.
  *
@@ -74,7 +75,8 @@ const JOB_COUNTS_SIZE = 4 * (1 + JOB_COUNTS_FIELDS.length)
  * handler's tensor of `allocateInput` or `allocateOutput`, which `anira_handler_submit` only
  * documents (its handler's prepare and destroy free it without waiting for this handler's jobs);
  * and `destroy()` inside a callback of the handler's own control entry throws, where the C entry
- * does nothing (the package would otherwise take a live handler for destroyed).
+ * does nothing (the package would otherwise take a live handler for destroyed) or, from a
+ * processor's `release`, destroys the handler twice.
  */
 export class InferenceHandler {
   readonly abi: AniraBindings
@@ -472,8 +474,7 @@ export class InferenceHandler {
         if (!(error instanceof AniraError)) throw error
         throw new AniraError(
           error.status,
-          `anira: InferenceHandler.submit: ${slot}: the tensor was destroyed, or its handler ` +
-            'was prepared again or destroyed'
+          `anira: InferenceHandler.submit: ${slot}: ${error.message}`
         )
       }
       const maker = tensor.handlerOf()
@@ -629,8 +630,8 @@ export class InferenceHandler {
    * `allocateInput` and `allocateOutput` go with the handler, from the start of the call (a
    * JavaScript processor's `release` may not read them). Called from inside a callback of this
    * handler's control entries (a JavaScript processor's hook on the main thread: `prepare`,
-   * `addVariant`, `removeVariant`, an audio node's `prepare`, and this destroy, its processor's
-   * `release` included), it throws an `AniraError` with `ANIRA_ERROR_INVALID_STATE` and changes
+   * `addVariant`, `removeVariant`, the `prepare` of an audio node of `createAudioNode`, and this
+   * destroy, its processor's `release` included), it throws an `AniraError` with `ANIRA_ERROR_INVALID_STATE` and changes
    * nothing, where the C entry does nothing or, from `release`, would destroy the handler twice.
    */
   destroy(): void {
@@ -638,7 +639,7 @@ export class InferenceHandler {
       throw new AniraError(
         anira_status.ANIRA_ERROR_INVALID_STATE,
         'anira: InferenceHandler.destroy: called from inside a callback of a control entry of ' +
-          'this handler, where anira_handler_destroy does nothing'
+          'this handler; nothing is destroyed'
       )
     }
     this.settleEnded()

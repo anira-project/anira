@@ -15,8 +15,11 @@ from the page's main thread and hands out its :js:class:`Ticket`, whose ``done``
 job has ended; ``ended`` lists the ended tickets, ``jobCounts`` counts the jobs, and
 ``allocateInput``, ``allocateOutput`` and ``freeTensor`` hand out and take back the handler's own
 :js:class:`Tensor` objects. Where the web differs from ``anira.hpp``: no ``wait_ended`` and no
-``for_each_ended`` (the handler's end pump reads every job's end and closes its ticket), and a
-refused submit throws (``ANIRA_ERROR_CAPACITY`` for a full ticket table).
+``for_each_ended`` (the handler's end pump reads every job's end and closes its ticket), a
+refused submit throws (``ANIRA_ERROR_CAPACITY`` for a full ticket table), and two checks the C
+entries leave to the host: ``submit`` refuses another handler's tensor of ``allocateInput`` or
+``allocateOutput`` (``ANIRA_ERROR_INVALID_ARGUMENT``), and ``destroy`` inside a callback of one of
+the handler's control entries throws ``ANIRA_ERROR_INVALID_STATE`` and changes nothing.
 
 .. js:autoclass:: InferenceHandler.InferenceHandler
    :short-name:

@@ -241,7 +241,8 @@ export class Tensor {
     if (this.record === 0 || this.destroyRequested || released) {
       throw new AniraError(
         anira_status.ANIRA_ERROR_INVALID_STATE,
-        `anira: Tensor.${what}: the tensor was destroyed, or its handler was prepared again`
+        `anira: Tensor.${what}: the tensor was destroyed, or its handler was prepared again or ` +
+          'destroyed'
       )
     }
   }

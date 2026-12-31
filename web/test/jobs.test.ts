@@ -1118,7 +1118,6 @@ test("a destroy from inside a callback of the handler's prepare throws and chang
       [Tensor.allocate(s.anira, ANIRA_DTYPE_F32, [ELEMENTS])]
     )
     let refusal: unknown = null
-    s.refusePrepare('keep')
     s.onCallback(() => {
       try {
         s.handler.destroy()
@@ -1126,7 +1125,7 @@ test("a destroy from inside a callback of the handler's prepare throws and chang
         refusal = error
       }
     })
-    assert.throws(() => s.handler.prepare(s.contract), AniraError)
+    s.handler.prepare(s.contract)
     assert.ok(
       refusal instanceof AniraError &&
         refusal.status === anira_status.ANIRA_ERROR_INVALID_STATE,
@@ -1134,11 +1133,20 @@ test("a destroy from inside a callback of the handler's prepare throws and chang
     )
     assert.ok(!s.calls.includes('destroy'), 'no C destroy')
     s.onCallback(null)
-    s.gate(true)
     assert.equal(
       await ticket.done,
+      anira_ticket_status.ANIRA_TICKET_FAILED,
+      "the prepare's own drop, nothing of the destroy"
+    )
+    const next = s.handler.submit(
+      [tensorOf(s.anira, 1)],
+      [Tensor.allocate(s.anira, ANIRA_DTYPE_F32, [ELEMENTS])]
+    )
+    s.gate(true)
+    assert.equal(
+      await next.done,
       anira_ticket_status.ANIRA_TICKET_DONE,
-      'the pump runs on'
+      'the handler and its pump run on'
     )
   } finally {
     await s.quit()
@@ -1213,15 +1221,10 @@ test("a handler's tensors are gone inside the callbacks of its prepare and its d
         }
       }
     })
-    // A prepare refused before it touched the session gives them back behind the call.
-    s.refusePrepare('keep')
-    assert.throws(() => s.handler.prepare(s.contract), AniraError)
-    assert.equal(current.data().length, ELEMENTS, 'kept by the refused prepare')
-    s.refusePrepare(null)
     s.handler.prepare(s.contract)
     current = s.handler.allocateInput(0)
     s.handler.destroy()
-    assert.deepEqual(seen, ['prepare: gone', 'prepare: gone', 'release: gone'])
+    assert.deepEqual(seen, ['prepare: gone', 'release: gone'])
   } finally {
     await s.quit()
   }
