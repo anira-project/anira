@@ -3,8 +3,7 @@
 /*
  * What the C entries of anira/abi/handler.h share, whichever file they live in (control.cpp,
  * hard.cpp, selection.cpp; the Async contract's ticket entries in ticket.cpp): the real-time
- * refusals, which record into the handler's latch and log once per re-arm, and the fixed head of
- * a backend record. Private to src/capi.
+ * refusals, which record into the handler's latch and log once per re-arm. Private to src/capi.
  */
 #include <anira/abi/export.h>
 #include <anira/abi/status.h>
@@ -16,9 +15,6 @@
 #include "handler.h"
 
 namespace anira::capi {
-
-// The fixed head of anira_backend_id: struct_size, engine, provider.
-inline constexpr uint32_t k_backend_id_head = 3 * sizeof(uint32_t);
 
 // ==== the real-time refusals ==================================================================
 

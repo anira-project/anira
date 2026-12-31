@@ -222,6 +222,35 @@ TEST(RunList, ARemovedSessionIsNotPicked) {
     EXPECT_EQ(a.active(), 0);
 }
 
+// A session set aside (a removal of a variant withdraws its jobs, #359) is not picked while the
+// object lives, keeps its entry (a session added meanwhile takes another) and is picked again
+// once it is back; one not on the list is set aside as nothing.
+TEST(RunList, ASessionSetAsideIsPickedAgainOnceItIsBack) {
+    const StandIn a(80, 1);
+    const StandIn b(70, 1);
+    const StandIn never(60, 1);
+    RunList list;
+    const RunList::Reader reader = list.acquire_reader();
+    list.add(a.session());
+    ASSERT_TRUE(a.push(0, 100));
+    {
+        const RunList::Aside aside(list, a.session());
+        Taken taken;
+        EXPECT_FALSE(list.take(reader, taken));
+        EXPECT_FALSE(list.any_startable(reader));
+        list.add(b.session());
+        EXPECT_EQ(list.size(), 2U) << "the session set aside keeps its entry";
+        const RunList::Aside nothing(list, never.session());
+    }
+    Taken taken;
+    ASSERT_TRUE(list.take(reader, taken));
+    EXPECT_EQ(taken.m_session, &a.session());
+    give_back(taken);
+    list.remove(a.session());
+    list.remove(b.session());
+    EXPECT_EQ(list.size(), 0U);
+}
+
 // A chunk whose model has no free instance is passed over by the scan, however many such models
 // there are: seventeen sessions of a higher priority, each on a model of one instance held
 // elsewhere, and the chunk of a session without a model behind them is taken.

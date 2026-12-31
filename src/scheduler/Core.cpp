@@ -25,6 +25,7 @@
 #include <new>
 #include <optional>
 #include <ranges>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -2530,12 +2531,55 @@ bool Core::push_chunk(const std::shared_ptr<SessionElement>& session,
 
 bool Core::push_job(SessionElement& session,
                     const scheduler::ChunkRef& ref) noexcept ANIRA_NONBLOCKING {
-    if (!session.m_actor.push_shared(ref)) { return false; }
+    return session.m_actor.push_shared(ref);
+}
+
+void Core::post_job(const SessionElement& session) noexcept ANIRA_NONBLOCKING {
     // Behind the push (sequentially consistent, Actor::push_shared), its unit, whether the job
     // may start now or not (RunLists::post_for_job).
     existing_state().m_lists.post_for_job(session);
     scheduler::InferenceThread::notify_work();
+}
+
+namespace {
+
+/// What withdraw_jobs() asks of each queued job (Actor::withdraw): its table and the plans whose
+/// jobs leave.
+struct RemovedPlans {
+    scheduler::JobTable* m_table = nullptr;
+    std::span<const std::shared_ptr<SessionElement::PlanSlot>> m_plans;
+};
+
+/// Whether the job `ref` names, no window of which began, counts on one of the removed plans: then
+/// its windows end skipped, the job here (CANCELLED, the removal's error, its count given back, no
+/// wake) or behind a window a pick claimed before (JobTable::end_unclaimed), and it leaves the
+/// ring.
+bool withdraw_removed(void* context, const scheduler::ChunkRef& ref) noexcept {
+    const RemovedPlans& removed = *static_cast<const RemovedPlans*>(context);
+    if (!ref.job()) { return false; }
+    const SessionElement::PlanSlot* const plan =
+        removed.m_table->queued_plan(ref.m_entry, ref.generation());
+    if (plan == nullptr ||
+        std::ranges::none_of(removed.m_plans,
+                             [plan](const std::shared_ptr<SessionElement::PlanSlot>& slot) {
+                                 return slot.get() == plan;
+                             })) {
+        return false;
+    }
+    removed.m_table->end_unclaimed(ref.m_entry, ref.generation(), scheduler::JobError::Removed);
     return true;
+}
+
+}  // namespace
+
+uint32_t Core::withdraw_jobs(
+    SessionElement& session,
+    std::span<const std::shared_ptr<SessionElement::PlanSlot>> plans) noexcept {
+    RemovedPlans removed{.m_table = &session.jobs(), .m_plans = plans};
+    const uint32_t taken =
+        existing_state().m_lists.withdraw_jobs(session, &withdraw_removed, &removed);
+    scheduler::InferenceThread::notify_work();
+    return taken;
 }
 
 void Core::post_process(
@@ -3264,7 +3308,9 @@ void Core::quiesce_session(const std::shared_ptr<SessionElement>& session) {
             // flight (none taken, or every one taken ended) ends CANCELLED here, its plan slot's
             // count given back, without its wake; one with a window in flight ends behind it, on
             // its inference thread (JobTable::end_unclaimed).
-            session->jobs().end_unclaimed(ref.m_entry, ref.generation());
+            session->jobs().end_unclaimed(ref.m_entry,
+                                          ref.generation(),
+                                          scheduler::JobError::Quiesced);
             continue;
         }
         if (ref.offer()) { scheduler::RunList::note_offer_dropped(); }

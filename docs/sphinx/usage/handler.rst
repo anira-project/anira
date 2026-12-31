@@ -498,6 +498,10 @@ Three entries move the one selection ``get_plan()`` reads. All three are ``[thre
   ``ANIRA_ERROR_INVALID_ARGUMENT``. All three return ``ANIRA_ERROR_NOT_PREPARED`` before a
   successful prepare and ``ANIRA_ERROR_CONCURRENT_CALL`` while another of them is inside the
   handler (:ref:`usage-select-plan`).
+- **A job chooses for itself.** Under an Async contract a job's options may name its own variant or
+  backend (``anira::ext::JobVariant``, ``anira::ext::JobBackend``), which the submit resolves by
+  the rule of ``set_variant`` and ``set_backend`` against the plan selected at the submit, without
+  moving the selection (:ref:`usage-job-plan`).
 
 .. _usage-variant-state:
 
@@ -649,6 +653,9 @@ the call, in order:
     stream, forced or chosen by ``auto`` (``ANIRA_ERROR_NOT_SUPPORTED``, naming the plan, the
     engine and the remedy, the handler as it was): such an engine runs on the inference Workers
     alone, so the plan could not run on the driver thread at all (:ref:`web-inline`).
+- **Beside an Async handler's jobs** (:ref:`usage-job-variants`) the call builds the plans as an
+  Async prepare builds the handler's, the jobs in flight running on and none waited for, and runs
+  no warm-up pass in this pre-release: the new rows are unmeasured.
 
 **Removing.** ``remove_variant`` refuses an index that names no variant, or one removed before
 (``ANIRA_ERROR_NOT_FOUND``), the last variant the handler has (``ANIRA_ERROR_INVALID_STATE``: a
@@ -678,6 +685,12 @@ model in the inference Workers follows a moment later, released by each Worker:
 back. The selection (unless it raced), the entry count and the processor's prepared object do not
 change, and neither does the latency: the handler reports what its last prepare computed, also
 when the removed variant had the largest internal latency.
+
+On a handler prepared under an Async contract the call ends the variant's queued jobs
+``ANIRA_TICKET_CANCELLED`` with ``ANIRA_ERROR_NOT_FOUND`` (a job's first cause stands: one the host
+had cancelled keeps its cancel, one already failed its failure) and takes them off the run list
+without a wake, between steps 2 and 3, so step 3 waits for the variant's running jobs alone, one inference
+each, never for a backlog; the other variants' jobs keep their order (:ref:`usage-job-variants`).
 
 **Indices are stable between two prepares.**
 

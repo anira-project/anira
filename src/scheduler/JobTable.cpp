@@ -742,7 +742,7 @@ int64_t reported_extent(const JobSlot& form, const anira_tensor& tensor) noexcep
     return axis < tensor.ndim ? tensor.shape[axis] : tensor.shape[0];
 }
 
-/// Whether a job's error fails it (FAILED); a cancel and a quiesce cancel it.
+/// Whether a job's error fails it (FAILED); a cancel, a quiesce and a removal cancel it.
 bool fails(JobError error) noexcept {
     switch (error) {
         case JobError::Phase:
@@ -752,7 +752,8 @@ bool fails(JobError error) noexcept {
         case JobError::Unstaged: return true;
         case JobError::None:
         case JobError::Cancelled:
-        case JobError::Quiesced: return false;
+        case JobError::Quiesced:
+        case JobError::Removed: return false;
     }
     return false;
 }
@@ -931,7 +932,9 @@ void JobTable::mark_gap(JobRecord& record, uint32_t first) noexcept ANIRA_NONBLO
                                                                     std::memory_order::relaxed)) {}
 }
 
-void JobTable::end_unclaimed(uint32_t slot, uint32_t generation) noexcept ANIRA_NONBLOCKING {
+void JobTable::end_unclaimed(uint32_t slot,
+                             uint32_t generation,
+                             JobError why) noexcept ANIRA_NONBLOCKING {
     JobRecord& record = m_records[slot];
     uint64_t windows = record.m_window_claims.load(std::memory_order::acquire);
     uint32_t first = 0;
@@ -944,7 +947,7 @@ void JobTable::end_unclaimed(uint32_t slot, uint32_t generation) noexcept ANIRA_
         if (first >= count) { return; }
         left = count - first;
         // The gap ahead of the claim (a reader of the done prefix that reads the claim reads the
-        // gap; the quiesced windows carry no chunk's mark).
+        // gap; the windows skipped here carry no chunk's mark).
         mark_gap(record, first);
         if (record.m_window_claims.compare_exchange_weak(windows,
                                                          windows + left,
@@ -953,23 +956,33 @@ void JobTable::end_unclaimed(uint32_t slot, uint32_t generation) noexcept ANIRA_
             break;
         }
     }
-    // The quiesce's error: the job's own where no window was taken (none ran or will run), else
-    // unless a window's failure came first.
-    if (first == 0) {
-        record.m_error_status.store(ANIRA_ERROR_INVALID_STATE, std::memory_order::relaxed);
-        record.m_error.store(static_cast<uint32_t>(JobError::Quiesced), std::memory_order::relaxed);
+    const anira_status reason =
+        why == JobError::Removed ? ANIRA_ERROR_NOT_FOUND : ANIRA_ERROR_INVALID_STATE;
+    if (why == JobError::Quiesced && first == 0) {
+        // A quiesce of a job no window of which was taken: its own reason, whatever came before
+        // (its ticket goes stale with the prepare or the destroy).
+        record.m_error_status.store(reason, std::memory_order::relaxed);
+        record.m_error.store(static_cast<uint32_t>(why), std::memory_order::relaxed);
+    } else if (why == JobError::Removed &&
+               (record.m_word.load(std::memory_order::relaxed) & k_cancel) != 0U) {
+        // A removal leaves the ticket open, so the job's first cause stands, as its run would
+        // have ended it: the host's cancel (CANCELLED, ANIRA_OK: end_job), unless the failure its
+        // submit found (FAILED, its own error) came first.
+        record.m_cut.store(true, std::memory_order::relaxed);
     } else {
+        // The cause, unless the job's own came first: the failure its submit found, or a window's.
         auto none = static_cast<uint32_t>(JobError::None);
         if (record.m_error.compare_exchange_strong(none,
-                                                   static_cast<uint32_t>(JobError::Quiesced),
+                                                   static_cast<uint32_t>(why),
                                                    std::memory_order::relaxed)) {
-            record.m_error_status.store(ANIRA_ERROR_INVALID_STATE, std::memory_order::relaxed);
+            record.m_error_status.store(reason, std::memory_order::relaxed);
         }
     }
-    // No wake: the ticket goes stale with the prepare or the destroy that cancels it, on whose
-    // thread no function of the host's runs. A job with a window in flight ends with that window's
-    // run, on its inference thread, its wake there; a job none of whose windows is in flight (none
-    // taken, or every one taken ended) ends here, without one.
+    // No wake: the control thread that cancels the job, inside a call of the host's own (a
+    // prepare, a destroy, a removal of the variant), runs no function of the host's. A job with a
+    // window in flight ends with that window's run, on its inference thread, its wake there; a job
+    // none of whose windows is in flight (none taken, or every one taken ended) ends here, without
+    // one.
     if (windows_ended(slot, left)) { end_job(slot, /*wake=*/false); }
 }
 
@@ -996,6 +1009,19 @@ uint32_t JobTable::windows_in_order(
         if ((mark >> 32U) == ticket) { prefix = std::min(prefix, static_cast<uint32_t>(mark)); }
     }
     return std::min(prefix, record.m_first_gap.load(std::memory_order::seq_cst));
+}
+
+SessionElement::PlanSlot* JobTable::queued_plan(uint32_t slot, uint32_t generation) const noexcept
+    ANIRA_NONBLOCKING {
+    const JobRecord& record = m_records[slot];
+    // Acquire: the submitter's stamp, written before its publication, is this thread's to read.
+    // A queued job keeps its record until a thread starts it or the control thread ends it.
+    const uint32_t word = record.m_word.load(std::memory_order::acquire);
+    if (generation_of_word(word) != generation ||
+        state_of(word) != static_cast<uint32_t>(JobState::Queued)) {
+        return nullptr;
+    }
+    return record.m_plan_slot;
 }
 
 SessionElement::PlanSlot* JobTable::run(SessionElement& session,
@@ -1440,7 +1466,7 @@ void JobTable::end_job(uint32_t slot, bool wake) noexcept {
     anira_ticket_status status = ANIRA_TICKET_DONE;
     if (fails(error)) {
         status = ANIRA_TICKET_FAILED;
-    } else if (error == JobError::Quiesced) {
+    } else if (error == JobError::Quiesced || error == JobError::Removed) {
         status = ANIRA_TICKET_CANCELLED;
     } else if (record.m_cut.load(std::memory_order::relaxed)) {
         // A window skipped at the host's cancel: the windows before it are written.
