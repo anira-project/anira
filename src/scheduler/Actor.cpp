@@ -6,6 +6,7 @@
 #include <array>
 #include <atomic>
 #include <cassert>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -126,16 +127,23 @@ bool Actor::pop(uint64_t head) noexcept ANIRA_NONBLOCKING {
 }
 
 uint32_t Actor::withdraw(Withdrawn withdrawn, void* context) noexcept {
+    // A single-producer ring has no sequences to wait on: an Async session's ring alone.
     assert(m_multi_producer && "withdraw() takes jobs off an Async session's ring");
+    if (!m_multi_producer) { return 0; }
     // The one consumer: the head moves only here until the session is back on its list.
     const uint64_t head = m_head.load(std::memory_order::seq_cst);
     const uint64_t end = m_tail.load(std::memory_order::seq_cst);
     // Every position up to the tail is claimed; a producer publishes the one it claimed right
-    // behind its claim. Acquire: its entry is this thread's to read and to move.
+    // behind its claim. Acquire: its entry is this thread's to read and to move. Natively the
+    // control thread sleeps between two looks, so a producer that a control thread of a higher
+    // priority preempted on its CPU gets to publish; on WebAssembly it spins, as
+    // Core::wait_until_unused does and for its reasons.
     for (uint64_t position = head; position < end; ++position) {
         const Slot& slot = m_slots[position % m_capacity];
         while (slot.m_sequence.load(std::memory_order::acquire) != position + 1) {
-            std::this_thread::yield();
+#ifndef __EMSCRIPTEN__
+            std::this_thread::sleep_for(std::chrono::microseconds(1));
+#endif
         }
     }
     // The first pass, in ring order: which entries leave (marked in place; no producer writes a

@@ -538,6 +538,47 @@ TEST(JobTable, AControlThreadEndsAQueuedJobWithItsCause) {
     table.end(slot_of(running), ANIRA_TICKET_DONE);
 }
 
+// A removal's end keeps the reason a job would have ended with at its start, its ticket being
+// open for the host to read: a job the host cancelled while it was queued ends CANCELLED with the
+// host's ANIRA_OK, and one its submit found failed (an extension nothing consumes) FAILED with its
+// own error. A quiesce's ticket goes stale, so it gives every job its own reason (#359).
+TEST(JobTable, ARemovalKeepsTheReasonAJobWouldHaveEndedWith) {
+    using anira::scheduler::JobError;
+    JobTable table = table_of(4);
+    const anira_ticket cancelled = submit(table);
+    const anira_ticket failed = submit(table);
+    const anira_ticket quiesced = submit(table);
+    for (const anira_ticket ticket : {failed, quiesced}) {
+        anira::scheduler::JobRecord& record = table.record(JobTable::slot_of(ticket));
+        record.m_error_status.store(ANIRA_ERROR_EXTENSION_UNCONSUMED);
+        record.m_error.store(static_cast<uint32_t>(JobError::ExtensionUnconsumed));
+    }
+    ASSERT_EQ(table.cancel(cancelled), ANIRA_OK);
+    for (const anira_ticket ticket : {cancelled, failed}) {
+        table.end_unstarted(JobTable::slot_of(ticket),
+                            JobTable::generation_of(ticket),
+                            JobError::Removed);
+    }
+    table.end_unstarted(JobTable::slot_of(quiesced),
+                        JobTable::generation_of(quiesced),
+                        JobError::Quiesced);
+    const auto& cancelled_record = table.record(JobTable::slot_of(cancelled));
+    EXPECT_EQ(cancelled_record.m_status.load(), ANIRA_TICKET_CANCELLED);
+    EXPECT_EQ(static_cast<JobError>(cancelled_record.m_error.load()), JobError::Cancelled);
+    EXPECT_EQ(cancelled_record.m_error_status.load(), ANIRA_OK);
+    const auto& failed_record = table.record(JobTable::slot_of(failed));
+    EXPECT_EQ(failed_record.m_status.load(), ANIRA_TICKET_FAILED);
+    EXPECT_EQ(static_cast<JobError>(failed_record.m_error.load()), JobError::ExtensionUnconsumed);
+    EXPECT_EQ(failed_record.m_error_status.load(), ANIRA_ERROR_EXTENSION_UNCONSUMED);
+    const auto& quiesced_record = table.record(JobTable::slot_of(quiesced));
+    EXPECT_EQ(quiesced_record.m_status.load(), ANIRA_TICKET_CANCELLED);
+    EXPECT_EQ(static_cast<JobError>(quiesced_record.m_error.load()), JobError::Quiesced);
+    const JobTable::Counts counts = table.counts();
+    EXPECT_EQ(counts.m_cancelled, 2U);
+    EXPECT_EQ(counts.m_failed, 1U);
+    EXPECT_EQ(counts.m_pending, 0U);
+}
+
 // A pending ticket closes as a detached one when its job borrows nothing: its end frees the slot.
 // One whose job borrows host memory does not close until it has ended (D29).
 TEST(JobTable, APendingTicketClosesOnlyWithoutHostMemory) {

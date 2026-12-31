@@ -69,9 +69,10 @@ struct ChunkRef {
  * (a Hard session's) or multi-producer (an Async session's)
  *
  * The session's driver thread (or, at quiescence, its control thread: a warm-up pass) pushes;
- * any inference thread pops. The ring's own indices are the session's runnable flag: a push
- * publishes its entry with the tail (release), and nothing is linked anywhere, so the push is a
- * few stores and allocates nothing.
+ * any inference thread pops, and so does the control thread of an Async session it set aside
+ * off its run list (withdraw(): a removal of a variant takes the variant's queued jobs off). The
+ * ring's own indices are the session's runnable flag: a push publishes its entry with the tail
+ * (release), and nothing is linked anywhere, so the push is a few stores and allocates nothing.
  *
  * A pop is one compare-and-swap of the head. A consumer reads the entry at the head before its
  * compare-and-swap (an entry's fields are atomics, read relaxed): when the producer overwrote
@@ -145,10 +146,11 @@ public:
      * (RunList::Aside), so no pick reads the ring, while its producers may still push behind
      * the tail. Over the entries from the head to the tail as the call first reads it: it waits
      * until each is published (a producer between its claim of the position and its
-     * publication, a few stores), asks `withdrawn(context, ref)` of each in ring order, then
-     * moves the kept ones toward that tail, in order, and pops as many positions at the head as
-     * it took entries off (their producers' next lap may reuse them). An entry pushed behind
-     * that tail is not looked at. No allocation.
+     * publication, a few stores; natively it sleeps between two looks), asks `withdrawn(context,
+     * ref)` of each in ring order, then moves the kept ones toward that tail, in order, and pops as
+     * many positions at the head as it took entries off (their producers' next lap may reuse them).
+     * An entry pushed behind that tail is not looked at. No allocation. Nothing on a
+     * single-producer ring.
      *
      * @return How many entries it took off
      */

@@ -673,12 +673,29 @@ void JobTable::end_unstarted(uint32_t slot,
         return;
     }
     if (SessionElement::PlanSlot* plan = record.m_plan_slot) { plan->release_chunk(); }
+    // No wake: the control thread that cancels the job, inside a call of the host's own (a
+    // prepare, a destroy, a removal of the variant), runs no function of the host's.
+    if (why == JobError::Removed) {
+        // The ticket stays open: a job the host cancelled keeps the host's reason, and one its
+        // submit found failed ends FAILED with its own, as each would have ended at its start
+        // (run()). A quiesce's ticket goes stale, so its reason is its own.
+        if ((word & k_cancel) != 0U) {
+            record.m_error_status.store(ANIRA_OK, std::memory_order::relaxed);
+            record.m_error.store(static_cast<uint32_t>(JobError::Cancelled),
+                                 std::memory_order::relaxed);
+            static_cast<void>(end_record(slot, ANIRA_TICKET_CANCELLED));
+            return;
+        }
+        if (record.m_error.load(std::memory_order::relaxed) !=
+            static_cast<uint32_t>(JobError::None)) {
+            static_cast<void>(end_record(slot, ANIRA_TICKET_FAILED));
+            return;
+        }
+    }
     record.m_error_status.store(
         why == JobError::Removed ? ANIRA_ERROR_NOT_FOUND : ANIRA_ERROR_INVALID_STATE,
         std::memory_order::relaxed);
     record.m_error.store(static_cast<uint32_t>(why), std::memory_order::relaxed);
-    // No wake: the control thread that cancels the job, inside a call of the host's own (a
-    // prepare, a destroy, a removal of the variant), runs no function of the host's.
     static_cast<void>(end_record(slot, ANIRA_TICKET_CANCELLED));
 }
 
