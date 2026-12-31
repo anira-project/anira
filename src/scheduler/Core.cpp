@@ -1859,7 +1859,8 @@ bool Core::release_core_if_idle() {
     // User-managed threads (make_inference_thread) reference the run lists inside the core from
     // their making to their destruction (RunLists::m_objects), whatever work they take; a
     // registered context or handler is a user; on WebAssembly a Worker may still be inside its
-    // loop after the main instance stopped it.
+    // loop after the main instance stopped it (not one stop() terminated there: its loop counts
+    // dropped at the termination).
     if (!state.m_sessions.empty() || state.m_num_contexts > 0 || state.m_num_handlers > 0 ||
         any_group_threads(state.m_groups) ||
         state.m_lists.m_objects.load(std::memory_order::seq_cst) > 0 ||
@@ -2967,10 +2968,16 @@ InferenceTimes Core::warm_up_job(const std::shared_ptr<SessionElement>& session,
     // for slowness. Only threads lost while it waits end the wait.
     detail::Backoff backoff;
     while (!jobs.warm_up_ended()) {
-        // Until a thread takes it, a thread that serves the class must be in its loop (else the
-        // reference stays the session's: its quiesce pops it unrun); a taken one runs to its end.
-        if (!jobs.warm_up_taken() &&
-            !loop_serves(existing_state().m_lists, session->m_work_class)) {
+        // A thread that took the reference holds the session's count of inferences in flight from
+        // its pick (ahead of the ring's pop) to the end of its run, and nothing else of the session
+        // runs during its prepare: a taken reference runs to its end there, whatever the route
+        // does meanwhile. One that no thread took needs a thread inside its loop that would take
+        // it; else it stays the session's, and its quiesce pops it unrun. The loop's look first,
+        // the count behind it, the end last (a run that ended between gives its count back behind
+        // its end).
+        if (!loop_serves(existing_state().m_lists, session->m_work_class) &&
+            session->m_active_inferences->load(std::memory_order::seq_cst) == 0 &&
+            !jobs.warm_up_ended()) {
             throw StatusError(ANIRA_ERROR_INVALID_STATE,
                               "the warm-up inference of plan " + std::to_string(plan) +
                                   " lost its inference threads: none that serves the handler's "

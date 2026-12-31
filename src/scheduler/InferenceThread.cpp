@@ -293,9 +293,13 @@ void InferenceThread::stop() {
         em::terminate_worker(worker, left);
         // Terminated inside its loop, the Worker never runs its loop guard's destructor: its
         // counts drop here, once (the guard's destructor and this exchange the one in-loop mark),
-        // so that no wait and no warm-up counts on a thread that is gone.
-        if (!left && m_in_loop.exchange(false, std::memory_order::acq_rel)) {
-            leave_loop_counts(takes_realtime_work(), takes_normal_work() && !takes_realtime_work());
+        // so that no wait and no warm-up counts on a thread that is gone, and it counts as exited
+        // (anira_inference_thread_has_exited, which a destroy waits for).
+        if (!left) {
+            if (m_in_loop.exchange(false, std::memory_order::acq_rel)) {
+                leave_loop_counts(takes_realtime_work(), takes_normal_work_alone());
+            }
+            m_has_exited.store(true, std::memory_order::release);
         }
     }
     if (m_is_running.exchange(false, std::memory_order::acq_rel) && takes_realtime_work()) {
@@ -479,10 +483,7 @@ void InferenceThread::run_loop() {
         std::atomic<bool>& m_in_loop;
         bool m_counted;
         bool m_normal_only;
-    } const loop_guard(m_has_exited,
-                       m_in_loop,
-                       takes_realtime_work(),
-                       takes_normal_work() && !takes_realtime_work());
+    } const loop_guard(m_has_exited, m_in_loop, takes_realtime_work(), takes_normal_work_alone());
 #ifndef __EMSCRIPTEN__
     if (m_wait_strategy == ANIRA_WAIT_BLOCKING) {
         run_loop_blocking();
