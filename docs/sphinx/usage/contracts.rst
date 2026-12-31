@@ -866,7 +866,7 @@ declared state alone: a job's windows span its own stretch, so no window spans t
 .. _usage-async-windows:
 
 Streamed jobs: windows
-^^^^^^^^^^^^^^^^^^^^^^
+~~~~~~~~~~~~~~~~~~~~~~
 
 A job of a model with a Streamed tensor is a complete stretch of its stream: zero history before
 its first element, zeros past its last. Every Streamed input is the stretch (never empty), every
