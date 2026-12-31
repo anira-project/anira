@@ -904,12 +904,28 @@ TEST(JobTable, TheDonePrefixAndAQuiesce) {
 // debug build, which a death test checks where googletest has them: not on iOS, whose simulator
 // legs build this binary too), and the job runs on.
 #ifdef GTEST_HAS_DEATH_TEST
+/// The death-test style for one scope, the one before restored at its end (a failed ASSERT
+/// returns early, too): a later death test of the binary runs in the style it was given.
+class DeathTestStyle {
+public:
+    explicit DeathTestStyle(const char* style) : m_before(GTEST_FLAG_GET(death_test_style)) {
+        GTEST_FLAG_SET(death_test_style, style);
+    }
+    ~DeathTestStyle() { GTEST_FLAG_SET(death_test_style, m_before); }
+    DeathTestStyle(const DeathTestStyle&) = delete;
+    DeathTestStyle& operator=(const DeathTestStyle&) = delete;
+    DeathTestStyle(DeathTestStyle&&) = delete;
+    DeathTestStyle& operator=(DeathTestStyle&&) = delete;
+
+private:
+    std::string m_before;
+};
+
 TEST(JobTableDeathTest, EndUnclaimedRefusesARunningJobOfOneWindow) {
     using anira::scheduler::JobError;
     // The threadsafe style off Windows alone, as test/abi/test_Handles.cpp's death test sets it.
 #ifndef _WIN32
-    const std::string style = GTEST_FLAG_GET(death_test_style);
-    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    const DeathTestStyle threadsafe("threadsafe");
 #endif
     JobTable table = table_of(2);
     const anira_ticket running = submit_windows(table, 1);
@@ -923,9 +939,6 @@ TEST(JobTableDeathTest, EndUnclaimedRefusesARunningJobOfOneWindow) {
     EXPECT_EQ(state_of(table, running), static_cast<uint32_t>(JobState::Running));
     EXPECT_EQ(table.counts().m_pending, 1U) << "nothing ended";
     table.end(JobTable::slot_of(running), ANIRA_TICKET_DONE);
-#ifndef _WIN32
-    GTEST_FLAG_SET(death_test_style, style);
-#endif
 }
 #endif
 
