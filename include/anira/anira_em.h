@@ -365,16 +365,17 @@ ANIRA_API anira_status ANIRA_CALL anira_em_context_config_set_worker_module(anir
                                                                             anira_error* err) ANIRA_NOEXCEPT;
 
 /**
- * @brief The inference threads inside their loops now, the thread groups' and the user-driven
- * ones alike (a user-driven thread that takes none of the run list's work is not
- * counted). A Wasm Worker anira starts enters its loop asynchronously, once the browser
- * has started it (the main thread must yield to its event loop first) and its worker
- * module is imported and booted: a host that waits for the inferences of a prepared
- * handler on the main thread (an offline render, anira_handler_process_wait) first
- * waits, yielding, until this reaches anira_num_realtime_threads plus
- * anira_num_normal_threads; natively the thread groups are inside their loops by the
- * time anira_handler_prepare returns. A Worker whose boot failed enters its loop too and
- * is counted: read anira_em_inference_thread_boot_failure beside the count.
+ * @brief The inference threads inside their loops now, whatever work they take: the thread
+ * groups' (both groups, a normal group of its own included) and the user-driven ones
+ * alike (anira_em_realtime_work_threads_in_loop counts those of them that take REALTIME
+ * work). A Wasm Worker anira starts enters its loop asynchronously, once the browser has
+ * started it (the main thread must yield to its event loop first) and its worker module
+ * is imported and booted: a host that waits for the inferences of a prepared handler on
+ * the main thread (an offline render, anira_handler_process_wait) first waits, yielding,
+ * until this reaches anira_num_realtime_threads plus anira_num_normal_threads; natively
+ * the thread groups are inside their loops by the time anira_handler_prepare returns. A
+ * Worker whose boot failed enters its loop too and is counted: read
+ * anira_em_inference_thread_boot_failure beside the count.
  * @return The count.
  * @par Thread contract
  * [thread-safe] ANIRA_NONBLOCKING
@@ -382,6 +383,22 @@ ANIRA_API anira_status ANIRA_CALL anira_em_context_config_set_worker_module(anir
  */
 ANIRA_API uint32_t ANIRA_CALL anira_em_inference_threads_in_loop(void)
                                                                  ANIRA_NOEXCEPT ANIRA_NONBLOCKING;
+
+/**
+ * @brief The inference threads inside their loops now that take REALTIME work: a thread group's
+ * that runs it (the realtime threads, or the normal threads under a realtime
+ * ANIRA_THREADS_SHARED) and a user-driven thread of ANIRA_THREAD_REALTIME. A Hard
+ * handler's warm-up pass and the _wait twins run on one of these: a host that prepares a
+ * Hard handler whose contract warms up waits, yielding, until this is at least 1 as well
+ * (Context.ready() of the web package does); under realtime threads of 0 that is one of
+ * the host's own threads. Never more than anira_em_inference_threads_in_loop.
+ * @return The count.
+ * @par Thread contract
+ * [thread-safe] ANIRA_NONBLOCKING
+ * @since ABI 0.5
+ */
+ANIRA_API uint32_t ANIRA_CALL anira_em_realtime_work_threads_in_loop(void)
+                                                                     ANIRA_NOEXCEPT ANIRA_NONBLOCKING;
 
 /**
  * @brief Why an inference thread's boot failed: the first Wasm Worker anira started (a thread

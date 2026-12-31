@@ -1316,10 +1316,10 @@ ANIRA_API anira_status ANIRA_CALL anira_context_config_create(anira_context_conf
  * work, every Hard handler's, at the real-time OS class (SCHED_FIFO where the system
  * grants it, Apple's time-constraint policy, Windows' TIME_CRITICAL). The group starts
  * at the first prepare of a handler whose work it runs and stops with the last session
- * (on WebAssembly a group with threads of its own starts with the first context and
- * lives while a context does); each group's size is the largest count among the live
- * contexts: a prepare grows the group to its context's count, and no running group
- * shrinks. anira_context_create refuses both groups ANIRA_THREADS_SHARED
+ * (on WebAssembly a group with threads of its own starts with the first context that
+ * asks for them and lives while a context does); each group's size is the largest count
+ * among the live contexts: a prepare grows the group to its context's count, and no
+ * running group shrinks. anira_context_create refuses both groups ANIRA_THREADS_SHARED
  * (ANIRA_ERROR_CONFIG).
  * @param config The config.
  * @param count The realtime threads anira starts: a count, ANIRA_THREADS_AUTO (the default:

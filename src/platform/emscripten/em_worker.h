@@ -48,8 +48,9 @@ bool has_left(const Worker& worker);
 /// started or the thread groups last stopped: "the inference Worker module <url> failed to load:
 /// <error>" or "... failed its boot: <error>", the error of the registry's boot naming the
 /// JavaScript engine whose init failed. Null while none failed. Recorded before that worker
-/// enters its loop, so a caller that saw it in its loop (InferenceThread::get_num_loop_active)
-/// sees its failure too. Valid until clear_boot_failure(). Any thread; nonblocking.
+/// enters its loop, so a caller that saw it in its loop (InferenceThread::get_num_loops,
+/// anira_em_inference_threads_in_loop) sees its failure too. Valid until clear_boot_failure(). Any
+/// thread; nonblocking.
 const char* boot_failure() noexcept;
 
 /// Forgets the recorded boot failure: the thread groups stopped (Core, once every worker of them

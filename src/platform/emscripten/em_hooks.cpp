@@ -658,8 +658,12 @@ bool anira::em::is_javascript_engine(const anira_engine_desc& desc) noexcept {
 uint32_t ANIRA_CALL anira_em_inference_threads_in_loop(void) ANIRA_NOEXCEPT ANIRA_NONBLOCKING {
     // Every thread inside its loop, whatever work it takes: a normal thread of a group of its own
     // counts, so that the count reaches anira_num_realtime_threads plus anira_num_normal_threads
-    // (get_num_loop_active() counts the threads that take REALTIME work alone).
+    // (anira_em_realtime_work_threads_in_loop counts the threads that take REALTIME work alone).
     return anira::scheduler::InferenceThread::get_num_loops();
+}
+
+uint32_t ANIRA_CALL anira_em_realtime_work_threads_in_loop(void) ANIRA_NOEXCEPT ANIRA_NONBLOCKING {
+    return anira::scheduler::InferenceThread::get_num_loop_active();
 }
 
 const char* ANIRA_CALL anira_em_inference_thread_boot_failure(void)

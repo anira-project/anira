@@ -11,4 +11,5 @@ anira_em_inference_threads_in_loop
 anira_em_pipeline_add_js_engine
 anira_em_pipeline_add_js_processor
 anira_em_processor_desc_init
+anira_em_realtime_work_threads_in_loop
 anira_em_set_log_hook

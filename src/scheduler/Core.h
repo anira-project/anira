@@ -478,7 +478,7 @@ public:
      * ANIRA_LOG_DRAIN_THREAD, the drain thread exist while any user does. The context's two
      * thread counts join the ones a later prepare grows a group to while it lives
      * (group_target_locked). A thread group still starts at the first session that runs on it
-     * and stops with the last one (on WebAssembly the group that runs REALTIME work starts
+     * and stops with the last one (on WebAssembly every group with threads of its own starts
      * here and lives while a context does).
      *
      * @param context_config The context's configuration, the C struct itself (its

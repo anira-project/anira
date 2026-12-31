@@ -232,21 +232,23 @@ export class Context {
   /**
    * The normal threads anira runs (`anira_num_normal_threads`, `anira::num_normal_threads()`):
    * none under the web's default `'shared'`; under a `normalThreads` count, that many from the
-   * context's creation on.
+   * context's creation on (their Workers boot then, the worker module's engines included, whether
+   * or not a NORMAL handler comes).
    */
   numNormalThreads(): number {
     return this.abi.anira_num_normal_threads()
   }
 
   /**
-   * Resolve once every inference thread of the thread groups is inside its loop, and at least one:
-   * every group with threads of its own starts with the context (a normal group of its own too,
-   * which a NORMAL handler's pass at its prepare needs), but a Wasm Worker enters its loop
-   * only after this thread yields and imports its module first. A context without threads of its
-   * own (`realtimeThreads: 0`) resolves once one of the page's own threads is. Await it before a
-   * prepare whose contract warms up (the default: its pass runs on the Workers, else
-   * `ANIRA_ERROR_INVALID_STATE`) and before a render that waits for its inferences (an
-   * `OfflineAudioContext`).
+   * Resolve once every inference thread of the thread groups is inside its loop
+   * (`anira_em_inference_threads_in_loop`), and at least one thread that takes REALTIME work
+   * (`anira_em_realtime_work_threads_in_loop`): every group with threads of its own starts with
+   * the context (a normal group of its own too), but a Wasm Worker enters its loop only after
+   * this thread yields and imports its module first. Under `realtimeThreads: 0` the REALTIME work
+   * runs on the page's own threads: it resolves once one of them of `ANIRA_THREAD_REALTIME` is in
+   * its loop too. Await it before a prepare whose contract warms up (the default: its pass runs
+   * on the Workers, else `ANIRA_ERROR_INVALID_STATE`) and before a render that waits for its
+   * inferences (an `OfflineAudioContext`).
    *
    * The wait includes the boot of every Worker: the import of the worker module and the `init`
    * of each JavaScript engine it defines, a model the engine downloads there included (the ONNX
@@ -261,20 +263,21 @@ export class Context {
    */
   async ready(timeoutMs?: number): Promise<void> {
     const deadline = timeoutMs === undefined ? Infinity : performance.now() + timeoutMs
-    const wanted = Math.max(this.numRealtimeThreads() + this.numNormalThreads(), 1)
+    const wanted = this.numRealtimeThreads() + this.numNormalThreads()
     while (true) {
-      // The count first: a Worker records its failure before it enters its loop, so the
+      // The counts first: a Worker records its failure before it enters its loop, so the
       // failure of every Worker counted is read below.
       const inLoop = this.abi.anira_em_inference_threads_in_loop()
+      const realtimeWork = this.abi.anira_em_realtime_work_threads_in_loop()
       const failure = this.abi.anira_em_inference_thread_boot_failure()
       if (failure !== null) {
         throw new AniraError(anira_status.ANIRA_ERROR_INVALID_STATE, `anira: ${failure}`)
       }
-      if (inLoop >= wanted) return
+      if (inLoop >= wanted && realtimeWork >= 1) return
       if (performance.now() > deadline) {
         throw new Error(
           `anira: the inference Workers did not start in time: ${inLoop} of ${wanted} in ` +
-            `their loops after ${timeoutMs} ms`
+            `their loops, ${realtimeWork} that take REALTIME work, after ${timeoutMs} ms`
         )
       }
       await new Promise((resolve) => setTimeout(resolve, 5))

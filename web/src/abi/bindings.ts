@@ -307,6 +307,7 @@ export interface AbiModule {
   _anira_em_set_log_hook(_0: number): void
   _anira_em_context_config_set_worker_module(_0: number, _1: number, _2: number): number
   _anira_em_inference_threads_in_loop(): number
+  _anira_em_realtime_work_threads_in_loop(): number
   _anira_em_inference_thread_boot_failure(): number
   _anira_em_handler_end_word(_0: number): number
   _anira_em_audio_node_create(_0: number, _1: number, _2: number, _3: number, _4: number, _5: number, _6: number, _7: number, _8: number, _9: number, _10: number, _11: number, _12: number, _13: number, _14: number): number
@@ -2254,10 +2255,10 @@ export class AniraBindings {
    * work, every Hard handler's, at the real-time OS class (SCHED_FIFO where the system
    * grants it, Apple's time-constraint policy, Windows' TIME_CRITICAL). The group starts
    * at the first prepare of a handler whose work it runs and stops with the last session
-   * (on WebAssembly a group with threads of its own starts with the first context and
-   * lives while a context does); each group's size is the largest count among the live
-   * contexts: a prepare grows the group to its context's count, and no running group
-   * shrinks. anira_context_create refuses both groups ANIRA_THREADS_SHARED
+   * (on WebAssembly a group with threads of its own starts with the first context that
+   * asks for them and lives while a context does); each group's size is the largest count
+   * among the live contexts: a prepare grows the group to its context's count, and no
+   * running group shrinks. anira_context_create refuses both groups ANIRA_THREADS_SHARED
    * (ANIRA_ERROR_CONFIG).
    *
    * @param config The config.
@@ -5671,7 +5672,7 @@ export class AniraBindings {
    * The realtime threads anira runs in this copy now: a group's threads exist while a
    * session that runs on them does, so 0 before the first prepare of a handler whose work
    * they run, and under a count of 0 or ANIRA_THREADS_SHARED (on WebAssembly a group with
-   * threads of its own starts with the first context). Host threads
+   * threads of its own starts with the first context that asks for them). Host threads
    * (anira_inference_thread_create) are not counted.
    *
    * @returns The realtime threads' count.
@@ -5686,8 +5687,9 @@ export class AniraBindings {
    * The normal threads anira runs in this copy now: 0 before the first prepare of a
    * handler whose work they run (NORMAL work, or REALTIME work under a realtime
    * ANIRA_THREADS_SHARED, so a host of Hard handlers alone has none; on WebAssembly a
-   * group of their own starts with the first context), and under a count of 0 or
-   * ANIRA_THREADS_SHARED. Host threads (anira_inference_thread_create) are not counted.
+   * group of their own starts with the first context that asks for them, its Workers
+   * booting from then on), and under a count of 0 or ANIRA_THREADS_SHARED. Host threads
+   * (anira_inference_thread_create) are not counted.
    *
    * @returns The normal threads' count.
    * Thread: [thread-safe]
@@ -9426,9 +9428,10 @@ export class AniraBindings {
   }
 
   /**
-   * The inference threads inside their loops now, the thread groups' and the user-driven
-   * ones alike (a user-driven thread that takes none of the run list's work is not
-   * counted). A Wasm Worker anira starts enters its loop asynchronously, once the browser
+   * The inference threads inside their loops now, whatever work they take: the thread
+   * groups' (both groups, a normal group of its own included) and the user-driven ones
+   * alike (anira_em_realtime_work_threads_in_loop counts those of them that take REALTIME
+   * work). A Wasm Worker anira starts enters its loop asynchronously, once the browser
    * has started it (the main thread must yield to its event loop first) and its worker
    * module is imported and booted: a host that waits for the inferences of a prepared
    * handler on the main thread (an offline render, anira_handler_process_wait) first
@@ -9443,6 +9446,23 @@ export class AniraBindings {
   anira_em_inference_threads_in_loop(): number {
     const m = this.module
     return m._anira_em_inference_threads_in_loop() >>> 0
+  }
+
+  /**
+   * The inference threads inside their loops now that take REALTIME work: a thread
+   * group's that runs it (the realtime threads, or the normal threads under a realtime
+   * ANIRA_THREADS_SHARED) and a user-driven thread of ANIRA_THREAD_REALTIME. A Hard
+   * handler's warm-up pass and the _wait twins run on one of these: a host that prepares
+   * a Hard handler whose contract warms up waits, yielding, until this is at least 1 as
+   * well (Context.ready() of the web package does); under realtime threads of 0 that is
+   * one of the host's own threads. Never more than anira_em_inference_threads_in_loop.
+   *
+   * @returns The count.
+   * Thread: [thread-safe] ANIRA_NONBLOCKING
+   */
+  anira_em_realtime_work_threads_in_loop(): number {
+    const m = this.module
+    return m._anira_em_realtime_work_threads_in_loop() >>> 0
   }
 
   /**

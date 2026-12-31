@@ -111,7 +111,8 @@ test('hardBudget and hardWarmup set the budget and the warm-up of a handle', () 
 })
 
 // A context over a module whose realtime threads are `pool`, whose normal threads are `normal`,
-// whose loop count is `inLoop()` and whose recorded boot failure is `bootFailure()`, created with
+// whose loop count is `inLoop()` (of which `realtimeWork()` take REALTIME work, all of them unless
+// it says otherwise) and whose recorded boot failure is `bootFailure()`, created with
 // `options` (`realtimeThreads: pool` unless they say otherwise); every call of a thread group's
 // count or idle wait setter lands in `setThreads` as [the setter, its value], every thread policy
 // in `policies` as [the setter, its record's fields].
@@ -122,7 +123,8 @@ const contextOn = (
   setThreads: Array<[string, number]> = [],
   normal = 0,
   policies: Array<[string, number[]]> = [],
-  bootFailure: () => string | null = () => null
+  bootFailure: () => string | null = () => null,
+  realtimeWork: () => number = inLoop
 ) => {
   const buffer = new ArrayBuffer(1 << 16)
   let sp = buffer.byteLength
@@ -186,6 +188,7 @@ const contextOn = (
     _anira_num_realtime_threads: () => pool,
     _anira_num_normal_threads: () => normal,
     _anira_em_inference_threads_in_loop: () => inLoop(),
+    _anira_em_realtime_work_threads_in_loop: () => realtimeWork(),
     _anira_em_inference_thread_boot_failure: () => (bootFailure() === null ? 0 : FAILURE),
   }
   const abi = new AniraBindings(module as unknown as AbiModule)
@@ -314,8 +317,39 @@ test('without threads of its own, ready() waits for one thread of the page in it
   assert.equal(resolved, true)
   await assert.rejects(
     contextOn(0, () => 0).ready(50),
-    /^Error: anira: the inference Workers did not start in time: 0 of 1 in their loops after 50 ms$/
+    /^Error: anira: the inference Workers did not start in time: 0 of 0 in their loops, 0 that take REALTIME work, after 50 ms$/
   )
+})
+
+// Normal threads of their own beside no realtime ones (realtimeThreads 0): the normal Workers in
+// their loops take no REALTIME work, so a Hard warm-up could not run yet; one of the page's own
+// threads of ANIRA_THREAD_REALTIME in its loop can.
+test('normal Workers alone do not make ready(): one thread takes REALTIME work', async () => {
+  let inLoop = 0
+  let realtimeWork = 0
+  const context = contextOn(
+    0,
+    () => inLoop,
+    { realtimeThreads: 0 },
+    [],
+    2,
+    [],
+    () => null,
+    () => realtimeWork
+  )
+  let resolved = false
+  const ready = context.ready(2000).then(() => (resolved = true))
+  inLoop = 2
+  await new Promise((resolve) => setTimeout(resolve, 30))
+  assert.equal(
+    resolved,
+    false,
+    'both normal Workers in their loops, none takes REALTIME work'
+  )
+  inLoop = 3
+  realtimeWork = 1
+  await ready
+  assert.equal(resolved, true)
 })
 
 // The time limit is the caller's: the rejection says how many Workers reached their loops of how
@@ -323,7 +357,7 @@ test('without threads of its own, ready() waits for one thread of the page in it
 test('ready(timeoutMs) rejects after the limit, saying how many Workers are in their loops', async () => {
   await assert.rejects(
     contextOn(3, () => 1).ready(40),
-    /^Error: anira: the inference Workers did not start in time: 1 of 3 in their loops after 40 ms$/
+    /^Error: anira: the inference Workers did not start in time: 1 of 3 in their loops, 1 that take REALTIME work, after 40 ms$/
   )
 })
 

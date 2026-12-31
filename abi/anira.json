@@ -4932,7 +4932,7 @@
           "thread": "main-thread",
           "status": "promised",
           "since": "0.5",
-          "doc": "The realtime threads (named \"anira-realtime\"): the thread group that runs REALTIME work, every Hard handler's, at the real-time OS class (SCHED_FIFO where the system grants it, Apple's time-constraint policy, Windows' TIME_CRITICAL). The group starts at the first prepare of a handler whose work it runs and stops with the last session (on WebAssembly a group with threads of its own starts with the first context and lives while a context does); each group's size is the largest count among the live contexts: a prepare grows the group to its context's count, and no running group shrinks. anira_context_create refuses both groups ANIRA_THREADS_SHARED (ANIRA_ERROR_CONFIG).",
+          "doc": "The realtime threads (named \"anira-realtime\"): the thread group that runs REALTIME work, every Hard handler's, at the real-time OS class (SCHED_FIFO where the system grants it, Apple's time-constraint policy, Windows' TIME_CRITICAL). The group starts at the first prepare of a handler whose work it runs and stops with the last session (on WebAssembly a group with threads of its own starts with the first context that asks for them and lives while a context does); each group's size is the largest count among the live contexts: a prepare grows the group to its context's count, and no running group shrinks. anira_context_create refuses both groups ANIRA_THREADS_SHARED (ANIRA_ERROR_CONFIG).",
           "return_doc": "ANIRA_OK, or ANIRA_ERROR_INVALID_ARGUMENT for a NULL config."
         },
         {
@@ -8349,7 +8349,7 @@
           "thread": "thread-safe",
           "status": "promised",
           "since": "0.5",
-          "doc": "The realtime threads anira runs in this copy now: a group's threads exist while a session that runs on them does, so 0 before the first prepare of a handler whose work they run, and under a count of 0 or ANIRA_THREADS_SHARED (on WebAssembly a group with threads of its own starts with the first context). Host threads (anira_inference_thread_create) are not counted.",
+          "doc": "The realtime threads anira runs in this copy now: a group's threads exist while a session that runs on them does, so 0 before the first prepare of a handler whose work they run, and under a count of 0 or ANIRA_THREADS_SHARED (on WebAssembly a group with threads of its own starts with the first context that asks for them). Host threads (anira_inference_thread_create) are not counted.",
           "return_doc": "The realtime threads' count."
         },
         {
@@ -8360,7 +8360,7 @@
           "thread": "thread-safe",
           "status": "promised",
           "since": "0.5",
-          "doc": "The normal threads anira runs in this copy now: 0 before the first prepare of a handler whose work they run (NORMAL work, or REALTIME work under a realtime ANIRA_THREADS_SHARED, so a host of Hard handlers alone has none; on WebAssembly a group of their own starts with the first context), and under a count of 0 or ANIRA_THREADS_SHARED. Host threads (anira_inference_thread_create) are not counted.",
+          "doc": "The normal threads anira runs in this copy now: 0 before the first prepare of a handler whose work they run (NORMAL work, or REALTIME work under a realtime ANIRA_THREADS_SHARED, so a host of Hard handlers alone has none; on WebAssembly a group of their own starts with the first context that asks for them, its Workers booting from then on), and under a count of 0 or ANIRA_THREADS_SHARED. Host threads (anira_inference_thread_create) are not counted.",
           "return_doc": "The normal threads' count."
         }
       ]
@@ -12987,7 +12987,19 @@
           "nonblocking": true,
           "status": "promised",
           "since": "0.2",
-          "doc": "The inference threads inside their loops now, the thread groups' and the user-driven ones alike (a user-driven thread that takes none of the run list's work is not counted). A Wasm Worker anira starts enters its loop asynchronously, once the browser has started it (the main thread must yield to its event loop first) and its worker module is imported and booted: a host that waits for the inferences of a prepared handler on the main thread (an offline render, anira_handler_process_wait) first waits, yielding, until this reaches anira_num_realtime_threads plus anira_num_normal_threads; natively the thread groups are inside their loops by the time anira_handler_prepare returns. A Worker whose boot failed enters its loop too and is counted: read anira_em_inference_thread_boot_failure beside the count.",
+          "doc": "The inference threads inside their loops now, whatever work they take: the thread groups' (both groups, a normal group of its own included) and the user-driven ones alike (anira_em_realtime_work_threads_in_loop counts those of them that take REALTIME work). A Wasm Worker anira starts enters its loop asynchronously, once the browser has started it (the main thread must yield to its event loop first) and its worker module is imported and booted: a host that waits for the inferences of a prepared handler on the main thread (an offline render, anira_handler_process_wait) first waits, yielding, until this reaches anira_num_realtime_threads plus anira_num_normal_threads; natively the thread groups are inside their loops by the time anira_handler_prepare returns. A Worker whose boot failed enters its loop too and is counted: read anira_em_inference_thread_boot_failure beside the count.",
+          "return_doc": "The count."
+        },
+        {
+          "kind": "function",
+          "name": "anira_em_realtime_work_threads_in_loop",
+          "returns": "uint32_t",
+          "params": [],
+          "thread": "thread-safe",
+          "nonblocking": true,
+          "status": "promised",
+          "since": "0.5",
+          "doc": "The inference threads inside their loops now that take REALTIME work: a thread group's that runs it (the realtime threads, or the normal threads under a realtime ANIRA_THREADS_SHARED) and a user-driven thread of ANIRA_THREAD_REALTIME. A Hard handler's warm-up pass and the _wait twins run on one of these: a host that prepares a Hard handler whose contract warms up waits, yielding, until this is at least 1 as well (Context.ready() of the web package does); under realtime threads of 0 that is one of the host's own threads. Never more than anira_em_inference_threads_in_loop.",
           "return_doc": "The count."
         },
         {

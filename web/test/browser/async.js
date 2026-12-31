@@ -421,7 +421,13 @@ const run = async () => {
       workerModule: WORKER_MODULE,
     })
     const atCreate = normalContext.numNormalThreads()
-    await normalContext.ready()
+    // A limit, so that a ready() that never resolves fails this check by name.
+    let readyError = null
+    try {
+      await normalContext.ready(10000)
+    } catch (error) {
+      readyError = error
+    }
     const inLoop = normalAnira.abi.anira_em_inference_threads_in_loop()
     const normal = helpersFor(normalAnira, normalContext)
     const config = await normal.model(streamed, 2)
@@ -433,14 +439,16 @@ const run = async () => {
     const worst = worstError(output.data(), scaled(samples, 2))
     const scheduling = handler.getScheduling()
     check(
-      atCreate === NORMAL_THREADS &&
+      readyError === null &&
+        atCreate === NORMAL_THREADS &&
         inLoop === 1 + NORMAL_THREADS &&
         scheduling.policy === anira_scheduling.ANIRA_SCHEDULING_NORMAL &&
         status === ANIRA_TICKET_DONE &&
         worst === 0,
       `a normal group of its own (normalThreads ${NORMAL_THREADS}): ${atCreate} normal ` +
         `threads from the context's creation on, ${inLoop} of ${1 + NORMAL_THREADS} Workers in ` +
-        `their loops once ready() resolved, before any prepare; a NORMAL handler's job ` +
+        `their loops once ready() resolved (${readyError === null ? 'it did' : readyError}), ` +
+        `before any prepare; a NORMAL handler's job ` +
         `(scheduling policy ${scheduling.policy}) ends ${statusName(status)} (worst error ` +
         `${worst})`
     )

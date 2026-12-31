@@ -856,11 +856,11 @@ scheduler::GroupSizes Core::register_context(const anira_context_config& context
 #ifdef __EMSCRIPTEN__
     // On the web every group with threads of its own starts with the context and lives while a
     // context does: a Wasm Worker enters its loop only once the main thread yields, so the
-    // Workers boot while the page awaits its next promise, and a prepare whose pass needs a
-    // running thread of its class of work (a Hard warm-up, a NORMAL handler's on normal threads
-    // of their own) finds them there once it awaited Context.ready(). So a context grows them
-    // here as a prepare does natively (a SHARED group's target is 0); natively a group starts at
-    // a session's prepare, which waits for its threads.
+    // Workers boot while the page awaits its next promise, and whatever needs a running thread
+    // of a class of work (a Hard warm-up, a wait for a chunk, a NORMAL job) finds the group's
+    // Workers there once it awaited Context.ready(), which counts both groups. So a context grows
+    // them here as a prepare does natively (a SHARED group's target is 0); natively a group
+    // starts at a session's prepare, which waits for its threads.
     try {
         for (const scheduler::ThreadGroup group :
              {scheduler::ThreadGroup::Realtime, scheduler::ThreadGroup::Normal}) {
@@ -871,6 +871,16 @@ scheduler::GroupSizes Core::register_context(const anira_context_config& context
         state.m_context_counts.pop_back();
         if (state.m_sessions.empty() && state.m_num_contexts == 0) {
             stop_and_join(state.m_groups);
+        } else {
+            // A later context's growth that failed part of the way: the threads it made but did
+            // not start leave their groups, whose sizes the thread counts and Context.ready()
+            // read.
+            for (GroupThreads& threads : state.m_groups) {
+                std::erase_if(threads,
+                              [](const std::unique_ptr<scheduler::InferenceThread>& thread) {
+                                  return !thread->is_running();
+                              });
+            }
         }
         throw;
     }
