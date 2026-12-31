@@ -796,10 +796,13 @@ anira_status ANIRA_CALL anira_handler_submit(anira_handler* handler,
     const JobChoice choice = job_choice(options);
     if (choice.m_status != ANIRA_OK) { return refuse_job(*handler, choice.m_status, choice.m_why); }
 
-    // Under a read lease on the plan table: the plan, a ticket and the record. The publication
-    // and the push come behind the lease: the job's count on its plan slot keeps the slot.
+    // Under a read lease on the plan table: the plan, a ticket, the record, its publication and
+    // its push. A removal of a variant waits for the leases (SessionElement::synchronize_plans)
+    // and then finds every job stamped with one of its plans on the ring. The unit comes behind
+    // the lease.
     anira_status result = ANIRA_OK;
     std::optional<uint32_t> claimed;
+    anira_ticket ticket = ANIRA_TICKET_INVALID;
     const bool leased = table.with_plans([&](const anira::SessionElement::PlanTable& plans) {
         const std::optional<JobPlan> job = job_plan(*handler, plans, choice);
         if (!job.has_value()) {
@@ -859,6 +862,21 @@ anira_status ANIRA_CALL anira_handler_submit(anira_handler* handler,
         record.m_error.store(
             static_cast<uint32_t>(unconsumed ? JobError::ExtensionUnconsumed : JobError::None),
             std::memory_order::relaxed);
+
+        ticket = table.ticket_of_claimed(*claimed);
+        table.publish(*claimed);
+        const anira::scheduler::ChunkRef ref{
+            .m_entry = *claimed,
+            .m_offer = anira::scheduler::ChunkRef::k_job | JobTable::generation_of(ticket),
+            .m_model = record.m_model,
+            .m_deadline_ns = order_ns};
+        if (!anira::Core::push_job(session, ref)) {
+            // The ring's position is held back by a pop preempted between its two steps (its
+            // size is twice the table's, so this is rare): back-pressure, as a full table is.
+            table.unpublish(*claimed);
+            claimed.reset();
+            result = ANIRA_ERROR_CAPACITY;
+        }
     });
     if (!leased) {
         // Every reader slot of the plan table is held by a submit at once: call again.
@@ -875,21 +893,8 @@ anira_status ANIRA_CALL anira_handler_submit(anira_handler* handler,
     }
     if (result != ANIRA_OK) { return result; }
     if (!claimed.has_value()) { return ANIRA_ERROR_INTERNAL; }  // a lease that claimed nothing
-
-    const uint32_t slot = *claimed;
-    const anira_ticket ticket = table.ticket_of_claimed(slot);
-    table.publish(slot);
-    const anira::scheduler::ChunkRef ref{
-        .m_entry = slot,
-        .m_offer = anira::scheduler::ChunkRef::k_job | JobTable::generation_of(ticket),
-        .m_model = table.record(slot).m_model,
-        .m_deadline_ns = order_ns};
-    if (!anira::Core::push_job(session, ref)) {
-        // The ring's position is held back by a pop preempted between its two steps (its size is
-        // twice the table's, so this is rare): back-pressure, as a full table is.
-        table.unpublish(slot);
-        return ANIRA_ERROR_CAPACITY;
-    }
+    // The job's unit, behind its push (RunLists::post_for_job).
+    anira::Core::post_job(session);
     *out = ticket;
     return ANIRA_OK;
 }

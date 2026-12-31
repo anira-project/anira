@@ -758,13 +758,13 @@ public:
                                           engine::StopSignal stop) noexcept;
 
     /**
-     * @brief Puts an Async job on its session's ring of the run list and posts its unit
+     * @brief Puts an Async job on its session's ring of the run list
      *
-     * A submit's step behind its publication (scheduler::JobTable::publish), on any thread: the
-     * push (scheduler::Actor::push_shared), then one unit on the semaphore of the threads that take
-     * the session's class and the wake of one thread asleep there, whether the job may start now or
-     * not (scheduler::RunLists::post_for_job: one system call while one sleeps, outside
-     * RealtimeSanitizer's scope for that call alone). No allocation, no lock.
+     * A submit's step behind its publication (scheduler::JobTable::publish), on any thread, inside
+     * its lease on the session's plan table (scheduler::JobTable::with_plans): a removal of a
+     * variant that waited for the leases finds every job of its plans on the ring. The push alone
+     * (scheduler::Actor::push_shared); its unit is post_job()'s, behind the lease. No
+     * allocation, no lock.
      *
      * @return Whether the ring took the job: a refusal means a position a pop preempted between
      * its two steps holds back (the ring is twice the ticket table, so this is rare), and the
@@ -772,6 +772,17 @@ public:
      */
     static bool push_job(SessionElement& session,
                          const scheduler::ChunkRef& ref) noexcept ANIRA_NONBLOCKING;
+
+    /**
+     * @brief The unit of a job push_job() put on its session's ring
+     *
+     * One unit on the semaphore of the threads that take the session's class and the wake of one
+     * thread asleep there, whether the job may start now or not (scheduler::RunLists::post_for_job:
+     * one system call while one sleeps, outside RealtimeSanitizer's scope for that call alone),
+     * and the wake of a parked Worker. Behind the push, on the submitting thread. No allocation,
+     * no lock.
+     */
+    static void post_job(const SessionElement& session) noexcept ANIRA_NONBLOCKING;
 
     /**
      * @brief The figure the index holds for a key, when it answers a warm-up

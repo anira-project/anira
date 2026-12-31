@@ -2506,12 +2506,14 @@ bool Core::push_chunk(const std::shared_ptr<SessionElement>& session,
 
 bool Core::push_job(SessionElement& session,
                     const scheduler::ChunkRef& ref) noexcept ANIRA_NONBLOCKING {
-    if (!session.m_actor.push_shared(ref)) { return false; }
+    return session.m_actor.push_shared(ref);
+}
+
+void Core::post_job(const SessionElement& session) noexcept ANIRA_NONBLOCKING {
     // Behind the push (sequentially consistent, Actor::push_shared), its unit, whether the job
     // may start now or not (RunLists::post_for_job).
     existing_state().m_lists.post_for_job(session);
     scheduler::InferenceThread::notify_work();
-    return true;
 }
 
 void Core::post_process(
