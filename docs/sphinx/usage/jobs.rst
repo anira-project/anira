@@ -277,9 +277,9 @@ keeps running the selected plan.
 **Removing** takes a variant out and never waits for a backlog of its jobs:
 
 - Every job of the variant leaves the run list at once, and its windows that no inference thread
-  took are **cut**: a queued job's every window, a Streamed job's rest (its windows run one by one,
-  :ref:`usage-async-windows`, and the ones before the cut are written, up to
-  ``anira_ticket_info.chunks_in_order``). The job ends ``ANIRA_TICKET_CANCELLED`` with
+  took are **cut**: a queued job's every window, a Streamed job's rest (:ref:`usage-async-windows`;
+  only its done prefix, ``anira_ticket_info.chunks_in_order``, is final: a window a thread took
+  but had not begun at the cut is skipped too). The job ends ``ANIRA_TICKET_CANCELLED`` with
   ``ANIRA_ERROR_NOT_FOUND`` (``ticket.error()``: the variant was removed). A job's first cause
   stands: one the host had cancelled keeps its ``ANIRA_OK`` "cancelled", and one with a failure of
   its own (an extension nothing consumes, a window that failed) ends ``ANIRA_TICKET_FAILED`` with

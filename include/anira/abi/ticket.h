@@ -564,17 +564,17 @@ ANIRA_API anira_status ANIRA_CALL anira_handler_ticket_info(const anira_handler*
  * @brief Why a ticket's job ended CANCELLED or FAILED. CANCELLED: ANIRA_OK with "cancelled" for
  * the host's anira_handler_ticket_cancel; ANIRA_ERROR_NOT_FOUND for a job whose variant
  * anira_handler_remove_variant removed before all its windows ran (the message names the
- * job's plan; the windows before the cut are written, anira_ticket_info.chunks_in_order;
- * a job the host cancelled before keeps ANIRA_OK, "cancelled"); a job a prepare or a
- * destroy of the handler cancelled goes with the handler's ticket table in this
- * pre-release: its ticket answers ANIRA_ERROR_TICKET_STALE. FAILED: the status of what
- * failed with a message naming it: an engine's status (ANIRA_ERROR_ENGINE and the like,
- * naming the plan), a processor's inference hook's, ANIRA_ERROR_CAPACITY for a
- * data-dependent output the model made past its destination's capacity (the message
- * names the slot, the axis, the capacity and the extent it needs),
- * ANIRA_ERROR_EXTENSION_UNCONSUMED for an extension of the job's options that nothing
- * consumes. The message is composed on the call, into the caller's record: no
- * allocation, no lock.
+ * job's plan; only its done prefix, anira_ticket_info.chunks_in_order, is final: a
+ * window taken but not begun at the cut is skipped too; a job the host cancelled before
+ * keeps ANIRA_OK, "cancelled"); a job a prepare or a destroy of the handler cancelled
+ * goes with the handler's ticket table in this pre-release: its ticket answers
+ * ANIRA_ERROR_TICKET_STALE. FAILED: the status of what failed with a message naming it:
+ * an engine's status (ANIRA_ERROR_ENGINE and the like, naming the plan), a processor's
+ * inference hook's, ANIRA_ERROR_CAPACITY for a data-dependent output the model made past
+ * its destination's capacity (the message names the slot, the axis, the capacity and the
+ * extent it needs), ANIRA_ERROR_EXTENSION_UNCONSUMED for an extension of the job's
+ * options that nothing consumes. The message is composed on the call, into the caller's
+ * record: no allocation, no lock.
  * @param handler A handler prepared under an Async contract.
  * @param ticket A ticket anira_handler_submit handed out.
  * @param out Receives why the job ended CANCELLED or FAILED: the status and the message;

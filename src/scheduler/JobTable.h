@@ -85,11 +85,13 @@
  * new count (release), which the claim reads (acquire). Each window ends (ran, failed or skipped)
  * into the job's count of ended windows (acquire-release); the window that ends the last one ends
  * the job: DONE, FAILED (the first failure's error) or CANCELLED (a window skipped for a cancel or
- * a quiesce, cut()). A pick that finds the job cancelled or failed claims every window left at
- * once, each skipped. A quiesce (prepare, destroy) claims every window left of a job and skips
- * them: a job with a window in flight ends with that window's run, on its inference thread, its
- * on_end there; any other (queued, or started with no window in flight) ends at the quiesce,
- * without one (end_unclaimed).
+ * a quiesce or a removal of its variant, cut()). A pick that finds the job cancelled or failed
+ * claims every window left at once, each skipped. A quiesce (prepare, destroy) and a removal of
+ * the job's variant (anira_handler_remove_variant, the job's reference withdrawn off the ring with
+ * its session set aside) claim every window left of a job and skip them: a job with a window in
+ * flight ends with that window's run, on its inference thread, its on_end there; any other
+ * (queued, or started with no window in flight) ends at the quiesce or the removal, without one
+ * (end_unclaimed).
  */
 #include <anira/abi/enums.h>
 #include <anira/abi/export.h>
@@ -610,7 +612,9 @@ public:
      * control thread runs no function of the host's, and the call that cancels the job is the
      * host's own. A job with a window in flight ends with the last of them, on its inference
      * thread, its on_end there. Nothing for a job of another generation, or one whose every window
-     * a pick claimed.
+     * a pick claimed. Only for a job whose reference the caller took off the ring: a job of one
+     * window claims nothing in its record (its pick pops its reference at once), so it reads as
+     * unclaimed while it runs, and a running one must never come here.
      */
     void end_unclaimed(uint32_t slot, uint32_t generation, JobError why) noexcept ANIRA_NONBLOCKING;
 

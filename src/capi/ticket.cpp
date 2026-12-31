@@ -1411,15 +1411,15 @@ anira_status ANIRA_CALL anira_handler_ticket_error(const anira_handler* handler,
                               message.size(),
                               "cancelled: the variant of the job's plan %u was removed "
                               "(anira_handler_remove_variant) before all the job's windows ran; "
-                              "the job's outputs are not written past its done prefix "
-                              "(anira_ticket_info.chunks_in_order)",
+                              "only the job's done prefix (anira_ticket_info.chunks_in_order) "
+                              "is final",
                               plan);
                 break;
             case JobError::Phase:
                 std::snprintf(message.data(),
                               message.size(),
-                              "%s of plan %u returned %d (%s); the job's outputs are not "
-                              "written past its done prefix (anira_ticket_info.chunks_in_order)",
+                              "%s of plan %u returned %d (%s); only the job's done prefix "
+                              "(anira_ticket_info.chunks_in_order) is final",
                               failed_phase(phase),
                               plan,
                               static_cast<int>(status),
@@ -1454,8 +1454,8 @@ anira_status ANIRA_CALL anira_handler_ticket_error(const anira_handler* handler,
                 std::snprintf(message.data(),
                               message.size(),
                               "a window of the job did not fit its chunk's storage, so plan %u "
-                              "ran none of its phases (anira's own bug); the job's outputs are not "
-                              "written past its done prefix",
+                              "ran none of its phases (anira's own bug); only the job's done "
+                              "prefix is final",
                               plan);
                 break;
         }
