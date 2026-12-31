@@ -10,9 +10,11 @@
 //   then the main thread's malloc grows the memory far beyond its initial size (blocks kept to
 //   the end: a handler takes too little to grow it fast), and a second handler made after the
 //   growth (its tensors above the old end) renders beside the first, both exact;
-// - offline, mid-stream: the render suspends halfway, the main thread grows the memory and
-//   re-prepares the node (its tensors made anew, above the old end), and the render resumes:
-//   exact before and after;
+// - offline, mid-stream: the render stands still at its half (render-gate.js, a worklet node of
+//   the page's ahead of anira's, holds the render thread there; in Chromium once more
+//   OfflineAudioContext.suspend), the main thread grows the memory and re-prepares the node (its
+//   tensors made anew, above the old end), and the render goes on: exact before and after, but
+//   for one latency of silence where the new session's stream starts;
 // - live (Chromium; headless Firefox keeps a live context suspended): the same growth and
 //   re-prepare while the node streams, its output level the expected one before and after, no
 //   quantum missed after.
@@ -40,6 +42,7 @@ const GAIN = 0.5
 const ENGINE_ID = 'org.anira-test.pool-double'
 const PROCESSOR = 'org.anira-test.half'
 const processorModule = new URL('./worklet-processor.js', import.meta.url)
+const renderGateModule = new URL('./render-gate.js', import.meta.url)
 
 const tone = (frames) => {
   const samples = new Float32Array(frames)
@@ -206,13 +209,55 @@ const run = async () => {
     after.destroy()
   }
 
-  // Offline, mid-stream: grown and re-prepared during the render. Where the context can suspend
-  // (Chromium) at the half, deterministically; elsewhere (Firefox has no
-  // OfflineAudioContext.suspend) from a timer while it renders, the stream checked at its start
-  // and its last quarter.
-  {
-    const suspends = typeof OfflineAudioContext.prototype.suspend === 'function'
-    const frames = QUANTUM * QUANTA * (suspends ? 2 : 16)
+  // Offline, mid-stream: grown and re-prepared while the render stands still at its half, then
+  // exact but for one latency of silence where the new session's stream starts. Held there by
+  // the page's gate node (render-gate.js) ahead of anira's, which keeps the render thread at the
+  // half, outside anira's render callback, until the page lets it go: the re-prepare waits for
+  // no quantum then (none is in flight). Where the context can suspend (Chromium), once more
+  // suspended at the half (OfflineAudioContext.suspend). (Firefox, which cannot suspend, re-
+  // prepared from a timer during the render here: it landed anywhere from a third to past the
+  // half of a render Firefox finishes in 8 to 11 ms, and the quanta of the node's hold, silence
+  // the render does not wait for, ran on at some 90 frames a microsecond: 56k frames of silence,
+  // into the last quarter in three runs of five.)
+  // The two holds: each renders `frames` of the source through the node, calls `whileHeld` while
+  // the render stands still at the half, and answers the rendered channel and whether the render
+  // was held there.
+  const heldByGate = async ({ audio, source, audioNode, frames, whileHeld }) => {
+    await audio.audioWorklet.addModule(renderGateModule)
+    // [0] the quantum the gate holds the render at, [1] 1 while it holds it, [2] the release.
+    const words = new Int32Array(new SharedArrayBuffer(12))
+    words[0] = frames / 2 / QUANTUM
+    const gate = new AudioWorkletNode(audio, 'anira-test-render-gate', {
+      processorOptions: { words },
+      outputChannelCount: [1],
+    })
+    source.connect(gate).connect(audioNode.node).connect(audio.destination)
+    source.start(0)
+    const rendering = audio.startRendering()
+    const deadline = performance.now() + 10000
+    while (Atomics.load(words, 1) === 0 && performance.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 1))
+    }
+    const held = Atomics.load(words, 1) === 1
+    whileHeld()
+    Atomics.store(words, 2, 1)
+    return { rendered: (await rendering).getChannelData(0), held }
+  }
+  heldByGate.what = 'held by a gate node'
+  const suspended = async ({ audio, source, audioNode, frames, whileHeld }) => {
+    source.connect(audioNode.node).connect(audio.destination)
+    source.start(0)
+    let held = false
+    audio.suspend(frames / 2 / RATE).then(() => {
+      held = true
+      whileHeld()
+      audio.resume()
+    })
+    return { rendered: (await audio.startRendering()).getChannelData(0), held }
+  }
+  suspended.what = 'suspended'
+  const midStream = async (holdAtHalf) => {
+    const frames = QUANTUM * QUANTA * 2
     const audio = new OfflineAudioContext(1, frames, RATE)
     const contract = jsContract()
     const handler = jsHandler(contract)
@@ -221,32 +266,24 @@ const run = async () => {
     const buffer = audio.createBuffer(1, frames, RATE)
     buffer.copyToChannel(samples, 0)
     const source = new AudioBufferSourceNode(audio, { buffer })
-    source.connect(audioNode.node).connect(audio.destination)
-    source.start(0)
-    let grownTo = 0
-    let finished = false
-    let midRender = false
-    const growAndPrepare = () => {
-      midRender = !finished
+    let grownFrom = 0
+    const whileHeld = () => {
+      grownFrom = bytes()
       grow(128 * MIB)
-      grownTo = bytes()
       audioNode.prepare(contract)
     }
-    if (suspends) {
-      audio.suspend(frames / 2 / RATE).then(() => {
-        growAndPrepare()
-        audio.resume()
-      })
-    } else {
-      setTimeout(growAndPrepare, 5)
-    }
-    const rendered = (await audio.startRendering()).getChannelData(0)
-    finished = true
+    const { rendered, held } = await holdAtHalf({
+      audio,
+      source,
+      audioNode,
+      frames,
+      whileHeld,
+    })
+    const grownTo = bytes()
     const latency = handler.getLatency()
-    // Exact but where the node output silence: the quanta it was held for the re-prepare, and
-    // with the timer (Firefox) the quanta whose inferences missed while the main thread created
-    // the handlers that grew the memory, which the render does not wait for. A stale heap view
-    // would read or write the wrong memory: a level other than the input times the gain.
+    // Exact but where the node output silence: one latency behind the half, where the new
+    // session's stream starts (the old one's last block went with it). A stale heap view would
+    // read or write the wrong memory: a level other than the input times the gain.
     let silent = 0
     let wrong = 0
     for (let i = 0; i + latency < frames; i++) {
@@ -255,18 +292,25 @@ const run = async () => {
       if (out === 0) silent++
       else wrong++
     }
-    const tail = worstOf(rendered, samples, latency, (frames * 3) / 4)
+    const tail = worstOf(rendered, samples, latency, frames / 2)
     check(
-      grownTo > 0 && midRender && wrong === 0 && tail < 1e-6 && silent < frames / 2,
-      `mid-stream (${suspends ? 'suspended at the half' : 'from a timer'}): grown to ` +
-        `${grownTo / MIB} MiB and re-prepared during the render (${midRender}), the node ` +
-        `renders exact but for ${silent} frames of silence (held, or missed while the memory ` +
-        `grew), ${wrong} wrong; the last quarter exact (worst ${tail})`
+      held &&
+        grownTo >= grownFrom + 128 * MIB &&
+        wrong === 0 &&
+        tail < 1e-6 &&
+        silent <= latency,
+      `mid-stream (${holdAtHalf.what} at the half: ${held}): grown from ${grownFrom / MIB} to ` +
+        `${grownTo / MIB} MiB and re-prepared while the render stood still, the node renders ` +
+        `exact but for ${silent} frames of silence (at most its latency, ${latency}), ` +
+        `${wrong} wrong; behind the half exact (worst ${tail})`
     )
     audioNode.destroy()
     handler.destroy()
     contract.destroy()
   }
+  await midStream(heldByGate)
+  if (typeof OfflineAudioContext.prototype.suspend === 'function')
+    await midStream(suspended)
 
   // Live (Chromium): the growth and a re-prepare while the node streams.
   const live = new AudioContext({ sampleRate: RATE })

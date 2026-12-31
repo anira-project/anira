@@ -2061,7 +2061,7 @@ headers:
         thread: main-thread
         status: promised
         since: "0.5"
-        doc: "The realtime threads (named \"anira-realtime\"): the thread group that runs REALTIME work, every Hard handler's, at the real-time OS class (SCHED_FIFO where the system grants it, Apple's time-constraint policy, Windows' TIME_CRITICAL). The group starts at the first prepare of a handler whose work it runs and stops with the last session; each group's size is the largest count among the live contexts: a prepare grows the group to its context's count, and no running group shrinks. anira_context_create refuses both groups ANIRA_THREADS_SHARED (ANIRA_ERROR_CONFIG)."
+        doc: "The realtime threads (named \"anira-realtime\"): the thread group that runs REALTIME work, every Hard handler's, at the real-time OS class (SCHED_FIFO where the system grants it, Apple's time-constraint policy, Windows' TIME_CRITICAL). The group starts at the first prepare of a handler whose work it runs and stops with the last session (on WebAssembly a group with threads of its own starts with the first context that asks for them and lives while a context does); each group's size is the largest count among the live contexts: a prepare grows the group to its context's count, and no running group shrinks. anira_context_create refuses both groups ANIRA_THREADS_SHARED (ANIRA_ERROR_CONFIG)."
         return_doc: "ANIRA_OK, or ANIRA_ERROR_INVALID_ARGUMENT for a NULL config."
       - kind: function
         name: anira_context_config_set_realtime_idle_wait
@@ -2083,7 +2083,7 @@ headers:
         thread: main-thread
         status: promised
         since: "0.5"
-        doc: "The normal threads (named \"anira-normal\"): the thread group that runs NORMAL work (the Async contract's background jobs) at the normal OS class, so that the kernel sets them aside whenever a realtime thread needs the core. The group starts at the first prepare of a handler whose work it runs, so a host of Hard handlers never has normal threads, unless the realtime group is ANIRA_THREADS_SHARED (its work then runs here); it grows as the realtime group does and never shrinks while it runs. anira_context_create refuses both groups ANIRA_THREADS_SHARED (ANIRA_ERROR_CONFIG)."
+        doc: "The normal threads (named \"anira-normal\"): the thread group that runs NORMAL work (the Async contract's background jobs) at the normal OS class, so that the kernel sets them aside whenever a realtime thread needs the core. The group starts at the first prepare of a handler whose work it runs, so a host of Hard handlers never has normal threads, unless the realtime group is ANIRA_THREADS_SHARED (its work then runs here); on WebAssembly a count above 0 starts it with the context, as the realtime group starts there; it grows as the realtime group does and never shrinks while it runs. anira_context_create refuses both groups ANIRA_THREADS_SHARED (ANIRA_ERROR_CONFIG)."
         return_doc: "ANIRA_OK, or ANIRA_ERROR_INVALID_ARGUMENT for a NULL config."
       - kind: function
         name: anira_context_config_set_normal_idle_wait
@@ -3348,8 +3348,8 @@ headers:
       the config's log sink and
       probes the capabilities. The clock and the shutdown family of the core are abi/core.h. Two contexts in one copy are two views of one core with two
       log sinks. The thread groups and the run list are core-owned; natively a group's
-      threads exist while a session that runs on them does (on WebAssembly the group that runs
-      REALTIME work while a context does too); anira_shutdown is refused while a context or a handler
+      threads exist while a session that runs on them does (on WebAssembly every group with
+      threads of its own while a context does too); anira_shutdown is refused while a context or a handler
       lives. In this pre-release every context is Host-only (the host domain alone): the probe
       reports the compiled-in engines on the providers their runtimes report usable here (every
       engine on ANIRA_PROVIDER_CPU, its first row; ONNX Runtime's available execution providers,
@@ -3412,7 +3412,7 @@ headers:
         thread: main-thread
         status: promised
         since: "0.2"
-        doc: "Creates a context over this copy's core: reconciles the config into the core (see the file comment), registers the config's log sink so that it receives every record from here on, applies the config's ANIRA_LOG_FLAG_* switches while the context lives, and probes the capabilities. A device block on the config is refused in this pre-release, and so are both thread groups ANIRA_THREADS_SHARED and an idle wait set for a SHARED group (on WebAssembly, where the normal group's ANIRA_THREADS_AUTO is SHARED, a realtime SHARED needs a normal count). On WebAssembly the threads of the group that runs REALTIME work are Wasm Workers (anira_em_context_config_set_worker_module names the module they import), started here and kept while a context or a handler's session lives (natively a group starts at a session's prepare); a Worker enters its loop only once the main thread yields, which a prepare that warms up needs (anira_em_inference_threads_in_loop, Context.ready() of the web package); an ANIRA_WAIT_BLOCKING the config sets (the default there is SPIN_BACKOFF) and ANIRA_LOG_DRAIN_THREAD are coerced to SPIN_BACKOFF and MANUAL with a warning."
+        doc: "Creates a context over this copy's core: reconciles the config into the core (see the file comment), registers the config's log sink so that it receives every record from here on, applies the config's ANIRA_LOG_FLAG_* switches while the context lives, and probes the capabilities. A device block on the config is refused in this pre-release, and so are both thread groups ANIRA_THREADS_SHARED and an idle wait set for a SHARED group (on WebAssembly, where the normal group's ANIRA_THREADS_AUTO is SHARED, a realtime SHARED needs a normal count). On WebAssembly the inference threads are Wasm Workers (anira_em_context_config_set_worker_module names the module they import), and each group with threads of its own (the realtime threads, and the normal threads under a count above 0) is started here and kept while a context or a handler's session lives (natively a group starts at a session's prepare); a Worker enters its loop only once the main thread yields, which a prepare that warms up needs (anira_em_group_threads_in_loop, anira_em_realtime_work_threads_in_loop, Context.ready() of the web package); an ANIRA_WAIT_BLOCKING the config sets (the default there is SPIN_BACKOFF) and ANIRA_LOG_DRAIN_THREAD are coerced to SPIN_BACKOFF and MANUAL with a warning."
         return_doc: "ANIRA_OK; ANIRA_ERROR_INVALID_ARGUMENT for a NULL config or out, ANIRA_ERROR_NOT_SUPPORTED for a device block, ANIRA_ERROR_CONFIG for both thread groups ANIRA_THREADS_SHARED or an idle wait set for a SHARED group (the message names the settings), ANIRA_ERROR_EXTENSION_UNCONSUMED for a context extension nothing consumes."
       - kind: function
         name: anira_context_destroy
@@ -3720,7 +3720,7 @@ headers:
         thread: thread-safe
         status: promised
         since: "0.5"
-        doc: "The realtime threads anira runs in this copy now: a group's threads exist while a session that runs on them does, so 0 before the first prepare of a handler whose work they run, and under a count of 0 or ANIRA_THREADS_SHARED (on WebAssembly the group that runs REALTIME work starts with the first context). Host threads (anira_inference_thread_create) are not counted."
+        doc: "The realtime threads anira runs in this copy now: a group's threads exist while a session that runs on them does, so 0 before the first prepare of a handler whose work they run, and under a count of 0 or ANIRA_THREADS_SHARED (on WebAssembly a group with threads of its own starts with the first context that asks for them). Host threads (anira_inference_thread_create) are not counted."
         return_doc: "The realtime threads' count."
       - kind: function
         name: anira_num_normal_threads
@@ -3729,7 +3729,7 @@ headers:
         thread: thread-safe
         status: promised
         since: "0.5"
-        doc: "The normal threads anira runs in this copy now: 0 before the first prepare of a handler whose work they run (NORMAL work, or REALTIME work under a realtime ANIRA_THREADS_SHARED, so a host of Hard handlers alone has none), and under a count of 0 or ANIRA_THREADS_SHARED. Host threads (anira_inference_thread_create) are not counted."
+        doc: "The normal threads anira runs in this copy now: 0 before the first prepare of a handler whose work they run (NORMAL work, or REALTIME work under a realtime ANIRA_THREADS_SHARED, so a host of Hard handlers alone has none; on WebAssembly a group of their own starts with the first context that asks for them, its Workers booting from then on), and under a count of 0 or ANIRA_THREADS_SHARED. Host threads (anira_inference_thread_create) are not counted."
         return_doc: "The normal threads' count."
 
   # ----------------------------------------------------------------------------
@@ -3765,7 +3765,7 @@ headers:
           - {name: struct_size, type: uint32_t, doc: "sizeof(anira_init_info) of the library."}
           - {name: log_level, type: uint32_t, doc: "anira_log_level: the level in effect in this copy of anira (the core reconciles one per process, the most verbose of its contexts')."}
           - {name: realtime_threads, type: uint32_t, doc: "The realtime threads this copy of anira runs once the prepare that reached the carrier is done, what anira_num_realtime_threads then answers (in an engine's query, the count the context asks for); 0 when the realtime group is ANIRA_THREADS_SHARED or its threads are the host's (anira_inference_thread_create), and on a target without threads."}
-          - {name: normal_threads, type: uint32_t, doc: "The normal threads likewise, what anira_num_normal_threads answers once the prepare is done (in an engine's query, the count the context asks for): 0 until a handler whose work they run is prepared (NORMAL work, or REALTIME work under a realtime ANIRA_THREADS_SHARED), and when the group is ANIRA_THREADS_SHARED or its threads are the host's."}
+          - {name: normal_threads, type: uint32_t, doc: "The normal threads likewise, what anira_num_normal_threads answers once the prepare is done (in an engine's query, the count the context asks for): 0 until a handler whose work they run is prepared (NORMAL work, or REALTIME work under a realtime ANIRA_THREADS_SHARED; on WebAssembly a group of their own starts with the context), and when the group is ANIRA_THREADS_SHARED or its threads are the host's."}
           - {name: context, type: const anira_context*, doc: "The context of the handler whose prepare reached the carrier first: its capabilities (anira_context_capabilities) are legal to query; valid until the callback returns, never kept."}
         init:
           name: ANIRA_INIT_INFO_INIT
@@ -5953,7 +5953,7 @@ headers:
         thread: main-thread & prepared
         status: promised
         since: "0.5"
-        doc: "A tensor of anira's for one input slot, one that every plan of the handler binds in place where it binds the slot in place: a job that carries it stages nothing of it (unless the processor fills before_inference, which stages every input). The handler keeps it until anira_handler_free_tensor, the next prepare or the handler's destroy, which free what is left (anira never calls a tensor's release: the descriptor's is empty)."
+        doc: "A tensor of anira's for one input slot, one that every plan of the handler binds in place where it binds the slot in place: a job that carries it stages nothing of it (unless the processor fills before_inference, which stages every input). The handler keeps it until anira_handler_free_tensor, the next prepare or the handler's destroy, which free what is left (anira never calls a tensor's release: the descriptor's is empty). Only this handler's jobs carry it: its prepare and its destroy free it without waiting for another handler's jobs, which anira_handler_submit does not check (the web package's submit refuses another handler's tensor)."
         return_doc: "ANIRA_OK; ANIRA_ERROR_INVALID_ARGUMENT for a NULL handler or out, a slot out of range, a NULL shape with ndim above 0; ANIRA_ERROR_NOT_PREPARED; ANIRA_ERROR_WRONG_CONTRACT; ANIRA_ERROR_NOT_SUPPORTED for a domain other than ANIRA_DOMAIN_HOST; ANIRA_ERROR_CONFIG for a State slot, a rank or an extent the slot does not take (the message names it), a NULL shape for a slot whose Time axis the job sets; ANIRA_ERROR_OUT_OF_MEMORY."
 
       - kind: function
@@ -6262,7 +6262,26 @@ headers:
         nonblocking: true
         status: promised
         since: "0.2"
-        doc: "The inference threads inside their loops now, the thread groups' and the user-driven ones alike (a user-driven thread that takes none of the run list's work is not counted). A Wasm Worker anira starts enters its loop asynchronously, once the browser has started it (the main thread must yield to its event loop first) and its worker module is imported and booted: a host that waits for the inferences of a prepared handler on the main thread (an offline render, anira_handler_process_wait) first waits, yielding, until this reaches anira_num_realtime_threads plus anira_num_normal_threads; natively the thread groups are inside their loops by the time anira_handler_prepare returns. A Worker whose boot failed enters its loop too and is counted: read anira_em_inference_thread_boot_failure beside the count."
+        doc: "The inference threads inside their loops now, whatever work they take: the thread groups' (both groups, a normal group of its own included) and the user-driven ones alike (anira_em_realtime_work_threads_in_loop counts those of them that take REALTIME work). A Wasm Worker anira starts enters its loop asynchronously, once the browser has started it (the main thread must yield to its event loop first) and its worker module is imported and booted: a host that waits for the inferences of a prepared handler on the main thread (an offline render, anira_handler_process_wait) first waits, yielding, until anira_em_group_threads_in_loop reaches anira_num_realtime_threads plus anira_num_normal_threads (this count, which the user-driven threads join, can reach it first); natively the thread groups are inside their loops by the time anira_handler_prepare returns. A Worker whose boot failed enters its loop too and is counted: read anira_em_inference_thread_boot_failure beside the count."
+        return_doc: "The count."
+      - kind: function
+        name: anira_em_group_threads_in_loop
+        returns: uint32_t
+        params: []
+        thread: main-thread
+        status: promised
+        since: "0.6"
+        doc: "The threads of the two thread groups inside their loops now, the realtime and the normal threads anira started, the user-driven ones left out: a host that waits for the groups' Workers to boot (a prepare whose pass runs on them, an offline render that waits for its inferences) waits, yielding, until this reaches anira_num_realtime_threads plus anira_num_normal_threads, as Context.ready() of the web package does (anira_em_inference_threads_in_loop counts the user-driven threads beside them, so it can reach that sum first). Takes the core's lifecycle lock."
+        return_doc: "The count."
+      - kind: function
+        name: anira_em_realtime_work_threads_in_loop
+        returns: uint32_t
+        params: []
+        thread: thread-safe
+        nonblocking: true
+        status: promised
+        since: "0.6"
+        doc: "The inference threads inside their loops now that take REALTIME work: a thread group's that runs it (the realtime threads, or the normal threads under a realtime ANIRA_THREADS_SHARED) and a user-driven thread whose classes take REALTIME work (ANIRA_THREAD_REALTIME, or ANIRA_THREAD_NORMAL under a realtime ANIRA_THREADS_SHARED). A Hard handler's warm-up pass and the _wait twins run on one of these: a host that prepares a Hard handler whose contract warms up waits, yielding, until this is at least 1 as well (Context.ready() of the web package does); under realtime threads of 0 that is one of the host's own threads. Never more than anira_em_inference_threads_in_loop."
         return_doc: "The count."
       - kind: function
         name: anira_em_inference_thread_boot_failure
@@ -6272,8 +6291,20 @@ headers:
         nonblocking: true
         status: promised
         since: "0.5"
-        doc: "Why an inference thread's boot failed: the first Wasm Worker anira started (a thread group's or a user-driven one) whose worker module failed to import, or whose scope registry's boot rejected (a JavaScript engine's init threw), since the module started or the thread groups last stopped. The Worker still enters its loop, without what the module defines; it records the failure before it does, so a host that sees the count of anira_em_inference_threads_in_loop reach anira_num_realtime_threads plus anira_num_normal_threads sees the failure of every Worker counted there. Kept until the thread groups stop (the last context destroyed, its sessions gone), when it is forgotten and the next groups' Workers boot afresh; a Worker whose boot a stop cancelled records nothing. While one is recorded, anira_handler_prepare refuses a handler whose session runs on the inference threads (worker execution, the only one of a JavaScript engine) with ANIRA_ERROR_INVALID_STATE and this text, before its warm-up and before any inference; Context.ready() of the web package rejects with it."
+        doc: "Why an inference thread's boot failed: the first Wasm Worker anira started (a thread group's or a user-driven one) whose worker module failed to import, or whose scope registry's boot rejected (a JavaScript engine's init threw), since the module started or the thread groups last stopped. The Worker still enters its loop, without what the module defines; it records the failure before it does, so a host that sees anira_em_group_threads_in_loop reach anira_num_realtime_threads plus anira_num_normal_threads sees the failure of every Worker counted there. Kept until the thread groups stop (the last context destroyed, its sessions gone), when it is forgotten and the next groups' Workers boot afresh; a Worker whose boot a stop cancelled records nothing. While one is recorded, anira_handler_prepare refuses a handler whose session runs on the inference threads (worker execution, the only one of a JavaScript engine) with ANIRA_ERROR_INVALID_STATE and this text, before its warm-up and before any inference; Context.ready() of the web package rejects with it."
         return_doc: "NULL while no boot failed; else the message, UTF-8 in static storage, at most 1023 bytes (a longer one cut at a character): \"the inference Worker module <url> failed to load: <error>\" or \"the inference Worker module <url> failed its boot: the JavaScript engine '<id>' failed its init: <error>\" (<url> \"(none)\" for a context without a worker module). Valid until the thread groups stop: copy it."
+      - kind: function
+        name: anira_em_handler_end_word
+        returns: const uint32_t*
+        params:
+          - {type: const anira_handler*, name: handler, doc: "The handler."}
+        thread: thread-safe
+        callback_safe: true
+        nonblocking: true
+        status: promised
+        since: "0.5"
+        doc: "The handler's end word: a 32-bit counter in the module's shared memory that the thread which ends one of the handler's jobs (an inference Worker, a thread that pumps the inference with anira_inference_thread_execute, or the thread of a prepare or a destroy of the handler, which ends the queued jobs; anira_handler_ticket_cancel never ends one itself) increments, wrapping, behind the job's end, and then notifies every waiter on (memory.atomic.notify: wait-free, no message, legal on a Worker and in the worklet). A page waits on it with Atomics.waitAsync on the main thread, which may not block, and then reads anira_handler_ended: the word says that an end happened, never which, and an end that comes between a read of the word and the wait changes it, so a waiter that compares against the value it read before its look at anira_handler_ended loses none. The word belongs to the handler for its life, across its prepares; it starts at 0. Every end of a job moves it once, the ends of the queued jobs a prepare or a destroy cancels included (which get no on_end wake, anira_handler_prepare). The web package's end pump waits on it (InferenceHandler.submit, Ticket.done); natively anira_handler_wait_ended is the wait, and this entry does not exist."
+        return_doc: "The word's address, 4-byte aligned, valid until the handler's destroy; NULL for a NULL handler."
       - kind: function
         name: anira_em_audio_node_create
         returns: anira_status

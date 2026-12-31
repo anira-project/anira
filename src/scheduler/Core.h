@@ -488,7 +488,7 @@ public:
      * ANIRA_LOG_DRAIN_THREAD, the drain thread exist while any user does. The context's two
      * thread counts join the ones a later prepare grows a group to while it lives
      * (group_target_locked). A thread group still starts at the first session that runs on it
-     * and stops with the last one (on WebAssembly the group that runs REALTIME work starts
+     * and stops with the last one (on WebAssembly every group with threads of its own starts
      * here and lives while a context does).
      *
      * @param context_config The context's configuration, the C struct itself (its
@@ -512,6 +512,12 @@ public:
 
     /// Number of registered contexts (0 without a core).
     static unsigned int get_num_contexts();
+
+    /// Number of the two thread groups' threads inside their loops now
+    /// (InferenceThread::is_in_loop), the user-driven ones left out: on WebAssembly what
+    /// Context.ready() waits for to reach the groups' sizes. Takes the lifecycle lock; 0 without
+    /// a core.
+    static unsigned int get_num_group_threads_in_loop();
 
     /**
      * @brief Registers a 3.x handler as a user of the core

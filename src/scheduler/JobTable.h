@@ -562,12 +562,15 @@ public:
      * handler's earlier table's first_generation_after(), so that no ticket of that table names
      * a job of this one until the 16 bits wrap
      * @param handler The handler a job's on_end is handed (null in a white-box test)
+     * @param end_word The handler's end word, which every end increments and notifies on
+     * WebAssembly (signal_end()); null in a white-box test, and unread on other targets
      */
     JobTable(JobForm form,
              uint32_t parallel,
              uint32_t max_tickets,
              uint16_t first_generation,
-             anira_handler* handler = nullptr);
+             anira_handler* handler = nullptr,
+             std::atomic<uint32_t>* end_word = nullptr);
     ~JobTable() = default;
     JobTable(const JobTable&) = delete;
     JobTable& operator=(const JobTable&) = delete;
@@ -996,7 +999,9 @@ private:
                        anira_ticket_status status,
                        double end_ms) noexcept ANIRA_NONBLOCKING;
     /// Bumps the count of ends and posts the semaphore of every waiter's place marked asleep,
-    /// outside RealtimeSanitizer's scope for those posts (a system call per waiter asleep).
+    /// outside RealtimeSanitizer's scope for those posts (a system call per waiter asleep). On
+    /// WebAssembly, where the waits poll the count, it then increments the handler's end word
+    /// and notifies every waiter on it (memory.atomic.notify, wait-free): the page's end pump.
     void signal_end() noexcept ANIRA_NONBLOCKING;
 
     /// What the first look of a window's run finds (run()).
@@ -1168,6 +1173,8 @@ private:
     JobForm m_form;
     /// The handler a job's on_end is handed.
     anira_handler* m_handler;
+    /// The handler's end word (WebAssembly, read there alone; null in a white-box test).
+    [[maybe_unused]] std::atomic<uint32_t>* m_end_word;
     uint32_t m_parallel;
     uint32_t m_max_tickets;
     /// The generation every slot started at (first_generation_after()).

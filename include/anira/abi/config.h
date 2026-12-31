@@ -1358,10 +1358,12 @@ ANIRA_API anira_status ANIRA_CALL anira_context_config_create(anira_context_conf
  * @brief The realtime threads (named "anira-realtime"): the thread group that runs REALTIME
  * work, every Hard handler's, at the real-time OS class (SCHED_FIFO where the system
  * grants it, Apple's time-constraint policy, Windows' TIME_CRITICAL). The group starts
- * at the first prepare of a handler whose work it runs and stops with the last session;
- * each group's size is the largest count among the live contexts: a prepare grows the
- * group to its context's count, and no running group shrinks. anira_context_create
- * refuses both groups ANIRA_THREADS_SHARED (ANIRA_ERROR_CONFIG).
+ * at the first prepare of a handler whose work it runs and stops with the last session
+ * (on WebAssembly a group with threads of its own starts with the first context that
+ * asks for them and lives while a context does); each group's size is the largest count
+ * among the live contexts: a prepare grows the group to its context's count, and no
+ * running group shrinks. anira_context_create refuses both groups ANIRA_THREADS_SHARED
+ * (ANIRA_ERROR_CONFIG).
  * @param config The config.
  * @param count The realtime threads anira starts: a count, ANIRA_THREADS_AUTO (the default:
  *        half the hardware threads, at least one), 0 (none: the host's threads that serve
@@ -1404,9 +1406,10 @@ ANIRA_API anira_status ANIRA_CALL anira_context_config_set_realtime_idle_wait(an
  * Async contract's background jobs) at the normal OS class, so that the kernel sets them
  * aside whenever a realtime thread needs the core. The group starts at the first prepare
  * of a handler whose work it runs, so a host of Hard handlers never has normal threads,
- * unless the realtime group is ANIRA_THREADS_SHARED (its work then runs here); it grows
- * as the realtime group does and never shrinks while it runs. anira_context_create
- * refuses both groups ANIRA_THREADS_SHARED (ANIRA_ERROR_CONFIG).
+ * unless the realtime group is ANIRA_THREADS_SHARED (its work then runs here); on
+ * WebAssembly a count above 0 starts it with the context, as the realtime group starts
+ * there; it grows as the realtime group does and never shrinks while it runs.
+ * anira_context_create refuses both groups ANIRA_THREADS_SHARED (ANIRA_ERROR_CONFIG).
  * @param config The config.
  * @param count The normal threads anira starts: a count, ANIRA_THREADS_AUTO (the default: half
  *        the hardware threads natively, at least one; ANIRA_THREADS_SHARED on

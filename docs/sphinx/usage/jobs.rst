@@ -282,11 +282,9 @@ jobs are cancelled at chunk boundaries only, never at admission. Without a contr
 nothing is measured. The pass needs a thread inside its loop that takes the handler's class of
 work (``ANIRA_ERROR_INVALID_STATE`` at once without one), and on WebAssembly ``await
 context.ready()`` first, as every measuring prepare does; it waits as long as an inference
-takes, with no time limit. On the web ``ready()`` awaits the Workers of the group that runs
-REALTIME work: a NORMAL handler's pass on normal Workers of their own finds them outside their
-loops at its first prepare, and fails, and no promise awaits those Workers yet. On the web, give a
-handler with a contract deadline the REALTIME class, or create its context with the normal threads
-``ANIRA_THREADS_SHARED``. A thread that dies inside an inference of the pass (an engine's trap on
+takes, with no time limit. On the web every thread group with threads of its own starts with the
+context, a normal group of its own (a ``normalThreads`` count) included, and ``ready()`` awaits
+its Workers: a NORMAL handler's pass on them finds them in their loops. A thread that dies inside an inference of the pass (an engine's trap on
 the web) leaves the prepare waiting for it: the pass has no time limit.
 
 ``add_variant`` on a handler prepared with a contract deadline measures the new plans the same

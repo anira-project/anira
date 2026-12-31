@@ -4831,7 +4831,8 @@ void prepare_async_handler(anira_handler& handler, const anira_contract& contrac
                                                      parallel,
                                                      max_tickets,
                                                      handler.m_next_ticket_generation,
-                                                     &handler));
+                                                     &handler,
+                                                     &handler.m_end_word));
     const anira::scheduler::JobForm& jobs = session.jobs().form();
 
     // The session's prepare: the pool of parallel chunks with storage at the effective maxima,

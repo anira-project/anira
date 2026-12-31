@@ -1,5 +1,6 @@
 // The Async contract's ticket entries of anira/abi/ticket.h (see ticket.h): submit, the ticket
-// accessors, cancel, close, the job counts and anira's own tensors.
+// accessors, cancel, close, the job counts and anira's own tensors; on WebAssembly the handler's
+// end word of anira/anira_em.h, the page's wake.
 #include "ticket.h"
 
 #include <anira/abi/config.h>
@@ -11,6 +12,7 @@
 #include <anira/abi/status.h>
 #include <anira/abi/tensor.h>
 #include <anira/abi/ticket.h>
+#include <anira/anira_em.h>  // IWYU pragma: keep (anira_em_handler_end_word, on WebAssembly)
 
 #include <algorithm>
 #include <array>
@@ -2244,3 +2246,17 @@ anira_status ANIRA_CALL anira_handler_free_tensor(anira_handler* handler,
     *tensor = anira_tensor{};
     return ANIRA_OK;
 } catch (...) { return anira::capi::translate_exception(nullptr, __func__); }
+
+#if defined(__EMSCRIPTEN__)
+const uint32_t* ANIRA_CALL anira_em_handler_end_word(const anira_handler* handler)
+    ANIRA_NOEXCEPT ANIRA_NONBLOCKING {
+    if (handler == nullptr) { return nullptr; }
+    // The atomic's object representation is its uint32_t: the address JavaScript's
+    // Atomics.waitAsync indexes, and memory.atomic.notify's (JobTable::signal_end).
+    static_assert(sizeof(std::atomic<uint32_t>) == sizeof(uint32_t) &&
+                      std::atomic<uint32_t>::is_always_lock_free,
+                  "the end word is a plain 32-bit word in the shared memory");
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast) the word's address for JS
+    return reinterpret_cast<const uint32_t*>(&handler->m_end_word);
+}
+#endif

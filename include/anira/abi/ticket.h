@@ -890,7 +890,9 @@ ANIRA_API anira_status ANIRA_CALL anira_handler_job_counts(const anira_handler* 
  * (unless the processor fills before_inference, which stages every input). The handler
  * keeps it until anira_handler_free_tensor, the next prepare or the handler's destroy,
  * which free what is left (anira never calls a tensor's release: the descriptor's is
- * empty).
+ * empty). Only this handler's jobs carry it: its prepare and its destroy free it without
+ * waiting for another handler's jobs, which anira_handler_submit does not check (the web
+ * package's submit refuses another handler's tensor).
  * @param handler A handler prepared under an Async contract.
  * @param slot The input slot: a Buffer, a Static or a Streamed tensor.
  * @param domain Where the memory lives: ANIRA_DOMAIN_HOST in this pre-release.

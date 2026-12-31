@@ -167,8 +167,8 @@ export type HardContractOptions = {
  * The fields of an Async contract, the web's `anira::Async`: what `ContractHandle.async` sets and
  * what a handle's `async()` reads back, the same fields (camelCase) and the same defaults, with
  * the deadline in milliseconds (`std::chrono` on the C++ side). Jobs without a real-time
- * deadline, the offline posture; a handler prepares under one, whose jobs the TypeScript layer
- * does not submit yet in this pre-release (the C entries do).
+ * deadline, the offline posture; a handler prepared under one takes jobs
+ * (`InferenceHandler.submit`).
  */
 export type AsyncContractOptions = {
   /**
