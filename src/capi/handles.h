@@ -248,6 +248,12 @@ constexpr bool valid_async_window_max(int64_t window_max) noexcept {
            window_max == ANIRA_UNBOUNDED;
 }
 
+/// The host_block_max rule of anira_contract_async_set_host_block_max, shared by the C setter
+/// and the JSON loader: a count of anchor elements up to k_max_async_window_max, 0 for none.
+constexpr bool valid_async_host_block_max(int64_t host_block_max) noexcept {
+    return host_block_max >= 0 && host_block_max <= k_max_async_window_max;
+}
+
 /// What a prepare resolves a contract's driver_ratio to under the execution it resolved, the
 /// value its snapshot holds: an explicit share as it is; ANIRA_DRIVER_RATIO_AUTO 0 under worker
 /// execution, where the ordinary entries then wait for nothing, and 0.5 under inline and hybrid
@@ -366,6 +372,9 @@ struct AsyncContract {
     /// The host's limit on one inference, in anchor elements (anira_contract_async_set_window_max,
     /// the JSON key "window_max"): > 0, or ANIRA_UNBOUNDED for none.
     int64_t m_window_max = ANIRA_UNBOUNDED;
+    /// The host's block maximum, the longest continued job, in anchor elements
+    /// (anira_contract_async_set_host_block_max, the JSON key "host_block_max"): 0 for none.
+    int64_t m_host_block_max = 0;
 };
 
 }  // namespace anira::capi
@@ -517,7 +526,8 @@ struct BorrowedExt {
 
 struct anira_job_options {
     std::vector<int64_t> m_head_trim;
-    bool m_tail_flush = true;
+    /// set_tail_flush; unset, the job's stream decides: a NEW job flushes, a CONTINUE one not.
+    std::optional<bool> m_tail_flush;
     anira_pad_policy m_pad = ANIRA_PAD_REJECT;
     anira_job_stream m_stream = ANIRA_JOB_STREAM_NEW;
     /// The wake of the end of every job submitted with these options (set_on_end).

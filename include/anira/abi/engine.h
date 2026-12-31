@@ -241,11 +241,20 @@ typedef struct anira_engine_ctx {
     /**
      * Per-call flags: ANIRA_ENGINE_CALL_OWN_EXECUTOR for a call on the handler's own executor
      * (ANIRA_PREPARE_OWN_EXECUTOR at its prepare: it runs on what that handler's prepare built,
-     * no shared slot was claimed, instance is 0); no other bit is defined in this pre-release
-     * (the warm-up pass's calls at prepare are ordinary calls).
+     * no shared slot was claimed, instance is 0); ANIRA_ENGINE_CALL_DISCONTINUITY where a break
+     * comes ahead of the chunk (D32); no other bit is defined in this pre-release (the warm-up
+     * pass's calls at prepare are ordinary calls, without the bit). Test each bit with &: a
+     * call may carry both.
      */
     uint32_t flags;
-    uint32_t reserved0;  /**< 0. */
+    /**
+     * The chunk's index in its stream (D32), modulo 2^32: under a Hard contract the chunks the
+     * session formed since its prepare or its last reset, its warm-up's excepted (0 there);
+     * under an Async one the job's window in its stream (anira_ticket_info.sequence plus the
+     * window's index in the job; a NEW job is a stream of its own). A break ahead of the chunk
+     * is ANIRA_ENGINE_CALL_DISCONTINUITY in flags.
+     */
+    uint32_t sequence;
     uint32_t reserved1;  /**< 0. */
     /**
      * num_inputs descriptors in slot order, State inputs included, over the memory the engine

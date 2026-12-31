@@ -760,7 +760,8 @@ anira a whole job and collects it by its ticket. A job of a model without a Stre
 inference: its tensors are Buffer tensors (the whole tensor of the inference, a token sequence, an
 image, a clip), Static and State ones. A job of a model with a Streamed tensor is a whole stretch
 of the stream, an audio file through a streaming effect, cut into windows
-(:ref:`usage-async-windows`). What a job is, what its tensors are, and how a host learns that one
+(:ref:`usage-async-windows`), or a part of the handler's stream that a continued job feeds
+(:ref:`usage-async-continued`). What a job is, what its tensors are, and how a host learns that one
 ended and closes its ticket is the jobs guide's (:doc:`jobs`); this section is the contract.
 
 .. code-block:: cpp
@@ -775,50 +776,6 @@ no window in flight (queued, or a Streamed job between two of its windows)
 too, their wakes before the call returns), and drops the ticket table: the tickets do not outlive
 the session (:ref:`usage-jobs`).
 
-.. _usage-async-windows:
-
-Streamed jobs: windows
-~~~~~~~~~~~~~~~~~~~~~~
-
-A job of a model with a Streamed tensor is a complete stretch of its stream: zero history before
-its first element, zeros past its last. Every Streamed input is the stretch (never empty), every
-Streamed output its destination or the empty tensor, each the anchor's extent by its time ratio,
-rounded up (an analyser's output of one element per hop holds one per hop the job starts, the last
-over the stream's tail and the zeros past it); a generator's anchor is its Streamed output, whose
-destination sets the job's extent, and an analyser's Static output holds its last window's value. A
-Buffer tensor beside a Streamed anchor is anira's, as a Static one: fed whole to every window, an
-output taken from the last. anira cuts the stretch into windows:
-
-- Every window but the last advances the anchor by the **largest legal hop** whose window (the hop
-  plus the anchor's overlap) fits the effective maximum: the spec's window on its quantum's grid,
-  capped by the contract's ``window_max``. The last window takes the next legal hop at or above what
-  is left, the stream's zeros behind it. A fixed window cuts every job at its hop.
-- A job whose stream fits one such window runs **in one shot**, at the next legal hop at or above
-  it. The job option ``pad`` decides on the job's extent: one that is no legal hop is refused under
-  ``ANIRA_PAD_REJECT`` (the default) and padded with zeros under ``ANIRA_PAD_ZEROS``. The tail
-  flush's zeros never make a job of a legal extent illegal.
-- **Head trim** (``anira_job_options_set_head_trim``): a Streamed output's destination holds its
-  stream from the trim on; -1 drops the output's own latency (its spec's), so the output is aligned
-  with the input. **Tail flush** (``anira_job_options_set_tail_flush``, on by default) runs the
-  stream past the job's end until every trimmed destination is complete; without it a trimmed
-  destination's tail is zeros, and a trim past the job's stream is refused. No trim and no flush
-  give the raw stream, which a Hard handler of the same model delivers after its buffering latency.
-- The windows of a job run in order: up to ``parallel`` at once for a stateless model, one at a time
-  for a stateful one. ``anira_ticket_info`` counts them (``chunks``), those that ran
-  (``chunks_done``) and the done prefix (``chunks_in_order``: the destination is final up to it). A
-  cancel stops a job at its next window; the windows before it are written.
-
-Each window is a **view** of the job's memory: in place where the plan binds the slot in place, the
-tensor is packed, the window lies inside the job (an output's hop inside its destination, past the
-trim, without an output overlap) and starts on the plan's boundary, and the window is one run of the
-memory (``[1, T]``, an interleaved ``[T, C]``); otherwise staged, and counted per window. The first
-window of an input with an overlap is staged (its history is zeros), and so is every window of a
-planar or a channel-major ``[C, T]`` tensor. Under an unbounded ``window_max`` every job is one window
-bound in place (pass-through: no overlap, no latency, no flush, no padding, no trim), and under the
-edge cost ``ANIRA_EDGE_ZERO_COPY`` a job with a window that would be staged is refused at submit (and
-a model whose every job would stage one at prepare: an input with an overlap). A processor's
-``pre_process`` and ``post_process`` run under an Async contract too, on the inference thread, and
-read the views (:ref:`usage-processing-async`).
 
 .. code-block:: cpp
 
@@ -863,6 +820,18 @@ read the views (:ref:`usage-processing-async`).
   10-minute file through a model with a 1 s cap runs as windows of at most 1 s); a Buffer job above
   it is refused. A limit of 0 or below, or above the bound, is ``ANIRA_ERROR_INVALID_ARGUMENT``
   (``ANIRA_ERROR_JSON`` in a contract file).
+- **Host block max** (``host_block_max``; C ``anira_contract_async_set_host_block_max`` /
+  ``anira_contract_async_host_block_max``; ``"host_block_max"``): the longest continued job the
+  host feeds its stream with, in anchor elements, from 1 to 2^53 - 1, which the stream's ring
+  holds beside ``2 * parallel + 2`` of the anchor's largest hops (:ref:`usage-async-continued`).
+  ``std::nullopt``, the default, declares none (the C value 0, a key left out in a file): a
+  continued job then holds up to ``2 * parallel + 1`` hops. The C setter refuses a negative value
+  and one above 2^53 - 1 (``ANIRA_ERROR_INVALID_ARGUMENT``); C++ and TypeScript refuse a value not
+  above 0 as well (none has one spelling there), and a file refuses 0 too (none is the key
+  left out there), each with ``ANIRA_ERROR_JSON``.
+  Prepare refuses one where the handler has no ring to size (no Streamed input anchor, an
+  unbounded effective window, the edge cost ``ANIRA_EDGE_ZERO_COPY``) and one at which the ring
+  passes the address space (``ANIRA_ERROR_CONFIG``).
 - **Edge cost** (``edge_cost``), as above.
 
 ``parallel``, ``max_tickets`` and the late policy are one C call,
@@ -873,5 +842,6 @@ the aggregate, a loaded contract file's alike (the deadline rounded to the nanos
 one and an unbounded ``window_max`` as ``std::nullopt``), and minting it gives an equal contract; a
 Hard handle throws ``ANIRA_ERROR_WRONG_CONTRACT``, as the Async getters answer on a Hard contract.
 On the web ``ContractHandle.async(anira, {deadlineMs, onLate, parallel, maxTickets, windowMax,
-edgeCost})`` builds one (``asyncWindowMax`` patches the limit, ``undefined`` restoring none) and
-``contract.async()`` reads it back into those options.
+hostBlockMax, edgeCost})`` builds one (``asyncWindowMax`` patches the limit and
+``asyncHostBlockMax`` the block maximum, ``undefined`` restoring none) and ``contract.async()``
+reads it back into those options.

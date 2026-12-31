@@ -234,7 +234,14 @@ naming the engine (``the engine 'com.example.myengine' refused load: it returned
        handler's own that its ``prepare`` built (``ANIRA_PREPARE_OWN_EXECUTOR``; every call of an
        inline handler, and every call a hybrid handler's driver thread runs); the two kinds of one
        handler run at once under hybrid execution, the driver thread's own call beside the
-       inference threads' shared ones of the same call. It may block, never allocate per call; on
+       inference threads' shared ones of the same call. The context's ``sequence`` is the chunk's
+       index in its stream, and ``ANIRA_ENGINE_CALL_DISCONTINUITY`` in its ``flags`` marks a
+       break ahead of it, chunks of its stream that did not run (hops a Hard session dropped
+       under overload, a Hard chunk completed as zeros, the windows of a continued Async job that
+       was cancelled or failed, :ref:`usage-async-continued`): an engine that keeps state across
+       calls may start it over there. The declared State pairs carry on across a break as the
+       chunks that ran left them; the bit is the cue for what the engine keeps itself.
+       It may block, never allocate per call; on
        the driver thread its time is the host's callback's. A control entry of the handler called
        from inside it is refused, wherever it runs (``prepare``, ``add_variant``,
        ``remove_variant``: ``ANIRA_ERROR_INVALID_STATE``; ``destroy`` does nothing).

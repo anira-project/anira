@@ -31,6 +31,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <mutex>
 #include <ratio>
 #include <span>
 #include <string>
@@ -62,6 +63,8 @@ using anira::TensorSpec;
 struct WindowLog {
     static constexpr size_t k_capacity = 4096;
     std::array<int64_t, k_capacity> m_extents{};
+    /// Each logged chunk's continuity (anira_processor_continuity in post_process).
+    std::array<std::pair<uint32_t, bool>, k_capacity> m_continuity{};
     std::atomic<size_t> m_count{0};
     /// The Time extent of input slot 0's template in the processor's prepare record.
     int64_t m_template = 0;
@@ -69,11 +72,23 @@ struct WindowLog {
     /// reset), and whether it did.
     anira_handler* m_reset = nullptr;
     bool m_reset_done = false;
+    /// A Moves::FailOnce processor: the pre_process call that fails (its index since the
+    /// prepare; none below 0), the calls so far, and the continuity the first reset calls read
+    /// (a fixed array: the reset is real-time). Plain fields: an inline handler runs every phase
+    /// on the calling thread.
+    int m_fail_pre_at = -1;
+    int m_pre_calls = 0;
+    std::array<std::pair<uint32_t, bool>, 4> m_reset_continuity{};
+    size_t m_resets = 0;
 
     void clear() noexcept { m_count.store(0, std::memory_order_relaxed); }
     std::vector<int64_t> extents() const {
         const size_t count = std::min(m_count.load(std::memory_order_acquire), k_capacity);
         return {m_extents.begin(), m_extents.begin() + static_cast<std::ptrdiff_t>(count)};
+    }
+    std::vector<std::pair<uint32_t, bool>> continuity() const {
+        const size_t count = std::min(m_count.load(std::memory_order_acquire), k_capacity);
+        return {m_continuity.begin(), m_continuity.begin() + static_cast<std::ptrdiff_t>(count)};
     }
 };
 
@@ -85,8 +100,16 @@ anira_status ANIRA_CALL log_window(const anira_processor_ctx* ctx,
     if (anira_processor_output_tensor(ctx, 0, &tensor) != ANIRA_OK || tensor.ndim == 0) {
         return ANIRA_ERROR_INTERNAL;
     }
+    uint32_t sequence = 0;
+    anira_bool discontinuity = 0;
+    if (anira_processor_continuity(ctx, &sequence, &discontinuity) != ANIRA_OK) {
+        return ANIRA_ERROR_INTERNAL;
+    }
     const size_t index = log.m_count.load(std::memory_order_relaxed);
-    if (index < WindowLog::k_capacity) { log.m_extents[index] = tensor.shape[tensor.ndim - 1]; }
+    if (index < WindowLog::k_capacity) {
+        log.m_extents[index] = tensor.shape[tensor.ndim - 1];
+        log.m_continuity[index] = {sequence, discontinuity != 0U};
+    }
     log.m_count.store(index + 1, std::memory_order_release);
     return ANIRA_OK;
 }
@@ -104,7 +127,7 @@ anira_status ANIRA_CALL log_template(const anira_prepare_info* info,
 /// How a processor moves the rings: the default bodies, its own phases at the chunk's hop (the
 /// model tensor's Time extent, D22), its own phases at a fixed hop of 64, or the default bodies
 /// behind a reset of the stream from the first pre_process (anira_handler_reset, legal there).
-enum class Moves { Default, ChunksHop, FixedHop, ResetOnce };
+enum class Moves { Default, ChunksHop, FixedHop, ResetOnce, FailOnce };
 
 constexpr size_t k_fixed_hop = 64;
 
@@ -151,6 +174,29 @@ anira_status ANIRA_CALL pre_reset_once(const anira_processor_ctx* ctx,
 anira_status ANIRA_CALL post_fixed_hop(const anira_processor_ctx* ctx, void*, void*) noexcept {
     return move_slot_zero(ctx, false, true);
 }
+/// The default pre_process, which fails at the call m_fail_pre_at names (behind its pop of the
+/// input, so the stream stays aligned): the chunk completes as zeros.
+anira_status ANIRA_CALL pre_fail_once(const anira_processor_ctx* ctx,
+                                      void* /*prepared*/,
+                                      void* user_data) noexcept {
+    auto& log = *static_cast<WindowLog*>(user_data);
+    const anira_status status = anira_processor_default_pre_process(ctx);
+    const bool fails = log.m_pre_calls++ == log.m_fail_pre_at;
+    return status == ANIRA_OK && fails ? ANIRA_ERROR_INTERNAL : status;
+}
+/// The reset of a Moves::FailOnce processor: what anira_processor_continuity reads there.
+void ANIRA_CALL reset_logs_continuity(const anira_processor_ctx* ctx,
+                                      void* /*prepared*/,
+                                      void* user_data) noexcept {
+    auto& log = *static_cast<WindowLog*>(user_data);
+    uint32_t sequence = 7;
+    anira_bool discontinuity = 1;
+    if (anira_processor_continuity(ctx, &sequence, &discontinuity) == ANIRA_OK &&
+        log.m_resets < log.m_reset_continuity.size()) {
+        log.m_reset_continuity.at(log.m_resets) = {sequence, discontinuity != 0U};
+    }
+    ++log.m_resets;
+}
 
 /// A processor, promised real-time in every phase it fills (inline runs them on the driver
 /// thread), that logs every inference's Time extent and its prepare record's template into `log`,
@@ -170,6 +216,10 @@ anira_processor_desc window_logger(WindowLog& log, Moves moves = Moves::Default)
         desc.post_process = &post_fixed_hop;
     } else if (moves == Moves::ResetOnce) {
         desc.pre_process = &pre_reset_once;
+    } else if (moves == Moves::FailOnce) {
+        desc.pre_process = &pre_fail_once;
+        desc.reset = &reset_logs_continuity;
+        desc.realtime_phases |= ANIRA_PHASE_BIT(ANIRA_PHASE_RESET);
     }
     desc.user_data = &log;
     return desc;
@@ -277,10 +327,20 @@ void wait_at_gate() noexcept {
 }
 
 /// The gated engine: the pass-through, or the ones engine of a generator, behind g_gate_open.
+/// Each gated call's continuity words (anira_engine_ctx::sequence, its
+/// ANIRA_ENGINE_CALL_DISCONTINUITY bit), in the order the calls ran.
+std::mutex g_continuity_mutex;
+std::vector<std::pair<uint32_t, bool>> g_continuity;
+
 anira_status ANIRA_CALL gated_process(const anira_engine_ctx* ctx,
                                       void* /*prepared*/,
                                       void* user_data) noexcept {
     wait_at_gate();
+    {
+        const std::scoped_lock lock(g_continuity_mutex);
+        g_continuity.emplace_back(ctx->sequence,
+                                  (ctx->flags & ANIRA_ENGINE_CALL_DISCONTINUITY) != 0U);
+    }
     return user_data != nullptr ? ones_process(ctx, nullptr, nullptr)
                                 : anira_test::passthrough(*ctx);
 }
@@ -787,6 +847,11 @@ TEST(AbiCallWindows, ADropUnderOverloadKeepsTheStreamAligned) {
                     engine);
             ASSERT_NO_FATAL_FAILURE(rig.prepare(
                 range_contract(1.0, 512.0, anira_test::k_rate, ANIRA_EXECUTION_WORKER, 0.1)));
+            {
+                // The warm-up's calls run on no stream.
+                const std::scoped_lock lock(g_continuity_mutex);
+                g_continuity.clear();
+            }
             anira_handler* h = rig.m_handler.m_handler;
             // Enough calls of two windows each to run out of the session's chunks, whatever the
             // latency over sequences of blocks (#330) sized them for.
@@ -812,9 +877,78 @@ TEST(AbiCallWindows, ADropUnderOverloadKeepsTheStreamAligned) {
                 ASSERT_EQ(output[n], generator ? 1.0F : input_sample(n - latency))
                     << "output sample " << n << ": back at the latency";
             }
+            // The chunks' continuity (D32): their sequences count every chunk formed, 0 on,
+            // dropped hops being none, and a break (the drop) comes ahead of at least one of them.
+            const std::scoped_lock lock(g_continuity_mutex);
+            std::vector<uint32_t> sequences;
+            size_t breaks = 0;
+            for (const auto& [sequence, discontinuity] : g_continuity) {
+                sequences.push_back(sequence);
+                breaks += discontinuity ? 1U : 0U;
+            }
+            std::ranges::sort(sequences);
+            for (size_t k = 0; k < sequences.size(); ++k) {
+                ASSERT_EQ(sequences[k], k) << "the chunks' sequence";
+            }
+            EXPECT_GE(breaks, 1U) << "a break ahead of the chunk after the dropped hops";
+            // The processor sees the same in its post_process: each chunk's index once, the break.
+            std::vector<uint32_t> seen;
+            size_t seen_breaks = 0;
+            for (const auto& [sequence, discontinuity] : rig.m_log.continuity()) {
+                seen.push_back(sequence);
+                seen_breaks += discontinuity ? 1U : 0U;
+            }
+            std::ranges::sort(seen);
+            EXPECT_TRUE(std::ranges::adjacent_find(seen) == seen.end()) << "each chunk once";
+            EXPECT_GE(seen_breaks, 1U) << "the processor sees the break";
         }
         anira_custom_engine_destroy(engine);
     }
+}
+
+// The continuity of a Hard stream's chunks, inline (every chunk runs inside its call, so each step
+// is exact): the chunks count from 0, one each; a chunk whose pre_process fails completes as zeros
+// without an inference, and the next one carries the break, its sequence counting on (the failed
+// one was a chunk); a reset starts the count over at 0, and the processor's reset call, which
+// runs on no chunk, reads 0 and no break. Every block is a legal window: one chunk per call.
+TEST(AbiCallWindows, AHardChunkBehindAFailedPreProcessCarriesTheBreak) {
+    const Legal legal{.m_first = 1, .m_step = 1, .m_last = 4096};
+    anira_custom_engine* engine = make_engine(Body::PassThrough);
+    {
+        Rig rig(custom_flexible_model(legal, 4096), custom_row(), engine, Moves::FailOnce);
+        ASSERT_NO_FATAL_FAILURE(
+            rig.prepare(range_contract(1.0, 512.0, 1000.0, ANIRA_EXECUTION_INLINE, 0.001)));
+        anira_handler* const h = rig.m_handler.m_handler;
+        rig.m_log.m_fail_pre_at = 3;
+        const auto calls = [h](size_t count) {
+            std::vector<float> block(64, 0.5F);
+            std::vector<float> out(64);
+            const std::array<int64_t, 2> extents{1, 64};
+            const Tensor source = Tensor::from_host(block.data(), ANIRA_DTYPE_F32, extents);
+            const Tensor sink = Tensor::from_host(out.data(), ANIRA_DTYPE_F32, extents);
+            for (size_t k = 0; k < count; ++k) {
+                size_t delivered = 0;
+                static_cast<void>(anira_handler_process(h, &source, 0, &sink, 0, &delivered));
+                EXPECT_EQ(delivered, 64U) << "call " << k;
+            }
+        };
+        calls(6);
+        using Seen = std::vector<std::pair<uint32_t, bool>>;
+        EXPECT_EQ(rig.m_log.continuity(),
+                  (Seen{{0, false}, {1, false}, {2, false}, {4, true}, {5, false}}))
+            << "chunk 3's pre_process failed: no inference, the break ahead of chunk 4";
+        anira_handler_reset(h);
+        rig.m_log.clear();
+        calls(3);
+        EXPECT_EQ(rig.m_log.continuity(), (Seen{{0, false}, {1, false}, {2, false}}))
+            << "a reset starts the count over";
+        ASSERT_EQ(rig.m_log.m_resets, 2U) << "the reset of the prepare's stream and of the reset's";
+        for (size_t k = 0; k < 2; ++k) {
+            EXPECT_EQ(rig.m_log.m_reset_continuity.at(k), std::make_pair(uint32_t{0}, false))
+                << "reset " << k;
+        }
+    }
+    anira_custom_engine_destroy(engine);
 }
 
 // A reset while chunks of the stream before it are still in flight: their structs keep the time

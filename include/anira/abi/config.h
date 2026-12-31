@@ -569,8 +569,8 @@ ANIRA_API anira_status ANIRA_CALL anira_contract_create_hard(double host_block_m
 
 /**
  * @brief Creates an Async contract: no deadline (the offline posture), FINISH on late, parallel
- * and max_tickets auto (0), no window_max (ANIRA_UNBOUNDED), no edge-cost limit
- * (ANIRA_EDGE_UNKNOWN).
+ * and max_tickets auto (0), no window_max (ANIRA_UNBOUNDED), no host_block_max (0), no
+ * edge-cost limit (ANIRA_EDGE_UNKNOWN).
  * @param out Receives the handle on success.
  * @param err Nullable.
  * @return ANIRA_OK, or ANIRA_ERROR_INVALID_ARGUMENT for a NULL out.
@@ -1074,6 +1074,37 @@ ANIRA_API anira_status ANIRA_CALL anira_contract_async_set_policy(anira_contract
  */
 ANIRA_API anira_status ANIRA_CALL anira_contract_async_set_window_max(anira_contract* contract,
                                                                       int64_t window_max) ANIRA_NOEXCEPT;
+
+/**
+ * @brief The host's block maximum under an Async contract (the contract file's "host_block_max"
+ * of the async object): the longest continued job (ANIRA_JOB_STREAM_CONTINUE) the host
+ * feeds its stream with, which the stream's ring holds beside what the windows in flight
+ * read. A handler whose model has a Streamed input anchor and a bounded effective window
+ * allocates the ring at prepare: 2 * parallel + 2 of the anchor's largest legal hops
+ * plus this maximum, the overlap, and one window more behind them (a mirror), by each
+ * Streamed input's time ratio, times its frame (the slot's other extents) and its
+ * element size. A continued job holds up to 2 * parallel + 1 of those hops plus this
+ * maximum; a longer one is refused at submit (ANIRA_ERROR_CONFIG). Without one (0) the
+ * ring holds the 2 * parallel + 2 hops alone, so a stateful model (parallel 1) takes
+ * continued jobs of up to 3 hops: declare the host's block when it is longer, an
+ * analyser fed audio callbacks of 1024 frames at a hop of 256 for one. Read at
+ * anira_handler_prepare, which refuses a block maximum where the handler has no ring to
+ * size (a model without a Streamed input anchor, an unbounded effective window, the edge
+ * cost ANIRA_EDGE_ZERO_COPY, under which no continued job runs) and one at which the
+ * ring would not fit the address space (ANIRA_ERROR_CONFIG, naming host_block_max). A
+ * refusal leaves the maximum as it was.
+ * @param contract An Async contract.
+ * @param host_block_max The longest continued job the host submits, in Time-axis elements of
+ *        the model's anchor tensor, from 1 to 9007199254740991 (2^53 - 1); 0
+ *        (the default) declares none.
+ * @return ANIRA_OK; ANIRA_ERROR_WRONG_CONTRACT on a Hard contract; ANIRA_ERROR_INVALID_ARGUMENT
+ *         for a NULL contract, or a host_block_max that is negative or above 9007199254740991.
+ * @par Thread contract
+ * [main-thread]
+ * @since ABI 0.5
+ */
+ANIRA_API anira_status ANIRA_CALL anira_contract_async_set_host_block_max(anira_contract* contract,
+                                                                          int64_t host_block_max) ANIRA_NOEXCEPT;
 
 /**
  * @brief The edge cost of the plans (section 7), plan validation, not scheduling: at
@@ -2190,8 +2221,10 @@ ANIRA_API anira_status ANIRA_CALL anira_job_options_create(anira_job_options** o
  * of another role changes nothing. Without a tail flush
  * (anira_job_options_set_tail_flush) the destination's tail past what the job's windows
  * wrote is zeros, and anira_handler_submit refuses a trim past the job's stream
- * (ANIRA_ERROR_CONFIG: it would drop every element the job makes). Default: no trim, the
- * raw stream (the model's own latency as leading elements).
+ * (ANIRA_ERROR_CONFIG: it would drop every element the job makes). A continued stream
+ * (ANIRA_JOB_STREAM_CONTINUE) takes the trims of its first job alone; its later jobs'
+ * trims change nothing. Default: no trim, the raw stream (the model's own latency as
+ * leading elements).
  * @param options The options.
  * @param count Number of trims: 0 for none, else one per output of the handler's model
  *        (anira_handler_submit refuses another count for a job with a Streamed tensor).
@@ -2215,9 +2248,12 @@ ANIRA_API anira_status ANIRA_CALL anira_job_options_set_head_trim(anira_job_opti
  * every trimmed destination is complete: with a trim of -1 the output input-aligned, the
  * model's latency flushed out. Off, the stream runs the job's own extent, and a trimmed
  * destination's tail past it is zeros. A trim of 0 (the default) flushes nothing either
- * way.
+ * way. Unset (the options' default), a NEW job flushes and a CONTINUE job does not: a
+ * continued stream's last job asks for the flush, which runs the stream's rest and the
+ * flush to their end, as a NEW job's windows run its stretch, and ends the stream
+ * (anira_handler_submit).
  * @param options The options.
- * @param tail_flush Default true.
+ * @param tail_flush Unset by default: a NEW job flushes, a CONTINUE job does not.
  * @return ANIRA_OK.
  * @par Thread contract
  * [main-thread]
@@ -2263,9 +2299,15 @@ ANIRA_API anira_status ANIRA_CALL anira_job_options_set_pad(anira_job_options* o
  * declared state (a stateless model) the choice changes nothing. A prepare starts the
  * stream over. A CONTINUE job whose plan differs from its stream's previous job's (a
  * selection changed between their submits) carries the declared state; the new plan's
- * engine starts its own state over. In this pre-release a stream carries the declared
- * state alone: a job's windows span its own stretch, with zero history before it, so no
- * window spans two jobs (anira_ticket_info.sequence and discontinuity stay 0).
+ * engine starts its own state over. A CONTINUE job of a model whose Streamed anchor is
+ * an input carries the Streamed history as well, its windows spanning jobs
+ * (anira_handler_submit: continued jobs); a NEW job, and a continued one that flushes
+ * its tail, ends that history, so the next continued job's windows start with zeros
+ * while its declared state carries on. anira_ticket_info.sequence counts a continued
+ * stream's windows; a continued job that ends cancelled or failed loses its windows'
+ * output while the stream goes on (its input the history of the windows behind it, the
+ * declared state as the windows that ran left it), and the job of the stream behind it
+ * reports anira_ticket_info.discontinuity.
  * @param options The options.
  * @param stream ANIRA_JOB_STREAM_NEW (default) or ANIRA_JOB_STREAM_CONTINUE.
  * @return ANIRA_OK, or ANIRA_ERROR_INVALID_ARGUMENT for a NULL options or an unknown value.
@@ -3053,6 +3095,19 @@ ANIRA_API anira_status ANIRA_CALL anira_contract_async_policy(const anira_contra
  */
 ANIRA_API anira_status ANIRA_CALL anira_contract_async_window_max(const anira_contract* contract,
                                                                   int64_t* window_max) ANIRA_NOEXCEPT;
+
+/**
+ * @brief The host's block maximum as anira_contract_async_set_host_block_max or the contract
+ * file's "host_block_max" stored it: 0 (none) when never set.
+ * @param contract An Async contract.
+ * @param host_block_max Receives the block maximum in anchor elements as stored; 0 for none.
+ * @return As anira_contract_async_deadline.
+ * @par Thread contract
+ * [main-thread]
+ * @since ABI 0.5
+ */
+ANIRA_API anira_status ANIRA_CALL anira_contract_async_host_block_max(const anira_contract* contract,
+                                                                      int64_t* host_block_max) ANIRA_NOEXCEPT;
 
 /**
  * @brief The edge cost anira_contract_set_edge_cost stored: the worst edge class a plan may
