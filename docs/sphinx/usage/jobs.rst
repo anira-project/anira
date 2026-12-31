@@ -305,8 +305,9 @@ context.ready()`` first, as every measuring prepare does; it waits as long as an
 takes, with no time limit. On the web ``ready()`` awaits the Workers of the group that runs
 REALTIME work: a NORMAL handler's pass on normal Workers of their own finds them outside their
 loops at its first prepare, and fails, and no promise awaits those Workers yet. On the web, give a
-handler with a contract deadline the REALTIME class, or the normal group
-``ANIRA_THREADS_SHARED``.
+handler with a contract deadline the REALTIME class, or create its context with the normal threads
+``ANIRA_THREADS_SHARED``. A thread that dies inside an inference of the pass (an engine's trap on
+the web) leaves the prepare waiting for it: the pass has no time limit.
 
 .. code-block:: cpp
 

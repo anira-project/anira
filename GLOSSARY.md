@@ -163,8 +163,8 @@ _Avoid_: due time, expiry
 **Admission**:
 Under `ANIRA_LATE_DROP`, the look when a thread is about to start a job's first window: a job whose
 plan has a figure is cancelled there when its **projected end**, now + figure × ⌈windows /
-parallel⌉, lies past its deadline, no window run. A plan without a figure (a dynamic one, or a contract without a deadline)
-is cancelled at chunk boundaries only.
+parallel⌉, lies past its deadline, no window run. A plan without a figure (a dynamic one, or a
+contract without a deadline) is cancelled at chunk boundaries only.
 _Avoid_: admission control at dispatch, pre-emptive drop
 
 **Figure**:
