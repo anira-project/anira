@@ -180,9 +180,9 @@ typedef struct anira_cuda_desc {
 
 /**
  * @brief The OpenGL block of a context config; GL is always borrowed. CALLER_THREAD: anira
- * touches GL only inside allocate_*, submit and bind_output, on the calling thread where
- * the user's context is current. SHARED_CONTEXT (additive): a second context of the same
- * share group that anira's worker makes current.
+ * touches GL only inside allocate_* and submit, on the calling thread where the user's
+ * context is current. SHARED_CONTEXT (additive): a second context of the same share
+ * group that anira's worker makes current.
  */
 typedef struct anira_gl_desc {
     uint32_t struct_size;  /**< sizeof(anira_gl_desc) of the caller's header. */
@@ -394,7 +394,7 @@ ANIRA_API anira_status ANIRA_CALL anira_tensor_spec_set_window(anira_tensor_spec
  * @return ANIRA_OK, or ANIRA_ERROR_INVALID_ARGUMENT for a NULL spec or a negative quantum.
  * @par Thread contract
  * [main-thread]
- * @since ABI 0.5
+ * @since ABI 0.6
  */
 ANIRA_API anira_status ANIRA_CALL anira_tensor_spec_set_window_quantum(anira_tensor_spec* spec,
                                                                        int64_t quantum) ANIRA_NOEXCEPT;
@@ -641,7 +641,7 @@ ANIRA_API anira_status ANIRA_CALL anira_contract_hard_set_host_blocks(anira_cont
  *         or negative; a refusal leaves the quantum as it was.
  * @par Thread contract
  * [main-thread]
- * @since ABI 0.5
+ * @since ABI 0.6
  */
 ANIRA_API anira_status ANIRA_CALL anira_contract_hard_set_host_block_quantum(anira_contract* contract,
                                                                              double host_block_quantum) ANIRA_NOEXCEPT;
@@ -1045,7 +1045,7 @@ ANIRA_API anira_status ANIRA_CALL anira_contract_async_set_deadline(anira_contra
  *         for a NULL contract or an on_late that anira_late_policy does not name.
  * @par Thread contract
  * [main-thread]
- * @since ABI 0.5
+ * @since ABI 0.1
  */
 ANIRA_API anira_status ANIRA_CALL anira_contract_async_set_policy(anira_contract* contract,
                                                                   anira_late_policy on_late,
@@ -1082,7 +1082,7 @@ ANIRA_API anira_status ANIRA_CALL anira_contract_async_set_policy(anira_contract
  *         above 9007199254740991.
  * @par Thread contract
  * [main-thread]
- * @since ABI 0.5
+ * @since ABI 0.6
  */
 ANIRA_API anira_status ANIRA_CALL anira_contract_async_set_window_max(anira_contract* contract,
                                                                       int64_t window_max) ANIRA_NOEXCEPT;
@@ -1113,7 +1113,7 @@ ANIRA_API anira_status ANIRA_CALL anira_contract_async_set_window_max(anira_cont
  *         for a NULL contract, or a host_block_max that is negative or above 9007199254740991.
  * @par Thread contract
  * [main-thread]
- * @since ABI 0.5
+ * @since ABI 0.6
  */
 ANIRA_API anira_status ANIRA_CALL anira_contract_async_set_host_block_max(anira_contract* contract,
                                                                           int64_t host_block_max) ANIRA_NOEXCEPT;
@@ -1177,7 +1177,7 @@ ANIRA_API anira_status ANIRA_CALL anira_contract_set_edge_cost(anira_contract* c
  *         priority outside 1 to 99, a nice value outside -20 to 19, anything but 0 under AUTO).
  * @par Thread contract
  * [main-thread]
- * @since ABI 0.5
+ * @since ABI 0.6
  */
 ANIRA_API anira_status ANIRA_CALL anira_contract_set_scheduling(anira_contract* contract,
                                                                 anira_scheduling policy,
@@ -1372,7 +1372,7 @@ ANIRA_API anira_status ANIRA_CALL anira_context_config_create(anira_context_conf
  * @return ANIRA_OK, or ANIRA_ERROR_INVALID_ARGUMENT for a NULL config.
  * @par Thread contract
  * [main-thread]
- * @since ABI 0.5
+ * @since ABI 0.6
  */
 ANIRA_API anira_status ANIRA_CALL anira_context_config_set_realtime_threads(anira_context_config* config,
                                                                             uint32_t count) ANIRA_NOEXCEPT;
@@ -1396,7 +1396,7 @@ ANIRA_API anira_status ANIRA_CALL anira_context_config_set_realtime_threads(anir
  *         strategy.
  * @par Thread contract
  * [main-thread]
- * @since ABI 0.5
+ * @since ABI 0.6
  */
 ANIRA_API anira_status ANIRA_CALL anira_context_config_set_realtime_idle_wait(anira_context_config* config,
                                                                               anira_wait_strategy wait) ANIRA_NOEXCEPT;
@@ -1419,7 +1419,7 @@ ANIRA_API anira_status ANIRA_CALL anira_context_config_set_realtime_idle_wait(an
  * @return ANIRA_OK, or ANIRA_ERROR_INVALID_ARGUMENT for a NULL config.
  * @par Thread contract
  * [main-thread]
- * @since ABI 0.5
+ * @since ABI 0.6
  */
 ANIRA_API anira_status ANIRA_CALL anira_context_config_set_normal_threads(anira_context_config* config,
                                                                           uint32_t count) ANIRA_NOEXCEPT;
@@ -1443,7 +1443,7 @@ ANIRA_API anira_status ANIRA_CALL anira_context_config_set_normal_threads(anira_
  *         strategy.
  * @par Thread contract
  * [main-thread]
- * @since ABI 0.5
+ * @since ABI 0.6
  */
 ANIRA_API anira_status ANIRA_CALL anira_context_config_set_normal_idle_wait(anira_context_config* config,
                                                                             anira_wait_strategy wait) ANIRA_NOEXCEPT;
@@ -1464,7 +1464,7 @@ ANIRA_API anira_status ANIRA_CALL anira_context_config_set_normal_idle_wait(anir
  *         the record's fields.
  * @par Thread contract
  * [main-thread]
- * @since ABI 0.5
+ * @since ABI 0.6
  */
 ANIRA_API anira_status ANIRA_CALL anira_context_config_set_realtime_thread_policy(anira_context_config* config,
                                                                                   const anira_thread_policy* policy) ANIRA_NOEXCEPT;
@@ -1482,7 +1482,7 @@ ANIRA_API anira_status ANIRA_CALL anira_context_config_set_realtime_thread_polic
  *         the record's fields.
  * @par Thread contract
  * [main-thread]
- * @since ABI 0.5
+ * @since ABI 0.6
  */
 ANIRA_API anira_status ANIRA_CALL anira_context_config_set_normal_thread_policy(anira_context_config* config,
                                                                                 const anira_thread_policy* policy) ANIRA_NOEXCEPT;
@@ -2208,17 +2208,18 @@ ANIRA_API anira_status ANIRA_CALL anira_model_config_set_ext_json(anira_model_co
 ANIRA_API void ANIRA_CALL anira_model_config_destroy(anira_model_config* config) ANIRA_NOEXCEPT;
 
 /**
- * @brief Creates job options with the defaults: no head trim, tail flush on, ANIRA_PAD_REJECT
- * for a job whose extent is no legal window, ANIRA_JOB_STREAM_NEW, no wake
- * (anira_job_options_set_on_end), no choice of the job's own plan (the handler's
- * selection). Build once, reuse across submits; never mutate concurrently with a submit
- * that reads it. A job's own variant or backend is an extension on them that
- * anira_handler_submit consumes itself (anira_ext_job_variant, anira_ext_job_backend).
- * An extension set on them (anira_job_options_set_ext, _set_ext_json) that nothing
- * consumes is no refusal of the submit: the submit hands out the ticket, and the job
- * ends ANIRA_TICKET_FAILED at its start, without an inference, on the inference thread
- * that would have run it (anira_handler_ticket_error: ANIRA_ERROR_EXTENSION_UNCONSUMED);
- * until then its ticket is pending, as every job's is.
+ * @brief Creates job options with the defaults: no head trim, the tail flush unset (a NEW job
+ * flushes, a CONTINUE job does not), ANIRA_PAD_REJECT for a job whose extent is no legal
+ * window, ANIRA_JOB_STREAM_NEW, no wake (anira_job_options_set_on_end), no choice of the
+ * job's own plan (the handler's selection). Build once, reuse across submits; never
+ * mutate concurrently with a submit that reads it. A job's own variant or backend is an
+ * extension on them that anira_handler_submit consumes itself (anira_ext_job_variant,
+ * anira_ext_job_backend). An extension set on them (anira_job_options_set_ext,
+ * _set_ext_json) that nothing consumes is no refusal of the submit: the submit hands out
+ * the ticket, and the job ends ANIRA_TICKET_FAILED at its start, without an inference,
+ * on the inference thread that would have run it (anira_handler_ticket_error:
+ * ANIRA_ERROR_EXTENSION_UNCONSUMED); until then its ticket is pending, as every job's
+ * is.
  * @param out Receives the handle on success.
  * @param err Nullable.
  * @return ANIRA_OK, or ANIRA_ERROR_INVALID_ARGUMENT for a NULL out.
@@ -2296,7 +2297,7 @@ ANIRA_API anira_status ANIRA_CALL anira_job_options_set_tail_flush(anira_job_opt
  * @return ANIRA_OK, or ANIRA_ERROR_INVALID_ARGUMENT for an unknown policy.
  * @par Thread contract
  * [main-thread]
- * @since ABI 0.5
+ * @since ABI 0.6
  */
 ANIRA_API anira_status ANIRA_CALL anira_job_options_set_pad(anira_job_options* options,
                                                             anira_pad_policy policy) ANIRA_NOEXCEPT;
@@ -2328,7 +2329,7 @@ ANIRA_API anira_status ANIRA_CALL anira_job_options_set_pad(anira_job_options* o
  * @return ANIRA_OK, or ANIRA_ERROR_INVALID_ARGUMENT for a NULL options or an unknown value.
  * @par Thread contract
  * [main-thread]
- * @since ABI 0.5
+ * @since ABI 0.6
  */
 ANIRA_API anira_status ANIRA_CALL anira_job_options_set_stream(anira_job_options* options,
                                                                anira_job_stream stream) ANIRA_NOEXCEPT;
@@ -2628,7 +2629,7 @@ ANIRA_API anira_status ANIRA_CALL anira_tensor_spec_window(const anira_tensor_sp
  * @return The quantum; 0 for a spec without one and for a NULL spec.
  * @par Thread contract
  * [main-thread]
- * @since ABI 0.5
+ * @since ABI 0.6
  */
 ANIRA_API int64_t ANIRA_CALL anira_tensor_spec_window_quantum(const anira_tensor_spec* spec)
                                                               ANIRA_NOEXCEPT;
@@ -2884,7 +2885,7 @@ ANIRA_API anira_status ANIRA_CALL anira_contract_hard_host_blocks(const anira_co
  * @return As anira_contract_hard_host_blocks.
  * @par Thread contract
  * [main-thread]
- * @since ABI 0.5
+ * @since ABI 0.6
  */
 ANIRA_API anira_status ANIRA_CALL anira_contract_hard_host_block_quantum(const anira_contract* contract,
                                                                          double* host_block_quantum) ANIRA_NOEXCEPT;
@@ -3075,7 +3076,7 @@ ANIRA_API anira_status ANIRA_CALL anira_contract_hard_execution(const anira_cont
  *         for a NULL contract or a NULL out-parameter.
  * @par Thread contract
  * [main-thread]
- * @since ABI 0.5
+ * @since ABI 0.6
  */
 ANIRA_API anira_status ANIRA_CALL anira_contract_async_deadline(const anira_contract* contract,
                                                                 double* deadline_ms) ANIRA_NOEXCEPT;
@@ -3091,7 +3092,7 @@ ANIRA_API anira_status ANIRA_CALL anira_contract_async_deadline(const anira_cont
  * @return As anira_contract_async_deadline.
  * @par Thread contract
  * [main-thread]
- * @since ABI 0.5
+ * @since ABI 0.6
  */
 ANIRA_API anira_status ANIRA_CALL anira_contract_async_policy(const anira_contract* contract,
                                                               anira_late_policy* on_late,
@@ -3106,7 +3107,7 @@ ANIRA_API anira_status ANIRA_CALL anira_contract_async_policy(const anira_contra
  * @return As anira_contract_async_deadline.
  * @par Thread contract
  * [main-thread]
- * @since ABI 0.5
+ * @since ABI 0.6
  */
 ANIRA_API anira_status ANIRA_CALL anira_contract_async_window_max(const anira_contract* contract,
                                                                   int64_t* window_max) ANIRA_NOEXCEPT;
@@ -3119,7 +3120,7 @@ ANIRA_API anira_status ANIRA_CALL anira_contract_async_window_max(const anira_co
  * @return As anira_contract_async_deadline.
  * @par Thread contract
  * [main-thread]
- * @since ABI 0.5
+ * @since ABI 0.6
  */
 ANIRA_API anira_status ANIRA_CALL anira_contract_async_host_block_max(const anira_contract* contract,
                                                                       int64_t* host_block_max) ANIRA_NOEXCEPT;
@@ -3146,7 +3147,7 @@ ANIRA_API anira_edge_class ANIRA_CALL anira_contract_edge_cost(const anira_contr
  * @return ANIRA_OK; ANIRA_ERROR_INVALID_ARGUMENT for a NULL contract or a NULL out-parameter.
  * @par Thread contract
  * [main-thread]
- * @since ABI 0.5
+ * @since ABI 0.6
  */
 ANIRA_API anira_status ANIRA_CALL anira_contract_scheduling(const anira_contract* contract,
                                                             anira_scheduling* policy,
@@ -3160,7 +3161,7 @@ ANIRA_API anira_status ANIRA_CALL anira_contract_scheduling(const anira_contract
  *         for NULL.
  * @par Thread contract
  * [main-thread]
- * @since ABI 0.5
+ * @since ABI 0.6
  */
 ANIRA_API uint32_t ANIRA_CALL anira_context_config_realtime_threads(const anira_context_config* config)
                                                                     ANIRA_NOEXCEPT;
@@ -3173,7 +3174,7 @@ ANIRA_API uint32_t ANIRA_CALL anira_context_config_realtime_threads(const anira_
  *         WebAssembly) when never set; ANIRA_WAIT_STRATEGY_FORCE32 for NULL.
  * @par Thread contract
  * [main-thread]
- * @since ABI 0.5
+ * @since ABI 0.6
  */
 ANIRA_API anira_wait_strategy ANIRA_CALL anira_context_config_realtime_idle_wait(const anira_context_config* config)
                                                                                  ANIRA_NOEXCEPT;
@@ -3186,7 +3187,7 @@ ANIRA_API anira_wait_strategy ANIRA_CALL anira_context_config_realtime_idle_wait
  *         for NULL.
  * @par Thread contract
  * [main-thread]
- * @since ABI 0.5
+ * @since ABI 0.6
  */
 ANIRA_API uint32_t ANIRA_CALL anira_context_config_normal_threads(const anira_context_config* config)
                                                                   ANIRA_NOEXCEPT;
@@ -3199,7 +3200,7 @@ ANIRA_API uint32_t ANIRA_CALL anira_context_config_normal_threads(const anira_co
  *         WebAssembly) when never set; ANIRA_WAIT_STRATEGY_FORCE32 for NULL.
  * @par Thread contract
  * [main-thread]
- * @since ABI 0.5
+ * @since ABI 0.6
  */
 ANIRA_API anira_wait_strategy ANIRA_CALL anira_context_config_normal_idle_wait(const anira_context_config* config)
                                                                                ANIRA_NOEXCEPT;
@@ -3215,7 +3216,7 @@ ANIRA_API anira_wait_strategy ANIRA_CALL anira_context_config_normal_idle_wait(c
  *         record's fields.
  * @par Thread contract
  * [main-thread]
- * @since ABI 0.5
+ * @since ABI 0.6
  */
 ANIRA_API anira_status ANIRA_CALL anira_context_config_realtime_thread_policy(const anira_context_config* config,
                                                                               anira_thread_policy* out) ANIRA_NOEXCEPT;
@@ -3230,7 +3231,7 @@ ANIRA_API anira_status ANIRA_CALL anira_context_config_realtime_thread_policy(co
  *         record's fields.
  * @par Thread contract
  * [main-thread]
- * @since ABI 0.5
+ * @since ABI 0.6
  */
 ANIRA_API anira_status ANIRA_CALL anira_context_config_normal_thread_policy(const anira_context_config* config,
                                                                             anira_thread_policy* out) ANIRA_NOEXCEPT;

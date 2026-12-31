@@ -14,7 +14,10 @@ import { engineContinuity, type ScopeEnv } from '../src/registry'
 test("an engine call's continuity reads the context's sequence and its break bit", () => {
   const buffer = new ArrayBuffer(256)
   const words = new Uint32Array(buffer)
-  const module = { HEAPU8: new Uint8Array(buffer), HEAPU32: words } as unknown as AbiModule
+  const module = {
+    HEAPU8: new Uint8Array(buffer),
+    HEAPU32: words,
+  } as unknown as AbiModule
   const env = { module } as unknown as ScopeEnv
   const ctx = 64
   const f = anira_engine_ctx.fields

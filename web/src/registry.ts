@@ -660,7 +660,8 @@ export const engineContinuity = (env: ScopeEnv, ctx: number): Continuity => {
   const words = heap(env.module).HEAPU32
   return {
     sequence: words[(ctx + f.sequence.offset) >>> 2],
-    discontinuity: (words[(ctx + f.flags.offset) >>> 2] & ANIRA_ENGINE_CALL_DISCONTINUITY) !== 0,
+    discontinuity:
+      (words[(ctx + f.flags.offset) >>> 2] & ANIRA_ENGINE_CALL_DISCONTINUITY) !== 0,
   }
 }
 

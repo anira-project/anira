@@ -64,13 +64,14 @@ struct InferenceOutcome {
 };
 
 /**
- * @brief Process-wide inference core: session registry, inference thread pool, the pool of
- * loaded models and the run list
+ * @brief Process-wide inference core: session registry, the two thread groups, the pool of
+ * loaded models and the run lists
  *
  * The core coordinates every inference session in a process (or, for a plugin, in the
- * binary that embeds anira): it owns the shared inference thread pool, pools the prepared
- * models (the adapters of src/engines) between sessions whose plans describe the same
- * model, and holds the run list (scheduler::RunList) whose chunks the inference threads take.
+ * binary that embeds anira): it owns the shared thread groups (the realtime and the normal
+ * inference threads), pools the prepared models (the adapters of src/engines) between sessions
+ * whose plans describe the same model, and holds the run lists (scheduler::RunLists: the
+ * REALTIME and the NORMAL list) whose chunks the inference threads take.
  *
  * @par Lifetime
  * The core is immortal: its state lives in one heap-allocated State that is created on
@@ -81,14 +82,14 @@ struct InferenceOutcome {
  * release_core_if_idle()); a plugin that is merely scanned (loaded and unloaded without
  * ever creating a session) allocates nothing.
  *
- * @par Thread pool lifetime
- * The inference threads exist exactly while sessions exist. This is a rule enforced by the
- * session registry, not a side effect of reference counting: create_session() builds the
- * pool (from the configuration in effect) when it registers the first session, and
- * release_session() stops and joins every pool thread — before it returns, inside the same
- * critical section — when it unregisters the last one. A plugin host may therefore unload
- * the plugin's shared library as soon as the last handler has been destroyed: no
- * thread of anira's is alive at that point.
+ * @par Thread group lifetime
+ * Natively, the inference threads exist exactly while sessions exist. This is a rule enforced
+ * by the session registry, not a side effect of reference counting: create_session() starts
+ * the group that runs a session's work (from the configuration in effect) when it registers
+ * the session, and release_session() stops and joins every inference thread — before it returns,
+ * inside the same critical section — when it unregisters the last one. A plugin host may therefore
+ * unload the plugin's shared library as soon as the last handler has been destroyed: no thread of
+ * anira's is alive at that point.
  *
  * A plugin destroys its handlers before its host unloads it, from its instance teardown or
  * its module-exit entry point, and never from its own static destructors, which run inside the
@@ -148,15 +149,15 @@ public:
      * from the requests (one plan per request, in order: a built-in or a registered engine's
      * loaded model is taken from the pool when an equal one exists there and loaded once
      * else, whether the session is stateful or not, with this session's prepared handle over
-     * it), and registers it. When this is the first session, the inference thread pool is
-     * built from the configuration in effect (its threads are started by prepare_session()).
-     * With a Hard half the session gets its Hard stream, sized for the pool's worst pickup
-     * when its inferences run on the inference threads; without one it is the
+     * it), and registers it. The thread group that runs the session's work is
+     * built or grown from the configuration in effect (its threads are started by
+     * prepare_session()). With a Hard half the session gets its Hard stream, sized for the pool's
+     * worst pickup when its inferences run on the inference threads; without one it is the
      * contract-neutral part alone, whose chunks the inference threads run
      * (SessionElement::execution_under).
      *
      * Registration is the last step: if anything before it throws (typically an engine
-     * that cannot load its model), the registry, the thread pool and the configuration are
+     * that cannot load its model), the registry, the thread groups and the configuration are
      * left exactly as they were and every loaded model this session acquired is released
      * again. Nothing leaks.
      *
@@ -209,7 +210,7 @@ public:
      * @brief Releases an inference session and its resources
      *
      * Drains the session's in-flight inferences, unregisters it and releases its prepared
-     * models. When this was the last session, the inference thread pool is stopped and
+     * models. When this was the last session, every inference thread is stopped and
      * joined before this function returns, in the same critical section as the
      * unregistration — after the last InferenceHandler is destroyed no anira thread exists.
      *
@@ -321,7 +322,7 @@ public:
     /** @} */
 
     /**
-     * @brief Stops and joins the inference thread pool, regardless of registered sessions
+     * @brief Stops and joins the inference threads, regardless of registered sessions
      *
      * Idempotent and cheap when there is nothing to do (in particular it never creates the
      * core: a binary that never created a session pays nothing). Registered sessions
@@ -623,8 +624,8 @@ public:
      *
      * Configures the specified session for the host blocks, budget and driver ratio of its
      * contract, with optional custom latency values. This method handles buffer allocation, latency
-     * calculation, and session state updates, and starts the inference thread pool if it is
-     * not running yet; a session on the driver thread (inline execution) joins no run list and
+     * calculation, and session state updates, and starts the thread group that runs its work if it
+     * is not running yet; a session on the driver thread (inline execution) joins no run list and
      * starts no inference thread. Every prepare of every session also
      * re-arms the process-wide latches of the scheduler's real-time sites (anira::RtSite; the only
      * place they are re-armed), logging one Warning per site with the count it suppressed since the
@@ -1331,7 +1332,7 @@ public:
 
 private:
     /**
-     * @brief The core's state: registry, thread pool, run list, processor pools
+     * @brief The core's state: registry, thread groups, run lists, processor pools
      *
      * Defined in Core.cpp. Allocated once on first use and never destroyed while the
      * library is loaded (see the class description); freed only by

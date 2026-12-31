@@ -332,7 +332,7 @@ typedef void (ANIRA_CALL* anira_job_end_fn)(anira_handler* handler,
  *         on WebAssembly for a non-NULL fn (NULL clears, and succeeds).
  * @par Thread contract
  * [main-thread]
- * @since ABI 0.5
+ * @since ABI 0.6
  */
 ANIRA_API anira_status ANIRA_CALL anira_job_options_set_on_end(anira_job_options* options,
                                                                anira_job_end_fn fn,
@@ -562,7 +562,7 @@ typedef struct anira_ext_job_backend {
  *         again).
  * @par Thread contract
  * [thread-safe] ANIRA_NONBLOCKING
- * @since ABI 0.5
+ * @since ABI 0.6
  */
 ANIRA_API anira_status ANIRA_CALL anira_handler_submit(anira_handler* handler,
                                                        const anira_tensor* inputs,
@@ -584,7 +584,7 @@ ANIRA_API anira_status ANIRA_CALL anira_handler_submit(anira_handler* handler,
  *         ANIRA_TICKET_INVALID, and a stale ticket (closed, its slot taken by a later job).
  * @par Thread contract
  * [thread-safe] [callback-safe] ANIRA_NONBLOCKING
- * @since ABI 0.5
+ * @since ABI 0.6
  */
 ANIRA_API anira_ticket_status ANIRA_CALL anira_handler_ticket_status(const anira_handler* handler,
                                                                      anira_ticket ticket) ANIRA_NOEXCEPT ANIRA_NONBLOCKING;
@@ -613,7 +613,7 @@ ANIRA_API anira_ticket_status ANIRA_CALL anira_handler_ticket_status(const anira
  *         timeout the parameter refuses, and a call from inside a chunk of the handler.
  * @par Thread contract
  * [thread-safe]
- * @since ABI 0.5
+ * @since ABI 0.6
  */
 ANIRA_API anira_ticket_status ANIRA_CALL anira_handler_ticket_wait(const anira_handler* handler,
                                                                    anira_ticket ticket,
@@ -633,7 +633,7 @@ ANIRA_API anira_ticket_status ANIRA_CALL anira_handler_ticket_wait(const anira_h
  *         stale ticket (nothing written).
  * @par Thread contract
  * [thread-safe] [callback-safe] ANIRA_NONBLOCKING
- * @since ABI 0.5
+ * @since ABI 0.6
  */
 ANIRA_API anira_status ANIRA_CALL anira_handler_ticket_info(const anira_handler* handler,
                                                             anira_ticket ticket,
@@ -670,7 +670,7 @@ ANIRA_API anira_status ANIRA_CALL anira_handler_ticket_info(const anira_handler*
  *         ANIRA_TICKET_INVALID and a stale ticket (out untouched).
  * @par Thread contract
  * [thread-safe] [callback-safe] ANIRA_NONBLOCKING
- * @since ABI 0.5
+ * @since ABI 0.6
  */
 ANIRA_API anira_status ANIRA_CALL anira_handler_ticket_error(const anira_handler* handler,
                                                              anira_ticket ticket,
@@ -686,7 +686,7 @@ ANIRA_API anira_status ANIRA_CALL anira_handler_ticket_error(const anira_handler
  *         ANIRA_TICKET_INVALID and a stale ticket.
  * @par Thread contract
  * [thread-safe] [callback-safe] ANIRA_NONBLOCKING
- * @since ABI 0.5
+ * @since ABI 0.6
  */
 ANIRA_API anira_status ANIRA_CALL anira_handler_ticket_user_data(const anira_handler* handler,
                                                                  anira_ticket ticket,
@@ -709,7 +709,7 @@ ANIRA_API anira_status ANIRA_CALL anira_handler_ticket_user_data(const anira_han
  *         ANIRA_TICKET_INVALID and a stale ticket.
  * @par Thread contract
  * [thread-safe] [callback-safe] ANIRA_NONBLOCKING
- * @since ABI 0.5
+ * @since ABI 0.6
  */
 ANIRA_API anira_status ANIRA_CALL anira_handler_ticket_input_released(const anira_handler* handler,
                                                                       anira_ticket ticket,
@@ -734,7 +734,7 @@ ANIRA_API anira_status ANIRA_CALL anira_handler_ticket_input_released(const anir
  *         stale ticket.
  * @par Thread contract
  * [thread-safe] [callback-safe] ANIRA_NONBLOCKING
- * @since ABI 0.5
+ * @since ABI 0.6
  */
 ANIRA_API anira_status ANIRA_CALL anira_handler_ticket_output_ready(const anira_handler* handler,
                                                                     anira_ticket ticket,
@@ -763,7 +763,7 @@ ANIRA_API anira_status ANIRA_CALL anira_handler_ticket_output_ready(const anira_
  *         stale ticket.
  * @par Thread contract
  * [thread-safe] [callback-safe] ANIRA_NONBLOCKING
- * @since ABI 0.5
+ * @since ABI 0.6
  */
 ANIRA_API anira_status ANIRA_CALL anira_handler_ticket_output_extent(const anira_handler* handler,
                                                                      anira_ticket ticket,
@@ -784,7 +784,7 @@ ANIRA_API anira_status ANIRA_CALL anira_handler_ticket_output_extent(const anira
  *         ANIRA_TICKET_INVALID and a stale ticket.
  * @par Thread contract
  * [thread-safe] [callback-safe] ANIRA_NONBLOCKING
- * @since ABI 0.5
+ * @since ABI 0.6
  */
 ANIRA_API anira_status ANIRA_CALL anira_handler_ticket_cancel(anira_handler* handler,
                                                               anira_ticket ticket) ANIRA_NOEXCEPT ANIRA_NONBLOCKING;
@@ -805,7 +805,7 @@ ANIRA_API anira_status ANIRA_CALL anira_handler_ticket_cancel(anira_handler* han
  *         ANIRA_TICKET_INVALID, a stale ticket and one closed before.
  * @par Thread contract
  * [thread-safe] [callback-safe] ANIRA_NONBLOCKING
- * @since ABI 0.5
+ * @since ABI 0.6
  */
 ANIRA_API anira_status ANIRA_CALL anira_handler_ticket_close(anira_handler* handler,
                                                              anira_ticket ticket) ANIRA_NOEXCEPT ANIRA_NONBLOCKING;
@@ -829,7 +829,7 @@ ANIRA_API anira_status ANIRA_CALL anira_handler_ticket_close(anira_handler* hand
  *         for a NULL handler or count; ANIRA_ERROR_NOT_PREPARED; ANIRA_ERROR_WRONG_CONTRACT.
  * @par Thread contract
  * [thread-safe] [callback-safe] ANIRA_NONBLOCKING
- * @since ABI 0.5
+ * @since ABI 0.6
  */
 ANIRA_API anira_status ANIRA_CALL anira_handler_ended(const anira_handler* handler,
                                                       anira_ticket* out,
@@ -863,7 +863,7 @@ ANIRA_API anira_status ANIRA_CALL anira_handler_ended(const anira_handler* handl
  *         handler.
  * @par Thread contract
  * [thread-safe]
- * @since ABI 0.5
+ * @since ABI 0.6
  */
 ANIRA_API anira_status ANIRA_CALL anira_handler_wait_ended(const anira_handler* handler,
                                                            double timeout_ms) ANIRA_NOEXCEPT;
@@ -879,7 +879,7 @@ ANIRA_API anira_status ANIRA_CALL anira_handler_wait_ended(const anira_handler* 
  *         ANIRA_ERROR_WRONG_CONTRACT.
  * @par Thread contract
  * [thread-safe] ANIRA_NONBLOCKING
- * @since ABI 0.5
+ * @since ABI 0.6
  */
 ANIRA_API anira_status ANIRA_CALL anira_handler_job_counts(const anira_handler* handler,
                                                            anira_job_counts* out) ANIRA_NOEXCEPT ANIRA_NONBLOCKING;
@@ -913,7 +913,7 @@ ANIRA_API anira_status ANIRA_CALL anira_handler_job_counts(const anira_handler* 
  *         sets; ANIRA_ERROR_OUT_OF_MEMORY.
  * @par Thread contract
  * [main-thread & prepared]
- * @since ABI 0.5
+ * @since ABI 0.6
  */
 ANIRA_API anira_status ANIRA_CALL anira_handler_allocate_input(anira_handler* handler,
                                                                uint32_t slot,
@@ -938,7 +938,7 @@ ANIRA_API anira_status ANIRA_CALL anira_handler_allocate_input(anira_handler* ha
  *         data-dependent output.
  * @par Thread contract
  * [main-thread & prepared]
- * @since ABI 0.5
+ * @since ABI 0.6
  */
 ANIRA_API anira_status ANIRA_CALL anira_handler_allocate_output(anira_handler* handler,
                                                                 uint32_t slot,
@@ -958,7 +958,7 @@ ANIRA_API anira_status ANIRA_CALL anira_handler_allocate_output(anira_handler* h
  *         ANIRA_ERROR_WRONG_CONTRACT.
  * @par Thread contract
  * [main-thread & prepared]
- * @since ABI 0.5
+ * @since ABI 0.6
  */
 ANIRA_API anira_status ANIRA_CALL anira_handler_free_tensor(anira_handler* handler,
                                                             anira_tensor* tensor) ANIRA_NOEXCEPT;

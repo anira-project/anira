@@ -3613,18 +3613,18 @@ export class AniraBindings {
   }
 
   /**
-   * Creates job options with the defaults: no head trim, tail flush on, ANIRA_PAD_REJECT
-   * for a job whose extent is no legal window, ANIRA_JOB_STREAM_NEW, no wake
-   * (anira_job_options_set_on_end), no choice of the job's own plan (the handler's
-   * selection). Build once, reuse across submits; never mutate concurrently with a submit
-   * that reads it. A job's own variant or backend is an extension on them that
-   * anira_handler_submit consumes itself (anira_ext_job_variant, anira_ext_job_backend).
-   * An extension set on them (anira_job_options_set_ext, _set_ext_json) that nothing
-   * consumes is no refusal of the submit: the submit hands out the ticket, and the job
-   * ends ANIRA_TICKET_FAILED at its start, without an inference, on the inference thread
-   * that would have run it (anira_handler_ticket_error:
-   * ANIRA_ERROR_EXTENSION_UNCONSUMED); until then its ticket is pending, as every job's
-   * is.
+   * Creates job options with the defaults: no head trim, the tail flush unset (a NEW job
+   * flushes, a CONTINUE job does not), ANIRA_PAD_REJECT for a job whose extent is no
+   * legal window, ANIRA_JOB_STREAM_NEW, no wake (anira_job_options_set_on_end), no choice
+   * of the job's own plan (the handler's selection). Build once, reuse across submits;
+   * never mutate concurrently with a submit that reads it. A job's own variant or backend
+   * is an extension on them that anira_handler_submit consumes itself
+   * (anira_ext_job_variant, anira_ext_job_backend). An extension set on them
+   * (anira_job_options_set_ext, _set_ext_json) that nothing consumes is no refusal of the
+   * submit: the submit hands out the ticket, and the job ends ANIRA_TICKET_FAILED at its
+   * start, without an inference, on the inference thread that would have run it
+   * (anira_handler_ticket_error: ANIRA_ERROR_EXTENSION_UNCONSUMED); until then its ticket
+   * is pending, as every job's is.
    *
    * @returns What the entry writes to out. A failed status throws an AniraError with the
    *   entry's message.
@@ -9725,17 +9725,20 @@ export class AniraBindings {
    * The handler's end word: a 32-bit counter in the module's shared memory that the
    * thread which ends one of the handler's jobs (an inference Worker, a thread that pumps
    * the inference with anira_inference_thread_execute, or the thread of a prepare or a
-   * destroy of the handler, which ends the queued jobs; anira_handler_ticket_cancel never
-   * ends one itself) increments, wrapping, behind the job's end, and then notifies every
-   * waiter on (memory.atomic.notify: wait-free, no message, legal on a Worker and in the
-   * worklet). A page waits on it with Atomics.waitAsync on the main thread, which may not
-   * block, and then reads anira_handler_ended: the word says that an end happened, never
-   * which, and an end that comes between a read of the word and the wait changes it, so a
-   * waiter that compares against the value it read before its look at anira_handler_ended
-   * loses none. The word belongs to the handler for its life, across its prepares; it
-   * starts at 0. Every end of a job moves it once, the ends of the queued jobs a prepare
-   * or a destroy cancels included (which get no on_end wake, anira_handler_prepare). The
-   * web package's end pump waits on it (InferenceHandler.submit, Ticket.done); natively
+   * destroy of the handler, which ends the queued jobs, or of an
+   * anira_handler_remove_variant that removes a job's variant, which ends such a job that
+   * has no window running (a running window's thread ends the job otherwise);
+   * anira_handler_ticket_cancel never ends one itself) increments, wrapping, behind the
+   * job's end, and then notifies every waiter on (memory.atomic.notify: wait-free, no
+   * message, legal on a Worker and in the worklet). A page waits on it with
+   * Atomics.waitAsync on the main thread, which may not block, and then reads
+   * anira_handler_ended: the word says that an end happened, never which, and an end that
+   * comes between a read of the word and the wait changes it, so a waiter that compares
+   * against the value it read before its look at anira_handler_ended loses none. The word
+   * belongs to the handler for its life, across its prepares; it starts at 0. Every end
+   * of a job moves it once, the ends of the queued jobs a prepare or a destroy cancels
+   * included (which get no on_end wake, anira_handler_prepare). The web package's end
+   * pump waits on it (InferenceHandler.submit, Ticket.done); natively
    * anira_handler_wait_ended is the wait, and this entry does not exist.
    *
    * @param handler The handler.

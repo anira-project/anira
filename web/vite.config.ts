@@ -48,7 +48,10 @@ function preserveUrls(): Plugin {
           'g'
         )
         if (needle.test(result)) {
-          result = result.replace(needle, `new URL(String('${sourcePath}'), import.meta.url)`)
+          result = result.replace(
+            needle,
+            `new URL(String('${sourcePath}'), import.meta.url)`
+          )
           modified = true
         }
       }
@@ -116,7 +119,10 @@ export default defineConfig({
         index: path.resolve(__dirname, 'src/index.ts'),
         scope: path.resolve(__dirname, 'src/scope.ts'),
         'worklet-scope': path.resolve(__dirname, 'src/worklet-scope.ts'),
-        'engines/onnxruntime-web': path.resolve(__dirname, 'src/engines/onnxruntime-web.ts'),
+        'engines/onnxruntime-web': path.resolve(
+          __dirname,
+          'src/engines/onnxruntime-web.ts'
+        ),
       },
       formats: ['es'],
     },

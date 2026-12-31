@@ -599,7 +599,7 @@ ANIRA_API anira_status ANIRA_CALL anira_processor_output_tensor(const anira_proc
  *         of anira_processor_input_tensor.
  * @par Thread contract
  * [inference-thread] [callback-safe] ANIRA_NONBLOCKING
- * @since ABI 0.5
+ * @since ABI 0.6
  */
 ANIRA_API anira_status ANIRA_CALL anira_processor_input_view(const anira_processor_ctx* ctx,
                                                              uint32_t slot,
@@ -638,7 +638,7 @@ ANIRA_API anira_status ANIRA_CALL anira_processor_input_view(const anira_process
  *         against num_outputs.
  * @par Thread contract
  * [inference-thread] [callback-safe] ANIRA_NONBLOCKING
- * @since ABI 0.5
+ * @since ABI 0.6
  */
 ANIRA_API anira_status ANIRA_CALL anira_processor_output_view(const anira_processor_ctx* ctx,
                                                               uint32_t slot,
@@ -670,7 +670,7 @@ ANIRA_API anira_status ANIRA_CALL anira_processor_output_view(const anira_proces
  *         NULL sequence or discontinuity (recorded).
  * @par Thread contract
  * [driver-thread | inference-thread] [callback-safe] ANIRA_NONBLOCKING
- * @since ABI 0.5
+ * @since ABI 0.6
  */
 ANIRA_API anira_status ANIRA_CALL anira_processor_continuity(const anira_processor_ctx* ctx,
                                                              uint32_t* sequence,

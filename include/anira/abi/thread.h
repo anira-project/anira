@@ -76,7 +76,7 @@ extern "C" {
  *         or with a bit beside ANIRA_THREAD_REALTIME and ANIRA_THREAD_NORMAL.
  * @par Thread contract
  * [main-thread]
- * @since ABI 0.5
+ * @since ABI 0.2
  */
 ANIRA_API anira_status ANIRA_CALL anira_inference_thread_create(anira_context* context,
                                                                 uint32_t classes,
@@ -222,7 +222,7 @@ ANIRA_API void ANIRA_CALL anira_inference_thread_destroy(anira_inference_thread*
  * @return The realtime threads' count.
  * @par Thread contract
  * [thread-safe]
- * @since ABI 0.5
+ * @since ABI 0.6
  */
 ANIRA_API uint32_t ANIRA_CALL anira_num_realtime_threads(void) ANIRA_NOEXCEPT;
 
@@ -236,7 +236,7 @@ ANIRA_API uint32_t ANIRA_CALL anira_num_realtime_threads(void) ANIRA_NOEXCEPT;
  * @return The normal threads' count.
  * @par Thread contract
  * [thread-safe]
- * @since ABI 0.5
+ * @since ABI 0.6
  */
 ANIRA_API uint32_t ANIRA_CALL anira_num_normal_threads(void) ANIRA_NOEXCEPT;
 

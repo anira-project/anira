@@ -448,7 +448,9 @@ ANIRA_API const char* ANIRA_CALL anira_em_inference_thread_boot_failure(void)
  * @brief The handler's end word: a 32-bit counter in the module's shared memory that the thread
  * which ends one of the handler's jobs (an inference Worker, a thread that pumps the
  * inference with anira_inference_thread_execute, or the thread of a prepare or a destroy
- * of the handler, which ends the queued jobs; anira_handler_ticket_cancel never ends one
+ * of the handler, which ends the queued jobs, or of an anira_handler_remove_variant that
+ * removes a job's variant, which ends such a job that has no window running (a running
+ * window's thread ends the job otherwise); anira_handler_ticket_cancel never ends one
  * itself) increments, wrapping, behind the job's end, and then notifies every waiter on
  * (memory.atomic.notify: wait-free, no message, legal on a Worker and in the worklet). A
  * page waits on it with Atomics.waitAsync on the main thread, which may not block, and
@@ -465,7 +467,7 @@ ANIRA_API const char* ANIRA_CALL anira_em_inference_thread_boot_failure(void)
  *         NULL handler.
  * @par Thread contract
  * [thread-safe] [callback-safe] ANIRA_NONBLOCKING
- * @since ABI 0.5
+ * @since ABI 0.6
  */
 ANIRA_API const uint32_t* ANIRA_CALL anira_em_handler_end_word(const anira_handler* handler)
                                                                ANIRA_NOEXCEPT ANIRA_NONBLOCKING;
