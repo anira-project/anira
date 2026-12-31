@@ -29,6 +29,7 @@
 #include <thread>
 #include <vector>
 
+#include "../support/rtsan_disabled.h"
 #include "capi/handler.h"
 #include "handler_support.h"
 #include "scheduler/JobTable.h"
@@ -757,6 +758,8 @@ public:
                 const bool leased =
                     table.with_plans([this](const anira::SessionElement::PlanTable& /*plans*/) {
                         m_held.fetch_add(1);
+                        // The holder waits inside the lease on purpose, which no submit does.
+                        const anira_test::RtsanDisabled waiting_on_purpose;
                         while (!m_release.load()) { std::this_thread::yield(); }
                     });
                 if (!leased) { m_refused.fetch_add(1); }
