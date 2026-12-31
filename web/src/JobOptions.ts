@@ -120,10 +120,39 @@ export class JobOptionsHandle {
    * until the submits that read the options have returned, so the handle keeps the record it
    * mints (the value, the kind and the ids copied into the module's memory) until `destroy()`; a
    * second value of a kind replaces the first for the submits after it. A refused one throws an
-   * `AniraError`; a value of neither class throws a `TypeError`.
+   * `AniraError`; a value of neither class throws a `TypeError`. A job variant or backend without
+   * a plan refuses the submit (`ANIRA_ERROR_NOT_FOUND`), and so does a backend against the pair
+   * rule (`ANIRA_ERROR_INVALID_ARGUMENT`), not this call.
    */
   ext(value: JobVariant | JobBackend): this {
-    if (!(value instanceof JobVariant) && !(value instanceof JobBackend)) {
+    // The kind's record: its name, its size, the strings it points at, and its payload's writer.
+    const minted =
+      value instanceof JobVariant
+        ? {
+            kind: 'job_variant',
+            size: EXT_JOB_VARIANT.size,
+            ids: [] as (string | undefined)[],
+            write: (u32: Uint32Array, record: number) => {
+              u32[(record + EXT_JOB_VARIANT.variant) >>> 2] = value.variant
+              u32[(record + EXT_JOB_VARIANT.reserved) >>> 2] = 0
+            },
+          }
+        : value instanceof JobBackend
+          ? {
+              kind: 'job_backend',
+              size: EXT_JOB_BACKEND.size,
+              ids: [value.backend.engineId, value.backend.providerId],
+              write: (u32: Uint32Array, record: number, idsAt: number[]) =>
+                writeBackendId(
+                  u32,
+                  record + EXT_JOB_BACKEND.backend,
+                  value.backend,
+                  idsAt[0],
+                  idsAt[1]
+                ),
+            }
+          : null
+    if (minted === null) {
       throw new TypeError(
         'anira: JobOptionsHandle.ext takes an ext.JobVariant or an ext.JobBackend (extJson ' +
           'sets any other kind)'
@@ -131,12 +160,10 @@ export class JobOptionsHandle {
     }
     const m = this.abi.module
     const encoder = new TextEncoder()
-    const text = (value: string) => encoder.encode(`${value}\0`)
-    const variant = value instanceof JobVariant
-    const kind = text(variant ? 'job_variant' : 'job_backend')
-    const ids = variant ? [] : [value.backend.engineId, value.backend.providerId]
-    const idTexts = ids.map((id) => (id === undefined ? null : text(id)))
-    const size = variant ? EXT_JOB_VARIANT.size : EXT_JOB_BACKEND.size
+    const nulTerminated = (text: string) => encoder.encode(`${text}\0`)
+    const kind = nulTerminated(minted.kind)
+    const idTexts = minted.ids.map((id) => (id === undefined ? null : nulTerminated(id)))
+    const size = minted.size
     const total = idTexts.reduce((sum, id) => sum + (id?.length ?? 0), size + kind.length)
     const record = m._malloc(total)
     if (record === 0) throw new RangeError('anira: out of memory for a job extension')
@@ -157,18 +184,7 @@ export class JobOptionsHandle {
     u32[(record + EXT_HEADER.structSize) >>> 2] = size
     u32[(record + EXT_HEADER.version) >>> 2] = 1
     u32[(record + EXT_HEADER.kind) >>> 2] = kindAt
-    if (value instanceof JobVariant) {
-      u32[(record + EXT_JOB_VARIANT.variant) >>> 2] = value.variant
-      u32[(record + EXT_JOB_VARIANT.reserved) >>> 2] = 0
-    } else {
-      writeBackendId(
-        u32,
-        record + EXT_JOB_BACKEND.backend,
-        value.backend,
-        idsAt[0],
-        idsAt[1]
-      )
-    }
+    minted.write(u32, record, idsAt)
     try {
       this.abi.anira_job_options_set_ext(this.options, record)
     } catch (error) {

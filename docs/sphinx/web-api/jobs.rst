@@ -65,8 +65,8 @@ A job's tensors are host memory in the module's heap, in the spec's dtype (nothi
   the memory), ``destroy()`` frees it.
 * ``handler.allocateInput(slot)`` and ``handler.allocateOutput(slot)`` hand out the handler's own
   tensors, which always conform; ``handler.freeTensor(tensor)`` gives one back. They go with the
-  handler's session: its next prepare and its destroy free them, and their ``data()`` throws from
-  then on. Only the handler that made one may submit it; another handler's ``submit`` refuses it
+  handler's session: the next prepare that releases it (one refused before it touched the session
+  keeps them) and the destroy free them, and their ``data()`` throws from then on. Only the handler that made one may submit it; another handler's ``submit`` refuses it
   with ``ANIRA_ERROR_INVALID_ARGUMENT``.
 
 A job **borrows** its tensors until its ``done`` settles: a ``destroy()`` (or a ``freeTensor``)
@@ -102,8 +102,8 @@ shared memory and notifies it (``anira_em_handler_end_word``), on the inference 
 the job. The handler's **end pump** keeps one ``Atomics.waitAsync`` armed on that word while any of
 its Tickets is open: the Worker's notify resolves it, the pump lists the ended tickets, reads each
 job's record, closes its ticket and settles its ``done``. The main thread is idle meanwhile; a page
-that awaits ``done`` does nothing else. An engine without ``Atomics.waitAsync`` (both current
-browsers have it) is looked at on a 1 ms timer instead.
+that awaits ``done`` does nothing else. Chromium and Firefox have ``Atomics.waitAsync`` (the browser
+test requires it in both); an engine without it is looked at on a 1 ms timer instead.
 
 There is no ``onEnd`` on the web (``anira_job_options_set_on_end`` answers
 ``ANIRA_ERROR_NOT_SUPPORTED``): a function in an inference Worker's realm could not settle the
@@ -115,11 +115,14 @@ End and Close
 anira **ends** a job: its status is final, its outputs are written, and it no longer touches the
 tensors. The pump **closes** the ticket right behind, once it has read the job's record: the
 Ticket answers from that record from then on, and its slot in the handler's ticket table is free
-for the next submit. ``ticket.close()`` lets the page go of the Ticket: its accessors answer stale
-(an ``AniraError`` with ``ANIRA_ERROR_TICKET_STALE``), and a job still pending is detached, its end
-still read and its tensors given back then. A ticket submitted through the raw C entry
+for the next submit. ``ticket.close()`` lets the page go of the Ticket: its accessors throw an
+``AniraError`` with ``ANIRA_ERROR_TICKET_STALE``, ``status()`` answers ``ANIRA_TICKET_FAILED``,
+``cancel()`` and ``close()`` return ``ANIRA_ERROR_TICKET_STALE``; a job still pending is detached,
+its end still read and its tensors given back then. A ticket submitted through the raw C entry
 (``anira_handler_submit``) is the page's to look at and close; ``handler.ended()`` lists the open
-tickets whose jobs have ended.
+tickets whose jobs have ended. A Ticket of the package's is closed with ``close()``, never with the
+raw ``anira_handler_ticket_close``: the pump would list its job no more, and its ``done`` would
+wait for the handler's next prepare or destroy.
 
 A **prepare** of the handler, and its **destroy**, end every job outstanding (a queued one
 ``CANCELLED``, a running one waited for) and drop the ticket table: the ``done`` of every job whose
@@ -137,7 +140,9 @@ and submit again:
 .. code-block:: ts
 
     const handler = InferenceHandler.create(context, pipeline)
-    handler.prepare(ContractHandle.async(anira, { maxTickets: 4 }))
+    const contract = ContractHandle.async(anira, { maxTickets: 4 })
+    handler.prepare(contract)
+    contract.destroy()
     const inFlight = new Set<Promise<number>>()
     for (const file of files) {
       for (;;) {
@@ -156,7 +161,9 @@ and submit again:
     }
     await Promise.all(inFlight)
 
-``ticket.cancel()`` stops a job at its next chunk boundary; its ``done`` resolves ``CANCELLED``.
+``ticket.cancel()`` stops a pending job at its next chunk boundary (a running inference finishes;
+a queued job runs none), and its ``done`` resolves ``CANCELLED``; a job that has ended already is
+left as it ended.
 
 A Frame Per Animation Frame
 ---------------------------
@@ -174,7 +181,7 @@ submits in one animation frame and looks at the Ticket in the next ones, never a
         drawInto(input.data())
         ticket = handler.submit([input], [output])
       } else if (ticket.status() !== anira_ticket_status.ANIRA_TICKET_PENDING) {
-        upload(output.data())
+        if (ticket.status() === anira_ticket_status.ANIRA_TICKET_DONE) upload(output.data())
         ticket = null                                       // the end pump closes it
       }
       requestAnimationFrame(frame)
@@ -203,7 +210,9 @@ without moving the handler's selection, typed as in ``anira.hpp`` (``anira::ext:
     )
     handler.submit([input], [output], lightVariant)       // variant 1's plan, this job alone
 
-A variant or a backend without a plan refuses the submit with ``ANIRA_ERROR_NOT_FOUND``. The C
+A variant or a backend without a plan refuses the submit with ``ANIRA_ERROR_NOT_FOUND``, a
+backend against the pair rule (``ANIRA_ENGINE_CUSTOM`` without ``engineId``, an id beside a
+built-in value) with ``ANIRA_ERROR_INVALID_ARGUMENT``; no job is made. The C
 entry borrows the extension's record until the submits that read it have returned, so the handle
 keeps what it mints until its ``destroy()``. Any other kind is set as JSON, ``extJson(kind, json)``;
 one that nothing consumes fails the job, never the submit.
@@ -214,8 +223,9 @@ Threads
 A job runs on the context's inference Workers. An Async contract without a deadline resolves to
 ``NORMAL`` work, with one to ``REALTIME`` 50. On the web the normal threads default to
 ``'shared'``: the Workers that run REALTIME work run the NORMAL jobs too, a Hard stream's chunks
-first (a page that renders a Hard stream beside them sees the scheduler warn that the Async work
-takes a Worker the Hard reserve covers, where a live stream could miss). A ``normalThreads`` count
+first. Where the Hard handlers' parallel inferences cover every Worker (a Hard handler at its
+default instance count does), the scheduler warns that the Async work takes one anyway, and a live
+stream could miss while a job runs. A ``normalThreads`` count
 in the context's options gives NORMAL work Workers of its own; they start with the context, and
 :js:meth:`Context.ready` waits for them too.
 
@@ -234,5 +244,3 @@ From ``anira.hpp``'s ``InferenceHandler``, ``Ticket`` and ``JobOptionsHandle``:
 * ``submit`` refuses another handler's tensor, and ``destroy()`` inside a callback of the handler's
   own control entry throws, two checks the C entries leave to the host.
 
-The anira-web-example gets an offline render of a decoded file through a :js:class:`Ticket` with
-the 3.0.0-alpha.6 package.

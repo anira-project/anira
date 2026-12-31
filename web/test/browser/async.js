@@ -333,9 +333,30 @@ const run = async () => {
       input.destroy()
       output.destroy()
     }
+    // A variant without a plan refuses the submit, and no job is made.
+    const noVariant = JobOptionsHandle.create(anira).ext(
+      new ext.JobVariant({ variant: 5 })
+    )
+    let refusal = null
+    const before = handler.jobCounts().submitted
+    const refusedInput = helpers.input(samples)
+    const refusedOutput = helpers.destination(samples.length)
+    try {
+      handler.submit([refusedInput], [refusedOutput], noVariant)
+    } catch (error) {
+      refusal = error
+    }
+    refusedInput.destroy()
+    refusedOutput.destroy()
+    noVariant.destroy()
+    const refused =
+      refusal instanceof AniraError &&
+      refusal.status === anira_status.ANIRA_ERROR_NOT_FOUND &&
+      handler.jobCounts().submitted === before
     const selection = handler.getPlan()
     check(
       outcomes.every((o) => o.status === ANIRA_TICKET_DONE && o.worst === 0) &&
+        refused &&
         selection === 0,
       `a job's own variant and backend: ` +
         outcomes
@@ -344,7 +365,8 @@ const run = async () => {
               `${o.what} ran plan ${o.plan}, times ${o.weight} (worst error ${o.worst})`
           )
           .join('; ') +
-        `; the handler's selection stays plan ${selection}`
+        `; ext.JobVariant 5, which has no plan, refuses the submit (${refusal?.message}); ` +
+        `the handler's selection stays plan ${selection}`
     )
     ownVariant.destroy()
     ownBackend.destroy()

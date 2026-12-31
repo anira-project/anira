@@ -1,5 +1,9 @@
 import type { PlanQueryBackend } from './PlanReport'
 
+// The web's spelling of anira.hpp's `anira::ext`: the two kinds a job's options carry, which the
+// submit consumes itself. A model entry's and a context's kinds (`ext::Entry`,
+// `ext::ProviderOptions`) come with their JSON files on the web.
+
 /**
  * The "job_variant" kind, on a job's options (`JobOptionsHandle.ext`; `anira_ext_job_variant`),
  * the web's `anira::ext::JobVariant`: the variant the job runs on, whatever the handler's
