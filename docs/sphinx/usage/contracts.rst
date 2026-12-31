@@ -5,8 +5,8 @@ Contracts
 
 A **contract** names the run. A **Hard** contract is the real-time stream: the host blocks, the
 inference budget, the warm-up, what a missed block delivers, the driver ratio. An **Async** contract
-is for jobs, each one inference over Buffer and Static tensors in this pre-release
-(:ref:`usage-async`). Its file form is the contract file (:ref:`usage-json`).
+is for jobs: one inference over Buffer, Static and State tensors, or a whole stretch of a
+stream cut into windows (:ref:`usage-async`). Its file form is the contract file (:ref:`usage-json`).
 
 .. code-block:: cpp
 

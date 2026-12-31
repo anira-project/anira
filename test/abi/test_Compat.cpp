@@ -27,6 +27,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -3112,9 +3113,7 @@ TEST(AbiCompat, AGeneratorSingleFormClampsTheStaticCount) {
     EXPECT_EQ(handler.rt_error(), ANIRA_OK);
 }
 
-// ============================================================================================
-// The M3 exit against 2.x (#347): the shim's non-real-time output and an Async render
-// ============================================================================================
+// ---- the M3 exit against 2.x (#347): the shim's non-real-time output and an Async render ----
 
 namespace {
 
@@ -3181,6 +3180,8 @@ std::vector<offline::Stream> shim_render(v2::InferenceHandler& handler,
         }
     }
     for (int64_t k = 0; k < blocks; ++k) {
+        // A sentinel in every output block: a block the shim never wrote shows it.
+        for (std::vector<float>& out_block : out_blocks) { std::ranges::fill(out_block, -12345.F); }
         for (size_t i = 0; i < num_in; ++i) {
             if (layout.m_inputs[i].m_role != ANIRA_ROLE_STREAMED) { continue; }
             for (int64_t n = 0; n < block; ++n) {
@@ -3255,9 +3256,8 @@ std::vector<ShimOracle> shim_oracles() {
 // of the shim's own model configuration (InferenceConfig::model_config_copy, the twin by
 // construction), advanced by the shim's latency per output, sample for sample, on every plan of
 // each configuration: the gain fixture, an overlap model, two inputs and two outputs with declared
-// latencies;
-// lengths on the hop, off it and shorter than a hop, two jobs of different inputs each, none
-// stale.
+// latencies; lengths on the hop, off it and shorter than a hop, two jobs of different inputs
+// each, none stale.
 TEST(AbiCompat, TheNonRealtimeOutputEqualsTheAsyncRender) {
     const anira_test::Context context;
     for (const ShimOracle& oracle : shim_oracles()) {
@@ -3274,6 +3274,12 @@ TEST(AbiCompat, TheNonRealtimeOutputEqualsTheAsyncRender) {
                     plans.emplace_back(row.m_backend, engine);
                 }
             }
+        }
+        if (plans.empty()) {
+            // An overlap model without a custom row: no plan of it in a build without its
+            // engines (the sanitizer trees), said so rather than passed silently.
+            std::printf("[ SKIPPED  ] %s: no plan of it in this build\n", oracle.m_name);
+            continue;
         }
         for (const auto& [backend, engine] : plans) {
             SCOPED_TRACE(engine.has_value() ? anira_test::engine_word(*engine) : "the custom row");

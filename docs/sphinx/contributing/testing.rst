@@ -62,12 +62,14 @@ directory decides the binary (``test/CMakeLists.txt``).
   these operators themselves (``test/CMakeLists.txt`` has the reasons).
 - The offline oracle (``test/abi/test_OfflineOracle.cpp`` over ``test/abi/offline_oracle.h``,
   #347) is the M3 exit: the Streamed outputs of an Async job with a head trim of -1 on every
-  output and the tail flush on equal the output of a Hard twin of the same model (a worker handler whose calls wait for every
-  inference, so both run in the inference threads' floating-point mode) advanced by that
+  output and the tail flush on equal the output of a Hard twin of the same model (a worker
+  handler whose calls wait for every inference, so both run in the inference threads'
+  floating-point mode) advanced by that
   handler's reported latency, bit for bit. ``AbiCompat.TheNonRealtimeOutputEqualsTheAsyncRender``
   holds the same against the 2.x shim's ``set_non_realtime`` output, the Async twin built from the
   shim's own model configuration, for the gain model on every gain plan, the steerable-nafx CNN
-  (an overlap) and two inputs and two outputs with declared latencies. Expected values come from
+  (an overlap, where the build has one of its engines) and two inputs and two outputs with
+  declared latencies. Expected values come from
   the twin, never from literals. Its fixtures are the gain model, the small CNN (an overlap), the
   stateful accumulator, the typed gain models (int16, int8, float16), and two custom-row models
   (two inputs and two outputs with a declared latency; a time ratio of 1/2), at lengths on the

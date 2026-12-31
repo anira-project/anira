@@ -195,8 +195,7 @@ OracleCase time_ratio() {
                       .m_hop = k_window};
 }
 
-// ---- the bundled models
-// --------------------------------------------------------------------------
+// ---- the bundled models ---------------------------------------------------------------------
 
 /// The gain fixture (gain.model.json): the stream times the Static gain, 2.
 OracleCase gain(std::vector<anira_backend_id> candidates, std::string name, ModelConfig model) {

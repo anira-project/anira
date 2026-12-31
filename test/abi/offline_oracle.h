@@ -7,9 +7,10 @@
  * never literals: the Hard path's non-real-time output (a worker handler whose calls wait for
  * every inference, ANIRA_WAIT_FOREVER) advanced by that handler's reported latency per output,
  * sample for sample (test_OfflineOracle.cpp), and the 2.x shim's set_non_realtime output aligned
- * the same way (test_Compat.cpp). The reference is a worker handler, never an inline one: an
- * inference thread runs in the default floating-point mode, an inline inference in the host
- * thread's (#306), so only worker against Async compares bit for bit.
+ * the same way for the 2.x configurations that have a twin: the gain model, an overlap model, two
+ * inputs and two outputs with declared latencies (test_Compat.cpp). The reference is a worker
+ * handler, never an inline one: an inference thread runs in the default floating-point mode, an
+ * inline inference in the host thread's (#306), so only worker against Async compares bit for bit.
  *
  * A case's jobs vary their input (a seed per job), and the stale check flags a job whose output
  * equals the previous job's over the extent both have: an output anira did not write, or wrote
@@ -98,8 +99,9 @@ struct Stream {
 };
 
 /// The input stream of a job: distinct values per channel and element, varied by `seed` (each
-/// job of a case has its own). float32: a bounded, non-periodic sequence; the typed dtypes:
-/// small integers in [-8, 8], exact under a gain of 2 in each.
+/// job of a case has its own). float32: a bounded sequence of period 2001 (longer than any shift
+/// the comparison could hide); the typed dtypes: small integers in [-8, 8], exact under a gain of 2
+/// in each.
 inline Stream input_stream(const Slot& slot, int64_t length, uint32_t seed) {
     Stream stream(slot.m_dtype, slot.channels(), length);
     for (int64_t c = 0; c < stream.m_channels; ++c) {

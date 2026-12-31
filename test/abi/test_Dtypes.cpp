@@ -79,15 +79,13 @@ void put(std::byte* at, anira_dtype dtype, size_t i) {
     }
 }
 
-size_t size_of(anira_dtype dtype) {
-    return static_cast<size_t>(ANIRA_DTYPE_BITS(dtype)) * ANIRA_DTYPE_LANES(dtype) / 8;
-}
+using anira_test::dtype_bytes;
 
 /// Block `k` of the typed stream.
 std::vector<std::byte> block_of(anira_dtype dtype, size_t k) {
-    std::vector<std::byte> bytes(k_block * size_of(dtype));
+    std::vector<std::byte> bytes(k_block * dtype_bytes(dtype));
     for (size_t n = 0; n < k_block; ++n) {
-        put(&bytes[n * size_of(dtype)], dtype, (k * k_block) + n);
+        put(&bytes[n * dtype_bytes(dtype)], dtype, (k * k_block) + n);
     }
     return bytes;
 }
@@ -135,7 +133,7 @@ anira_plan_slot slot_row(const anira_handler* h, bool inputs) {
 
 /// The input stream delayed by `latency` samples, zeros first: what a pass-through delivers.
 std::vector<std::byte> delayed(anira_dtype dtype, size_t latency) {
-    const size_t element = size_of(dtype);
+    const size_t element = dtype_bytes(dtype);
     std::vector<std::byte> in;
     for (size_t k = 0; k < k_blocks; ++k) {
         const std::vector<std::byte> block = block_of(dtype, k);
@@ -517,7 +515,7 @@ using anira_test::store_value;
 /// prepared handler, each waited for, and returns the output stream as floats.
 template <class Values>
 std::vector<float> run_values(anira_handler* h, anira_dtype dtype, const Values& values) {
-    const size_t element = size_of(dtype);
+    const size_t element = dtype_bytes(dtype);
     const std::array<int64_t, 2> extents{1, static_cast<int64_t>(k_block)};
     std::vector<float> out_stream;
     for (size_t k = 0; k < k_blocks; ++k) {
