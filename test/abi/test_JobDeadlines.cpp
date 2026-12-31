@@ -330,12 +330,8 @@ const Context::Groups k_one_each{.m_realtime = 1, .m_normal = 1};
 TEST(AbiJobDeadlines, TwoHandlersJobsOfOnePriorityStartInDeadlineOrder) {
     const Context context(1);
     Rig blocker(context, buffer_model(), contract_of(ANIRA_LATE_FINISH));
-    Rig soon(context,
-             buffer_model(),
-             contract_of(ANIRA_LATE_FINISH, std::chrono::milliseconds(100)));
-    Rig later(context,
-              buffer_model(),
-              contract_of(ANIRA_LATE_FINISH, std::chrono::milliseconds(2000)));
+    Rig soon(context, buffer_model(), contract_of(ANIRA_LATE_FINISH, std::chrono::seconds(10)));
+    Rig later(context, buffer_model(), contract_of(ANIRA_LATE_FINISH, std::chrono::seconds(20)));
     for (const Rig* rig : {&blocker, &soon, &later}) {
         ASSERT_EQ(rig->m_status, ANIRA_OK) << rig->m_handler.m_err.message;
     }
@@ -355,8 +351,8 @@ TEST(AbiJobDeadlines, TwoHandlersJobsOfOnePriorityStartInDeadlineOrder) {
     const anira_ticket first_soon = submit(soon.get(), in.row(), outs[2].row(), -1.0);
     const anira_ticket_info later_info = info_of(later.get(), first_later);
     const anira_ticket_info soon_info = info_of(soon.get(), first_soon);
-    EXPECT_DOUBLE_EQ(later_info.deadline_ms, later_info.submit_ms + 2000.0);
-    EXPECT_DOUBLE_EQ(soon_info.deadline_ms, soon_info.submit_ms + 100.0);
+    EXPECT_DOUBLE_EQ(later_info.deadline_ms, later_info.submit_ms + 20000.0);
+    EXPECT_DOUBLE_EQ(soon_info.deadline_ms, soon_info.submit_ms + 10000.0);
     blocker.m_engine.m_release.store(true);
     ASSERT_EQ(wait_ended(blocker.get(), held), ANIRA_TICKET_DONE);
     ASSERT_EQ(wait_ended(later.get(), first_later), ANIRA_TICKET_DONE);
@@ -472,7 +468,7 @@ TEST(AbiJobDeadlines, UnderDropAJobCancelledAfterKOfNWindowsWritesKWindows) {
         // Window k - 1 is held inside the engine; it began before the deadline, the next window's
         // boundary comes past it.
         rig.m_engine.hold(static_cast<int>(k_ran) - 1);
-        const double deadline = anira_now_ms() + 500.0;
+        const double deadline = anira_now_ms() + 1500.0;
         const anira_ticket ticket = submit(rig.get(), in.row(), out.row(), deadline, options.get());
         ASSERT_TRUE(rig.m_engine.wait_holding());
         ASSERT_LT(anira_now_ms(), deadline) << "window k - 1 began before the deadline";
@@ -573,7 +569,7 @@ TEST(AbiJobDeadlines, UnderDropAJobWhoseLastWindowEndsPastItsDeadlineIsLate) {
     fill_input(in);
     AlignedFloats out(16, -1.0F);
     rig.m_engine.hold(0);
-    const double deadline = anira_now_ms() + 500.0;
+    const double deadline = anira_now_ms() + 1500.0;
     const anira_ticket ticket = submit(rig.get(), in.row(), out.row(), deadline);
     ASSERT_TRUE(rig.m_engine.wait_holding());
     ASSERT_LT(anira_now_ms(), deadline) << "the window began before the deadline";

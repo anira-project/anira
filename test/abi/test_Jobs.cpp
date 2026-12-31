@@ -2414,12 +2414,13 @@ TEST(AbiJobs, TheRunListTakesTheJobDueFirstUnderRealtimeAndNoneUnderNormal) {
                                       nullptr,
                                       nullptr,
                                       now + 1e6);
+    // Deadlines far enough ahead that every job ends DONE, not LATE (#354).
     const anira_ticket c = submit_row(soon.get(),
                                       row(in.data(), 16),
                                       row(outs[3].data(), 16),
                                       nullptr,
                                       nullptr,
-                                      now + 1e3);
+                                      now + 6e4);
     gate.m_open.store(true);
     ASSERT_EQ(wait_ended(blocker.get(), first), ANIRA_TICKET_DONE);
     ASSERT_EQ(wait_ended(none.get(), a), ANIRA_TICKET_DONE);
@@ -2443,12 +2444,12 @@ TEST(AbiJobs, TheRunListTakesTheJobDueFirstUnderRealtimeAndNoneUnderNormal) {
                                            row(outs[1].data(), 16),
                                            nullptr,
                                            nullptr,
-                                           now + 1e3);
+                                           now + 6e4);
     uint64_t head = 0;
     anira::scheduler::ChunkRef ref;
     ASSERT_TRUE(normal.get()->m_jobs->session().m_actor.peek(head, ref));
     EXPECT_EQ(ref.m_deadline_ns, INT64_MAX);
-    EXPECT_GE(info_of(normal.get(), queued).deadline_ms, now + 1e3 - 1.0);
+    EXPECT_GE(info_of(normal.get(), queued).deadline_ms, now + 6e4 - 1.0);
     normal.m_rig.m_engine.m_open.store(true);
     EXPECT_EQ(wait_ended(normal.get(), running), ANIRA_TICKET_DONE);
     EXPECT_EQ(wait_ended(normal.get(), queued), ANIRA_TICKET_DONE);

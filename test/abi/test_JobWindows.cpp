@@ -5,6 +5,7 @@
 // (anira_processor_input_view, _output_view) and the default bodies under an Async contract.
 #include <anira/abi/config.h>
 #include <anira/abi/context.h>
+#include <anira/abi/core.h>
 #include <anira/abi/engine.h>
 #include <anira/abi/enums.h>
 #include <anira/abi/export.h>
@@ -1359,15 +1360,23 @@ TEST(AbiJobWindows, APrepareBetweenTwoWindowsEndsTheJobWithoutItsOnEnd) {
         submit(first.get(), host(in.data(), {1, 192}), host(out.data(), {1, 192}), raw.m_options);
     ASSERT_NE(job, ANIRA_TICKET_INVALID);
     wait_inside(first.m_engine, 1);
-    // The second handler's job, with a deadline: ahead of the first job's window 1 (none).
+    // The second handler's job, with a deadline: ahead of the first job's window 1 (none). A
+    // minute ahead, so that it ends DONE, not LATE (#354).
     Aligned<float> other_in(64);
     Aligned<float> other_out(64);
     const anira_tensor source = host(other_in.data(), {1, 64});
     const anira_tensor sink = host(other_out.data(), {1, 64});
     anira_ticket other = ANIRA_TICKET_INVALID;
-    ASSERT_EQ(
-        anira_handler_submit(second.get(), &source, 1, &sink, 1, nullptr, 10000.0, nullptr, &other),
-        ANIRA_OK);
+    ASSERT_EQ(anira_handler_submit(second.get(),
+                                   &source,
+                                   1,
+                                   &sink,
+                                   1,
+                                   nullptr,
+                                   anira_now_ms() + 60000.0,
+                                   nullptr,
+                                   &other),
+              ANIRA_OK);
     first.m_engine.m_open.store(true);
     wait_inside(second.m_engine, 1);
     ASSERT_EQ(info_of(first.get(), job).chunks_done, 1U) << "window 0 ran, window 1 waits";
