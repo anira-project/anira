@@ -12,8 +12,9 @@ settles it: it waits on the handler's end word (``anira_em_handler_end_word``) w
 ended tickets, reads each job's record, closes its ticket and resolves ``done``; the Ticket answers
 from that record from then on, and ``close`` lets go of it. The job borrows the
 :js:class:`Tensor` objects its submit took until ``done`` settles. A prepare or a destroy of the
-handler while the job is pending ends it with the ticket table, and ``done`` rejects
-(``ANIRA_ERROR_TICKET_STALE``).
+handler while the job is pending ends it with the ticket table: its end is never read, and
+``done`` resolves ``ANIRA_TICKET_FAILED``, as ``anira::Ticket::wait`` answers for a ticket of a
+dropped table.
 
 .. js:autoclass:: Ticket.Ticket
    :short-name:

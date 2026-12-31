@@ -8839,7 +8839,9 @@ export class AniraBindings {
    * (unless the processor fills before_inference, which stages every input). The handler
    * keeps it until anira_handler_free_tensor, the next prepare or the handler's destroy,
    * which free what is left (anira never calls a tensor's release: the descriptor's is
-   * empty).
+   * empty). Only this handler's jobs carry it: its prepare and its destroy free it
+   * without waiting for another handler's jobs, which anira_handler_submit does not check
+   * (the web package's submit refuses another handler's tensor).
    *
    * @param handler A handler prepared under an Async contract.
    * @param slot The input slot: a Buffer, a Static or a Streamed tensor.

@@ -12353,7 +12353,7 @@
           "thread": "main-thread & prepared",
           "status": "promised",
           "since": "0.5",
-          "doc": "A tensor of anira's for one input slot, one that every plan of the handler binds in place where it binds the slot in place: a job that carries it stages nothing of it (unless the processor fills before_inference, which stages every input). The handler keeps it until anira_handler_free_tensor, the next prepare or the handler's destroy, which free what is left (anira never calls a tensor's release: the descriptor's is empty).",
+          "doc": "A tensor of anira's for one input slot, one that every plan of the handler binds in place where it binds the slot in place: a job that carries it stages nothing of it (unless the processor fills before_inference, which stages every input). The handler keeps it until anira_handler_free_tensor, the next prepare or the handler's destroy, which free what is left (anira never calls a tensor's release: the descriptor's is empty). Only this handler's jobs carry it: its prepare and its destroy free it without waiting for another handler's jobs, which anira_handler_submit does not check (the web package's submit refuses another handler's tensor).",
           "return_doc": "ANIRA_OK; ANIRA_ERROR_INVALID_ARGUMENT for a NULL handler or out, a slot out of range, a NULL shape with ndim above 0; ANIRA_ERROR_NOT_PREPARED; ANIRA_ERROR_WRONG_CONTRACT; ANIRA_ERROR_NOT_SUPPORTED for a domain other than ANIRA_DOMAIN_HOST; ANIRA_ERROR_CONFIG for a State slot, a rank or an extent the slot does not take (the message names it), a NULL shape for a slot whose Time axis the job sets; ANIRA_ERROR_OUT_OF_MEMORY."
         },
         {

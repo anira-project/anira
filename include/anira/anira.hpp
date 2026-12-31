@@ -5454,7 +5454,8 @@ public:
     /// anira_handler_allocate_input: a tensor of anira's for input `slot`, host memory, zeroed,
     /// packed, on the plans' alignment, which every plan binds in place; `shape` empty for the
     /// spec's own (a slot whose Time axis the job sets needs one). The handler keeps it until
-    /// free_tensor, the next prepare or the destroy; its release is empty.
+    /// free_tensor, the next prepare or the destroy; its release is empty. Only this handler's
+    /// jobs carry it: its prepare and destroy free it without waiting for another handler's jobs.
     /// @throws Error with the status and the reason
     Tensor allocate_input(uint32_t slot,
                           Domain domain = ANIRA_DOMAIN_HOST,
