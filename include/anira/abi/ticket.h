@@ -190,14 +190,16 @@ typedef struct anira_ticket_info {
      */
     uint32_t sequence;
     /**
-     * 1 where the job restarted its stream behind a break (D9): it is the first continued job
-     * submitted after a continued job of the stream ended ANIRA_TICKET_CANCELLED
-     * (anira_handler_ticket_cancel, ANIRA_LATE_DROP) or ANIRA_TICKET_FAILED. That job's samples
-     * are lost, and this one starts the stream over with zero Streamed history and sequence 0
-     * (the declared state as the lost job left it); its first window's engine call carries
-     * ANIRA_ENGINE_CALL_DISCONTINUITY. A job submitted while the lost one was still pending
-     * continues the stream (its windows read the lost job's input) and reports none; the one
-     * behind it restarts. 0 otherwise.
+     * 1 where the job reports a break of its stream (D9): a continued job of the stream ended
+     * ANIRA_TICKET_CANCELLED (anira_handler_ticket_cancel, ANIRA_LATE_DROP) or
+     * ANIRA_TICKET_FAILED, its samples lost. One job reports each loss: the first continued job
+     * submitted after the lost one ended, which starts the stream over with zero Streamed
+     * history and sequence 0; or, where a job of the stream was already on the run list behind
+     * the lost one, that job, at its first window's run, its stream going on (its windows read
+     * the lost job's input). The declared state carries on as the lost job left it, and the
+     * reporting job's first window carries ANIRA_ENGINE_CALL_DISCONTINUITY. A NEW job or a tail
+     * flush between the loss and the next continued job ends the lost stream: nothing is
+     * reported. Read while the job runs, it may still turn 1 at its first window. 0 otherwise.
      */
     uint32_t discontinuity;
 } anira_ticket_info;
@@ -341,23 +343,24 @@ ANIRA_API anira_status ANIRA_CALL anira_job_options_set_on_end(anira_job_options
  * capacities: a job whose windows write more than one holds is no refusal, it ends
  * ANIRA_TICKET_FAILED (ANIRA_ERROR_CAPACITY, the needed extent in
  * anira_handler_ticket_error) at its start, without an inference, nothing written, its
- * stream going on behind it. One continued submit of a handler runs at a time, and a
- * stream has one order: its continued jobs, and the NEW jobs that end it, come from one
- * thread or from threads the host orders (a NEW job submitted at the same time as a
- * continued one may end the stream before it or behind it). A generator's continued job
- * (a Streamed output anchor) is a stretch of its own that carries the declared state;
- * one of a model with a Streamed output anchor and a Streamed input is refused. A tensor
- * that conforms binds in place where the plan binds the slot in place, every other one
- * is staged (see the header); under an unbounded effective maximum anira stages nothing
- * of the job's size, and a tensor that would be staged, or a job off the grid, is
- * refused. A job whose options carry an extension nothing consumes is no refusal: the
- * submit hands out its ticket, and the job ends ANIRA_TICKET_FAILED at its start,
- * without an inference, on the inference thread that would have run it
- * (ANIRA_ERROR_EXTENSION_UNCONSUMED, anira_handler_ticket_error), its wake there too. A
- * refusal returns at once and leaves no ticket; every one but ANIRA_ERROR_CAPACITY is
- * recorded in anira_handler_rt_error and logged once through the real-time queue, naming
- * the slot, while ANIRA_ERROR_CAPACITY is back-pressure, counted as refused
- * (anira_handler_job_counts) and not recorded.
+ * loss reported by the next job of its stream (anira_ticket_info.discontinuity). One
+ * continued submit of a handler runs at a time, and a stream has one order: its
+ * continued jobs, and the NEW jobs that end it, come from one thread or from threads the
+ * host orders (a NEW job submitted at the same time as a continued one may end the
+ * stream before it or behind it). A generator's continued job (a Streamed output anchor)
+ * is a stretch of its own that carries the declared state; one of a model with a
+ * Streamed output anchor and a Streamed input is refused. A tensor that conforms binds
+ * in place where the plan binds the slot in place, every other one is staged (see the
+ * header); under an unbounded effective maximum anira stages nothing of the job's size,
+ * and a tensor that would be staged, or a job off the grid, is refused. A job whose
+ * options carry an extension nothing consumes is no refusal: the submit hands out its
+ * ticket, and the job ends ANIRA_TICKET_FAILED at its start, without an inference, on
+ * the inference thread that would have run it (ANIRA_ERROR_EXTENSION_UNCONSUMED,
+ * anira_handler_ticket_error), its wake there too. A refusal returns at once and leaves
+ * no ticket; every one but ANIRA_ERROR_CAPACITY is recorded in anira_handler_rt_error
+ * and logged once through the real-time queue, naming the slot, while
+ * ANIRA_ERROR_CAPACITY is back-pressure, counted as refused (anira_handler_job_counts)
+ * and not recorded.
  * @param handler A handler prepared under an Async contract.
  * @param inputs One tensor per slot of the model config's input list (see the header): a Buffer
  *        input's whole tensor, a Static input's value or the empty tensor, the empty

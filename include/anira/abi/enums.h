@@ -1657,11 +1657,14 @@ typedef enum anira_phase {
 /**
  * @brief anira_engine_ctx.flags bit (D32): a break comes ahead of the chunk in its stream,
  * which an engine that keeps state across calls may want to know of. Under a Hard
- * contract the session dropped hops ahead of it under overload (every hop of a call that
- * found no free chunk, filled under the miss policy) or completed a chunk before it as
- * zeros; under an Async one the chunk is the first window of a continued job that
- * restarted its stream behind a cancelled or failed one
- * (anira_ticket_info.discontinuity). Its sequence still counts on
+ * contract: hops a Hard session dropped under overload (no free chunk), or a chunk of it
+ * that found no room on the run list, failed its pre_process or found no room in its
+ * call's batch (those complete as zeros); a chunk that skips its inference after it was
+ * formed (a failed before_inference, a stop) is no break the next chunk carries; under
+ * an Async one: the first window of a continued job that reports a loss of its stream
+ * (the job that restarts it behind a cancelled or failed one, or a job on the run list
+ * behind the lost one; a restarting job that completes no window leaves the bit to its
+ * stream's next window) (anira_ticket_info.discontinuity). Its sequence still counts on
  * (anira_engine_ctx.sequence: dropped hops are no chunks). The processor's twin:
  * anira_processor_continuity.
  */

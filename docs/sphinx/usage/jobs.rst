@@ -288,7 +288,7 @@ audio thread submits each callback's block so, and reads its results as the wind
   windows it completes go to its front, ``anira_handler_ticket_output_extent`` reads how many
   (at most the job's extent plus a hop, and the flush). A job whose windows would write more than
   a destination holds ends ``ANIRA_TICKET_FAILED`` with ``ANIRA_ERROR_CAPACITY`` (the needed
-  extent in its error), nothing written; the stream goes on behind it.
+  extent in its error), nothing written; its loss is a break of the stream (below).
 - **Refused at submit,** no ticket: ``ANIRA_ERROR_CAPACITY`` while the ring holds what the jobs
   ahead still read (back-pressure: submit again once a job ended); ``ANIRA_ERROR_CONFIG`` under an
   unbounded effective window (there is no ring), under the edge cost ``ANIRA_EDGE_ZERO_COPY``, for
@@ -322,14 +322,17 @@ one at which the ring passes the address space.
 **Where a stream broke.** ``anira_ticket_info.sequence`` is the index of a continued job's first
 window in its stream, consecutive across its jobs (0 for a job that starts a stream). A continued
 job that ends ``CANCELLED`` (``ticket.cancel()``, ``ANIRA_LATE_DROP``) or ``FAILED`` loses its
-samples, and the first continued job submitted after its end restarts the stream: zero Streamed
-history, ``sequence`` 0, and ``discontinuity`` 1 on its ticket (the declared state carries on as
-the lost job left it). A job submitted while the lost one was still pending continues the stream,
-its windows reading the lost job's input, and the one behind it restarts. Engines and processors
-see the same inside each chunk: ``anira_engine_ctx.sequence`` and the
-``ANIRA_ENGINE_CALL_DISCONTINUITY`` bit of its flags (``anira::EngineContext::sequence`` and
-``discontinuity``), and ``anira_processor_continuity`` (``anira::ProcessorContext::sequence`` and
-``discontinuity``), under a Hard contract too, where hops dropped under overload are the break.
+samples, and one job reports each loss with ``discontinuity`` 1 on its ticket: the first
+continued job submitted after the lost one ended, which restarts the stream (zero Streamed
+history, ``sequence`` 0); or, the analyser's case with jobs in flight, the job already on the run
+list behind the lost one, at its first window's run, its stream going on with the lost job's
+input as its history. The declared state carries on as the lost job left it. A ``NEW`` job or a
+tail flush between the loss and the next continued job ends the lost stream: nothing is
+reported. Engines and processors see the same inside each chunk: ``anira_engine_ctx.sequence``
+and the ``ANIRA_ENGINE_CALL_DISCONTINUITY`` bit of its flags
+(``anira::EngineContext::continuity()``), and ``anira_processor_continuity``
+(``anira::ProcessorContext::continuity()``), under a Hard contract too, where hops dropped under
+overload are the break.
 
 Four hosts
 ----------

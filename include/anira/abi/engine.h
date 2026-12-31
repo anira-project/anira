@@ -241,8 +241,10 @@ typedef struct anira_engine_ctx {
     /**
      * Per-call flags: ANIRA_ENGINE_CALL_OWN_EXECUTOR for a call on the handler's own executor
      * (ANIRA_PREPARE_OWN_EXECUTOR at its prepare: it runs on what that handler's prepare built,
-     * no shared slot was claimed, instance is 0); no other bit is defined in this pre-release
-     * (the warm-up pass's calls at prepare are ordinary calls).
+     * no shared slot was claimed, instance is 0); ANIRA_ENGINE_CALL_DISCONTINUITY where a break
+     * comes ahead of the chunk (D32); no other bit is defined in this pre-release (the warm-up
+     * pass's calls at prepare are ordinary calls, without the bit). Test each bit with &: a
+     * call may carry both.
      */
     uint32_t flags;
     /**
