@@ -465,7 +465,7 @@ ANIRA_API const char* ANIRA_CALL anira_em_inference_thread_boot_failure(void)
  *         NULL handler.
  * @par Thread contract
  * [thread-safe] [callback-safe] ANIRA_NONBLOCKING
- * @since ABI 0.5
+ * @since ABI 0.6
  */
 ANIRA_API const uint32_t* ANIRA_CALL anira_em_handler_end_word(const anira_handler* handler)
                                                                ANIRA_NOEXCEPT ANIRA_NONBLOCKING;

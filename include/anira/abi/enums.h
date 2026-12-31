@@ -948,8 +948,8 @@ typedef enum anira_gl_threads : int32_t {
 typedef enum anira_gl_threads {
 #endif
     /**
-     * Only inside allocate_*, submit and bind_output, on the calling thread where the user's
-     * context is current (default).
+     * Only inside allocate_* and submit, on the calling thread where the user's context is
+     * current (default).
      */
     ANIRA_GL_CALLER_THREAD = 0,
     /**
@@ -981,14 +981,16 @@ typedef enum anira_wait_strategy {
     ANIRA_WAIT_SPIN_BACKOFF = 0,
     /**
      * The backoff schedule's immediate and paused looks (a few microseconds, no sleep), then
-     * asleep on a semaphore: an idle inference thread on its thread group's, which counts the
-     * chunks on the run list that may start now, so that a call that pushes such chunks wakes
-     * the threads asleep there once, a system call on the pushing thread made only while a
-     * thread sleeps there (on Apple platforms one semaphore_signal per thread woken; the driver
-     * thread, outside RealtimeSanitizer's scope); the driver thread on the chunk's, which a
-     * completion releases only for a registered waiter. The default of every wait natively
-     * (both thread groups' idle waits and driver_wait); on WebAssembly neither the driver
-     * thread nor an inference thread blocks.
+     * asleep on a semaphore: an idle inference thread on a run list's (the REALTIME list's for
+     * a thread that serves REALTIME work, NORMAL work riding there while such a thread serves
+     * both; the NORMAL list's for a thread that serves NORMAL work alone), which counts the
+     * chunks that may start now, so that a call that pushes such chunks wakes the threads
+     * asleep there once, a system call on the pushing thread made only while a thread sleeps
+     * there (on Apple platforms one semaphore_signal per thread woken; the driver thread,
+     * outside RealtimeSanitizer's scope); the driver thread on the chunk's, which a completion
+     * releases only for a registered waiter. The default of every wait natively (both thread
+     * groups' idle waits and driver_wait); on WebAssembly neither the driver thread nor an
+     * inference thread blocks.
      */
     ANIRA_WAIT_BLOCKING = 1,
     ANIRA_WAIT_STRATEGY_FORCE32 = 0x7fffffff
@@ -1232,11 +1234,14 @@ typedef enum anira_memory_kind {
 
 /**
  * @brief max_instances sentinel and default: as many shared instances of a stateless model as
- * the thread group that runs the handler's work has threads (the realtime threads for a
- * Hard handler, the normal threads under a realtime ANIRA_THREADS_SHARED; at least 1; 1
- * when the host brings that group's threads), resolved at the prepare that loads the
- * model. A group that grows later leaves the count as it was: fewer instances than
- * threads, never more. Every instance is a full copy of the model in memory.
+ * the thread group that runs the handler's work has threads (for REALTIME work, every
+ * Hard handler's and a REALTIME Async handler's, the realtime threads, or the normal
+ * threads under a realtime ANIRA_THREADS_SHARED; for NORMAL work, a NORMAL Async
+ * handler's, the normal threads, or the realtime threads under a normal
+ * ANIRA_THREADS_SHARED; at least 1; 1 when the host brings that group's threads),
+ * resolved at the prepare that loads the model. A group that grows later leaves the
+ * count as it was: fewer instances than threads, never more. Every instance is a full
+ * copy of the model in memory.
  */
 #define ANIRA_INSTANCES_AUTO 0xffffffffu
 

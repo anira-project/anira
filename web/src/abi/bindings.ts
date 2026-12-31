@@ -3613,18 +3613,18 @@ export class AniraBindings {
   }
 
   /**
-   * Creates job options with the defaults: no head trim, tail flush on, ANIRA_PAD_REJECT
-   * for a job whose extent is no legal window, ANIRA_JOB_STREAM_NEW, no wake
-   * (anira_job_options_set_on_end), no choice of the job's own plan (the handler's
-   * selection). Build once, reuse across submits; never mutate concurrently with a submit
-   * that reads it. A job's own variant or backend is an extension on them that
-   * anira_handler_submit consumes itself (anira_ext_job_variant, anira_ext_job_backend).
-   * An extension set on them (anira_job_options_set_ext, _set_ext_json) that nothing
-   * consumes is no refusal of the submit: the submit hands out the ticket, and the job
-   * ends ANIRA_TICKET_FAILED at its start, without an inference, on the inference thread
-   * that would have run it (anira_handler_ticket_error:
-   * ANIRA_ERROR_EXTENSION_UNCONSUMED); until then its ticket is pending, as every job's
-   * is.
+   * Creates job options with the defaults: no head trim, the tail flush unset (a NEW job
+   * flushes, a CONTINUE job does not), ANIRA_PAD_REJECT for a job whose extent is no
+   * legal window, ANIRA_JOB_STREAM_NEW, no wake (anira_job_options_set_on_end), no choice
+   * of the job's own plan (the handler's selection). Build once, reuse across submits;
+   * never mutate concurrently with a submit that reads it. A job's own variant or backend
+   * is an extension on them that anira_handler_submit consumes itself
+   * (anira_ext_job_variant, anira_ext_job_backend). An extension set on them
+   * (anira_job_options_set_ext, _set_ext_json) that nothing consumes is no refusal of the
+   * submit: the submit hands out the ticket, and the job ends ANIRA_TICKET_FAILED at its
+   * start, without an inference, on the inference thread that would have run it
+   * (anira_handler_ticket_error: ANIRA_ERROR_EXTENSION_UNCONSUMED); until then its ticket
+   * is pending, as every job's is.
    *
    * @returns What the entry writes to out. A failed status throws an AniraError with the
    *   entry's message.

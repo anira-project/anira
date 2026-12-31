@@ -64,13 +64,14 @@ struct InferenceOutcome {
 };
 
 /**
- * @brief Process-wide inference core: session registry, inference thread pool, the pool of
- * loaded models and the run list
+ * @brief Process-wide inference core: session registry, the two thread groups, the pool of
+ * loaded models and the run lists
  *
  * The core coordinates every inference session in a process (or, for a plugin, in the
- * binary that embeds anira): it owns the shared inference thread pool, pools the prepared
- * models (the adapters of src/engines) between sessions whose plans describe the same
- * model, and holds the run list (scheduler::RunList) whose chunks the inference threads take.
+ * binary that embeds anira): it owns the shared thread groups (the realtime and the normal
+ * inference threads), pools the prepared models (the adapters of src/engines) between sessions
+ * whose plans describe the same model, and holds the run lists (scheduler::RunLists: the
+ * REALTIME and the NORMAL list) whose chunks the inference threads take.
  *
  * @par Lifetime
  * The core is immortal: its state lives in one heap-allocated State that is created on
@@ -81,14 +82,14 @@ struct InferenceOutcome {
  * release_core_if_idle()); a plugin that is merely scanned (loaded and unloaded without
  * ever creating a session) allocates nothing.
  *
- * @par Thread pool lifetime
- * The inference threads exist exactly while sessions exist. This is a rule enforced by the
- * session registry, not a side effect of reference counting: create_session() builds the
- * pool (from the configuration in effect) when it registers the first session, and
- * release_session() stops and joins every pool thread — before it returns, inside the same
- * critical section — when it unregisters the last one. A plugin host may therefore unload
- * the plugin's shared library as soon as the last handler has been destroyed: no
- * thread of anira's is alive at that point.
+ * @par Thread group lifetime
+ * Natively, the inference threads exist exactly while sessions exist. This is a rule enforced
+ * by the session registry, not a side effect of reference counting: create_session() starts
+ * the group that runs a session's work (from the configuration in effect) when it registers
+ * the session, and release_session() stops and joins every inference thread — before it returns,
+ * inside the same critical section — when it unregisters the last one. A plugin host may therefore
+ * unload the plugin's shared library as soon as the last handler has been destroyed: no thread of
+ * anira's is alive at that point.
  *
  * A plugin destroys its handlers before its host unloads it, from its instance teardown or
  * its module-exit entry point, and never from its own static destructors, which run inside the

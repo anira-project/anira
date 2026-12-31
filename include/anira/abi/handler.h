@@ -1403,7 +1403,7 @@ ANIRA_API anira_execution ANIRA_CALL anira_handler_get_execution(const anira_han
  * @return ANIRA_OK; ANIRA_ERROR_INVALID_ARGUMENT for a NULL out-parameter (nothing written).
  * @par Thread contract
  * [thread-safe] ANIRA_NONBLOCKING
- * @since ABI 0.5
+ * @since ABI 0.6
  */
 ANIRA_API anira_status ANIRA_CALL anira_handler_get_scheduling(const anira_handler* handler,
                                                                anira_scheduling* policy,
