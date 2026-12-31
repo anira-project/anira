@@ -2986,6 +2986,69 @@ TEST(AbiJobStream, SubmitRefusesATrimOrAFlushPastWhatAStreamHolds) {
     std::fill_n(out.data(), 64, -1.0F);
     EXPECT_EQ(status_of(Continued(true)), ANIRA_OK);
     for (size_t t = 0; t < 24; ++t) { ASSERT_EQ(out[t], want[t]) << "frame " << t; }
+
+    // An output at half the anchor's rate: a trim of its elements whose anchor elements (twice
+    // as many) pass int64 is refused when the job flushes.
+    ModelConfig half = custom_model(2);
+    half.input(stream("in", 1, 16, 16, 4));
+    TensorSpec slow = stream("out", 1, 6, 6, 0);
+    slow.time_ratio(1, 2);
+    half.output(slow);
+    const Rig halved(context, half, async_contract(1));
+    ASSERT_EQ(halved.m_status, ANIRA_OK) << halved.m_handler.m_err.message;
+    anira_status status = ANIRA_OK;
+    EXPECT_EQ(submit(halved.get(),
+                     host(in.data(), {1, 24}),
+                     host(out.data(), {1, 32}),
+                     Continued(true, (INT64_MAX / 2) + 1).m_options,
+                     &status),
+              ANIRA_TICKET_INVALID);
+    EXPECT_EQ(status, ANIRA_ERROR_CONFIG) << "a flush whose trim passes int64 in anchor elements";
+}
+
+// A stream that starts behind a flush begins at the end of the flushed stream's data, not behind
+// the zero windows its flush ran past it: while those windows are held, a continued job that fits
+// the ring beside the flushed job's data is accepted (behind the flush's windows it would not
+// be), and makes a fresh stream's output.
+TEST(AbiJobStream, AStreamBehindAFlushBeginsAtItsDataNotItsFlush) {
+    const Context context;
+    Rig rig(context, filter_model(16, 4), async_contract(1));
+    ASSERT_EQ(rig.m_status, ANIRA_OK) << rig.m_handler.m_err.message;
+    // Parallel 1, a hop of 12: the ring holds 4 * 12 elements and the overlap of 4.
+    const Channels x = signal_of(1, 36);
+    const std::vector<float> fresh = filtered(x.front(), 4);
+    Aligned<float> first(12);
+    Aligned<float> second(36);
+    Aligned<float> flushed_out(64);
+    Aligned<float> out(48);
+    pack(x, 0, 12, false, first.data());
+    pack(x, 0, 36, false, second.data());
+    rig.m_engine.m_open.store(false);
+    // 12 elements and a flush of a trim of 40: five windows, to 60, held at the gate.
+    const Continued flushed(true, 40);
+    anira_status status = ANIRA_OK;
+    const anira_ticket held = submit(rig.get(),
+                                     host(first.data(), {1, 12}),
+                                     host(flushed_out.data(), {1, 64}),
+                                     flushed.m_options,
+                                     &status);
+    ASSERT_EQ(status, ANIRA_OK);
+    // The next stream begins at 12: its 36 elements and the held job's (from 12 - 12 - 4) fit the
+    // 52 frames; from 60 on they would not.
+    const Continued last(true);
+    const anira_ticket next = submit(rig.get(),
+                                     host(second.data(), {1, 36}),
+                                     host(out.data(), {1, 48}),
+                                     last.m_options,
+                                     &status);
+    ASSERT_EQ(status, ANIRA_OK) << "a stream behind a flush begins at its data's end";
+    rig.m_engine.m_open.store(true);
+    ASSERT_EQ(wait_ended(rig.get(), held), ANIRA_TICKET_DONE);
+    ASSERT_EQ(wait_ended(rig.get(), next), ANIRA_TICKET_DONE);
+    ASSERT_EQ(output_extent(rig.get(), next), 36U);
+    for (size_t t = 0; t < 36; ++t) { ASSERT_EQ(out[t], fresh[t]) << "frame " << t; }
+    anira_handler_ticket_close(rig.get(), held);
+    anira_handler_ticket_close(rig.get(), next);
 }
 
 // A generator's continued job (its Streamed output the anchor) carries the declared state alone,
