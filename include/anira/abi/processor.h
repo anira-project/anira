@@ -652,12 +652,14 @@ ANIRA_API anira_status ANIRA_CALL anira_processor_output_view(const anira_proces
  * dropped under overload (no free chunk), or a chunk of it that found no room on the run
  * list, failed its pre_process or found no room in its call's batch (those complete as
  * zeros); a chunk that skips its inference after it was formed (a failed
- * before_inference, a stop) is no break the next chunk carries; the first window of a
- * continued job that reports a loss of its stream (the job that restarts it behind a
- * cancelled or failed one, or a job on the run list behind the lost one; a restarting
- * job that completes no window leaves the bit to its stream's next window)). A processor
- * that keeps state across chunks starts it over at a break, if it wants to. In every
- * phase of a chunk; a reset call, which runs on no chunk, answers 0 and 0.
+ * before_inference, a stop) is no break the next chunk carries, and one that carried the
+ * bit takes it along: no engine call sees that break, only this chunk's phases that ran;
+ * the first window of the continued job that reports a loss of its stream
+ * (anira_ticket_info.discontinuity: the first window behind a continued job of the
+ * stream that ended cancelled or failed, the stream going on)). A processor that keeps
+ * state of its own across chunks starts it over at a break, if it wants to; the declared
+ * state carries on as the windows that ran left it. In every phase of a chunk; a reset
+ * call, which runs on no chunk, answers 0 and 0.
  * @param ctx The context the phase callback received.
  * @param sequence Receives the chunk's index in its stream, as anira_engine_ctx.sequence
  *        carries it; 0 whenever the status is not ANIRA_OK.

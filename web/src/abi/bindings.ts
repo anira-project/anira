@@ -3735,9 +3735,10 @@ export class AniraBindings {
    * (anira_handler_submit: continued jobs); a NEW job, and a continued one that flushes
    * its tail, ends that history, so the next continued job's windows start with zeros
    * while its declared state carries on. anira_ticket_info.sequence counts a continued
-   * stream's windows, and a continued job that restarts its stream behind a cancelled or
-   * failed one reports anira_ticket_info.discontinuity, starting with zero Streamed
-   * history.
+   * stream's windows; a continued job that ends cancelled or failed loses its windows'
+   * output while the stream goes on (its input the history of the windows behind it, the
+   * declared state as the windows that ran left it), and the job of the stream behind it
+   * reports anira_ticket_info.discontinuity.
    *
    * @param options The options.
    * @param stream ANIRA_JOB_STREAM_NEW (default) or ANIRA_JOB_STREAM_CONTINUE.
@@ -6282,12 +6283,14 @@ export class AniraBindings {
    * session dropped under overload (no free chunk), or a chunk of it that found no room
    * on the run list, failed its pre_process or found no room in its call's batch (those
    * complete as zeros); a chunk that skips its inference after it was formed (a failed
-   * before_inference, a stop) is no break the next chunk carries; the first window of a
-   * continued job that reports a loss of its stream (the job that restarts it behind a
-   * cancelled or failed one, or a job on the run list behind the lost one; a restarting
-   * job that completes no window leaves the bit to its stream's next window)). A
-   * processor that keeps state across chunks starts it over at a break, if it wants to.
-   * In every phase of a chunk; a reset call, which runs on no chunk, answers 0 and 0.
+   * before_inference, a stop) is no break the next chunk carries, and one that carried
+   * the bit takes it along: no engine call sees that break, only this chunk's phases that
+   * ran; the first window of the continued job that reports a loss of its stream
+   * (anira_ticket_info.discontinuity: the first window behind a continued job of the
+   * stream that ended cancelled or failed, the stream going on)). A processor that keeps
+   * state of its own across chunks starts it over at a break, if it wants to; the
+   * declared state carries on as the windows that ran left it. In every phase of a chunk;
+   * a reset call, which runs on no chunk, answers 0 and 0.
    *
    * @param ctx The context the phase callback received.
    * @returns What the entry writes to sequence, discontinuity. A failed status throws an

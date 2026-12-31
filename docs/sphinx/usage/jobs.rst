@@ -323,18 +323,24 @@ one at which the ring passes the address space.
 
 **Where a stream broke.** ``anira_ticket_info.sequence`` is the index of a continued job's first
 window in its stream, consecutive across its jobs (0 for a job that starts a stream). A continued
-job that ends ``CANCELLED`` (``ticket.cancel()``, ``ANIRA_LATE_DROP``) or ``FAILED`` loses its
-samples, and one job reports each loss with ``discontinuity`` 1 on its ticket: the first
-continued job submitted after the lost one ended, which restarts the stream (zero Streamed
-history, ``sequence`` 0); or, the analyser's case with jobs in flight, the job already on the run
-list behind the lost one, at its first window's run, its stream going on with the lost job's
-input as its history. The declared state carries on as the lost job left it. A ``NEW`` job or a
-tail flush between the loss and the next continued job ends the lost stream: nothing is
-reported. Engines and processors see the same inside each chunk: ``anira_engine_ctx.sequence``
-and the ``ANIRA_ENGINE_CALL_DISCONTINUITY`` bit of its flags
-(``anira::EngineContext::continuity()``), and ``anira_processor_continuity``
-(``anira::ProcessorContext::continuity()``), under a Hard contract too, where hops dropped under
-overload are the break.
+job with windows that ends ``CANCELLED`` (``ticket.cancel()``, ``ANIRA_LATE_DROP``) or ``FAILED``
+loses their output, and the stream goes on: the job's input is in the ring, so the windows behind
+it read it as their history, and the stream makes what it makes with the lost windows skipped.
+The declared state carries on as the windows that ran left it. One job reports each loss, with
+``discontinuity`` 1 on its ticket and the break's bit on its first window's call, at that window:
+the job of the stream behind the lost one, on the run list already (the analyser's case with jobs
+in flight) or submitted later; in a stateful session, whose jobs start one at a time in submit
+order, the stream's next job with windows. In a stateless session, whose windows run in parallel,
+a later job may report it, and losses close together are reported once. Its ``sequence`` counts
+the lost windows, so the gap says how many are missing. A job that completes no window loses
+nothing (its input is the next window's), and a ``NEW`` job or a tail flush between the loss and
+the next continued job ends the lost stream: nothing is reported. Engines and processors see the
+same inside each chunk: ``anira_engine_ctx.sequence`` and the ``ANIRA_ENGINE_CALL_DISCONTINUITY``
+bit of its flags (``anira::EngineContext::continuity()``), and ``anira_processor_continuity``
+(``anira::ProcessorContext::continuity()``), for a stateful engine or processor that starts its own
+state over at a break; under a Hard contract too, where hops dropped under overload, and a chunk
+that found no room on the run list or in its call's batch or whose ``pre_process`` failed, are the
+break.
 
 .. _usage-job-plan:
 

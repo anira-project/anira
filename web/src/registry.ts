@@ -640,15 +640,22 @@ export const engineTensors = (
 }
 
 /**
- * The continuity of an engine call's chunk (D32; `anira_engine_ctx.sequence` and the
- * `ANIRA_ENGINE_CALL_DISCONTINUITY` bit of its flags; `anira::EngineContext::sequence` and
- * `discontinuity`): its index in its stream, modulo 2^32, and whether a break comes ahead of it
- * (hops a Hard session dropped under overload, a continued job that restarted its stream).
+ * A chunk's place in its stream (D32; `anira::Continuity`): its index in its stream, modulo 2^32,
+ * and whether a break comes ahead of it.
  */
-export const engineContinuity = (
-  env: ScopeEnv,
-  ctx: number
-): { sequence: number; discontinuity: boolean } => {
+export type Continuity = {
+  sequence: number
+  discontinuity: boolean
+}
+
+/**
+ * The continuity of an engine call's chunk (D32; `anira_engine_ctx.sequence` and the
+ * `ANIRA_ENGINE_CALL_DISCONTINUITY` bit of its flags; `anira::EngineContext::continuity()`): its
+ * index in its stream, modulo 2^32, and whether a break comes ahead of it, chunks of its stream
+ * that did not run (hops a Hard session dropped under overload, a Hard chunk completed as zeros,
+ * the windows of a continued Async job that was cancelled or failed).
+ */
+export const engineContinuity = (env: ScopeEnv, ctx: number): Continuity => {
   const f = anira_engine_ctx.fields
   const words = heap(env.module).HEAPU32
   return {

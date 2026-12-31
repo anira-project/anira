@@ -199,16 +199,22 @@ typedef struct anira_ticket_info {
      */
     uint32_t sequence;
     /**
-     * 1 where the job reports a break of its stream (D9): a continued job of the stream ended
-     * ANIRA_TICKET_CANCELLED (anira_handler_ticket_cancel, ANIRA_LATE_DROP) or
-     * ANIRA_TICKET_FAILED, its samples lost. One job reports each loss: the first continued job
-     * submitted after the lost one ended, which starts the stream over with zero Streamed
-     * history and sequence 0; or, where a job of the stream was already on the run list behind
-     * the lost one, that job, at its first window's run, its stream going on (its windows read
-     * the lost job's input). The declared state carries on as the lost job left it, and the
-     * reporting job's first window carries ANIRA_ENGINE_CALL_DISCONTINUITY. A NEW job or a tail
-     * flush between the loss and the next continued job ends the lost stream: nothing is
-     * reported. Read while the job runs, it may still turn 1 at its first window. 0 otherwise.
+     * 1 where the job reports a break of its stream (D9): a continued job of the stream with
+     * windows ended ANIRA_TICKET_CANCELLED (anira_handler_ticket_cancel, ANIRA_LATE_DROP) or
+     * ANIRA_TICKET_FAILED, so the output of its windows is missing. The stream goes on: the
+     * lost job's input is in the stream's ring, so the windows behind it read it as their
+     * history (the stream makes what it makes with the lost windows skipped), and the declared
+     * state carries on as the windows that ran left it. One job reports each loss, at its first
+     * window's run: the first job of the stream behind the lost one whose first window runs
+     * after the loss, a job already on the run list or one submitted later; in a stateful
+     * session, whose jobs start one at a time in submit order, the stream's next job with
+     * windows. Its first window carries ANIRA_ENGINE_CALL_DISCONTINUITY, and its sequence
+     * counts the lost windows. In a stateless session, whose windows run in parallel, a later
+     * job may report it, and losses close together are reported once (of two streams' losses,
+     * the last one noted). A continued job that completes no window loses nothing (its input is
+     * the next window's), and a NEW job or a tail flush between the loss and the next continued
+     * job ends the lost stream: nothing is reported. Read while the job is pending, it may
+     * still turn 1 at its first window; 0 otherwise.
      */
     uint32_t discontinuity;
 } anira_ticket_info;
