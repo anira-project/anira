@@ -840,6 +840,10 @@ TEST(AbiEstimate, AnAddedVariantSlowerAtSomeWindowsWarnsThoughItsPeakIsLower) {
 
 // The comparison's other side: beside a worker stream measured on the linear engine, a variant on
 // the light engine, below the stream's estimate at every window, is covered, and the add is silent.
+// That needs both plans measured quietly (measured_quietly(), as the shapes' test): a loaded
+// machine measured the stream's plan low and the added one high once (Linux-arm64 CI), and the
+// add warned, rightly, for what it measured. On any measured points the add warns exactly when the
+// stream's estimate does not cover the added plan's (#330).
 TEST(AbiEstimate, AnAddedVariantBelowTheStreamAtEveryWindowDoesNotWarn) {
     ASSERT_TRUE(anira_test::fresh_core());
     const anira_test::Context context(2, anira_test::k_default_wait, ANIRA_LOG_INFO);
@@ -861,12 +865,16 @@ TEST(AbiEstimate, AnAddedVariantBelowTheStreamAtEveryWindowDoesNotWarn) {
         << err.message;
     const std::vector<anira_plan_info> rows = rig.rows();
     ASSERT_EQ(rows.size(), 2U);
-    EXPECT_TRUE(stream.covers(estimate_of(rows[1])));
+    const bool covered = stream.covers(estimate_of(rows[1]));
+    if (measured_quietly(rows[0], k_linear) && measured_quietly(rows[1], k_light)) {
+        EXPECT_TRUE(covered) << "the light engine lies below the linear one at every window";
+    }
 #ifdef ENABLE_LOGGING
     EXPECT_EQ(anira_test::count_records(collector,
                                         "needs more per inference than the stream is sized for",
                                         "native"),
-              0U);
+              covered ? 0U : 1U)
+        << "the add warns exactly when the stream's estimate does not cover the added plan's";
 #endif
 }
 

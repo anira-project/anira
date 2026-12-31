@@ -86,8 +86,6 @@ What this pre-release does not run yet
    * - a Buffer tensor with a Time axis the job sets, or a data-dependent output, beside a Streamed
        tensor under an Async contract
      - ``ANIRA_ERROR_NOT_SUPPORTED`` at prepare, naming the tensor
-   * - a variant added to or removed from a prepared Async handler
-     - ``ANIRA_ERROR_NOT_SUPPORTED``
    * - a Buffer spec under a Hard contract
      - ``ANIRA_ERROR_NOT_SUPPORTED`` at prepare, naming the tensor
    * - a host domain other than ``ANIRA_DOMAIN_HOST``

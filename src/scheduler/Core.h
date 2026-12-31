@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <span>
 #include <vector>
 
 #include "../utils/Backoff.h"
@@ -684,23 +685,24 @@ public:
     static WarmupFigure warm_up_plan(const std::shared_ptr<SessionElement>& session, uint32_t plan);
 
     /**
-     * @brief One plan's warm-up pass of an Async session (D17, #355): inferences of the plan on
-     * the thread group that runs the session's class, under UNTIL_STABLE
+     * @brief One plan's warm-up pass of an Async session (D17, #355, #356): inferences of the plan
+     * on the thread group that runs the session's class, under UNTIL_STABLE
      *
      * The session's jobs have one set of extents (scheduler::JobForm::fixed_shape: the caller
      * measures no other). Each inference is one reference of one window naming
      * scheduler::JobTable::k_warm_up_slot, pushed on the session's ring as a submit pushes a job
-     * (push_job: its unit on the run list of the session's class, a thread asleep there woken),
-     * so the run list takes it as a job of one window, and its taker runs it as the table's
-     * warm-up (scheduler::JobTable::run_warm_up): the chunk at the form's one window over zeros,
-     * the inference timed on its thread, no pre_process or post_process. The caller waits for its
-     * end (detail::Backoff: natively it sleeps between two looks, on WebAssembly it spins),
-     * without a time limit (an Async inference may take minutes, and the reference may queue
-     * behind other handlers' jobs: the prepare never fails for slowness). The figure's points
-     * carry the anchor's one window at both ends (none without an anchor).
+     * (push_job, then post_job: its unit on the run list of the session's class, a thread asleep
+     * there woken), so the run list takes it as a job of one window, and its taker runs it as the
+     * table's warm-up (scheduler::JobTable::run_warm_up): the chunk at the form's one window over
+     * zeros, the inference timed on its thread, no pre_process or post_process. The caller waits
+     * for its end (detail::Backoff: natively it sleeps between two looks, on WebAssembly it spins),
+     * without a time limit (an Async inference may take minutes, and the reference may queue behind
+     * other handlers' jobs: the prepare never fails for slowness). The figure's points carry the
+     * anchor's one window at both ends (none without an anchor).
      *
-     * Control thread of the handler's prepare, after prepare_session() and the user code's
-     * prepare, before the handler takes jobs; the table's scratch is made
+     * Control thread of the handler's prepare, after prepare_session() and the user code's prepare,
+     * before the handler takes jobs, or of an add, on its build's own session after
+     * prepare_session() and the engines' prepares, before the commit; the table's scratch is made
      * (scheduler::JobTable::make_warm_up_scratch). What the pass leaves (the declared state, a
      * stateful engine's) is the caller's to clear: a stateful plan's engine resets at the first
      * job's inference, whose stream stamp no warm-up has (scheduler::JobTable::k_warm_up_stream).
@@ -802,13 +804,13 @@ public:
                                           engine::StopSignal stop) noexcept;
 
     /**
-     * @brief Puts an Async job on its session's ring of the run list and posts its unit
+     * @brief Puts an Async job on its session's ring of the run list
      *
-     * A submit's step behind its publication (scheduler::JobTable::publish), on any thread: the
-     * push (scheduler::Actor::push_shared), then one unit on the semaphore of the threads that take
-     * the session's class and the wake of one thread asleep there, whether the job may start now or
-     * not (scheduler::RunLists::post_for_job: one system call while one sleeps, outside
-     * RealtimeSanitizer's scope for that call alone). No allocation, no lock.
+     * A submit's step behind its publication (scheduler::JobTable::publish), on any thread, inside
+     * its lease on the session's plan table (scheduler::JobTable::with_plans): a removal of a
+     * variant that waited for the leases finds every job of its plans on the ring. The push alone
+     * (scheduler::Actor::push_shared); its unit is post_job()'s, behind the lease. No
+     * allocation, no lock.
      *
      * @return Whether the ring took the job: a refusal means a position a pop preempted between
      * its two steps holds back (the ring is twice the ticket table, so this is rare), and the
@@ -816,6 +818,43 @@ public:
      */
     static bool push_job(SessionElement& session,
                          const scheduler::ChunkRef& ref) noexcept ANIRA_NONBLOCKING;
+
+    /**
+     * @brief The unit of a job push_job() put on its session's ring
+     *
+     * One unit on the semaphore of the threads that take the session's class and the wake of one
+     * thread asleep there, whether the job may start now or not (scheduler::RunLists::post_for_job:
+     * one system call while one sleeps, outside RealtimeSanitizer's scope for that call alone),
+     * and the wake of a parked Worker. Behind the push, on the submitting thread. No allocation,
+     * no lock.
+     */
+    static void post_job(const SessionElement& session) noexcept ANIRA_NONBLOCKING;
+
+    /**
+     * @brief Cuts the jobs on an Async session's ring stamped with one of `plans` and takes them
+     * off it, the other jobs kept in submit order (a removal of a variant with jobs in flight,
+     * #359); how many references it took off
+     *
+     * The removal's step behind its table without the plans and the wait for the submitters'
+     * leases (SessionElement::synchronize_plans), behind which every job of the plans is on the
+     * ring (push_job) or taken by a thread. The session set aside off its run list, every window
+     * of a job of the plans that no pick claimed is cut, a queued job's every window and a
+     * partly claimed job's rest (a job of several windows stays at the ring's head until a pick
+     * claims its last one, #346): a job with no window in flight ends CANCELLED with
+     * ANIRA_ERROR_NOT_FOUND, its count on its plan slot given back, without its on_end; one with
+     * a window in flight ends behind the last of them, on its inference thread, its on_end there
+     * (scheduler::JobTable::end_unclaimed, JobError::Removed). The session goes back with a unit
+     * (scheduler::RunLists::withdraw_jobs). A window a thread took before keeps its job's count
+     * until its run ends: the caller waits for the windows in flight (wait_until_unused), one
+     * inference each. A job whose end an earlier cause decided keeps it: one the host cancelled
+     * ends with the host's ANIRA_OK, one with a failure, its submit's or a window's, FAILED with
+     * its own error. Control thread of the session's handler; blocks for one pick at most and for
+     * a submit between its claim of a ring position and its publication (a few stores). No
+     * allocation.
+     */
+    static uint32_t withdraw_jobs(
+        SessionElement& session,
+        std::span<const std::shared_ptr<SessionElement::PlanSlot>> plans) noexcept;
 
     /**
      * @brief The figure the index holds for a key, when it answers a warm-up
