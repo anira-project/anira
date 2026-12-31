@@ -82,10 +82,9 @@ What this pre-release does not run yet
 
    * - Not yet
      - Refused with
-   * - an Async job of a model with a Streamed tensor (a job cut into windows)
+   * - a Buffer tensor with a Time axis the job sets, or a data-dependent output, beside a Streamed
+       tensor under an Async contract
      - ``ANIRA_ERROR_NOT_SUPPORTED`` at prepare, naming the tensor
-   * - an Async contract over a processor that fills ``pre_process`` or ``post_process``
-     - ``ANIRA_ERROR_NOT_SUPPORTED`` at prepare
    * - a variant added to or removed from a prepared Async handler
      - ``ANIRA_ERROR_NOT_SUPPORTED``
    * - an Async job's deadline judged (``LATE``, ``ANIRA_LATE_DROP``); ``NORMAL`` Async work on the

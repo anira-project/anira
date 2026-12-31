@@ -333,7 +333,10 @@ ANIRA_API size_t ANIRA_CALL anira_ring_pop_windows(anira_ring* ring,
  * tensors (a State input has no host end and is not exposed), before_inference the input
  * tensors, after_inference the output tensors, post_process the output tensors (State
  * outputs excepted) and the output rings, reset (ANIRA_PHASE_RESET, the processor's
- * reset slot) the roles alone.
+ * reset slot) the roles alone. Under an Async contract a job's window has no ring: its
+ * host ends are views of the job's tensors (anira_processor_input_view in pre_process,
+ * anira_processor_output_view in post_process), and the four phases run on the inference
+ * thread that runs the window.
  */
 typedef struct anira_processor_ctx {
     uint32_t phase;  /**< anira_phase: the phase this call runs in. */
@@ -453,8 +456,9 @@ ANIRA_API anira_status ANIRA_CALL anira_processor_output_role(const anira_proces
  * valid until the callback returns, and the processor advances the ring through the
  * anira_ring accessors. In every other case the slot has no ring here, and asking for
  * one is the processor's bug: a tensor of another role has none (ask
- * anira_processor_input_role first, or know the slot from the model config), and no
- * input ring is handed out in another phase than pre_process.
+ * anira_processor_input_role first, or know the slot from the model config), no input
+ * ring is handed out in another phase than pre_process, and an Async job's window has
+ * none (its host end is a view: anira_processor_input_view).
  * @param ctx The context the phase callback received.
  * @param slot The tensor's position in the model config's input list, below num_inputs.
  * @param out Receives the ring, for the ten anira_ring accessors; NULL whenever the status is
@@ -462,8 +466,8 @@ ANIRA_API anira_status ANIRA_CALL anira_processor_output_role(const anira_proces
  * @return ANIRA_OK; ANIRA_ERROR_INVALID_STATE, recorded in anira_handler_rt_error with one
  *         latched record naming the entry, the slot and the phase, when the slot has no ring
  *         here: a Static, State or Buffer tensor in any phase, a Streamed tensor outside
- *         pre_process. ANIRA_ERROR_INVALID_ARGUMENT under the refusals of
- *         anira_processor_input_role.
+ *         pre_process or under an Async contract. ANIRA_ERROR_INVALID_ARGUMENT under the
+ *         refusals of anira_processor_input_role.
  * @par Thread contract
  * [driver-thread | inference-thread] [callback-safe] ANIRA_NONBLOCKING
  * @since ABI 0.2
@@ -475,15 +479,15 @@ ANIRA_API anira_status ANIRA_CALL anira_processor_input_ring(const anira_process
 /**
  * @brief Fills out with the ring of an output slot: the ring of a Streamed tensor in
  * ANIRA_PHASE_POST_PROCESS, the one phase that moves the output rings; valid until the
- * callback returns. A tensor of another role has no ring, and no output ring is handed
- * out in another phase: asking is the processor's bug, as for
- * anira_processor_input_ring.
+ * callback returns. A tensor of another role has no ring, no output ring is handed out
+ * in another phase, and an Async job's window has none (anira_processor_output_view):
+ * asking is the processor's bug, as for anira_processor_input_ring.
  * @param ctx The context the phase callback received.
  * @param slot The tensor's position in the model config's output list, below num_outputs.
  * @param out Receives the ring, for the ten anira_ring accessors; NULL whenever the status is
  *        not ANIRA_OK.
  * @return ANIRA_OK; ANIRA_ERROR_INVALID_STATE, recorded, when the slot has no ring here
- *         (another role than Streamed, or a phase other than post_process);
+ *         (another role than Streamed, a phase other than post_process, an Async contract);
  *         ANIRA_ERROR_INVALID_ARGUMENT under the refusals of anira_processor_input_role,
  *         against num_outputs.
  * @par Thread contract
@@ -934,16 +938,21 @@ typedef struct anira_processor_desc {
  * per chunk), that is the plain pop. Where n is above the hop, the receptive field of a
  * sliding-window model, the n minus hop elements at the head of the channel are the
  * ring's history (anira_ring_peek_past_block) and the hop is popped behind them. It
- * never touches a tensor of another role. Real-time by construction: no allocation, no
- * lock, no system call. anira runs it itself, once per chunk, when the processor's
- * pre_process slot is NULL (or the pipeline has no processor).
+ * never touches a tensor of another role. Under an Async contract a job's window has
+ * views instead of rings: the default copies every input's view
+ * (anira_processor_input_view) into its model end at the view's offset, a view the
+ * engine reads in place excepted, the model end's elements outside it being zeros
+ * already. Real-time by construction: no allocation, no lock, no system call. anira runs
+ * it itself, once per chunk, when the processor's pre_process slot is NULL (or the
+ * pipeline has no processor).
  * @param ctx The context the processor's pre_process received.
  * @return ANIRA_OK; ANIRA_ERROR_INVALID_ARGUMENT for a NULL ctx or a ctx of another phase than
  *         ANIRA_PHASE_PRE_PROCESS; ANIRA_ERROR_CONFIG when the ring dtype of a Streamed input
- *         is not its tensor's dtype, with that tensor untouched and the others filled (nothing
- *         converts: a processor that declared another ring dtype pops that ring itself). The
- *         status is returned, never recorded by the default itself: a processor that returns it
- *         fails the chunk with it.
+ *         is not its tensor's dtype (under an Async contract, a view's dtype), with that tensor
+ *         untouched and the others filled (nothing converts: a processor that declared another
+ *         ring dtype pops that ring itself, one handed a job's tensor of another dtype converts
+ *         its view). The status is returned, never recorded by the default itself: a processor
+ *         that returns it fails the chunk with it.
  * @par Thread contract
  * [driver-thread | inference-thread] [callback-safe] ANIRA_NONBLOCKING
  * @since ABI 0.2
@@ -959,15 +968,17 @@ ANIRA_API anira_status ANIRA_CALL anira_processor_default_pre_process(const anir
  * per channel) and its newest hop is the window's tail, so the last hop of each
  * channel's window is pushed. An output without an overlap is a window of one hop,
  * pushed whole; with an overlap the head of the window answers older positions of the
- * stream and is not pushed. It never touches a tensor of another role. Real-time by
- * construction. anira runs it itself, once per chunk, when the processor's post_process
- * slot is NULL (or the pipeline has no processor).
+ * stream and is not pushed. It never touches a tensor of another role. Under an Async
+ * contract the default copies every output's model end, from the view's offset, into its
+ * view (anira_processor_output_view), a view the engine wrote in place excepted.
+ * Real-time by construction. anira runs it itself, once per chunk, when the processor's
+ * post_process slot is NULL (or the pipeline has no processor).
  * @param ctx The context the processor's post_process received.
  * @return ANIRA_OK; ANIRA_ERROR_INVALID_ARGUMENT for a NULL ctx or a ctx of another phase than
  *         ANIRA_PHASE_POST_PROCESS; ANIRA_ERROR_CONFIG when the ring dtype of a Streamed output
- *         is not its tensor's dtype, with that ring untouched and the others pushed. The status
- *         is returned, never recorded by the default itself: a processor that returns it fails
- *         the chunk with it.
+ *         is not its tensor's dtype (under an Async contract, a view's dtype), with that ring
+ *         untouched and the others pushed. The status is returned, never recorded by the
+ *         default itself: a processor that returns it fails the chunk with it.
  * @par Thread contract
  * [driver-thread | inference-thread] [callback-safe] ANIRA_NONBLOCKING
  * @since ABI 0.2

@@ -3584,12 +3584,20 @@ export class AniraBindings {
   }
 
   /**
-   * Per-output head trim of an Async job's outputs.
+   * Per-output head trim of an Async job's outputs: a Streamed output's destination holds
+   * its stream from the trim on (the job's stream position of the trim is the
+   * destination's first element), for each output in its own elements; a trim on an
+   * output of another role changes nothing. Without a tail flush
+   * (anira_job_options_set_tail_flush) the destination's tail past what the job's windows
+   * wrote is zeros. Default: no trim, the raw stream (the model's own latency as leading
+   * elements).
    *
    * @param options The options.
-   * @param count Number of trims, one per output.
-   * @param trims Elements to drop at the head of each output; -1 = that output's latency
-   *   (input-aligned). Copied.
+   * @param count Number of trims: 0 for none, else one per output of the handler's model
+   *   (anira_handler_submit refuses another count for a job with a Streamed tensor).
+   * @param trims Elements to drop at the head of each output; -1 = that output's own
+   *   latency (its spec's, anira_tensor_spec_set_latency: the output input-aligned).
+   *   Copied.
    * @returns ANIRA_OK, or ANIRA_ERROR_INVALID_ARGUMENT for a NULL trims with count > 0,
    *   or a value below -1. A failed status throws an AniraError.
    * Thread: [main-thread]
@@ -3605,7 +3613,13 @@ export class AniraBindings {
 
   /**
    * ViewChunker reassembly semantics: whether the tail of a job is flushed through the
-   * model.
+   * model. On, a job's stream runs past its end on zeros for as many elements of the
+   * anchor as the largest head trim of a Streamed output with a destination takes
+   * (anira_job_options_set_head_trim; by that output's time ratio, rounded up), so that
+   * every trimmed destination is complete: with a trim of -1 the output input-aligned,
+   * the model's latency flushed out. Off, the stream runs the job's own extent, and a
+   * trimmed destination's tail past it is zeros. A trim of 0 (the default) flushes
+   * nothing either way.
    *
    * @param options The options.
    * @param tail_flush Default true.
@@ -3628,7 +3642,11 @@ export class AniraBindings {
    * submit, ANIRA_PAD_ZEROS pads it with zeros up to the next legal window (staged), its
    * outputs trimmed back by their ratios (anira_handler_submit refuses it,
    * ANIRA_ERROR_CONFIG, over a data-dependent output with a Time axis the job sets, which
-   * the engine writes at the padded window).
+   * the engine writes at the padded window). A job of a model with a Streamed tensor
+   * whose stream (its extent, with its tail flush) fits the largest window runs in one
+   * shot at its own extent where that is a legal anchor hop, and this option decides one
+   * that is not; a fixed window, and the last window of a longer job, always run the
+   * stream's zeros past its end.
    *
    * @param options The options.
    * @param policy REJECT (default) or ZEROS.
@@ -3659,8 +3677,9 @@ export class AniraBindings {
    * starts the stream over. A CONTINUE job whose plan differs from its stream's previous
    * job's (a selection changed between their submits) carries the declared state; the new
    * plan's engine starts its own state over. In this pre-release a stream carries the
-   * declared state alone: a job has no Streamed slot, so no window spans two jobs
-   * (anira_ticket_info.sequence and discontinuity stay 0).
+   * declared state alone: a job's windows span its own stretch, with zero history before
+   * it, so no window spans two jobs (anira_ticket_info.sequence and discontinuity stay
+   * 0).
    *
    * @param options The options.
    * @param stream ANIRA_JOB_STREAM_NEW (default) or ANIRA_JOB_STREAM_CONTINUE.
@@ -5949,8 +5968,9 @@ export class AniraBindings {
    * valid until the callback returns, and the processor advances the ring through the
    * anira_ring accessors. In every other case the slot has no ring here, and asking for
    * one is the processor's bug: a tensor of another role has none (ask
-   * anira_processor_input_role first, or know the slot from the model config), and no
-   * input ring is handed out in another phase than pre_process.
+   * anira_processor_input_role first, or know the slot from the model config), no input
+   * ring is handed out in another phase than pre_process, and an Async job's window has
+   * none (its host end is a view: anira_processor_input_view).
    *
    * @param ctx The context the phase callback received.
    * @param slot The tensor's position in the model config's input list, below num_inputs.
@@ -5976,9 +5996,9 @@ export class AniraBindings {
   /**
    * Fills out with the ring of an output slot: the ring of a Streamed tensor in
    * ANIRA_PHASE_POST_PROCESS, the one phase that moves the output rings; valid until the
-   * callback returns. A tensor of another role has no ring, and no output ring is handed
-   * out in another phase: asking is the processor's bug, as for
-   * anira_processor_input_ring.
+   * callback returns. A tensor of another role has no ring, no output ring is handed out
+   * in another phase, and an Async job's window has none (anira_processor_output_view):
+   * asking is the processor's bug, as for anira_processor_input_ring.
    *
    * @param ctx The context the phase callback received.
    * @param slot The tensor's position in the model config's output list, below
@@ -6233,17 +6253,23 @@ export class AniraBindings {
    * per chunk), that is the plain pop. Where n is above the hop, the receptive field of a
    * sliding-window model, the n minus hop elements at the head of the channel are the
    * ring's history (anira_ring_peek_past_block) and the hop is popped behind them. It
-   * never touches a tensor of another role. Real-time by construction: no allocation, no
-   * lock, no system call. anira runs it itself, once per chunk, when the processor's
-   * pre_process slot is NULL (or the pipeline has no processor).
+   * never touches a tensor of another role. Under an Async contract a job's window has
+   * views instead of rings: the default copies every input's view
+   * (anira_processor_input_view) into its model end at the view's offset, a view the
+   * engine reads in place excepted, the model end's elements outside it being zeros
+   * already. Real-time by construction: no allocation, no lock, no system call. anira
+   * runs it itself, once per chunk, when the processor's pre_process slot is NULL (or the
+   * pipeline has no processor).
    *
    * @param ctx The context the processor's pre_process received.
    * @returns ANIRA_OK; ANIRA_ERROR_INVALID_ARGUMENT for a NULL ctx or a ctx of another
    *   phase than ANIRA_PHASE_PRE_PROCESS; ANIRA_ERROR_CONFIG when the ring dtype of a
-   *   Streamed input is not its tensor's dtype, with that tensor untouched and the others
-   *   filled (nothing converts: a processor that declared another ring dtype pops that ring
-   *   itself). The status is returned, never recorded by the default itself: a processor
-   *   that returns it fails the chunk with it. A failed status throws an AniraError.
+   *   Streamed input is not its tensor's dtype (under an Async contract, a view's dtype),
+   *   with that tensor untouched and the others filled (nothing converts: a processor that
+   *   declared another ring dtype pops that ring itself, one handed a job's tensor of
+   *   another dtype converts its view). The status is returned, never recorded by the
+   *   default itself: a processor that returns it fails the chunk with it. A failed status
+   *   throws an AniraError.
    * Thread: [driver-thread | inference-thread] [callback-safe] ANIRA_NONBLOCKING
    */
   anira_processor_default_pre_process(ctx: number): number {
@@ -6263,16 +6289,19 @@ export class AniraBindings {
    * elements per channel) and its newest hop is the window's tail, so the last hop of
    * each channel's window is pushed. An output without an overlap is a window of one hop,
    * pushed whole; with an overlap the head of the window answers older positions of the
-   * stream and is not pushed. It never touches a tensor of another role. Real-time by
-   * construction. anira runs it itself, once per chunk, when the processor's post_process
-   * slot is NULL (or the pipeline has no processor).
+   * stream and is not pushed. It never touches a tensor of another role. Under an Async
+   * contract the default copies every output's model end, from the view's offset, into
+   * its view (anira_processor_output_view), a view the engine wrote in place excepted.
+   * Real-time by construction. anira runs it itself, once per chunk, when the processor's
+   * post_process slot is NULL (or the pipeline has no processor).
    *
    * @param ctx The context the processor's post_process received.
    * @returns ANIRA_OK; ANIRA_ERROR_INVALID_ARGUMENT for a NULL ctx or a ctx of another
    *   phase than ANIRA_PHASE_POST_PROCESS; ANIRA_ERROR_CONFIG when the ring dtype of a
-   *   Streamed output is not its tensor's dtype, with that ring untouched and the others
-   *   pushed. The status is returned, never recorded by the default itself: a processor
-   *   that returns it fails the chunk with it. A failed status throws an AniraError.
+   *   Streamed output is not its tensor's dtype (under an Async contract, a view's dtype),
+   *   with that ring untouched and the others pushed. The status is returned, never
+   *   recorded by the default itself: a processor that returns it fails the chunk with it.
+   *   A failed status throws an AniraError.
    * Thread: [driver-thread | inference-thread] [callback-safe] ANIRA_NONBLOCKING
    */
   anira_processor_default_post_process(ctx: number): number {
@@ -8330,18 +8359,23 @@ export class AniraBindings {
    * other Buffer tensor follows the anchor by its time ratio, exactly, or, an input
    * without a ratio, is a legal window of its own; the extent a follower's inference runs
    * at (the anchor's run extent by the ratio, a discarded output's too) must be a legal
-   * window of the follower's own spec, else the job is refused. A tensor that conforms
-   * binds in place where the plan binds the slot in place, every other one is staged (see
-   * the header); under an unbounded effective maximum anira stages nothing of the job's
-   * size, and a tensor that would be staged, or a job off the grid, is refused. A job
-   * whose options carry an extension nothing consumes is no refusal: the submit hands out
-   * its ticket, and the job ends ANIRA_TICKET_FAILED at its start, without an inference,
-   * on the inference thread that would have run it (ANIRA_ERROR_EXTENSION_UNCONSUMED,
-   * anira_handler_ticket_error), its wake there too. A refusal returns at once and leaves
-   * no ticket; every one but ANIRA_ERROR_CAPACITY is recorded in anira_handler_rt_error
-   * and logged once through the real-time queue, naming the slot, while
-   * ANIRA_ERROR_CAPACITY is back-pressure, counted as refused (anira_handler_job_counts)
-   * and not recorded.
+   * window of the follower's own spec, else the job is refused. A Streamed tensor is the
+   * job's whole stretch (see the header): the anchor's (a Streamed input, or a
+   * generator's Streamed output) sets the job's extent, every other Streamed tensor runs
+   * that extent by its time ratio, exactly, a Streamed input is never empty, and the job
+   * is cut into windows (anira_ticket_info.chunks); a job whose stream fits one window
+   * runs at its own extent, refused or padded by its pad option where that is no legal
+   * anchor hop. A tensor that conforms binds in place where the plan binds the slot in
+   * place, every other one is staged (see the header); under an unbounded effective
+   * maximum anira stages nothing of the job's size, and a tensor that would be staged, or
+   * a job off the grid, is refused. A job whose options carry an extension nothing
+   * consumes is no refusal: the submit hands out its ticket, and the job ends
+   * ANIRA_TICKET_FAILED at its start, without an inference, on the inference thread that
+   * would have run it (ANIRA_ERROR_EXTENSION_UNCONSUMED, anira_handler_ticket_error), its
+   * wake there too. A refusal returns at once and leaves no ticket; every one but
+   * ANIRA_ERROR_CAPACITY is recorded in anira_handler_rt_error and logged once through
+   * the real-time queue, naming the slot, while ANIRA_ERROR_CAPACITY is back-pressure,
+   * counted as refused (anira_handler_job_counts) and not recorded.
    *
    * @param handler A handler prepared under an Async contract.
    * @param inputs One tensor per slot of the model config's input list (see the header):
@@ -8790,22 +8824,22 @@ export class AniraBindings {
    * empty).
    *
    * @param handler A handler prepared under an Async contract.
-   * @param slot The input slot: a Buffer or a Static tensor.
+   * @param slot The input slot: a Buffer, a Static or a Streamed tensor.
    * @param domain Where the memory lives: ANIRA_DOMAIN_HOST in this pre-release.
    * @param ndim The rank of shape; 0 with a NULL shape.
    * @param shape The extents, or NULL for the spec's own; a slot whose Time axis the job
    *   sets needs one (its Time extent at most the slot's effective maximum, unbounded
-   *   taking any).
+   *   taking any; a Streamed slot's any length, its job cut into windows).
    * @param out Receives the tensor: host memory of anira's, zeroed, packed, on the
    *   largest buffer alignment of the handler's plans, the spec's dtype, the shape; its
    *   release, manager_ctx and acquire empty.
    * @returns ANIRA_OK; ANIRA_ERROR_INVALID_ARGUMENT for a NULL handler or out, a slot out
    *   of range, a NULL shape with ndim above 0; ANIRA_ERROR_NOT_PREPARED;
    *   ANIRA_ERROR_WRONG_CONTRACT; ANIRA_ERROR_NOT_SUPPORTED for a domain other than
-   *   ANIRA_DOMAIN_HOST; ANIRA_ERROR_CONFIG for a Streamed or State slot, a rank or an
-   *   extent the slot does not take (the message names it), a NULL shape for a slot whose
-   *   Time axis the job sets; ANIRA_ERROR_OUT_OF_MEMORY. A failed status throws an
-   *   AniraError with the entry's message.
+   *   ANIRA_DOMAIN_HOST; ANIRA_ERROR_CONFIG for a State slot, a rank or an extent the slot
+   *   does not take (the message names it), a NULL shape for a slot whose Time axis the job
+   *   sets; ANIRA_ERROR_OUT_OF_MEMORY. A failed status throws an AniraError with the
+   *   entry's message.
    * Thread: [main-thread & prepared]
    */
   anira_handler_allocate_input(
@@ -8836,7 +8870,7 @@ export class AniraBindings {
    * handler writes in place where it binds the slot in place.
    *
    * @param handler A handler prepared under an Async contract.
-   * @param slot The output slot: a Buffer or a Static tensor.
+   * @param slot The output slot: a Buffer, a Static or a Streamed tensor.
    * @param domain As in anira_handler_allocate_input.
    * @param ndim As in anira_handler_allocate_input.
    * @param shape As in anira_handler_allocate_input; a data-dependent output
