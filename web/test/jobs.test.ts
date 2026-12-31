@@ -97,6 +97,11 @@ const stand = () => {
   const calls: string[] = []
   let generation = 1
   let full = false
+  // A prepare refused ahead of the session ('keep') or after it released it ('release').
+  let refusePrepare: 'keep' | 'release' | null = null
+  // Whether an Async session answers (job counts, the ticket entries).
+  let prepared = true
+  let failMalloc = 0
   const text = (ptr: number) => {
     let end = ptr
     while (u8[end] !== 0) end++
@@ -144,6 +149,10 @@ const stand = () => {
     lengthBytesUTF8: (value: string) => new TextEncoder().encode(value).length,
     UTF8ToString: (ptr: number) => (ptr === 0 ? 'the status text' : text(ptr)),
     _malloc: (bytes: number) => {
+      if (failMalloc > 0) {
+        --failMalloc
+        return 0
+      }
       const at = (brk + 63) & ~63
       brk = at + bytes
       return at
@@ -173,7 +182,13 @@ const stand = () => {
     },
     _anira_handler_prepare: () => {
       calls.push('prepare')
+      if (refusePrepare === 'keep') return anira_status.ANIRA_ERROR_INVALID_STATE
       drop()
+      if (refusePrepare === 'release') {
+        prepared = false
+        return anira_status.ANIRA_ERROR_CONFIG
+      }
+      prepared = true
       return anira_status.ANIRA_OK
     },
     _anira_handler_plan_report: () => 0,
@@ -236,8 +251,9 @@ const stand = () => {
       out: number
     ) => {
       if (!live(ticket)) return anira_status.ANIRA_ERROR_TICKET_STALE
+      // The C entry's answer for an output that is not written.
       if (field(slotOf(ticket), STATUS) !== anira_ticket_status.ANIRA_TICKET_DONE) {
-        return anira_status.ANIRA_ERROR_INVALID_STATE
+        return anira_status.ANIRA_PENDING
       }
       u32[out >>> 2] = ELEMENTS
       return anira_status.ANIRA_OK
@@ -283,6 +299,7 @@ const stand = () => {
         : anira_status.ANIRA_OK
     },
     _anira_handler_job_counts: (_handler: number, out: number) => {
+      if (!prepared) return anira_status.ANIRA_ERROR_NOT_PREPARED
       let pending = 0
       for (let slot = 0; slot < L.MAX; ++slot) pending += field(slot, STATE) === 1 ? 1 : 0
       u32[(out + 16) >>> 2] = pending
@@ -385,6 +402,12 @@ const stand = () => {
     endWord: () => Atomics.load(i32, L.WORD >>> 2),
     setFull: (value: boolean) => {
       full = value
+    },
+    refusePrepare: (how: 'keep' | 'release' | null) => {
+      refusePrepare = how
+    },
+    failMallocs: (count: number) => {
+      failMalloc = count
     },
     stack: () => sp,
   }
@@ -546,9 +569,11 @@ test('a cancelled job settles CANCELLED, why in its error', async () => {
       message: 'cancelled',
     })
     assert.equal(ticket.outputReady(0), false)
+    // The C entry's ANIRA_PENDING, which the binding alone would read as an extent of 0.
     assert.throws(
       () => ticket.outputExtent(0),
-      AniraError,
+      (error: unknown) =>
+        error instanceof AniraError && error.status === anira_status.ANIRA_PENDING,
       'no extent of an output not written'
     )
   } finally {
@@ -725,6 +750,111 @@ test("the handler's own tensors: allocate, free, and gone with a prepare", async
       'a tensor the prepare took is not handed back to the handler'
     )
   } finally {
+    await s.quit()
+  }
+})
+
+test("a handler's tensor freed while a job borrows it never reaches the destroyed handler", async () => {
+  const s = stand()
+  try {
+    const output = s.handler.allocateOutput(0)
+    const elements = s.abi.module.HEAPU32[(output.native() + 152) >>> 2]
+    const ticket = s.handler.submit([tensorOf(s.anira, 1)], [output])
+    assert.equal(
+      s.handler.freeTensor(output),
+      anira_status.ANIRA_OK,
+      'deferred: borrowed'
+    )
+    assert.ok(
+      !s.calls.includes(`free_tensor ${elements}`),
+      'not handed back while borrowed'
+    )
+    s.handler.destroy()
+    await assert.rejects(ticket.done, AniraError)
+    assert.ok(
+      !s.calls.slice(s.calls.indexOf('destroy')).includes(`free_tensor ${elements}`),
+      'the released session took it: no call into the destroyed handler'
+    )
+  } finally {
+    await s.quit()
+  }
+})
+
+test('a prepare refused before it touched the session keeps its tickets and tensors', async () => {
+  const s = stand()
+  try {
+    const input = s.handler.allocateInput(0)
+    const ticket = s.handler.submit(
+      [input],
+      [Tensor.allocate(s.anira, ANIRA_DTYPE_F32, [4])]
+    )
+    s.refusePrepare('keep')
+    assert.throws(() => s.handler.prepare(s.contract), AniraError)
+    assert.equal(input.data().length, ELEMENTS, 'the tensor still lives')
+    s.gate(true)
+    assert.equal(
+      await ticket.done,
+      anira_ticket_status.ANIRA_TICKET_DONE,
+      'the ticket too'
+    )
+    // One that released the session takes both.
+    const held = s.handler.allocateInput(0)
+    s.refusePrepare('release')
+    assert.throws(() => s.handler.prepare(s.contract), AniraError)
+    assert.throws(() => held.data(), AniraError, 'gone with the released session')
+  } finally {
+    await s.quit()
+  }
+})
+
+test('a list the pump could not read is read again, the end not lost', async () => {
+  const s = stand()
+  try {
+    const ticket = s.handler.submit(
+      [tensorOf(s.anira, 1)],
+      [Tensor.allocate(s.anira, ANIRA_DTYPE_F32, [ELEMENTS])]
+    )
+    // The list's buffer is refused once, when the Worker's end wakes the pump.
+    s.failMallocs(1)
+    s.gate(true)
+    assert.equal(await ticket.done, anira_ticket_status.ANIRA_TICKET_DONE)
+  } finally {
+    await s.quit()
+  }
+})
+
+test('without Atomics.waitAsync the pump looks on a timer, which a destroy stops', async () => {
+  const s = stand()
+  const atomics = Atomics as unknown as { waitAsync?: unknown; load: typeof Atomics.load }
+  const waitAsync = atomics.waitAsync
+  const load = Atomics.load
+  let loads = 0
+  delete atomics.waitAsync
+  atomics.load = ((...args: Parameters<typeof Atomics.load>) => {
+    ++loads
+    return load(...args)
+  }) as typeof Atomics.load
+  try {
+    const first = s.handler.submit(
+      [tensorOf(s.anira, 1)],
+      [Tensor.allocate(s.anira, ANIRA_DTYPE_F32, [ELEMENTS])]
+    )
+    s.gate(true)
+    assert.equal(await first.done, anira_ticket_status.ANIRA_TICKET_DONE)
+    s.gate(false)
+    const second = s.handler.submit(
+      [tensorOf(s.anira, 1)],
+      [Tensor.allocate(s.anira, ANIRA_DTYPE_F32, [ELEMENTS])]
+    )
+    s.handler.destroy()
+    await assert.rejects(second.done, AniraError)
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    const after = loads
+    await new Promise((resolve) => setTimeout(resolve, 30))
+    assert.equal(loads, after, 'no look after the destroy')
+  } finally {
+    atomics.waitAsync = waitAsync
+    atomics.load = load
     await s.quit()
   }
 })

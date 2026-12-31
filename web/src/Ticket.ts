@@ -173,7 +173,9 @@ export class Ticket {
 
   /**
    * `anira_handler_ticket_output_extent`: the Time extent output `slot` holds once the job ended
-   * `DONE` or `LATE` (a data-dependent output's: the extent the model made).
+   * `DONE` or `LATE` (a data-dependent output's: the extent the model made). An output that is
+   * not written (the job pending, or ended `CANCELLED` or `FAILED`) throws an `AniraError` with
+   * `ANIRA_PENDING`, the status `anira::Ticket::output_extent` returns for it.
    */
   outputExtent(slot: number): number {
     this.checkOpen('outputExtent')
@@ -183,7 +185,7 @@ export class Ticket {
       if (extent instanceof AniraError) throw extent
       return extent
     }
-    return this.abi.anira_handler_ticket_output_extent(this.handler, this.ticket, slot)
+    return readExtent(this.abi, this.handler, this.ticket, slot)
   }
 
   /**
@@ -273,9 +275,7 @@ export class Ticket {
     const ready: boolean[] = []
     for (let slot = 0; slot < this.numOutputs; ++slot) {
       try {
-        extents.push(
-          this.abi.anira_handler_ticket_output_extent(this.handler, this.ticket, slot)
-        )
+        extents.push(readExtent(this.abi, this.handler, this.ticket, slot))
       } catch (error) {
         if (!(error instanceof AniraError)) throw error
         extents.push(error)
@@ -313,7 +313,9 @@ export class Ticket {
 
 /**
  * The handler's end pump (D20): the open Tickets of the package's submits, and one
- * `Atomics.waitAsync` on the handler's end word, armed while any is open. Each wake lists the
+ * `Atomics.waitAsync` on the handler's end word, armed while any is open (one armed before the
+ * last of them settled stays until the word next moves: a pending Promise, nothing more; the
+ * timer of an engine without `Atomics.waitAsync` stops at once). Each wake lists the
  * ended tickets (`anira_handler_ended`), reads the record of each of its own, closes the C
  * ticket and settles the Ticket; tickets a host submitted through the raw C entry are left to
  * it. The word is read before the list, so an end that comes between the two moves the word
@@ -413,22 +415,45 @@ export class EndPump {
     const seen = Atomics.load(view, index)
     try {
       this.reap()
-    } catch {
-      // The handler is no longer prepared under an Async contract: its prepare or destroy
-      // forgets the Tickets.
+    } catch (error) {
+      // A refused list: the handler is no longer prepared under an Async contract, and its
+      // prepare or destroy forgets the Tickets. Anything else (no memory for the list) is tried
+      // again on a timer, since an end that already moved the word may be the last one.
+      if (!(error instanceof AniraError)) setTimeout(() => this.arm(), RETRY_MS)
       return
     }
     if (this.open.size === 0) return
+    let ended: Promise<unknown>
+    try {
+      ended = endOf(view, index, seen, () => this.stopped || this.open.size === 0)
+    } catch {
+      // A wait the engine refused at once: a look on a timer instead.
+      setTimeout(() => this.arm(), RETRY_MS)
+      return
+    }
     this.armed = true
-    void endOf(view, index, seen).then(() => {
+    void ended.then(() => {
       this.armed = false
       this.arm()
     })
   }
 }
 
-/** Resolves once the word at `index` is no longer `seen`: one `Atomics.waitAsync`. */
-const endOf = (view: Int32Array, index: number, seen: number): Promise<unknown> => {
+/** How long the pump waits before it tries a refused list or wait again, in milliseconds. */
+const RETRY_MS = 10
+
+/**
+ * Resolves once the word at `index` is no longer `seen`: one `Atomics.waitAsync`. A word that
+ * changed before the wait resolves through a task (a timer), so that a pump whose every pass
+ * finds a new end still yields to the page's event loop. An engine without `Atomics.waitAsync`
+ * looks once per millisecond on a timer, until the word changes or `cancelled` holds.
+ */
+const endOf = (
+  view: Int32Array,
+  index: number,
+  seen: number,
+  cancelled: () => boolean
+): Promise<unknown> => {
   const waitAsync = (
     Atomics as {
       waitAsync?: (
@@ -440,12 +465,12 @@ const endOf = (view: Int32Array, index: number, seen: number): Promise<unknown> 
   ).waitAsync
   if (typeof waitAsync === 'function') {
     const result = waitAsync(view, index, seen)
-    return result.async ? (result.value as Promise<string>) : Promise.resolve()
+    if (result.async) return result.value as Promise<string>
+    return new Promise<void>((resolve) => setTimeout(resolve, 0))
   }
-  // An engine without Atomics.waitAsync: a look per millisecond on a timer.
   return new Promise<void>((resolve) => {
     const look = () =>
-      Atomics.load(view, index) !== seen ? resolve() : setTimeout(look, 1)
+      cancelled() || Atomics.load(view, index) !== seen ? resolve() : setTimeout(look, 1)
     setTimeout(look, 1)
   })
 }
@@ -519,6 +544,35 @@ const readError = (abi: AniraBindings, handler: number, ticket: number): TicketE
         anira_error.fields.message.size
       ),
     }
+  } finally {
+    m.stackRestore(sp)
+  }
+}
+
+/**
+ * `anira_handler_ticket_output_extent` with its status: the binding answers a written value and
+ * throws a negative status, so its `ANIRA_PENDING` (an output not written) would read as an
+ * extent of 0. Throws an `AniraError` for any status but `ANIRA_OK`.
+ */
+const readExtent = (
+  abi: AniraBindings,
+  handler: number,
+  ticket: number,
+  slot: number
+): number => {
+  const m = abi.module
+  const sp = m.stackSave()
+  try {
+    const at = m.stackAlloc(8)
+    heap(m).HEAPU32.fill(0, at >>> 2, (at >>> 2) + 2)
+    const status = m._anira_handler_ticket_output_extent(handler, ticket, slot, at)
+    if (status === anira_status.ANIRA_OK) return heap(m).HEAPU32[at >>> 2]
+    throw new AniraError(
+      status,
+      status === anira_status.ANIRA_PENDING
+        ? `anira: Ticket.outputExtent: output ${slot} is not written`
+        : `anira_handler_ticket_output_extent: ${m.UTF8ToString(m._anira_status_string(status) >>> 0)}`
+    )
   } finally {
     m.stackRestore(sp)
   }

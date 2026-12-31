@@ -15,7 +15,7 @@ import {
   type PlanQueryBackend,
 } from './PlanReport'
 import { staticInputBytes, type InputSpec } from './staticInput'
-import { Tensor } from './Tensor'
+import { Tensor, type TensorSession } from './Tensor'
 import { EndPump, listEnded, Ticket } from './Ticket'
 
 /**
@@ -78,7 +78,12 @@ export class InferenceHandler {
   private readonly inputs: readonly InputSpec[]
   /** The end pump of the package's submits, made by the first. */
   private pump: EndPump | null = null
-  /** The tensors `allocateInput` and `allocateOutput` made, until freed or gone. */
+  /**
+   * The session the tensors of `allocateInput` and `allocateOutput` belong to, which a prepare
+   * that releases it and the destroy end for all of them at once (`releaseSession`).
+   */
+  private session: TensorSession = { live: true }
+  /** The session's tensors not given back with `freeTensor` yet. */
   private readonly allocated = new Set<Tensor>()
 
   private constructor(abi: AniraBindings, handler: number, inputs: readonly InputSpec[]) {
@@ -105,16 +110,23 @@ export class InferenceHandler {
    * ones `CANCELLED` without a wake, the running ones waited for), and drops the table: the end
    * pump reads the ends it can first, and the `done` of every job still open behind the call
    * rejects (`ANIRA_ERROR_TICKET_STALE`); await the jobs first. The tensors of `allocateInput`
-   * and `allocateOutput` go with it, a refused prepare's included (their `data()` throws).
+   * and `allocateOutput` go with the session (their `data()` throws), also behind a refused
+   * prepare that released it; one refused before it touched the session keeps both.
    */
   prepare(contract: ContractHandle): PlanReport {
     this.reapEnded()
+    let released = true
     try {
       this.abi.anira_handler_prepare(this.handler, contract.native())
+    } catch (error) {
+      // A refusal that released the session leaves the handler unprepared; one ahead of it
+      // (a TypeScript throw, a call from inside a callback) leaves the Async session answering.
+      released = !this.asyncSessionAnswers()
+      throw error
     } finally {
-      // The handler's tensors first, so that a deferred destroy behind a job's give-back frees
-      // no memory of the handler's.
-      this.forgetAllocated()
+      // The session's tensors first, so that a deferred destroy behind a job's give-back never
+      // calls into the released session.
+      if (released) this.releaseSession()
       this.pump?.afterPrepare()
     }
     return this.planReport()
@@ -579,7 +591,7 @@ export class InferenceHandler {
     // The armed wait ends while the end word is still the handler's.
     this.pump?.halt()
     this.abi.anira_handler_destroy(this.handler)
-    this.forgetAllocated()
+    this.releaseSession()
     this.pump?.forgetAll()
   }
 
@@ -608,7 +620,7 @@ export class InferenceHandler {
     } finally {
       m.stackRestore(sp)
     }
-    const tensor = Tensor.ofHandler(this.abi, this.handler, record)
+    const tensor = Tensor.ofHandler(this.abi, this.handler, this.session, record)
     this.allocated.add(tensor)
     return tensor
   }
@@ -622,9 +634,30 @@ export class InferenceHandler {
     }
   }
 
-  /** The handler's tensors went with its session (a prepare, the destroy). */
-  private forgetAllocated(): void {
-    for (const tensor of this.allocated) tensor.forget()
+  /** Whether an Async session answers (`anira_handler_job_counts` refuses without one). */
+  private asyncSessionAnswers(): boolean {
+    const m = this.abi.module
+    const sp = m.stackSave()
+    try {
+      const at = m.stackAlloc(JOB_COUNTS_SIZE)
+      heap(m).HEAPU32.fill(0, at >>> 2, (at >>> 2) + 1 + JOB_COUNTS_FIELDS.length)
+      heap(m).HEAPU32[at >>> 2] = JOB_COUNTS_SIZE
+      this.abi.anira_handler_job_counts(this.handler, at)
+      return true
+    } catch {
+      return false
+    } finally {
+      m.stackRestore(sp)
+    }
+  }
+
+  /**
+   * The session went (a prepare that released it, the destroy), and its tensors' elements with
+   * it: every tensor of it at once, one `freeTensor` let go of while a job borrows it included.
+   */
+  private releaseSession(): void {
+    this.session.live = false
+    this.session = { live: true }
     this.allocated.clear()
   }
 }

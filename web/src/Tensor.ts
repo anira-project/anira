@@ -11,11 +11,21 @@ import type { WithAbi } from './ModelConfig'
 const DATA_ALIGNMENT = 64
 
 /**
- * Who frees a tensor's elements: the package (`Tensor.allocate`, one heap block with the
- * record), or the handler whose `allocateInput` or `allocateOutput` made them (its
- * `anira_handler_free_tensor`, its next prepare or its destroy).
+ * The session of a handler whose `allocateInput` and `allocateOutput` made tensors: live until
+ * the prepare or the destroy that releases it, which frees their elements, when the handler sets
+ * `live` to false for every tensor of the session at once (one it let go of with `freeTensor`
+ * while a job still borrows it included). @internal
  */
-type Owner = { kind: 'heap' } | { kind: 'handler'; handler: number }
+export type TensorSession = { live: boolean }
+
+/**
+ * Who frees a tensor's elements: the package (`Tensor.allocate`, one heap block with the
+ * record), or the session of the handler whose `allocateInput` or `allocateOutput` made them
+ * (its `anira_handler_free_tensor` while the session lives; its release otherwise).
+ */
+type Owner =
+  | { kind: 'heap' }
+  | { kind: 'handler'; handler: number; session: TensorSession }
 
 /**
  * A host tensor (`anira_tensor`) over the module's heap, the web twin of `anira::Tensor`: its
@@ -44,7 +54,6 @@ export class Tensor {
   private readonly owner: Owner
   private borrows = 0
   private destroyRequested = false
-  private gone = false
 
   private constructor(
     abi: AniraBindings,
@@ -111,11 +120,16 @@ export class Tensor {
 
   /**
    * The tensor a handler's `anira_handler_allocate_input` or `_output` wrote into `record` (a
-   * heap block of the package's, `anira_tensor.size` bytes): its dtype, shape and elements read
-   * back from the record. The package's `InferenceHandler` alone makes these.
+   * heap block of the package's, `anira_tensor.size` bytes) for its `session`: its dtype, shape
+   * and elements read back from the record. The package's `InferenceHandler` alone makes these.
    * @internal
    */
-  static ofHandler(abi: AniraBindings, handler: number, record: number): Tensor {
+  static ofHandler(
+    abi: AniraBindings,
+    handler: number,
+    session: TensorSession,
+    record: number
+  ): Tensor {
     const m = heap(abi.module)
     const dtype = m.HEAPU32[(record + anira_tensor.fields.dtype.offset) >>> 2]
     const ndim = m.HEAPU32[(record + anira_tensor.fields.ndim.offset) >>> 2]
@@ -127,7 +141,11 @@ export class Tensor {
     }
     // The pointer's low 4 bytes on wasm32 (an 8-byte ANIRA_PTR slot).
     const elementsAt = m.HEAPU32[(record + anira_tensor.fields.handle.offset) >>> 2]
-    return new Tensor(abi, record, elementsAt, dtype, shape, { kind: 'handler', handler })
+    return new Tensor(abi, record, elementsAt, dtype, shape, {
+      kind: 'handler',
+      handler,
+      session,
+    })
   }
 
   /**
@@ -174,11 +192,15 @@ export class Tensor {
   }
 
   /**
-   * Whether the handler's tensor `handler` made this one (`InferenceHandler.freeTensor`).
+   * Whether `handler` made this tensor for its live session (`InferenceHandler.freeTensor`).
    * @internal
    */
   ownedBy(handler: number): boolean {
-    return this.owner.kind === 'handler' && this.owner.handler === handler
+    return (
+      this.owner.kind === 'handler' &&
+      this.owner.handler === handler &&
+      this.owner.session.live
+    )
   }
 
   /** A job took the tensor (its submit checked it live): a destroy waits for `giveBack`. @internal */
@@ -192,34 +214,25 @@ export class Tensor {
     if (this.borrows === 0 && this.destroyRequested) this.free()
   }
 
-  /**
-   * The handler that made the tensor was prepared again or destroyed, which freed its elements:
-   * the record alone is left, which `destroy()` frees. @internal
-   */
-  forget(): void {
-    this.gone = true
-    if (this.borrows === 0 && this.destroyRequested) this.free()
-  }
-
   private free(): void {
     if (this.record === 0) return
     const record = this.record
     this.record = 0
-    if (this.owner.kind === 'handler' && !this.gone) {
-      // The handler's entry zeroes the record; a refusal (a prepare took the tensor meanwhile)
-      // leaves nothing of the handler's to free.
+    // A handler's tensor goes back to its session while that lives; a released session freed
+    // the elements itself, and its handler may be gone: no call then.
+    if (this.owner.kind === 'handler' && this.owner.session.live) {
       try {
         this.abi.anira_handler_free_tensor(this.owner.handler, record)
       } catch {
-        // gone with the handler's prepare
+        // The entry's refusal leaves nothing of the handler's to free.
       }
     }
-    this.gone = true
     this.abi.module._free(record)
   }
 
   private checkLive(what: string): void {
-    if (this.record === 0 || this.gone || this.destroyRequested) {
+    const released = this.owner.kind === 'handler' && !this.owner.session.live
+    if (this.record === 0 || this.destroyRequested || released) {
       throw new AniraError(
         anira_status.ANIRA_ERROR_INVALID_STATE,
         `anira: Tensor.${what}: the tensor was destroyed, or its handler was prepared again`
