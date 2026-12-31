@@ -1045,7 +1045,7 @@ ANIRA_API anira_status ANIRA_CALL anira_contract_async_set_deadline(anira_contra
  *         for a NULL contract or an on_late that anira_late_policy does not name.
  * @par Thread contract
  * [main-thread]
- * @since ABI 0.6
+ * @since ABI 0.1
  */
 ANIRA_API anira_status ANIRA_CALL anira_contract_async_set_policy(anira_contract* contract,
                                                                   anira_late_policy on_late,

@@ -76,7 +76,7 @@ extern "C" {
  *         or with a bit beside ANIRA_THREAD_REALTIME and ANIRA_THREAD_NORMAL.
  * @par Thread contract
  * [main-thread]
- * @since ABI 0.6
+ * @since ABI 0.2
  */
 ANIRA_API anira_status ANIRA_CALL anira_inference_thread_create(anira_context* context,
                                                                 uint32_t classes,
