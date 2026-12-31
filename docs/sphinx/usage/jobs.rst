@@ -134,7 +134,8 @@ The host learns of an end in one of three ways:
   look and close, but a control entry of the handler and the waits are refused from inside it. What
   it is for is to wake a thread of the host's. ``on_end`` and its user data stay valid until the
   handler's next prepare or its destroy returns. On WebAssembly there is none
-  (``ANIRA_ERROR_NOT_SUPPORTED``).
+  (``ANIRA_ERROR_NOT_SUPPORTED``). A job that a prepare, a destroy or a removal of its variant
+  cancels while it is queued gets none (:ref:`usage-job-variants`).
 
 A ``Ticket`` closes in its destructor, and never cancels or waits there. Closing a ticket whose
 job is still pending **detaches** the job: it runs on, and the handler closes its ticket once it
@@ -156,10 +157,11 @@ every ``Ticket`` of it answers stale from then on, and the handler calls the rel
 tensors. Reap what you want before you prepare again, and stop waiting for the wakes of the jobs
 still queued: they get none.
 
-**An extension nothing consumes** on a job's options (``JobOptionsHandle::ext``) fails the job,
-never the submit: ``submit`` answers ``ANIRA_OK`` with the ticket, and the job ends
-``ANIRA_TICKET_FAILED`` at its start, without an inference, on the inference thread that would have
-run it (``ticket.error()``: ``ANIRA_ERROR_EXTENSION_UNCONSUMED``), its wake there too.
+**An extension nothing consumes** on a job's options (``JobOptionsHandle::ext``; every kind but the
+job's own variant and backend, :ref:`usage-job-plan`) fails the job, never the submit: ``submit``
+answers ``ANIRA_OK`` with the ticket, and the job ends ``ANIRA_TICKET_FAILED`` at its start, without
+an inference, on the inference thread that would have run it (``ticket.error()``:
+``ANIRA_ERROR_EXTENSION_UNCONSUMED``), its wake there too.
 
 **In C** the same calls are ``anira_handler_ticket_status``, ``anira_handler_ended(handler, out,
 &count)`` (the count protocol of the list getters: ``out`` NULL asks for the count, a short ``out``
@@ -193,6 +195,107 @@ Without declared state the option changes nothing.
     const anira::JobOptionsHandle next(anira::JobOptions{.stream = ANIRA_JOB_STREAM_CONTINUE});
     handler.submit(part_one_in, part_one_out, one, &first);
     handler.submit(part_two_in, part_two_out, two, &next);   // reads what part one left
+
+.. _usage-job-plan:
+
+A job's own variant or backend
+------------------------------
+
+A job runs on the plan selected at its submit (``set_plan``, ``set_variant``, ``set_backend``,
+:ref:`usage-variant-switch`), unless its options choose their own. Two extension kinds do, and the
+submit consumes them itself: ``anira::ext::JobVariant`` (``"job_variant"``,
+``anira_ext_job_variant``) and ``anira::ext::JobBackend`` (``"job_backend"``,
+``anira_ext_job_backend``; its ``backend`` is the ``PlanQuery::Backend`` that ``set_backend``
+takes). They resolve as the selection entries do, by the same resolver: a variant on the selected
+plan's backend, a backend (an engine and a provider, each exact or left open) for the selected
+plan's variant, or the pair both name. The selection does not move, and ``ticket.info()`` names the
+job's plan (``anira_ticket_info.plan``).
+
+.. code-block:: cpp
+
+    anira::JobOptionsHandle on_npu;
+    on_npu.ext(anira::ext::JobVariant{.variant = 1})                    // this job on variant 1,
+          .ext(anira::ext::JobBackend{.backend = {.provider = ANIRA_PROVIDER_COREML}});  // on Core ML
+    anira::Ticket ticket;
+    const anira_status status = handler.submit(inputs, outputs, ticket, &on_npu);
+    if (status == ANIRA_ERROR_NOT_FOUND) { /* variant 1 has no plan on Core ML: no ticket */ }
+
+A pair without a plan refuses the submit with ``ANIRA_ERROR_NOT_FOUND`` and makes no ticket
+(recorded in ``rt_error()``, logged once): the one refusal at submit an extension of a job causes,
+since no job could run on a plan that does not exist. ``JobOptionsHandle::ext`` keeps a copy of the
+value and the C record over it, the backend's ids included.
+
+**In C** the records are borrowed and read at every submit, so one record whose value the host
+changes between two submits serves both; a record of the two kinds that cannot be read (one that
+ends before its field, a backend against the pair rule) is ``ANIRA_ERROR_INVALID_ARGUMENT``. The JSON
+forms (``anira_job_options_set_ext_json``) are ``{"variant": 1}`` and ``{"engine": "onnxruntime",
+"provider": "cpu"}`` (each key of a backend optional), and a kind set in one form replaces the
+other.
+
+.. code-block:: c
+
+    anira_ext_job_variant variant = ANIRA_EXT_JOB_VARIANT_INIT;
+    variant.variant = 1;                                  /* this job on variant 1 */
+    anira_job_options_set_ext(options, &variant.header);  /* borrowed: keep it while submitting */
+    status = anira_handler_submit(handler, &in, 1, &out, 1, options, -1.0, NULL, &ticket);
+    /* ANIRA_ERROR_NOT_FOUND: variant 1 has no plan on the selected backend; no ticket */
+
+Concurrent submitters of one handler through ``anira_handler_submit`` read its plan table
+through eight reader slots of their own, each claimed by one compare-and-swap for the call: no
+lock, no allocation, on any thread. A submit that finds all eight held answers
+``ANIRA_ERROR_CAPACITY`` (counted as refused, not recorded), as rare as eight submits on one handler
+at one instant; it submits again. (``InferenceHandler::submit`` keeps its job records under a lock
+of its own, so its submitters reach the C entry one at a time.)
+
+.. _usage-job-variants:
+
+Adding and removing variants with jobs in flight
+------------------------------------------------
+
+``add_variant`` and ``remove_variant`` (:ref:`usage-variant-set`) change the variants of a
+prepared Async handler while its jobs run.
+
+**Adding** builds the new plans as the prepare built the handler's: the models load as the
+handler's own loads, each plan's binding of the jobs' slots is decided and checked, the registered
+engines' prepares see ``ANIRA_PREPARE_LIVE``, and the plans join the table behind the others. The
+jobs in flight run on and are not waited for. No warm-up pass runs in this pre-release (an Async
+prepare runs none either): the new rows say ``ANIRA_RT_UNMEASURED``. From the call's return a job
+whose options choose the new variant (:ref:`usage-job-plan`) runs on it; a job without a choice
+keeps running the selected plan.
+
+**Removing** takes a variant out and never waits for a backlog of its jobs:
+
+- Every **queued** job of the variant ends ``ANIRA_TICKET_CANCELLED`` with
+  ``ANIRA_ERROR_NOT_FOUND`` (``ticket.error()``: the variant was removed) and leaves the run list
+  at once, **without a wake**: ``on_end`` runs on an inference thread, and these jobs end on the
+  thread that removes, inside the host's own call, as at a prepare or a destroy. A job's first
+  cause stands: one the host had cancelled keeps its ``ANIRA_OK`` "cancelled", and one whose
+  extension nothing consumes ends ``ANIRA_TICKET_FAILED`` with its own error. Their tickets stay
+  open, listed by ``handler.ended()`` in submit order, until the host closes them: a host that
+  waits for a wake per job reaps the variant's jobs behind the removal's return.
+- A **running** job of the variant runs to its end (its wake runs as usual): the call waits for
+  those alone, one inference each, then gives the variant's models back.
+- The **other** variants' jobs stay queued in their order and run, while the call waits too.
+- From the removal on, a job whose options choose the variant (``ext::JobVariant``,
+  ``ext::JobBackend``, :ref:`usage-job-plan`) is refused at submit with ``ANIRA_ERROR_NOT_FOUND``
+  and no ticket. The variant of the selected plan is not removed (``ANIRA_ERROR_INVALID_STATE``:
+  select another first), so a job without a choice always has a plan.
+
+.. code-block:: cpp
+
+    handler.set_variant(0);                 // the selection leaves variant 1
+    handler.remove_variant(1);              // its queued jobs end CANCELLED / NOT_FOUND now
+    handler.for_each_ended([](anira::Ticket& ticket) {   // reap them: no wake came
+        anira_error error = ANIRA_ERROR_INIT;
+        if (ticket.error(error) == ANIRA_OK && error.status == ANIRA_ERROR_NOT_FOUND) {
+            // the variant was removed while the job was queued
+        }
+    });
+
+In C: ``anira_handler_remove_variant(handler, 1, &err)``, then ``anira_handler_ended`` and
+``anira_handler_ticket_close``. A submit stamps its job inside its lease on the handler's plan
+table, so the removal, which waits for the leases first (a few stores each), finds every job of the
+variant on the run list.
 
 Four hosts
 ----------

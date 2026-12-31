@@ -40,6 +40,14 @@ template anira::ContextConfig& anira::ContextConfig::ext<anira::ext::Entry>(
     const anira::ext::Entry&);
 template anira::JobOptionsHandle& anira::JobOptionsHandle::ext<anira::ext::Entry>(
     const anira::ext::Entry&);
+// The two kinds of a job's options its submit consumes itself (#358).
+template anira::JobOptionsHandle& anira::JobOptionsHandle::ext<anira::ext::JobVariant>(
+    const anira::ext::JobVariant&);
+template anira::JobOptionsHandle& anira::JobOptionsHandle::ext<anira::ext::JobBackend>(
+    const anira::ext::JobBackend&);
+// A minted job_backend record points into its own copies of the ids: it moves, it never copies.
+static_assert(!std::is_copy_constructible_v<anira::detail::JobBackendNative>);
+static_assert(std::is_nothrow_move_constructible_v<anira::detail::JobBackendNative>);
 // The typed RingView calls, instantiated for an int16 ring and, where a call only reads its
 // span, for a span of const elements.
 template std::size_t anira::RingView::pop_block<int16_t>(uint32_t, std::span<int16_t>) noexcept;
@@ -737,6 +745,9 @@ int anira_header_cxx20_probe() {
         loaded.hard_on_miss(ANIRA_MISS_CALLBACK).hard_miss_fn(nullptr, nullptr);
         loaded.host_domain("x", ANIRA_DOMAIN_HOST);
         job.ext(anira::ext::Entry{.name = "forward"});
+        job.ext(anira::ext::JobVariant{.variant = 1})
+            .ext(anira::ext::JobBackend{
+                .backend = {.engine = ANIRA_ENGINE_ONNXRUNTIME, .provider = ANIRA_PROVIDER_CPU}});
         const anira::ContractHandle minted(contract);
         checks += model.upgraded() || context.upgraded() || loaded.upgraded() ? 1 : 0;
         checks += minted.native() != nullptr ? 1 : 0;
