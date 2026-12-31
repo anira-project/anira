@@ -62,10 +62,12 @@ JobStream::JobStream(const JobForm& form, uint32_t parallel, uint32_t max_ticket
         const std::optional<int64_t> hop_frames =
             capi::checked_product(hop / slot.m_ratio_den, slot.m_ratio_num);
         if (!kept_frames.has_value() || !hop_frames.has_value() ||
-            *kept_frames > INT64_MAX / 4 - slot.m_overlap) {
+            *kept_frames > (INT64_MAX / 2) - slot.m_overlap) {
             throw StatusError(ANIRA_ERROR_CONFIG, k_too_large);
         }
         ring.m_frames = *kept_frames + slot.m_overlap;
+        // The ring's frames and its mirror (a window: never more than the frames) sum within
+        // int64 when the frames are within half of it.
         ring.m_mirror = *hop_frames + slot.m_overlap;
         const std::optional<int64_t> elements =
             capi::checked_product(ring.m_frames + ring.m_mirror, ring.m_frame_elements);

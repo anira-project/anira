@@ -3044,6 +3044,10 @@ TEST(AbiJobStream, AStreamBehindAFlushBeginsAtItsDataNotItsFlush) {
     ASSERT_EQ(status, ANIRA_OK) << "a stream behind a flush begins at its data's end";
     rig.m_engine.m_open.store(true);
     ASSERT_EQ(wait_ended(rig.get(), held), ANIRA_TICKET_DONE);
+    // The held job's destination from its trim on: the flush's zeros alone (its windows read its
+    // 12 elements, which the next stream left untouched, and zeros past them).
+    ASSERT_EQ(output_extent(rig.get(), held), 12U);
+    for (size_t t = 0; t < 12; ++t) { ASSERT_EQ(flushed_out[t], 0.0F) << "flushed, frame " << t; }
     ASSERT_EQ(wait_ended(rig.get(), next), ANIRA_TICKET_DONE);
     ASSERT_EQ(output_extent(rig.get(), next), 36U);
     for (size_t t = 0; t < 36; ++t) { ASSERT_EQ(out[t], fresh[t]) << "frame " << t; }
@@ -3123,6 +3127,61 @@ TEST(AbiJobStream, AContinuedJobOfAnOutputAnchorWithAStreamedInputIsNotSupported
     ASSERT_EQ(wait_ended(rig.get(), ticket), ANIRA_TICKET_DONE);
     for (size_t i = 0; i < 32; ++i) { ASSERT_EQ(output[i], input[i]) << "sample " << i; }
     anira_handler_ticket_close(rig.get(), ticket);
+}
+
+// The list of the jobs that may read a ring holds 2 * max_tickets of them, and a job with windows
+// joins it: with its head held and the jobs behind it ended (failed at their start, a destination
+// past its capacity) yet not let go, a continued job with windows is ANIRA_ERROR_CAPACITY, while
+// one that completes no window joins no list and is taken.
+TEST(AbiJobStream, AFullListRefusesAJobWithWindowsAlone) {
+    const Context context;
+    anira::Async async;
+    async.parallel = 2;
+    async.max_tickets = 2;
+    async.scheduling = anira::Scheduling{.policy = ANIRA_SCHEDULING_REALTIME, .value = 50};
+    Rig rig(context, filter_model(16, 4), ContractHandle(async));
+    ASSERT_EQ(rig.m_status, ANIRA_OK) << rig.m_handler.m_err.message;
+    Aligned<float> in(12);
+    Aligned<float> out(12);
+    const Continued along;
+    rig.m_engine.m_open.store(false);
+    anira_status status = ANIRA_OK;
+    const anira_ticket head = submit(rig.get(),
+                                     host(in.data(), {1, 12}),
+                                     host(out.data(), {1, 12}),
+                                     along.m_options,
+                                     &status);
+    ASSERT_EQ(status, ANIRA_OK);
+    // Three jobs whose one window writes 12 into a destination of 4: each fails at its start on
+    // the second thread, ends and is closed, its entry behind the held head.
+    for (int j = 0; j < 3; ++j) {
+        const anira_ticket failed = submit(rig.get(),
+                                           host(in.data(), {1, 12}),
+                                           host(out.data(), {1, 4}),
+                                           along.m_options,
+                                           &status);
+        ASSERT_EQ(status, ANIRA_OK) << "job " << j;
+        ASSERT_EQ(wait_ended(rig.get(), failed), ANIRA_TICKET_FAILED) << "job " << j;
+        anira_handler_ticket_close(rig.get(), failed);
+    }
+    EXPECT_EQ(submit(rig.get(),
+                     host(in.data(), {1, 12}),
+                     host(out.data(), {1, 12}),
+                     along.m_options,
+                     &status),
+              ANIRA_TICKET_INVALID);
+    EXPECT_EQ(status, ANIRA_ERROR_CAPACITY) << "a job with a window: the list is full";
+    const anira_ticket windowless = submit(rig.get(),
+                                           host(in.data(), {1, 4}),
+                                           host(out.data(), {1, 12}),
+                                           along.m_options,
+                                           &status);
+    EXPECT_EQ(status, ANIRA_OK) << "a job that completes no window";
+    rig.m_engine.m_open.store(true);
+    EXPECT_EQ(wait_ended(rig.get(), head), ANIRA_TICKET_DONE);
+    EXPECT_EQ(wait_ended(rig.get(), windowless), ANIRA_TICKET_DONE);
+    anira_handler_ticket_close(rig.get(), head);
+    anira_handler_ticket_close(rig.get(), windowless);
 }
 
 // Continued submits from two threads at once, NEW ones on a third: one feeds the stream at a
