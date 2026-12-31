@@ -208,6 +208,8 @@ Four hosts
 ----------
 
 An **offline render**: submit, wait, read. The destructor closes.
+``examples/minimal-inference/async-offline/`` is this host in full, its progress read from the
+ticket while it waits; ``async-image/`` is the same host over one image (:ref:`usage-processing-jobs`).
 
 .. code-block:: cpp
 
