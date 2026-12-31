@@ -76,28 +76,28 @@ type Ended = {
  * `outputReady(slot)`, `cancel()` and `close()`, member for member (camelCase).
  *
  * Where the web differs:
- * - **`done` in place of `wait()`.** The page's main thread may not block: `done` is a Promise
- *   that resolves with the job's final `anira_ticket_status` (`DONE`, `LATE`, `CANCELLED`,
- *   `FAILED`) once the handler's end pump has read the job's end. The pump waits on the
- *   handler's end word (`anira_em_handler_end_word`) with `Atomics.waitAsync`, which the
- *   inference Worker that ends a job notifies; it then lists the ended tickets
- *   (`anira_handler_ended`), reads each job's record, closes its ticket and resolves its
- *   Promise. No thread blocks and no timer polls.
- * - **The pump closes.** Behind `done` the ticket's C slot is free again, and the Ticket answers
+ *
+ * - `done` in place of `wait()`. The page's main thread may not block: `done` is a Promise that
+ *   resolves with the job's final `anira_ticket_status` (`DONE`, `LATE`, `CANCELLED`, `FAILED`)
+ *   once the handler's end pump has read the job's end. The pump waits on the handler's end word
+ *   (`anira_em_handler_end_word`) with `Atomics.waitAsync`, which the inference Worker that ends
+ *   a job notifies; it then lists the ended tickets (`anira_handler_ended`), reads each job's
+ *   record, closes its ticket and resolves its Promise. No thread blocks and no timer polls.
+ * - The pump closes. Behind `done` the ticket's C slot is free again, and the Ticket answers
  *   every accessor from the record the pump read: the status, `info()`, `error()`, the output
  *   extents and the ready outputs. `close()` lets go of that record (the accessors answer stale
  *   from then on); it is never needed to free anything.
- * - **The tensors.** The job borrows the `Tensor`s its submit took until `done` settles: a
+ * - The tensors. The job borrows the `Tensor`s its submit took until `done` settles: a
  *   `Tensor.destroy()` meanwhile is deferred until then.
- * - **`userData`** is any JavaScript value, kept here (the C job's pointer is 0).
- * - **A failed accessor throws** an `AniraError` (`ANIRA_ERROR_TICKET_STALE` for a closed
- *   ticket), as the package's calls do; `status()` answers `ANIRA_TICKET_FAILED` then, as the C
- *   entry does, and `cancel()` and `close()` return their status, never thrown.
- * - **A prepare or a destroy of the handler** while the job is pending ends it with the
- *   handler's ticket table (a queued job CANCELLED without a wake, a running one waited for):
- *   its end is never read, and `done` rejects with an `AniraError`
- *   (`ANIRA_ERROR_TICKET_STALE`); a page that awaits its jobs awaits them before either. A
- *   Promise nobody awaits does not report the rejection.
+ * - `userData` is any JavaScript value, kept here (the C job's pointer is 0).
+ * - A failed accessor throws an `AniraError` (`ANIRA_ERROR_TICKET_STALE` for a closed ticket),
+ *   as the package's calls do; `status()` answers `ANIRA_TICKET_FAILED` then, as the C entry
+ *   does, and `cancel()` and `close()` return their status, never thrown.
+ * - A prepare or a destroy of the handler while the job is pending ends it with the handler's
+ *   ticket table (a queued job CANCELLED without a wake, a running one waited for): its end is
+ *   never read, and `done` rejects with an `AniraError` (`ANIRA_ERROR_TICKET_STALE`); a page
+ *   that awaits its jobs awaits them before either. A Promise nobody awaits does not report the
+ *   rejection.
  */
 export class Ticket {
   /** The job's final status, once the end pump has read its end. */
