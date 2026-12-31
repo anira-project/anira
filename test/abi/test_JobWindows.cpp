@@ -434,6 +434,58 @@ TEST(AbiJobWindows, AHeadTrimAndATailFlushAlignTheOutput) {
     anira_handler_ticket_close(rig.get(), ticket);
 }
 
+/// A delay of `delay` elements inside the receptive field: element j of the output is element
+/// overlap + j - delay of the input window, so the model's stream is its input `delay` elements
+/// late (the output's declared latency).
+class Delay : public GateEngine {
+public:
+    explicit Delay(int64_t delay) : m_delay(delay) { m_flags = ANIRA_ENGINE_FLAG_DYNAMIC_TIME; }
+    anira_status run(const anira_engine_ctx& ctx) noexcept override {
+        const float* x = anira_tensor_data_f32(&ctx.inputs[0]);
+        float* y = anira_tensor_data_f32(&ctx.outputs[0]);
+        if (x == nullptr || y == nullptr) { return ANIRA_ERROR_INVALID_ARGUMENT; }
+        const int64_t hop = ctx.outputs[0].shape[1];
+        const int64_t overlap = ctx.inputs[0].shape[1] - hop;
+        for (int64_t j = 0; j < hop; ++j) { y[j] = x[overlap + j - m_delay]; }
+        return ANIRA_OK;
+    }
+
+private:
+    int64_t m_delay;
+};
+
+// A head trim of -1 drops each output's own latency (its spec's), and the tail flush runs the
+// stream on until the destination is complete: a model that delays its stream by its declared
+// latency returns the job's input, aligned with it, to the last sample.
+TEST(AbiJobWindows, ATrimOfItsLatencyAlignsTheOutputWithTheInput) {
+    constexpr int64_t k_delay = 10;
+    const Context context;
+    Delay engine(k_delay);
+    ModelConfig model = custom_model(2);
+    model.input(stream("in", 1, 48, 48, 16));
+    TensorSpec delayed = stream("out", 1, 32, 32, 0);
+    delayed.time_ratio(1, 1).latency(k_delay);
+    model.output(delayed);
+    const std::vector<anira_backend_id> candidates = custom_candidates();
+    Handler handler(context, model, candidates, {}, engine.engine());
+    ASSERT_EQ(handler.prepare(async_contract()), ANIRA_OK) << handler.m_err.message;
+    constexpr size_t k_length = 250;
+    Aligned<float> in(k_length);
+    Aligned<float> out(k_length);
+    for (size_t i = 0; i < k_length; ++i) { in[i] = sample(i); }
+    const Options aligned(-1, true);
+    const anira_ticket ticket = submit(handler.m_handler,
+                                       host(in.data(), {1, k_length}),
+                                       host(out.data(), {1, k_length}),
+                                       aligned.m_options);
+    ASSERT_NE(ticket, ANIRA_TICKET_INVALID);
+    ASSERT_EQ(wait_ended(handler.m_handler, ticket), ANIRA_TICKET_DONE);
+    // (250 + 10) / 32, rounded up.
+    EXPECT_EQ(info_of(handler.m_handler, ticket).chunks, 9U);
+    for (size_t n = 0; n < k_length; ++n) { ASSERT_EQ(out[n], in[n]) << "sample " << n; }
+    anira_handler_ticket_close(handler.m_handler, ticket);
+}
+
 // ============================================================================================
 // Views in place or staged (D10)
 // ============================================================================================
