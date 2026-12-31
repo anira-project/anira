@@ -187,11 +187,21 @@ static void async_waiter(void) {
     atomic_store(&s_async_armed, 1);
 }
 
-/* Opens the gate a while after it starts: a prepare on the main thread waits for the job the
-   gate holds meanwhile. */
+/* The word the opener waits for, and whether it waited in vain. */
+static atomic_uint s_opener_target = 0;
+static atomic_int s_opener_timed_out = 0;
+
+/* Opens the gate once the word reaches s_opener_target (at most JOBS_WAIT_MS): a prepare on the
+   main thread waits for the job the gate holds meanwhile, and the only end that can move the word
+   before the gate opens is the queued job's, which the prepare's quiesce ends on that thread. */
 static void opener(void) {
-    const double open_at = emscripten_get_now() + 200.0;
-    while (emscripten_get_now() < open_at) {}
+    const double deadline = emscripten_get_now() + JOBS_WAIT_MS;
+    while (word_now() != atomic_load(&s_opener_target)) {
+        if (emscripten_get_now() > deadline) {
+            atomic_store(&s_opener_timed_out, 1);
+            break;
+        }
+    }
     atomic_store(&s_gate_open, 1);
 }
 
@@ -439,6 +449,7 @@ int main(void) {
         submit(handler, 300.0f, in[0], out[0]);
         check(until(one_at_gate), "the held job reached the engine");
         submit(handler, 400.0f, in[1], out[1]);
+        atomic_store(&s_opener_target, before + 1u);
         const emscripten_wasm_worker_t worker = emscripten_malloc_wasm_worker(1u << 16);
         check(worker != 0, "emscripten_malloc_wasm_worker");
         if (worker != 0) {
@@ -450,6 +461,8 @@ int main(void) {
         if (worker != 0) { emscripten_terminate_wasm_worker(worker); }
         printf("moves of the word across a prepare with a job running and one queued: %u\n",
                word_now() - before);
+        check(atomic_load(&s_opener_timed_out) == 0,
+              "the prepare ended the queued job itself, a move while the held one ran");
         check(word_now() == before + 2u, "both ends moved the word, the queued one's too");
         check(anira_em_handler_end_word(handler) == s_word, "the word keeps its address");
         const uint32_t idle = word_now();

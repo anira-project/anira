@@ -73,8 +73,11 @@
 #                         thread, its stream against the same engine's worker stream, and auto's
 #                         choice with and without the promise
 #   anira_em_jobs         Async jobs on a pool of two Wasm Workers: the handler's end word that
-#                         every end moves and notifies (a waiter of the test's woken by it),
-#                         anira_handler_ended behind it, a cancel's end, and on_end refused
+#                         every end moves and notifies (a wasm wait32 and a JavaScript
+#                         Atomics.waitAsync on Workers of the test woken by it),
+#                         anira_handler_ended behind it, a cancel's end, a prepare's quiesce
+#                         moving it, on_end refused, and the wasm32 layouts of the two records
+#                         the package reads
 # and the further node gates described where they are defined below. Each gate that runs
 # threads links em_gate.pre.js: an abort, or an error no code of a Worker catches, on any of
 # its threads ends the process with a failure.
@@ -458,9 +461,11 @@ if(_abi_on_wasm)
         -sASSERTIONS=1
         -sNO_DISABLE_EXCEPTION_CATCHING)
     # Async jobs on WebAssembly (#361): a C engine of the module on a pool of two Wasm Workers;
-    # the handler's end word (anira_em_handler_end_word) that every end moves and notifies, a
-    # waiter of the test's own woken by it, anira_handler_ended behind it, and the refusal of an
-    # on_end function there.
+    # the handler's end word (anira_em_handler_end_word) that every end moves and notifies (a
+    # wasm wait32 and a JavaScript Atomics.waitAsync on Workers of the test woken by it),
+    # anira_handler_ended behind it, a cancel's end and a prepare's quiesce moving it, the
+    # refusal of an on_end function there, and the wasm32 layouts of anira_ticket_info and
+    # anira_job_counts that web/src reads.
     add_executable(anira_em_jobs em_jobs.c)
     anira_abi_consumer_target(anira_em_jobs C)
     target_link_libraries(anira_em_jobs PRIVATE anira::anira)
