@@ -1003,6 +1003,9 @@ bool JobTable::admission_misses(const JobRecord& record,
                                 double now_ms) const noexcept ANIRA_NONBLOCKING {
     const double figure = record.m_figure_ms.load(std::memory_order::relaxed);
     if (figure < 0.0) { return false; }
+    // A continued job that completes no window runs no inference (its input waits in the stream
+    // for a later job's window): its projected end is its start, which the boundary judges.
+    if (record.m_no_window.load(std::memory_order::relaxed)) { return false; }
     // ceil(windows / parallel) rounds of the figure: the windows run parallel at a time.
     const uint32_t rounds = admission_rounds(windows);
     return past_deadline(record, now_ms + (figure * static_cast<double>(rounds)));

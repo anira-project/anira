@@ -240,7 +240,8 @@ things:
   ends ``CANCELLED`` without running a window, and ``ticket.error()`` answers
   ``ANIRA_ERROR_DEADLINE`` with the numbers: its windows, ``parallel``, the rounds of the figure
   they take, the figure, how far past the deadline its projected end lies, and the deadline. A plan
-  without a figure is cancelled at boundaries only.
+  without a figure is cancelled at boundaries only, and so is a continued job that completes no
+  window (:ref:`usage-async-continued`): it runs no inference.
 
 ``job_counts()`` counts the ends (``done``, ``late``, ``cancelled``), and the wake (``on_end``) runs
 with the status on the inference thread that ended the job.

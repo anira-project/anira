@@ -768,6 +768,40 @@ TEST(AbiJobAdmission, AJobOfOneWindowIsAdmittedAtItsStart) {
     anira_handler_ticket_close(measured.get(), admitted);
 }
 
+// A continued job that completes no window (#350: its input waits in the stream for a later job's
+// window) runs no inference, so admission never cancels it: under ANIRA_LATE_DROP with a plan's
+// figure of 10 s, such a job due 500 ms ahead ends DONE with no chunk, where a job of one window
+// due as soon would be refused; the continued job behind it, due 30 s ahead, completes the window
+// the two make.
+TEST(AbiJobAdmission, AContinuedJobThatCompletesNoWindowIsNeverCancelledAtAdmission) {
+    const FigureSeam seam(10000.0);
+    const Context context(k_one_each);
+    const Rig rig(context, stream_model(), contract_of(ANIRA_LATE_DROP, std::chrono::seconds(60)));
+    ASSERT_EQ(rig.m_status, ANIRA_OK) << rig.m_handler.m_err.message;
+    anira_job_options* options = nullptr;
+    ASSERT_EQ(anira_job_options_create(&options, nullptr), ANIRA_OK);
+    ASSERT_EQ(anira_job_options_set_stream(options, ANIRA_JOB_STREAM_CONTINUE), ANIRA_OK);
+    AlignedFloats head(k_hop / 4);
+    fill_input(head);
+    AlignedFloats rest(k_hop);
+    fill_input(rest);
+    AlignedFloats head_out(k_hop, -1.0F);
+    AlignedFloats rest_out(k_hop, -1.0F);
+
+    const anira_ticket windowless =
+        submit(rig.get(), head.row(), head_out.row(), anira_now_ms() + 500.0, options);
+    ASSERT_EQ(wait_ended(rig.get(), windowless), ANIRA_TICKET_DONE);
+    EXPECT_EQ(info_of(rig.get(), windowless).chunks, 0U) << "it completes no window";
+    EXPECT_EQ(rig.m_engine.m_calls.load(), rig.m_warm_up_calls) << "no inference";
+    const anira_ticket windowed =
+        submit(rig.get(), rest.row(), rest_out.row(), anira_now_ms() + 30000.0, options);
+    ASSERT_EQ(wait_ended(rig.get(), windowed), ANIRA_TICKET_DONE);
+    EXPECT_EQ(info_of(rig.get(), windowed).chunks, 1U);
+    anira_job_options_destroy(options);
+    anira_handler_ticket_close(rig.get(), windowless);
+    anira_handler_ticket_close(rig.get(), windowed);
+}
+
 // Under ANIRA_LATE_FINISH admission cancels nothing: the job runs every window and ends LATE past
 // its deadline.
 TEST(AbiJobAdmission, UnderFinishNoJobIsCancelledAtAdmission) {

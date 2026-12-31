@@ -1020,8 +1020,9 @@ private:
     /// or admission's), for a job with a deadline under ANIRA_LATE_DROP; nothing otherwise, and
     /// no clock read.
     std::optional<double> drop_check_time(const JobRecord& record) const noexcept ANIRA_NONBLOCKING;
-    /// Whether admission refuses the job of `record` at `now_ms` (D17): its plan has a figure, and
-    /// its projected end, now + figure * admission_rounds(windows), lies past its deadline.
+    /// Whether admission refuses the job of `record` at `now_ms` (D17): its plan has a figure, the
+    /// job runs an inference (a continued job that completes no window, m_no_window, runs none),
+    /// and its projected end, now + figure * admission_rounds(windows), lies past its deadline.
     bool admission_misses(const JobRecord& record,
                           uint32_t windows,
                           double now_ms) const noexcept ANIRA_NONBLOCKING;
