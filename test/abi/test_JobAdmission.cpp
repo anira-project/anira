@@ -1508,3 +1508,47 @@ TEST(AbiJobAdmission, AnAddsPassRunsBesideThePlayingJobs) {
         anira_handler_ticket_close(rig.get(), queued);
     }
 }
+
+// An add whose pass finds no thread of the handler's class inside its loop fails at once with
+// ANIRA_ERROR_INVALID_STATE, naming the new plan by the handler's index and the build's, and
+// leaves the handler as it was: no inference of the added model, the report's one row, the
+// core's sessions as before (the build's went with the call).
+TEST(AbiJobAdmission, AnAddWithoutAThreadOfTheClassFailsAndLeavesTheHandler) {
+    ASSERT_TRUE(anira_test::fresh_core());
+    const Context context(Context::Groups{.m_realtime = 0, .m_normal = 0});
+    anira_inference_thread* host = nullptr;
+    anira_error err = ANIRA_ERROR_INIT;
+    ASSERT_EQ(anira_inference_thread_create(context.m_context, ANIRA_THREAD_REALTIME, &host, &err),
+              ANIRA_OK)
+        << err.message;
+    std::thread loop([host] { anira_inference_thread_run_loop(host); });
+    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (anira::scheduler::InferenceThread::get_num_loop_active() == 0 &&
+           std::chrono::steady_clock::now() < until) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    ASSERT_GT(anira::scheduler::InferenceThread::get_num_loop_active(), 0U);
+    {
+        AddRig rig(context, contract_of(ANIRA_LATE_DROP, std::chrono::seconds(60)));
+        // The one thread leaves its loop: the add's pass finds none.
+        anira_inference_thread_stop(host);
+        loop.join();
+        ASSERT_EQ(rig.m_status, ANIRA_OK) << rig.m_message;
+        const int sessions = anira::Core::get_num_sessions();
+        uint32_t variant = 0;
+        EXPECT_EQ(rig.add("5", variant), ANIRA_ERROR_INVALID_STATE);
+        EXPECT_NE(rig.m_message.find("the warm-up of the new plan 1 (plan 0 of the call's own "
+                                     "session)"),
+                  std::string::npos)
+            << rig.m_message;
+        EXPECT_EQ(rig.m_engine.calls_of(5), 0);
+        uint32_t rows = 0;
+        const anira_plan_report* report = anira_handler_plan_report(rig.get());
+        ASSERT_NE(report, nullptr);
+        EXPECT_EQ(anira_plan_report_plans(report, sizeof(anira_plan_info), &rows, nullptr),
+                  ANIRA_OK);
+        EXPECT_EQ(rows, 1U) << "the handler as it was";
+        EXPECT_EQ(anira::Core::get_num_sessions(), sessions) << "the build's session went";
+    }
+    anira_inference_thread_destroy(host);
+}
