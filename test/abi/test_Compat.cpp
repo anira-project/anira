@@ -26,6 +26,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -51,6 +52,7 @@
 #include "fixtures.h"
 #include "float_face.h"
 #include "handler_support.h"
+#include "offline_oracle.h"
 #include "scheduler/HardStream.h"
 #include "scheduler/LatencyCalculator.h"
 #include "scheduler/SessionElement.h"
@@ -2003,6 +2005,83 @@ TEST(AbiCompat, NonRealtimeIsDeterministic) {
                                "the generator's stream");
     }
     EXPECT_EQ(shim.m_handler.rt_error(), ANIRA_OK);
+}
+
+// The M3 exit against 2.x (#347, REVIEW §6): the shim's non-real-time output (set_non_realtime:
+// every block waited for) of the gain fixture equals an Async render of the same model (a head
+// trim of -1, the tail flush on) advanced by the shim's latency, sample for sample, on every gain
+// plan (the oracle engines' and the custom row's pass-through): lengths on the hop, off it and
+// shorter than a hop, two jobs of different inputs each, none stale.
+TEST(AbiCompat, TheNonRealtimeOutputEqualsTheAsyncRender) {
+    namespace offline = anira_test::offline;
+    const anira_test::Context context;
+    std::vector<std::pair<v2::InferenceBackend, std::optional<anira_engine>>> plans;
+    for (const anira_engine engine : anira_test::oracle_engines()) {
+        plans.emplace_back(v2::to_backend(anira::EngineRef{.kind = engine, .id = {}}), engine);
+    }
+    plans.emplace_back(v2::CUSTOM, std::nullopt);
+    anira::Async async_contract;
+    async_contract.scheduling = anira::Scheduling{.policy = ANIRA_SCHEDULING_REALTIME, .value = 50};
+    const offline::Layout layout = offline::gain_layout();
+    const offline::Statics statics = offline::gain_statics(ANIRA_DTYPE_F32, 2.0F);
+    for (const auto& [backend, engine] : plans) {
+        SCOPED_TRACE(engine.has_value() ? anira_test::engine_word(*engine) : "the custom row");
+        Shim shim(oracle_gain_arguments());
+        shim.prepare();
+        shim.set_gain(2.F);
+        shim.m_handler.set_non_realtime(true);
+        shim.m_handler.set_inference_backend(backend);
+        const size_t latency = shim.m_handler.get_latency(0);
+        // The Async twin: the same model file on the plan's engine; the custom row's
+        // pass-through for the custom plan.
+        const std::vector<anira_backend_id> candidates =
+            engine.has_value() ? std::vector<anira_backend_id>{anira_test::cpu_backend(*engine)}
+                               : anira_test::custom_candidates();
+        anira_test::Handler async(context,
+                                  engine.has_value()
+                                      ? anira::ModelConfig::from_file(k_gain_model_json)
+                                      : anira_test::gain_with_custom(),
+                                  candidates);
+        ASSERT_EQ(async.prepare(anira::ContractHandle(async_contract)), ANIRA_OK)
+            << async.m_err.message;
+        offline::StaleCheck stale;
+        uint32_t seed = 1;
+        for (const int64_t length : offline::oracle_lengths(anira_test::k_block)) {
+            for (int job = 0; job < 2; ++job, ++seed) {
+                const std::string what =
+                    std::to_string(length) + " elements, seed " + std::to_string(seed);
+                const offline::Stream input =
+                    offline::input_stream(layout.m_inputs[0], length, seed);
+                // The shim's stream: the input, then zeros, block by block, in place.
+                const auto blocks = static_cast<int64_t>(
+                    (static_cast<size_t>(length) + latency + anira_test::k_block - 1) /
+                    anira_test::k_block);
+                offline::Stream shim_out(ANIRA_DTYPE_F32, 1, blocks * anira_test::k_block);
+                std::vector<float> block(anira_test::k_block);
+                for (int64_t k = 0; k < blocks; ++k) {
+                    for (size_t n = 0; n < anira_test::k_block; ++n) {
+                        const int64_t at = (k * anira_test::k_block) + static_cast<int64_t>(n);
+                        block[n] = 0.F;
+                        if (at < length) { std::memcpy(&block[n], input.at(0, at), sizeof(float)); }
+                    }
+                    const std::array<float*, 1> io{block.data()};
+                    ASSERT_EQ(shim.m_handler.process(io.data(), anira_test::k_block),
+                              anira_test::k_block)
+                        << what << ", block " << k;
+                    std::memcpy(shim_out.at(0, k * anira_test::k_block),
+                                block.data(),
+                                anira_test::k_block * sizeof(float));
+                }
+                const std::vector<offline::Stream> rendered =
+                    offline::async_render(async.m_handler, layout, {input, {}}, statics, length);
+                ASSERT_FALSE(::testing::Test::HasFatalFailure()) << what;
+                offline::expect_advanced(rendered[0], shim_out, latency, what.c_str());
+                stale.check(rendered, what.c_str());
+                // The shim's stream starts over for the next job.
+                shim.m_handler.reset();
+            }
+        }
+    }
 }
 
 // Case 12: the deadline pop returns by its deadline, under ratio 0 (the shim polls) and ratio 1
