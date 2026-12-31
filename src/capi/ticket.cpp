@@ -463,7 +463,7 @@ anira_status window_plan(const JobForm& form,
         }
         trimmed = std::max(trimmed, needed);
     }
-    const int64_t flush = options == nullptr || options->m_tail_flush ? trimmed : 0;
+    const int64_t flush = options == nullptr || options->m_tail_flush.value_or(true) ? trimmed : 0;
     if (extent > INT64_MAX - flush) {
         why = "the job's stream with its tail flush passes int64";
         return ANIRA_ERROR_CONFIG;

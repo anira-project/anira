@@ -1436,7 +1436,7 @@ anira_status ANIRA_CALL anira_job_options_set_head_trim(anira_job_options* optio
 anira_status ANIRA_CALL anira_job_options_set_tail_flush(anira_job_options* options,
                                                          anira_bool tail_flush) ANIRA_NOEXCEPT try {
     if (options == nullptr) { return ANIRA_ERROR_INVALID_ARGUMENT; }
-    options->m_tail_flush = tail_flush != 0;
+    options->m_tail_flush = tail_flush != 0;  // set, whichever the job's stream
     return ANIRA_OK;
 } catch (...) { return translate_exception(nullptr, __func__); }
 

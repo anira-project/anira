@@ -1131,7 +1131,9 @@ using Contract = std::variant<Hard, Async>;
 /// The frame-invariant half of an Async job's options (section 6).
 struct JobOptions {
     std::vector<int64_t> head_trim;
-    bool tail_flush = true;
+    /// anira_job_options_set_tail_flush; std::nullopt (the default) leaves it to the job's
+    /// stream: a NEW job flushes, a CONTINUE job does not (the stream's last asks for it).
+    std::optional<bool> tail_flush{};
     /// What a job whose extent is no legal window does (anira_job_options_set_pad):
     /// ANIRA_PAD_REJECT, the default, refuses it at submit; ANIRA_PAD_ZEROS pads it with zeros.
     anira_pad_policy pad = ANIRA_PAD_REJECT;
@@ -4906,8 +4908,11 @@ public:
                                                     options.head_trim.data()),
                     "anira_job_options_set_head_trim");
             }
-            detail::check(anira_job_options_set_tail_flush(m_options, options.tail_flush ? 1u : 0u),
-                          "anira_job_options_set_tail_flush");
+            if (options.tail_flush.has_value()) {
+                detail::check(
+                    anira_job_options_set_tail_flush(m_options, *options.tail_flush ? 1u : 0u),
+                    "anira_job_options_set_tail_flush");
+            }
             detail::check(anira_job_options_set_pad(m_options, options.pad),
                           "anira_job_options_set_pad");
         } catch (...) {
