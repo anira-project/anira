@@ -1104,9 +1104,11 @@ struct Async {
     /// 9223372036854 ms (about 292 years), a little below std::chrono::nanoseconds::max(): a
     /// longer one makes the ContractHandle throw Error{ANIRA_ERROR_INVALID_ARGUMENT}.
     std::optional<std::chrono::nanoseconds> deadline;
-    /// What a job past its deadline does (the contract file's "on_late"): ANIRA_LATE_FINISH, the
-    /// default, runs it to its end; ANIRA_LATE_DROP cancels it at a chunk boundary or at
-    /// admission.
+    /// What a job past its deadline does (the contract file's "on_late"), under either scheduling
+    /// class: ANIRA_LATE_FINISH, the default, runs it to its end, which judges it DONE or LATE;
+    /// ANIRA_LATE_DROP cancels it at its first chunk boundary past the deadline (CANCELLED with
+    /// ANIRA_ERROR_DEADLINE; a job whose last window ends past it is LATE). Admission (a cancel
+    /// before the first chunk by the plan's measured time) comes later in this pre-release.
     anira_late_policy on_late = ANIRA_LATE_FINISH;
     /// The most inferences of the handler that run at once (anira_contract_async_set_policy, the
     /// contract file's "parallel"): 0, the default, is auto, the instance count of the load the
@@ -5356,7 +5358,9 @@ public:
      *
      * One tensor per slot of each of the model config's lists, as the C entry takes them (see
      * anira/abi/ticket.h); options are a JobOptionsHandle's, or nullptr for the defaults;
-     * deadline_ms is absolute in anira_now_ms, negative for the contract's; job_user_data is read
+     * deadline_ms is absolute in anira_now_ms, negative for the contract's (it orders the job
+     * within a REALTIME priority and judges it under both classes: LATE past it, cancelled at a
+     * chunk boundary past it under ANIRA_LATE_DROP); job_user_data is read
      * back by Ticket::user_data. The submit takes over the release of every tensor that carries
      * one: the handler calls it once, behind the job's end and the close of its ticket, so such
      * a tensor goes into one submit and the caller calls its release on none of them; a borrowed

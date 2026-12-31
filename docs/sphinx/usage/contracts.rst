@@ -792,9 +792,10 @@ without a wake, and drops the ticket table: the tickets do not outlive the sessi
   (``ANIRA_ERROR_JSON`` in a contract file).
 - **Late policy** (``on_late``; ``"on_late"``: ``"finish"`` or ``"drop"``): ``ANIRA_LATE_FINISH``,
   the default, runs a job past its deadline to its end and ends it ``ANIRA_TICKET_LATE``;
-  ``ANIRA_LATE_DROP`` cancels it at its next chunk boundary, or at admission when the plan's
-  measured time says it cannot end in time (``ANIRA_TICKET_CANCELLED`` with
-  ``ANIRA_ERROR_DEADLINE``).
+  ``ANIRA_LATE_DROP`` cancels it at its first chunk boundary past the deadline
+  (``ANIRA_TICKET_CANCELLED`` with ``ANIRA_ERROR_DEADLINE``), and a job whose last window ends past
+  it ends ``LATE``. The same under ``REALTIME`` and ``NORMAL`` (:ref:`usage-job-deadlines`). The
+  cancel at admission, when the plan's measured time says a job cannot end in time, comes later.
 - **Parallel** (``parallel``; ``"parallel"``): the most inferences of the handler that run at once.
   0, the default, is auto: the instance count of the load the handler runs on, so a stateless job's
   chunks fill every instance; a stateful handler runs one at a time. A value below auto leaves

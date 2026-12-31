@@ -825,8 +825,19 @@ typedef enum anira_late_policy : int32_t {
 #else
 typedef enum anira_late_policy {
 #endif
-    ANIRA_LATE_FINISH = 0,  /**< Finish it anyway (default). */
-    ANIRA_LATE_DROP = 1,  /**< Cancel at chunk boundaries; enables admission control at dispatch. */
+    /**
+     * Run every chunk (window) of the job to its end (default): a job that ends past its
+     * deadline ends ANIRA_TICKET_LATE, one that ends within it ANIRA_TICKET_DONE.
+     */
+    ANIRA_LATE_FINISH = 0,
+    /**
+     * Cancel the job at its first chunk boundary past its deadline (the start of one of its
+     * windows, its first included): ANIRA_TICKET_CANCELLED with ANIRA_ERROR_DEADLINE, the
+     * windows before the boundary written and a running one finished; a job whose last window
+     * ends past the deadline has no boundary left and ends ANIRA_TICKET_LATE. Enables admission
+     * control at dispatch.
+     */
+    ANIRA_LATE_DROP = 1,
     ANIRA_LATE_POLICY_FORCE32 = 0x7fffffff
 } anira_late_policy;
 
@@ -1291,7 +1302,13 @@ typedef enum anira_ticket_status {
 #endif
     ANIRA_TICKET_PENDING = 0,  /**< Submitted, not ended. */
     ANIRA_TICKET_DONE = 1,  /**< Completed, within its deadline or without one. */
-    ANIRA_TICKET_LATE = 2,  /**< Completed past its deadline, under ANIRA_LATE_FINISH. */
+    /**
+     * Completed past its deadline, its outputs written: judged by its end
+     * (anira_ticket_info.end_ms past deadline_ms), under ANIRA_LATE_FINISH, and under
+     * ANIRA_LATE_DROP for a job whose last window ended past it (no chunk boundary was left to
+     * cancel it at).
+     */
+    ANIRA_TICKET_LATE = 2,
     /**
      * Cancelled before it completed: by ANIRA_LATE_DROP at a chunk boundary or at admission
      * (ANIRA_ERROR_DEADLINE), by the host's anira_handler_ticket_cancel, by the removal of its

@@ -155,7 +155,9 @@ When a Hard chunk is due: the start of the first call that pops one of its sampl
 wait share under its driver ratio, for the earliest any host of its contract's grid of blocks may
 need it. A job's deadline is the submit's, or the contract's counted from the submit. Within one
 priority the run list takes the chunk or the job due first (a NORMAL handler's jobs in submit
-order, the handlers by their fair share).
+order, the handlers by their fair share). In both classes it judges a job: LATE when the job ends
+past it, and under `ANIRA_LATE_DROP` cancelled at its first chunk boundary past it (the start of
+one of its windows).
 _Avoid_: due time, expiry
 
 **Pickup margin**:

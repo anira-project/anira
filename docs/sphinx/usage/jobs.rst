@@ -146,7 +146,8 @@ output taken from the last. anira cuts the stretch into windows:
 - The windows of a job run in order: up to ``parallel`` at once for a stateless model, one at a time
   for a stateful one. ``anira_ticket_info`` counts them (``chunks``), those that ran
   (``chunks_done``) and the done prefix (``chunks_in_order``: the destination is final up to it). A
-  cancel stops a job at its next window; the windows before it are written.
+  cancel stops a job at its next window, and so does a window's start past the job's deadline under
+  ``ANIRA_LATE_DROP`` (:ref:`usage-job-deadlines`); the windows before it are written.
 
 Each window is a **view** of the job's memory: in place where the plan binds the slot in place, the
 tensor is packed, the window lies inside the job (an output's hop inside its destination, past the
@@ -229,6 +230,44 @@ wait spins briefly, then sleeps on a semaphore of its own, which every end of th
 posts while it sleeps (up to 64 threads sleep on one handler at once, more poll); on WebAssembly it
 polls, and a page's main thread must not wait. Both waits are refused inside a chunk of the
 handler (an ``on_end`` wake, an engine's call, a processor's hook).
+
+.. _usage-job-deadlines:
+
+Deadlines
+---------
+
+A job's **deadline** is ``submit``'s ``deadline_ms`` (absolute, in ``anira_now_ms``), else the
+submit time plus the contract's relative ``deadline`` (:ref:`usage-async`), else none. It does two
+things:
+
+- **It orders the job** within its handler's ``REALTIME`` priority: of the work of one priority the
+  job (or Hard chunk) due first starts first, a job without a deadline last (:doc:`../scheduling`).
+  A handler's own jobs still start in submit order. Under ``NORMAL`` it orders nothing: the
+  handlers share the normal threads by their nice values.
+- **It judges the job** under both classes, by the contract's late policy (``on_late``). Under
+  ``ANIRA_LATE_FINISH``, the default, every window runs and the job's end decides: ``DONE`` within
+  the deadline, ``LATE`` past it, its outputs written either way. Under ``ANIRA_LATE_DROP`` the
+  job's first **chunk boundary** past the deadline cancels it. A boundary is the start of one of
+  its windows, its first included: a job still queued when its deadline passes ends without an
+  inference, and a job of several windows keeps the windows that ran before the boundary (the done
+  prefix, ``chunks_in_order``), a running one finishing. It ends ``CANCELLED``, and
+  ``ticket.error()`` answers ``ANIRA_ERROR_DEADLINE`` with how far past the deadline the boundary
+  came and how many of its windows ran. A job whose last window ends past the deadline has no
+  boundary left: it completes, ``LATE``.
+
+``job_counts()`` counts the ends (``done``, ``late``, ``cancelled``), and the wake (``on_end``) runs
+with the status on the inference thread that ended the job. In this pre-release no job is
+cancelled at admission (before its first window, from the plan's measured time): only a boundary
+past the deadline cancels it.
+
+.. code-block:: cpp
+
+    handler.prepare(anira::Async{.deadline = std::chrono::milliseconds{40},   // from each submit
+                                 .on_late = ANIRA_LATE_DROP});
+    anira::Ticket frame;
+    handler.submit(inputs, outputs, frame);                   // due 40 ms from now
+    // a frame later: DONE; LATE (its last window ended past 40 ms); or CANCELLED, a boundary
+    // past 40 ms (frame.error(err) fills err.status == ANIRA_ERROR_DEADLINE)
 
 .. _usage-job-stream:
 
