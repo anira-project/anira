@@ -3806,12 +3806,6 @@ void check_job_chunk(const anira_model_config& model, const anira::scheduler::Jo
     }
 }
 
-// a * b, or nothing past int64 (both 0 or more).
-std::optional<int64_t> checked_product(int64_t a, int64_t b) noexcept {
-    if (a != 0 && b > INT64_MAX / a) { return std::nullopt; }
-    return a * b;
-}
-
 // The form of an Async handler's jobs over a Streamed anchor (#346, D1, D3): each job a stretch of
 // the stream, cut into windows. The anchor hops are the model's (Derived::m_anchor_hops: the
 // joint grid of the time ratios and of every following window's quantum, within each window),
@@ -3823,8 +3817,9 @@ std::optional<int64_t> checked_product(int64_t a, int64_t b) noexcept {
 // per-job payload of fixed extents beside them: anira's, materialised into every window (an
 // input) and captured from the last (an output). Throws ANIRA_ERROR_CONFIG for a window_max that
 // leaves the anchor no legal hop, a fixed window of its own beside a flexible anchor, a slot past
-// the address space at its largest window, and under an unbounded window anything that stages
-// (an overlap, a latency, a processor that moves the slot, before_inference);
+// the address space at its largest window, under an unbounded window anything that stages (an
+// overlap, a latency, a processor that moves the slot, before_inference), and under the edge cost
+// ANIRA_EDGE_ZERO_COPY an input with an overlap (every job's first window stages its history);
 // ANIRA_ERROR_NOT_SUPPORTED for a Buffer tensor with a Time axis the job sets and a data-dependent
 // output beside a Streamed anchor (in this pre-release).
 void streamed_job_form(const anira_model_config& model,
@@ -3843,11 +3838,11 @@ void streamed_job_form(const anira_model_config& model,
     const auto anchor_text = [&]() {
         return job_slot_text(derived.m_anchor_is_input, derived.m_anchor_index, anchor_spec);
     };
-    // The largest legal anchor hop under the cap: the full window's.
-    int64_t largest = hops.m_last;
+    // The legal anchor hops under the cap: the largest is the full window's.
+    form.m_hops = hops;
     if (contract.m_window_max != ANIRA_UNBOUNDED) {
-        const int64_t cap = contract.m_window_max - anchor_row.m_overlap;
-        if (cap < hops.m_first) {
+        form.m_hops = hops.capped(contract.m_window_max - anchor_row.m_overlap);
+        if (form.m_hops.m_first == 0) {
             throw StatusError(ANIRA_ERROR_CONFIG,
                               "contract: window_max " + std::to_string(contract.m_window_max) +
                                   " is below the smallest window of the anchor, " + anchor_text() +
@@ -3856,20 +3851,10 @@ void streamed_job_form(const anira_model_config& model,
                                   " plus its overlap " + std::to_string(anchor_row.m_overlap) +
                                   "): no window of a job could run");
         }
-        largest = std::min(largest, cap);
     }
-    if (largest == INT64_MAX) {
-        largest = ANIRA_UNBOUNDED;
-    } else if (hops.m_step > 0) {
-        largest = hops.m_first + (((largest - hops.m_first) / hops.m_step) * hops.m_step);
-    } else {
-        largest = hops.m_first;
-    }
-    form.m_hop_min = hops.m_first;
-    form.m_hop_step = hops.m_step;
-    form.m_hop_max = largest;
-    const bool unbounded = largest == ANIRA_UNBOUNDED;
-    const bool varies = unbounded || largest > hops.m_first;
+    const int64_t largest = form.m_hops.m_last;
+    const bool unbounded = largest == INT64_MAX;
+    const bool varies = form.m_hops.varies();
 
     const auto side = [&](bool is_input) {
         const std::vector<anira_tensor_spec>& specs = is_input ? model.m_inputs : model.m_outputs;
@@ -3939,7 +3924,8 @@ void streamed_job_form(const anira_model_config& model,
                 if (unbounded) {
                     slot.m_window_max = ANIRA_UNBOUNDED;
                 } else {
-                    const std::optional<int64_t> hop = checked_product(largest / den, num);
+                    const std::optional<int64_t> hop =
+                        anira::capi::checked_product(largest / den, num);
                     if (!hop.has_value() || *hop > INT64_MAX - slot.m_overlap) {
                         throw StatusError(ANIRA_ERROR_CONFIG,
                                           "contract: " + text() + " at the anchor's largest hop " +
@@ -3971,6 +3957,17 @@ void streamed_job_form(const anira_model_config& model,
                                               text() + " has " + why +
                                               ", which stages: set a window_max");
                     }
+                }
+                // D10: a job's first window stages its zero history, which the edge cost
+                // ANIRA_EDGE_ZERO_COPY refuses at submit: no job could run.
+                if (is_input && slot.m_overlap != 0 &&
+                    snapshot.m_edge_cost == ANIRA_EDGE_ZERO_COPY) {
+                    throw StatusError(ANIRA_ERROR_CONFIG,
+                                      "contract: the edge cost is ANIRA_EDGE_ZERO_COPY, and " +
+                                          text() + " has an overlap of " +
+                                          std::to_string(slot.m_overlap) +
+                                          ": every job's first window stages its zero history "
+                                          "ahead of the job, so no job could run");
                 }
             }
             // The chunk's storage: none for a State slot and an unbounded window; none for an
@@ -4005,9 +4002,13 @@ void streamed_job_form(const anira_model_config& model,
 // the contract's window_max, counted in the anchor's elements, does not cap. A slot's storage
 // is its extents with the Time axis at its effective maximum; none for an unbounded one, a
 // data-dependent output, a State slot, and a Buffer input under the edge cost
-// ANIRA_EDGE_ZERO_COPY (submit binds it in place or refuses it). `stage_inputs`: the processor
-// fills before_inference, so every input of a job is staged (JobForm::m_stage_inputs). A
-// follower's ratio is kept in lowest terms. Throws ANIRA_ERROR_CONFIG, ahead of any load, for a
+// ANIRA_EDGE_ZERO_COPY (submit binds it in place or refuses it). `processor`: the handler's
+// processor, or null; one that fills before_inference stages every input of a job
+// (JobForm::m_stage_inputs), one that fills pre_process (post_process) moves every input (output)
+// with a view itself. A follower's ratio is kept in lowest terms. Throws ANIRA_ERROR_CONFIG, ahead
+// of any load, under the edge cost ANIRA_EDGE_ZERO_COPY for a processor that stages an input no
+// job leaves empty (before_inference: a Buffer or a Streamed one; pre_process: one with a view),
+// for a
 // window_max below the anchor's window_min, an anchor or a follower without a legal window (a
 // follower's: on its own grid, within both its own window and the anchor's range by its ratio),
 // an output that follows an anchor the model does not have, a follower whose smallest window
@@ -4018,25 +4019,48 @@ void streamed_job_form(const anira_model_config& model,
 anira::scheduler::JobForm job_form(const anira_model_config& model,
                                    const anira::capi::Derived& derived,
                                    const anira_contract& snapshot,
-                                   bool stage_inputs,
-                                   bool moves_inputs,
-                                   bool moves_outputs) {
+                                   const anira_processor_desc* processor) {
     const anira::capi::AsyncContract& contract = *snapshot.asynchronous();
     anira::scheduler::JobForm form;
     form.m_edge_cost = snapshot.m_edge_cost;
-    form.m_stage_inputs = stage_inputs;
+    form.m_stage_inputs = processor != nullptr && processor->before_inference != nullptr;
     form.m_deadline_ms = contract.m_deadline_ms;
     form.m_deadline_orders = snapshot.m_scheduling.m_policy == ANIRA_SCHEDULING_REALTIME;
     const bool anchored = derived.m_has_anchor && derived.m_anchor_is_input &&
                           derived.m_anchor_index < model.m_inputs.size() &&
                           model.m_inputs[derived.m_anchor_index].m_role == ANIRA_ROLE_BUFFER;
     if (anchored) { form.m_anchor = derived.m_anchor_index; }
-    form.m_processor_moves_inputs = moves_inputs;
-    form.m_processor_moves_outputs = moves_outputs;
-    // A Streamed anchor (#346): every job a stretch of the stream, cut into windows.
-    if (derived.m_has_anchor &&
+    form.m_processor_moves_inputs = processor != nullptr && processor->pre_process != nullptr;
+    form.m_processor_moves_outputs = processor != nullptr && processor->post_process != nullptr;
+    const bool streamed =
+        derived.m_has_anchor &&
         (derived.m_anchor_is_input ? model.m_inputs : model.m_outputs)[derived.m_anchor_index]
-                .m_role == ANIRA_ROLE_STREAMED) {
+                .m_role == ANIRA_ROLE_STREAMED;
+    // Under the edge cost ANIRA_EDGE_ZERO_COPY a processor that moves every input of a job
+    // (before_inference), or every input with a view (pre_process: a Streamed one, a Buffer one
+    // of a model without a Streamed anchor), stages what no job leaves empty: no job could run.
+    if ((form.m_stage_inputs || form.m_processor_moves_inputs) &&
+        snapshot.m_edge_cost == ANIRA_EDGE_ZERO_COPY) {
+        for (size_t i = 0; i < model.m_inputs.size(); ++i) {
+            const anira_role role = model.m_inputs[i].m_role;
+            const bool staged = form.m_stage_inputs
+                                    ? role == ANIRA_ROLE_BUFFER || role == ANIRA_ROLE_STREAMED
+                                    : anira::scheduler::JobForm::viewed(role, streamed);
+            if (!staged) { continue; }
+            throw StatusError(
+                ANIRA_ERROR_CONFIG,
+                std::string("contract: the edge cost is ANIRA_EDGE_ZERO_COPY, and the processor "
+                            "fills ") +
+                    (form.m_stage_inputs ? "before_inference, which stages every input of a job "
+                                           "(it may write the inputs it sees)"
+                                         : "pre_process, which moves every input with a view "
+                                           "itself") +
+                    ": no job could run, every one carrying " +
+                    job_slot_text(true, i, model.m_inputs[i]));
+        }
+    }
+    // A Streamed anchor (#346): every job a stretch of the stream, cut into windows.
+    if (streamed) {
         streamed_job_form(model, derived, snapshot, form);
         check_job_chunk(model, form);
         return form;
@@ -4219,7 +4243,7 @@ anira::scheduler::JobForm job_form(const anira_model_config& model,
                     slot.m_storage_dims[*slot.m_time_axis] = slot.m_window_max;
                 }
             }
-            if (is_input && stage_inputs && slot.unbounded()) {
+            if (is_input && form.m_stage_inputs && slot.unbounded()) {
                 throw StatusError(ANIRA_ERROR_CONFIG,
                                   "contract: window_max is unbounded (ANIRA_UNBOUNDED), and the "
                                   "processor fills before_inference, which stages every input of "
@@ -4245,7 +4269,8 @@ anira::scheduler::JobForm job_form(const anira_model_config& model,
     for (const bool is_input : {true, false}) {
         const std::vector<anira::scheduler::JobSlot>& slots =
             is_input ? form.m_inputs : form.m_outputs;
-        const bool moves = is_input ? moves_inputs : moves_outputs;
+        const bool moves =
+            is_input ? form.m_processor_moves_inputs : form.m_processor_moves_outputs;
         for (size_t i = 0; i < slots.size(); ++i) {
             if (!moves || !slots[i].unbounded() || !form.has_view(slots[i])) { continue; }
             throw StatusError(
@@ -4265,51 +4290,10 @@ anira::scheduler::JobForm job_form(const anira_model_config& model,
 }
 
 // The Async contract's refusals in this pre-release, ahead of anything that loads: a parallel
-// above 1 for a stateful model (D7: one own executor), a max_tickets above the slots a ticket's
-// 16 bits number, and under the edge cost ANIRA_EDGE_ZERO_COPY (which refuses a staged tensor) a
-// processor that fills before_inference (`stage_inputs`: every input staged) when the model has
-// a Buffer or a Streamed input, or one that fills pre_process (every input with a view staged)
-// when it has an input with a view, which no job leaves empty.
-void check_async_contract(const anira_model_config& model,
-                          const anira::capi::ProcessorCarrier* processor,
-                          bool stateful,
-                          bool stage_inputs,
-                          const anira_contract& snapshot) {
+// above 1 for a stateful model (D7: one own executor) and a max_tickets above the slots a ticket's
+// 16 bits number.
+void check_async_contract(bool stateful, const anira_contract& snapshot) {
     const anira::capi::AsyncContract& contract = *snapshot.asynchronous();
-    // Under the edge cost ANIRA_EDGE_ZERO_COPY a processor that moves every input of a job
-    // (before_inference), or every input with a view (pre_process: a Streamed one, a Buffer one
-    // of a model without a Streamed tensor), stages what no job leaves empty: no job could run.
-    const bool streamed = std::ranges::any_of(model.m_inputs,
-                                              [](const anira_tensor_spec& spec) {
-                                                  return spec.m_role == ANIRA_ROLE_STREAMED;
-                                              }) ||
-                          std::ranges::any_of(model.m_outputs, [](const anira_tensor_spec& spec) {
-                              return spec.m_role == ANIRA_ROLE_STREAMED;
-                          });
-    const bool moves_viewed = processor != nullptr && processor->desc().pre_process != nullptr;
-    if ((stage_inputs || moves_viewed) && snapshot.m_edge_cost == ANIRA_EDGE_ZERO_COPY) {
-        const auto staged =
-            std::ranges::find_if(model.m_inputs, [&](const anira_tensor_spec& spec) {
-                const bool viewed = spec.m_role == ANIRA_ROLE_STREAMED ||
-                                    (spec.m_role == ANIRA_ROLE_BUFFER && !streamed);
-                return stage_inputs
-                           ? spec.m_role == ANIRA_ROLE_BUFFER || spec.m_role == ANIRA_ROLE_STREAMED
-                           : viewed;
-            });
-        if (staged != model.m_inputs.end()) {
-            throw StatusError(
-                ANIRA_ERROR_CONFIG,
-                std::string("contract: the edge cost is ANIRA_EDGE_ZERO_COPY, and the processor "
-                            "fills ") +
-                    (stage_inputs ? "before_inference, which stages every input of a job (it may "
-                                    "write the inputs it sees)"
-                                  : "pre_process, which moves every input with a view itself") +
-                    ": no job could run, every one carrying " +
-                    job_slot_text(true,
-                                  static_cast<size_t>(staged - model.m_inputs.begin()),
-                                  *staged));
-        }
-    }
     if (stateful && contract.m_parallel > 1) {
         throw StatusError(ANIRA_ERROR_NOT_SUPPORTED,
                           "contract: parallel " + std::to_string(contract.m_parallel) +
@@ -4419,10 +4403,7 @@ void prepare_async_handler(anira_handler& handler, const anira_contract& contrac
     std::vector<anira::capi::Derived> variants =
         validate_variants(handler.m_pipeline, &snapshot, processors, engines);
     const anira::capi::Derived& derived = variants[first_variant];
-    // A processor's before_inference sees the model inputs and may write them: every input of a
-    // job is staged (D10's count says so), never the host's memory.
-    const bool stage_inputs = processor != nullptr && processor->desc().before_inference != nullptr;
-    check_async_contract(model, processor, derived.m_stateful, stage_inputs, snapshot);
+    check_async_contract(derived.m_stateful, snapshot);
     // The scheduling class and value (D15), from the contract alone: AUTO is REALTIME 50 with a
     // contract deadline, NORMAL 0 without.
     const anira::capi::Scheduling asked_scheduling = snapshot.m_scheduling;
@@ -4450,12 +4431,7 @@ void prepare_async_handler(anira_handler& handler, const anira_contract& contrac
                                ANIRA_EXECUTION_WORKER);
     }
     anira::scheduler::JobForm form =
-        job_form(model,
-                 derived,
-                 snapshot,
-                 stage_inputs,
-                 processor != nullptr && processor->desc().pre_process != nullptr,
-                 processor != nullptr && processor->desc().post_process != nullptr);
+        job_form(model, derived, snapshot, processor != nullptr ? &processor->desc() : nullptr);
     const anira::VariantBounds bounds = variant_bounds(handler.m_pipeline);
     // The processor's init, as a Hard prepare runs it.
     if (processor != nullptr) { init_processor(handler, *processor, work_class); }

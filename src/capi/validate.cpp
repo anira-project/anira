@@ -651,15 +651,13 @@ constexpr int64_t k_open = std::numeric_limits<int64_t>::max();  // a range with
 
 // a * b and a + b of non-negative operands; a result past int64_t is a window no host runs.
 int64_t product(int64_t a, int64_t b, const anira_tensor_spec& spec) {
-    if (a != 0 && b > k_open / a) { config_error(at(spec) + "the window and time ratio overflow"); }
-    return a * b;
+    const std::optional<int64_t> result = checked_product(a, b);
+    if (!result.has_value()) { config_error(at(spec) + "the window and time ratio overflow"); }
+    return *result;
 }
 int64_t sum(int64_t a, int64_t b, const anira_tensor_spec& spec) {
     if (b > k_open - a) { config_error(at(spec) + "the window and time ratio overflow"); }
     return a + b;
-}
-int64_t ceil_div(int64_t a, int64_t b) {
-    return a / b + (a % b != 0 ? 1 : 0);
 }
 
 // a * b modulo m for 0 <= a, b < m, without a product past 64 bits (doubling: every partial sum

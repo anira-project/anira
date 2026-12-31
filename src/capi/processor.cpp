@@ -311,8 +311,8 @@ anira_status ctx_view(const anira_processor_ctx* ctx,
 // view's extent there, or the whole model end for a view without one.
 anira_tensor model_part(const anira_tensor& model_end,
                         const anira::scheduler::JobView& view) noexcept ANIRA_NONBLOCKING {
-    if (view.m_axis < 0) { return model_end; }
-    const auto axis = static_cast<size_t>(view.m_axis);
+    if (!view.m_axis.has_value()) { return model_end; }
+    const size_t axis = *view.m_axis;
     return anira::scheduler::job_tensor::slice(model_end,
                                                axis,
                                                view.m_offset,

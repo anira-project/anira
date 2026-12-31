@@ -3,7 +3,9 @@
 
 #include <anira/abi/tensor.h>
 
+#include <cstddef>
 #include <cstdint>
+#include <optional>
 
 namespace anira::scheduler {
 
@@ -25,9 +27,9 @@ namespace anira::scheduler {
 struct JobView {
     anira_tensor m_tensor{};
     int64_t m_offset = 0;
-    /// The Time axis the view is a part of, and m_offset counts along; -1 for a view of a whole
+    /// The Time axis the view is a part of, and m_offset counts along; none for a view of a whole
     /// tensor without one (a Buffer slot without a Time axis the job sets).
-    int32_t m_axis = -1;
+    std::optional<size_t> m_axis;
     /// The slot has a view in this window: a slot with a view (JobForm::has_view) and a tensor in
     /// the job (an empty output, which the job discards, has none), whose window moves at least
     /// one of its elements.

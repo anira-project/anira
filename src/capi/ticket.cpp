@@ -35,6 +35,7 @@
 #include "capi_internal.h"
 #include "entry.h"
 #include "handler.h"
+#include "validate.h"
 #include "wait_timeout.h"
 
 using anira::scheduler::JobBinding;
@@ -420,29 +421,6 @@ int64_t trim_of(const anira_job_options* options,
     return trim < 0 ? slot.m_latency : trim;
 }
 
-// ceil(a / b) for a >= 0, b > 0.
-int64_t ceil_div(int64_t a, int64_t b) noexcept ANIRA_NONBLOCKING {
-    return (a / b) + (a % b != 0 ? 1 : 0);
-}
-
-// Whether `hop` is a legal anchor hop of the form (JobForm::m_hop_min, m_hop_step, m_hop_max).
-bool legal_hop(const JobForm& form, int64_t hop) noexcept ANIRA_NONBLOCKING {
-    if (hop < form.m_hop_min) { return false; }
-    if (form.m_hop_max != ANIRA_UNBOUNDED && hop > form.m_hop_max) { return false; }
-    return form.m_hop_step <= 0 ? hop == form.m_hop_min
-                                : (hop - form.m_hop_min) % form.m_hop_step == 0;
-}
-
-// The smallest legal anchor hop at or above `hop`, at most the form's largest; 0 for none.
-int64_t next_hop(const JobForm& form, int64_t hop) noexcept ANIRA_NONBLOCKING {
-    if (hop <= form.m_hop_min) { return form.m_hop_min; }
-    if (form.m_hop_step <= 0) { return 0; }
-    const int64_t steps = ceil_div(hop - form.m_hop_min, form.m_hop_step);
-    if (steps > (INT64_MAX - form.m_hop_min) / form.m_hop_step) { return 0; }
-    const int64_t next = form.m_hop_min + (steps * form.m_hop_step);
-    return form.m_hop_max != ANIRA_UNBOUNDED && next > form.m_hop_max ? 0 : next;
-}
-
 // The anchor elements a slot's `elements` take (its time ratio's inverse), rounded up; -1 past
 // int64.
 int64_t anchor_elements(const JobSlot& slot, int64_t elements) noexcept ANIRA_NONBLOCKING {
@@ -450,7 +428,19 @@ int64_t anchor_elements(const JobSlot& slot, int64_t elements) noexcept ANIRA_NO
     const int64_t rest = elements % slot.m_ratio_num;
     if (whole > INT64_MAX / slot.m_ratio_den) { return -1; }
     const int64_t covered = whole * slot.m_ratio_den;
-    const int64_t more = ceil_div(rest * slot.m_ratio_den, slot.m_ratio_num);
+    const int64_t more = anira::capi::ceil_div(rest * slot.m_ratio_den, slot.m_ratio_num);
+    return covered > INT64_MAX - more ? -1 : covered + more;
+}
+
+// The Time extent of a Streamed tensor of a job whose anchor's is `anchor`: the anchor's by the
+// tensor's time ratio, rounded up (one element of an analyser's output per hop the job starts, the
+// last hop's tail zeros); -1 past int64.
+int64_t streamed_follow(int64_t anchor, const JobSlot& slot) noexcept ANIRA_NONBLOCKING {
+    const int64_t whole = anchor / slot.m_ratio_den;
+    const int64_t rest = anchor % slot.m_ratio_den;
+    if (whole > INT64_MAX / slot.m_ratio_num) { return -1; }
+    const int64_t covered = whole * slot.m_ratio_num;
+    const int64_t more = anira::capi::ceil_div(rest * slot.m_ratio_num, slot.m_ratio_den);
     return covered > INT64_MAX - more ? -1 : covered + more;
 }
 
@@ -466,77 +456,96 @@ struct WindowPlan {
 // The plan of a job whose anchor's extent is `extent` (D3, D5): its stream runs `extent`
 // elements, and under a tail flush on as many more zeros as the largest head trim of a Streamed
 // output it writes needs (in the anchor's elements, rounded up). A fixed anchor hop cuts it into
-// windows of that hop, the last one's tail zeros (the stream past its end). A flexible one runs a
-// stream that fits its largest legal hop in one window, at the stream's own extent when that is a
-// legal hop, else padded with zeros up to the next one under ANIRA_PAD_ZEROS and refused under
-// ANIRA_PAD_REJECT; a longer stream is cut into windows of the largest hop, the last one at the
-// next legal hop at or above what is left (zeros behind it). Refused: a plan past int64 or of
-// more windows than 32 bits count, and under an unbounded window anything but one window at the
-// stream's own extent.
+// windows of that hop, the last one's tail zeros (the stream past its end). Under a flexible one
+// the job's pad option decides a job whose extent fits the largest legal hop and is no legal hop
+// itself: ANIRA_PAD_REJECT refuses it, ANIRA_PAD_ZEROS runs it. A stream that fits the largest
+// legal hop runs in one window, at the next legal hop at or above it (the flush's zeros, and the
+// pad's, behind the job); a longer one is cut into windows of the largest hop, the last one at the
+// next legal hop at or above what is left (zeros behind it). Refused: a head trim past the stream
+// (with the tail flush off, one that would drop every element the job makes), a plan past int64 or
+// of more windows than 32 bits count, and under an unbounded window anything but one window at the
+// stream's own extent (anira pads nothing there).
 anira_status window_plan(const JobForm& form,
                          int64_t extent,
                          const anira_tensor* outputs,
                          const anira_job_options* options,
                          WindowPlan& plan,
                          const char*& why) noexcept ANIRA_NONBLOCKING {
-    int64_t flush = 0;
-    if (options == nullptr || options->m_tail_flush) {
-        for (size_t o = 0; o < form.m_outputs.size(); ++o) {
-            const JobSlot& slot = form.m_outputs[o];
-            if (!slot.streamed() || anira::scheduler::job_tensor::is_empty(outputs[o])) {
-                continue;
-            }
-            const int64_t needed = anchor_elements(slot, trim_of(options, slot, o));
-            if (needed < 0) {
-                why = "the head trim of a Streamed output passes int64 in the anchor's elements";
-                return ANIRA_ERROR_CONFIG;
-            }
-            flush = std::max(flush, needed);
+    const anira::capi::AnchorHops& hops = form.m_hops;
+    const bool unbounded = hops.m_last == INT64_MAX;
+    // The anchor elements the largest head trim of a Streamed output with a destination takes.
+    int64_t trimmed = 0;
+    for (size_t o = 0; o < form.m_outputs.size(); ++o) {
+        const JobSlot& slot = form.m_outputs[o];
+        if (!slot.streamed() || anira::scheduler::job_tensor::is_empty(outputs[o])) { continue; }
+        const int64_t needed = anchor_elements(slot, trim_of(options, slot, o));
+        if (needed < 0) {
+            why = "the head trim of a Streamed output passes int64 in the anchor's elements";
+            return ANIRA_ERROR_CONFIG;
         }
+        trimmed = std::max(trimmed, needed);
     }
+    const int64_t flush = options == nullptr || options->m_tail_flush ? trimmed : 0;
     if (extent > INT64_MAX - flush) {
         why = "the job's stream with its tail flush passes int64";
         return ANIRA_ERROR_CONFIG;
     }
     const int64_t stream = extent + flush;
+    if (trimmed > stream) {
+        why =
+            "the head trim of a Streamed output passes the job's stream (its tail flush off): it "
+            "would drop every element the job makes";
+        return ANIRA_ERROR_CONFIG;
+    }
+    if (!unbounded && stream > INT64_MAX - hops.m_last) {
+        why = "the job's windows run its stream past int64";
+        return ANIRA_ERROR_CONFIG;
+    }
     plan.m_extent = extent;
     int64_t windows = 1;
-    const bool varies = form.m_hop_max == ANIRA_UNBOUNDED || form.m_hop_max > form.m_hop_min;
-    if (!varies) {
-        windows = ceil_div(stream, form.m_hop_min);
-        plan.m_full_hop = form.m_hop_min;
-        plan.m_last_hop = form.m_hop_min;
-    } else if (form.m_hop_max == ANIRA_UNBOUNDED || stream <= form.m_hop_max) {
-        // One window: the job within the largest one runs in one shot.
-        int64_t hop = stream;
-        if (!legal_hop(form, stream)) {
-            if (form.m_hop_max == ANIRA_UNBOUNDED) {
+    if (!hops.varies()) {
+        windows = anira::capi::ceil_div(stream, hops.m_first);
+        plan.m_full_hop = hops.m_first;
+        plan.m_last_hop = hops.m_first;
+    } else {
+        if (extent <= hops.m_last && !hops.legal(extent)) {
+            if (unbounded) {
                 why =
-                    "the job's stream is no legal window, and under an unbounded effective window "
+                    "the job's extent is no legal window, and under an unbounded effective window "
                     "(contract window_max) anira pads nothing (it stages nothing of a job's size)";
                 return ANIRA_ERROR_CONFIG;
             }
             if (options == nullptr || options->m_pad != ANIRA_PAD_ZEROS) {
                 why =
-                    "the job's stream is no legal window of the anchor (below window_min, or off "
+                    "the job's extent is no legal window of the anchor (below window_min, or off "
                     "the window quantum's grid, its overlap aside); ANIRA_PAD_ZEROS pads it";
                 return ANIRA_ERROR_CONFIG;
             }
-            hop = next_hop(form, stream);
         }
-        plan.m_full_hop = hop;
-        plan.m_last_hop = hop;
-    } else {
-        windows = ceil_div(stream, form.m_hop_max);
-        plan.m_full_hop = form.m_hop_max;
-        plan.m_last_hop = next_hop(form, stream - ((windows - 1) * form.m_hop_max));
+        if (stream <= hops.m_last) {
+            // One window: the job within the largest one runs in one shot.
+            const int64_t hop = hops.at_or_above(stream);
+            if (unbounded && hop != stream) {
+                why =
+                    "the job's stream with its tail flush is no legal window, and under an "
+                    "unbounded effective window (contract window_max) anira pads nothing";
+                return ANIRA_ERROR_CONFIG;
+            }
+            plan.m_full_hop = hop;
+            plan.m_last_hop = hop;
+        } else {
+            windows = anira::capi::ceil_div(stream, hops.m_last);
+            plan.m_full_hop = hops.m_last;
+            plan.m_last_hop = hops.at_or_above(stream - ((windows - 1) * hops.m_last));
+        }
     }
     if (std::cmp_greater(windows, UINT32_MAX) || plan.m_last_hop <= 0) {
         why = "the job's stream makes more windows than anira counts (2^32 - 1)";
         return ANIRA_ERROR_CONFIG;
     }
     plan.m_windows = static_cast<uint32_t>(windows);
-    // Every Streamed slot's stream position at the end of the last window fits int64.
+    // Every Streamed slot's stream position at the end of the last window fits int64 (the end at
+    // most a hop past the stream, which the check above bounds).
     const int64_t end = ((windows - 1) * plan.m_full_hop) + plan.m_last_hop;
     for (const std::vector<JobSlot>* side : {&form.m_inputs, &form.m_outputs}) {
         for (const JobSlot& slot : *side) {
@@ -585,8 +594,10 @@ anira_status streamed_status(const anira_tensor& tensor,
 
 // Whether every window of a Streamed tensor binds in place (the edge cost ANIRA_EDGE_ZERO_COPY,
 // and an unbounded window, stage nothing): no overlap, every window inside the job's tensor (an
-// output's hop inside its destination past its head trim, or wholly outside it) and on the plan's
-// boundary. `tensor` binds at all (JobBinding::InPlace: packed, its windows runs of its memory).
+// output's hop inside its destination past its head trim, or, for a slot with storage, wholly
+// outside it: it lands in the storage, no element copied) and on the plan's boundary: what
+// JobTable::run_window binds in place. `tensor` binds at all (JobBinding::InPlace: packed, its
+// windows runs of its memory). `trim` is within the stream (window_plan).
 bool every_window_in_place(const JobSlot& slot,
                            const anira_tensor& tensor,
                            bool input,
@@ -607,11 +618,15 @@ bool every_window_in_place(const JobSlot& slot,
     const int64_t produced = ((windows - 1) * full) + slot.at_anchor(plan.m_last_hop);
     const int64_t extent = tensor.shape[time];
     if (input) { return aligned && produced <= extent; }
+    // A slot without storage (an unbounded window) has every window inside the destination.
+    if (!slot.has_storage()) { return aligned && trim == 0 && produced <= extent; }
     // A destination's ends fall on a window's boundary, or outside what the windows write.
     const auto boundary = [&](int64_t at) {
         return at <= 0 || at >= produced || (at % full == 0 && at <= (windows - 1) * full);
     };
-    return aligned && boundary(trim) && boundary(trim + extent);
+    // The destination's end, trim + extent, compared without the sum past int64.
+    const bool end_past = trim >= produced - extent;
+    return aligned && boundary(trim) && (end_past || boundary(trim + extent));
 }
 
 // The anchor's extents of a job (submit's first look): the anchor input's Time extent, and the
@@ -698,8 +713,7 @@ anira_status side_status(anira_handler& handler,
             }
             continue;
         }
-        const bool is_anchor = input && form.m_anchor.has_value() && *form.m_anchor == i &&
-                               form.m_anchor_is_input && !form.m_streamed;
+        const bool is_anchor = input && !form.m_streamed && form.is_anchor(input, i);
         int64_t run = 0;
         const anira_status status = tensor_status(tensor,
                                                   slot,
@@ -728,7 +742,7 @@ anira_status streamed_side_status(anira_handler& handler,
         const JobSlot& slot = slots[i];
         if (!slot.streamed()) { continue; }
         const anira_tensor& tensor = tensors[i];
-        const bool is_anchor = input == form.m_anchor_is_input && form.m_anchor == i;
+        const bool is_anchor = form.is_anchor(input, i);
         if (anira::scheduler::job_tensor::is_empty(tensor)) {
             if (input || is_anchor) {
                 return refuse(handler,
@@ -749,7 +763,7 @@ anira_status streamed_side_status(anira_handler& handler,
             }
             continue;
         }
-        const int64_t expected = is_anchor ? extent : follow(extent, slot);
+        const int64_t expected = is_anchor ? extent : streamed_follow(extent, slot);
         const char* why = "";
         const anira_status status = streamed_status(tensor,
                                                     slot,
@@ -849,8 +863,7 @@ anira_status bind_side(anira_handler& handler,
             continue;
         }
         record.m_borrows.store(true, std::memory_order::relaxed);
-        const bool is_anchor = input && form.m_anchor.has_value() && *form.m_anchor == i &&
-                               form.m_anchor_is_input && !form.m_streamed;
+        const bool is_anchor = input && !form.m_streamed && form.is_anchor(input, i);
         const bool moved = moved_by_processor(form, slot, input);
         const char* why = "";
         const anira_status status =
@@ -1126,7 +1139,7 @@ anira_status ANIRA_CALL anira_handler_submit(anira_handler* handler,
         record.m_user_data.store(job_user_data, std::memory_order::relaxed);
         record.m_status.store(ANIRA_TICKET_PENDING, std::memory_order::relaxed);
         record.m_plan_index.store(plan_index, std::memory_order::relaxed);
-        record.m_chunks_done.store(0, std::memory_order::relaxed);
+        record.m_windows_done.store(0, std::memory_order::relaxed);
         record.m_input_copies.store(0, std::memory_order::relaxed);
         record.m_output_copies.store(0, std::memory_order::relaxed);
         record.m_submit_ms.store(now, std::memory_order::relaxed);
@@ -1154,8 +1167,9 @@ anira_status ANIRA_CALL anira_handler_submit(anira_handler* handler,
     const anira_ticket ticket = table.ticket_of_claimed(slot);
     table.publish(slot);
     // A job of several windows stays at its ring's head until a pick claims its last one.
-    const uint32_t several =
-        form.m_streamed && windows.m_windows > 1 ? anira::scheduler::ChunkRef::k_windows : 0U;
+    const uint32_t several = form.m_streamed && windows.m_windows > 1
+                                 ? anira::scheduler::ChunkRef::k_several_windows
+                                 : 0U;
     const anira::scheduler::ChunkRef ref{
         .m_entry = slot,
         .m_offer = anira::scheduler::ChunkRef::k_job | several | JobTable::generation_of(ticket),
@@ -1222,15 +1236,17 @@ anira_status ANIRA_CALL anira_handler_ticket_info(const anira_handler* handler,
                                          : static_cast<uint32_t>(ANIRA_TICKET_PENDING);
         info.plan = record.m_plan_index.load(std::memory_order::relaxed);
         // The windows (#346): every one that ran; the done prefix while the job runs from the
-        // windows claimed and not ended (JobTable::chunks_in_order), once it ended up to its first
-        // window that did not complete.
-        info.chunks = record.m_chunks.load(std::memory_order::relaxed);
-        info.chunks_done = record.m_chunks_done.load(std::memory_order::relaxed);
+        // windows claimed and not ended (JobTable::chunks_in_order), at most the count read
+        // before it (a window that completes between the two reads would lift it past), once it
+        // ended up to its first window that did not complete.
+        info.chunks = record.m_window_count.load(std::memory_order::relaxed);
+        info.chunks_done = record.m_windows_done.load(std::memory_order::relaxed);
         info.chunks_in_order =
             ended(open.m_word)
                 ? std::min(info.chunks_done, record.m_first_gap.load(std::memory_order::relaxed))
-                : open.m_table->chunks_in_order(JobTable::slot_of(ticket),
-                                                handler->m_jobs->session().m_struct_pool);
+                : std::min(info.chunks_done,
+                           open.m_table->chunks_in_order(JobTable::slot_of(ticket),
+                                                         handler->m_jobs->session().m_struct_pool));
         info.input_copies = record.m_input_copies.load(std::memory_order::relaxed);
         info.output_copies = record.m_output_copies.load(std::memory_order::relaxed);
         // The times by the state the first look read: a time written ahead of the state's change
@@ -1283,8 +1299,8 @@ anira_status ANIRA_CALL anira_handler_ticket_error(const anira_handler* handler,
             case JobError::Quiesced:
                 std::snprintf(message.data(),
                               message.size(),
-                              "cancelled: the handler was prepared again or destroyed while the "
-                              "job was queued");
+                              "cancelled: the handler was prepared again or destroyed before "
+                              "all the job's windows ran");
                 break;
             case JobError::Phase:
                 std::snprintf(message.data(),

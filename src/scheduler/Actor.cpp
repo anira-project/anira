@@ -77,6 +77,10 @@ bool Actor::push_shared(const ChunkRef& ref) noexcept ANIRA_NONBLOCKING {
                                              tail + 1,
                                              std::memory_order::seq_cst,
                                              std::memory_order::relaxed)) {
+                // Release, ahead of the entry's stores: a consumer that reads one of them and then
+                // looks at the head (still_head()'s acquire fence) reads the pop of the previous
+                // lap's entry, which the sequence's acquire above follows.
+                std::atomic_thread_fence(std::memory_order::release);
                 write(slot, ref);
                 // Sequentially consistent: the pusher's look behind it (the session's hold, a
                 // free chunk, an instance) and a releaser's look at the ring after its release
@@ -104,6 +108,13 @@ bool Actor::peek(uint64_t& head, ChunkRef& ref) const noexcept ANIRA_NONBLOCKING
     }
     read(slot, ref);
     return true;
+}
+
+bool Actor::still_head(uint64_t head) const noexcept ANIRA_NONBLOCKING {
+    // Acquire: the entry's reads above (peek) are ordered before the head's load, so a read of
+    // the next lap's entry (behind push_shared()'s release fence) makes the load read the pop.
+    std::atomic_thread_fence(std::memory_order::acquire);
+    return m_head.load(std::memory_order::seq_cst) == head;
 }
 
 bool Actor::pop(uint64_t head) noexcept ANIRA_NONBLOCKING {

@@ -57,8 +57,10 @@ bool offer_is_open(const SessionElement& session, const ChunkRef& ref) noexcept 
 /// for an Async job while every chunk of its session's pool runs one (the thread that gives one
 /// back looks at the list behind its release), none for an Async job while the Hard reserve
 /// (`reserve`, when the job would run on a thread that serves REALTIME work) leaves no place
-/// (likewise), and none while every instance of the head's model is busy (likewise). An offer's
-/// own check (offer_is_open) is the caller's.
+/// (likewise), none while every instance of the head's model is busy (likewise), and none for a
+/// job of several windows whose last window a pick claimed and has not popped yet (that pick's
+/// look behind its pop reads the head behind it). An offer's own check (offer_is_open) is the
+/// caller's.
 bool head_may_start(const SessionElement& session,
                     uint64_t& head,
                     ChunkRef& ref,
@@ -66,6 +68,9 @@ bool head_may_start(const SessionElement& session,
     const Actor& actor = session.m_actor;
     if (actor.one_at_a_time() && actor.held()) { return false; }
     if (!actor.peek(head, ref)) { return false; }
+    if (ref.several_windows() && !session.jobs().windows_left(ref.m_entry, ref.generation())) {
+        return false;
+    }
     if (ref.job() && session.free_job_chunks() == 0) { return false; }
     if (ref.job() && reserve != nullptr && !reserve->may_take()) { return false; }
     return ref.m_model == nullptr || ref.m_model->free_instances() > 0;
@@ -86,8 +91,7 @@ Taken taken_job(SessionElement* session,
                  .m_job = true,
                  .m_ticket_slot = ref.m_entry,
                  .m_job_generation = ref.generation(),
-                 .m_window = windows.m_first,
-                 .m_windows = windows.m_count,
+                 .m_window_claim = windows,
                  .m_model = model,
                  .m_instance = instance,
                  .m_held = held,
@@ -95,13 +99,13 @@ Taken taken_job(SessionElement* session,
 }
 
 /// The windows a pick claims of the job at a ring's head, on the chunk of the pool it claimed for
-/// it: the next one of a job of several (ChunkRef::k_windows, JobTable::claim_windows), the one
-/// window of every other job. A claim of none takes nothing (the job's last window went to another
-/// pick, which pops it).
+/// it: the next one of a job of several (ChunkRef::k_several_windows, JobTable::claim_windows), the
+/// one window of every other job. A claim of none takes nothing (the job's last window went to
+/// another pick, which pops it).
 JobTable::WindowClaim claim_windows(SessionElement& session,
                                     const ChunkRef& ref,
                                     uint32_t chunk) noexcept {
-    if (!ref.windows()) {
+    if (!ref.several_windows()) {
         return JobTable::WindowClaim{.m_first = 0, .m_count = 1, .m_last = true};
     }
     return session.jobs().claim_windows(ref.m_entry,
@@ -574,17 +578,25 @@ bool RunList::take(Reader reader, Taken& out, Reserve* reserve) noexcept {
         // out of the list waits for the section, then for the count.
         chosen->m_active_inferences->fetch_add(1, std::memory_order::seq_cst);
         // A job's window (claim_windows): its last one pops the job, an earlier one leaves it at
-        // the head for the next pick. A claim of none lost its race (the last window went to
-        // another pick, which pops the job): taken nothing, as behind a lost pop.
+        // the head for the next pick. A job of several windows is claimed behind a second look at
+        // the head (Actor::still_head): its claim of an earlier window pops nothing, so only that
+        // look proves the scan read the head's reference whole (its job, its model). A head moved
+        // on, or a claim of none (the last window went to another pick, which pops the job), lost
+        // its race: taken nothing, as behind a lost pop.
         JobTable::WindowClaim windows{.m_first = 0, .m_count = 1, .m_last = true};
-        if (chosen_ref.job()) { windows = claim_windows(*chosen, chosen_ref, job_chunk); }
+        if (chosen_ref.several_windows() && !actor.still_head(chosen_head)) {
+            windows.m_count = 0;
+        } else if (chosen_ref.job()) {
+            windows = claim_windows(*chosen, chosen_ref, job_chunk);
+        }
         bool taken = windows.m_count > 0;
         if (taken && windows.m_last) {
-            // Of a job of several windows only the claimer of its last one pops it, so its pop
-            // holds; every other reference goes to the pick whose pop wins.
+            // Of a job of several windows only the claimer of its last one pops it, and its read
+            // was the head's (still_head), so its pop holds; every other reference goes to the
+            // pick whose pop wins.
             const bool popped = actor.pop(chosen_head);
-            assert(popped || !chosen_ref.windows());
-            taken = popped || chosen_ref.windows();
+            assert(popped || !chosen_ref.several_windows());
+            taken = popped || chosen_ref.several_windows();
         }
 #ifdef ANIRA_TEST_SEAMS
         if (taken && chosen_ref.offer()) { pick_seam(PickSeamPoint::OfferPopped); }

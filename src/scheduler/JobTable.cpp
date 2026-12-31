@@ -717,14 +717,6 @@ JobTable::StoreClaim::~StoreClaim() {
 
 namespace {
 
-/// Whether a descriptor over a slot's storage stays inside it (a debug check of submit's).
-[[maybe_unused]] bool fits_storage(const anira_tensor& model_end,
-                                   std::span<std::byte> storage,
-                                   size_t element_size) noexcept {
-    return static_cast<size_t>(anira_tensor_num_elements(&model_end)) * element_size <=
-           storage.size();
-}
-
 /// The Time extent a recorded output reports (anira_handler_ticket_output_extent): its Time axis
 /// the job set, else its first axis; 1 for a rank-0 tensor.
 int64_t reported_extent(const JobSlot& form, const anira_tensor& tensor) noexcept {
@@ -760,11 +752,13 @@ AnchorSpan anchor_span(const JobRecord& record, uint32_t window, uint32_t window
 }
 
 /// A model end over the chunk's storage of a slot: the slot's extents, its Time axis, where it has
-/// one, at `time_extent`.
-void storage_end(anira_tensor& model_end,
-                 std::span<std::byte> storage,
-                 const JobSlot& form,
-                 int64_t time_extent) noexcept {
+/// one, at `time_extent`. Whether it fits the storage: submit stages nothing past it (a slot
+/// without storage binds every window in place), so a window that does not fit fails its job
+/// rather than bind past the chunk's block.
+[[nodiscard]] bool storage_end(anira_tensor& model_end,
+                               std::span<std::byte> storage,
+                               const JobSlot& form,
+                               int64_t time_extent) noexcept {
     std::array<int64_t, ANIRA_MAX_RANK> dims{};
     const auto ndim = static_cast<uint32_t>(form.m_dims.size());
     for (uint32_t axis = 0; axis < ndim; ++axis) {
@@ -772,8 +766,11 @@ void storage_end(anira_tensor& model_end,
     }
     if (form.m_time_axis.has_value()) { dims.at(*form.m_time_axis) = time_extent; }
     anira_tensor_init_host(&model_end, storage.data(), form.m_dtype, ndim, dims.data());
-    assert(fits_storage(model_end, storage, tensor_run::dtype_size(form.m_dtype)) &&
-           "a staged window past its storage");
+    const bool fits = static_cast<size_t>(anira_tensor_num_elements(&model_end)) *
+                          tensor_run::dtype_size(form.m_dtype) <=
+                      storage.size();
+    assert(fits && "a staged window past its storage");
+    return fits;
 }
 
 /// Zeroes a staged model end outside the part a view fills, along `axis`: its elements below
@@ -801,14 +798,18 @@ void zero_outside(const anira_tensor& model_end,
 void JobTable::open_windows(uint32_t slot, uint32_t count) noexcept ANIRA_NONBLOCKING {
     JobRecord& record = m_records[slot];
     const uint32_t generation = generation_of_word(record.m_word.load(std::memory_order::relaxed));
-    record.m_chunks.store(count == 0 ? 1U : count, std::memory_order::relaxed);
     record.m_windows_ended.store(0, std::memory_order::relaxed);
     record.m_first_gap.store(UINT32_MAX, std::memory_order::relaxed);
     record.m_cut.store(false, std::memory_order::relaxed);
     record.m_stream_stamp.store(0, std::memory_order::relaxed);
-    // Published with the job (publish()'s release, the ring's publication): a pick reads it
-    // behind the reference it took.
-    record.m_windows.store(static_cast<uint64_t>(generation) << 32U, std::memory_order::relaxed);
+    // The new generation ahead of the new count (release): a stale reference's claim that reads
+    // the new count (acquire) compares its swap against the new generation and fails; one that
+    // reads the old count finds the old job's windows all claimed. Published with the job
+    // (publish()'s release, the ring's publication): a pick reads both behind the reference it
+    // took.
+    record.m_window_claims.store(static_cast<uint64_t>(generation) << 32U,
+                                 std::memory_order::relaxed);
+    record.m_window_count.store(count == 0 ? 1U : count, std::memory_order::release);
 }
 
 JobTable::WindowClaim JobTable::claim_windows(uint32_t slot,
@@ -816,7 +817,7 @@ JobTable::WindowClaim JobTable::claim_windows(uint32_t slot,
                                               SessionElement::ThreadSafeStruct& chunk) noexcept
     ANIRA_NONBLOCKING {
     JobRecord& record = m_records[slot];
-    uint64_t windows = record.m_windows.load(std::memory_order::acquire);
+    uint64_t windows = record.m_window_claims.load(std::memory_order::acquire);
     const uint64_t ticket = (generation << k_generation_shift) | slot;
     // A claim of nothing leaves no mark (a mark of a lost race would hold the prefix back).
     const auto nothing = [&chunk]() noexcept {
@@ -828,7 +829,9 @@ JobTable::WindowClaim JobTable::claim_windows(uint32_t slot,
         // A reference of another job (the slot reused behind a stale look) claims nothing.
         if ((windows >> 32U) != generation) { return nothing(); }
         const auto claimed = static_cast<uint32_t>(windows);
-        const uint32_t count = record.m_chunks.load(std::memory_order::relaxed);
+        // Acquire: a count of a newer job than the word's generation names brings that job's
+        // generation, which the swap below then reads and fails on (open_windows).
+        const uint32_t count = record.m_window_count.load(std::memory_order::acquire);
         if (claimed >= count) { return nothing(); }
         // A cancelled or failed job: every window left at once, each skipped by its run (a hint
         // read relaxed: a window claimed alone finds the same at its run's first look).
@@ -839,10 +842,10 @@ JobTable::WindowClaim JobTable::claim_windows(uint32_t slot,
         // The chunk's mark ahead of the claim: a reader of the done prefix that reads the claim
         // reads the mark (sequentially consistent, both), until the window ends.
         chunk.m_job_window.store((ticket << 32U) | claimed, std::memory_order::seq_cst);
-        if (record.m_windows.compare_exchange_weak(windows,
-                                                   windows + take,
-                                                   std::memory_order::seq_cst,
-                                                   std::memory_order::acquire)) {
+        if (record.m_window_claims.compare_exchange_weak(windows,
+                                                         windows + take,
+                                                         std::memory_order::seq_cst,
+                                                         std::memory_order::acquire)) {
             return WindowClaim{.m_first = claimed,
                                .m_count = take,
                                .m_last = claimed + take == count};
@@ -884,7 +887,7 @@ bool JobTable::windows_ended(uint32_t slot, uint32_t count) noexcept ANIRA_NONBL
     // before the end that the window ending the last one makes.
     const uint32_t ended =
         record.m_windows_ended.fetch_add(count, std::memory_order::acq_rel) + count;
-    return ended == record.m_chunks.load(std::memory_order::relaxed);
+    return ended == record.m_window_count.load(std::memory_order::relaxed);
 }
 
 void JobTable::mark_gap(JobRecord& record, uint32_t first) noexcept ANIRA_NONBLOCKING {
@@ -897,20 +900,23 @@ void JobTable::mark_gap(JobRecord& record, uint32_t first) noexcept ANIRA_NONBLO
 
 void JobTable::end_unclaimed(uint32_t slot, uint32_t generation) noexcept ANIRA_NONBLOCKING {
     JobRecord& record = m_records[slot];
-    uint64_t windows = record.m_windows.load(std::memory_order::acquire);
+    uint64_t windows = record.m_window_claims.load(std::memory_order::acquire);
     uint32_t first = 0;
     uint32_t left = 0;
     for (;;) {
         if ((windows >> 32U) != generation) { return; }
         first = static_cast<uint32_t>(windows);
-        const uint32_t count = record.m_chunks.load(std::memory_order::relaxed);
+        const uint32_t count = record.m_window_count.load(std::memory_order::acquire);
         // Every window claimed: the window that ends the last one ends the job.
         if (first >= count) { return; }
         left = count - first;
-        if (record.m_windows.compare_exchange_weak(windows,
-                                                   windows + left,
-                                                   std::memory_order::seq_cst,
-                                                   std::memory_order::acquire)) {
+        // The gap ahead of the claim (a reader of the done prefix that reads the claim reads the
+        // gap; the quiesced windows carry no chunk's mark).
+        mark_gap(record, first);
+        if (record.m_window_claims.compare_exchange_weak(windows,
+                                                         windows + left,
+                                                         std::memory_order::seq_cst,
+                                                         std::memory_order::acquire)) {
             break;
         }
     }
@@ -927,11 +933,18 @@ void JobTable::end_unclaimed(uint32_t slot, uint32_t generation) noexcept ANIRA_
             record.m_error_status.store(ANIRA_ERROR_INVALID_STATE, std::memory_order::relaxed);
         }
     }
-    mark_gap(record, first);
     // No wake: the ticket goes stale with the prepare or the destroy that cancels it, on whose
-    // thread no function of the host's runs. A job with a window taken ends on its inference
-    // thread, its wake there.
+    // thread no function of the host's runs. A job with a window in flight ends with that window's
+    // run, on its inference thread, its wake there; a job none of whose windows is in flight (none
+    // taken, or every one taken ended) ends here, without one.
     if (windows_ended(slot, left)) { end_job(slot, /*wake=*/false); }
+}
+
+bool JobTable::windows_left(uint32_t slot, uint32_t generation) const noexcept ANIRA_NONBLOCKING {
+    const JobRecord& record = m_records[slot];
+    const uint64_t claims = record.m_window_claims.load(std::memory_order::seq_cst);
+    if ((claims >> 32U) != generation) { return false; }
+    return static_cast<uint32_t>(claims) < record.m_window_count.load(std::memory_order::acquire);
 }
 
 uint32_t JobTable::chunks_in_order(
@@ -942,7 +955,7 @@ uint32_t JobTable::chunks_in_order(
     // The windows claimed, then the windows claimed and not ended (each marked in its chunk ahead
     // of its claim, unmarked behind its end), then the first that did not complete (marked ahead
     // of its unmarking): a window below all three ran. All sequentially consistent.
-    const uint64_t windows = record.m_windows.load(std::memory_order::seq_cst);
+    const uint64_t windows = record.m_window_claims.load(std::memory_order::seq_cst);
     auto prefix = static_cast<uint32_t>(windows);
     const uint64_t ticket = ((windows >> 32U) << k_generation_shift) | slot;
     for (const std::shared_ptr<SessionElement::ThreadSafeStruct>& chunk : pool) {
@@ -996,7 +1009,7 @@ bool JobTable::run_window(SessionElement& session,
                           uint32_t executor,
                           engine::StopSignal stop) noexcept {
     JobRecord& record = m_records[slot];
-    const uint32_t windows = record.m_chunks.load(std::memory_order::relaxed);
+    const uint32_t windows = record.m_window_count.load(std::memory_order::relaxed);
     const bool last = window + 1 >= windows;
     SessionElement::PlanSlot* const plan = record.m_plan_slot;
     // The chunk takes the job's plan and the run's count on it (ThreadSafeStruct::m_slot), and what
@@ -1029,6 +1042,8 @@ bool JobTable::run_window(SessionElement& session,
     const size_t alignment = plan != nullptr ? plan->m_buffer_alignment : 0;
     uint32_t input_copies = 0;
     uint32_t output_copies = 0;
+    // Every slot's model end within its storage (storage_end); a window that is not fails the job.
+    bool bound = true;
 
     // Every input slot's model end and view (D10): the window's view of the job's memory in place,
     // or the chunk's storage, which the view (pre_process) or anira fills, zeros outside it.
@@ -1055,7 +1070,7 @@ bool JobTable::run_window(SessionElement& session,
             view.m_tensor =
                 job_tensor::slice(host, time, low, high, tensor_run::dtype_size(host.dtype));
             view.m_offset = low - begin;
-            view.m_axis = static_cast<int32_t>(time);
+            view.m_axis = time;
             view.m_present = true;
             if (record.m_input_binding[i] == JobBinding::InPlace && low == begin && high == end &&
                 job_tensor::conforms(view.m_tensor, alignment)) {
@@ -1067,7 +1082,10 @@ bool JobTable::run_window(SessionElement& session,
                 view.m_in_place = true;
                 continue;
             }
-            storage_end(model_end, storage, form, end - begin);
+            if (!storage_end(model_end, storage, form, end - begin)) {
+                bound = false;
+                continue;
+            }
             zero_outside(model_end,
                          time,
                          view.m_offset,
@@ -1086,9 +1104,7 @@ bool JobTable::run_window(SessionElement& session,
                                        host.shape);
                 if (viewed) {
                     view = JobView{.m_tensor = host,
-                                   .m_axis = form.m_time_axis.has_value()
-                                                 ? static_cast<int32_t>(*form.m_time_axis)
-                                                 : -1,
+                                   .m_axis = form.m_time_axis,
                                    .m_present = true,
                                    .m_in_place = true};
                 }
@@ -1096,14 +1112,13 @@ bool JobTable::run_window(SessionElement& session,
             case JobBinding::Staged: {
                 // A Time axis the job sets runs at the job's extent, or above it where
                 // ANIRA_PAD_ZEROS padded it (the zeros behind the job's elements).
-                storage_end(model_end, storage, form, record.m_input_run[i]);
+                if (!storage_end(model_end, storage, form, record.m_input_run[i])) {
+                    bound = false;
+                    break;
+                }
                 ++input_copies;
                 if (viewed) {
-                    view = JobView{.m_tensor = host,
-                                   .m_axis = form.m_time_axis.has_value()
-                                                 ? static_cast<int32_t>(*form.m_time_axis)
-                                                 : -1,
-                                   .m_present = true};
+                    view = JobView{.m_tensor = host, .m_axis = form.m_time_axis, .m_present = true};
                     if (form.m_time_axis.has_value()) {
                         zero_outside(model_end,
                                      *form.m_time_axis,
@@ -1158,25 +1173,26 @@ bool JobTable::run_window(SessionElement& session,
             const int64_t position = form.at_anchor(span.m_position);
             const int64_t hop = form.at_anchor(span.m_hop);
             const int64_t window_extent = hop + form.m_overlap;
-            view.m_axis = static_cast<int32_t>(time);
+            view.m_axis = time;
             view.m_present = true;
             view.m_offset = form.m_overlap;
             if (job_tensor::is_empty(host)) {
                 // A discarded output: its view is the empty tensor the job passed.
                 view.m_tensor = host;
-                storage_end(model_end, storage, form, window_extent);
+                bound = storage_end(model_end, storage, form, window_extent) && bound;
                 continue;
             }
             const int64_t trim = record.m_trim[o];
             const int64_t extent = host.shape[time];
-            const int64_t low = std::clamp<int64_t>(position - trim, 0, extent);
-            const int64_t high = std::clamp<int64_t>(position + hop - trim, low, extent);
+            // The window's place in the destination (the trim within the stream: submit).
+            const int64_t at = position - trim;
+            const int64_t low = std::clamp<int64_t>(at, 0, extent);
+            const int64_t high = std::clamp<int64_t>(at + hop, low, extent);
             view.m_tensor =
                 job_tensor::slice(host, time, low, high, tensor_run::dtype_size(host.dtype));
-            view.m_offset = form.m_overlap + (low + trim - position);
+            view.m_offset = form.m_overlap + (low - at);
             if (record.m_output_binding[o] == JobBinding::InPlace && form.m_overlap == 0 &&
-                low == position - trim && high == position + hop - trim &&
-                job_tensor::conforms(view.m_tensor, alignment)) {
+                low == at && high == at + hop && job_tensor::conforms(view.m_tensor, alignment)) {
                 anira_tensor_init_host(&model_end,
                                        job_tensor::first_element(view.m_tensor),
                                        form.m_dtype,
@@ -1185,13 +1201,15 @@ bool JobTable::run_window(SessionElement& session,
                 view.m_in_place = true;
                 continue;
             }
-            storage_end(model_end, storage, form, window_extent);
+            if (!storage_end(model_end, storage, form, window_extent)) {
+                bound = false;
+                continue;
+            }
             if (high > low) { ++output_copies; }
             continue;
         }
         const bool viewed = m_form.has_view(form);
-        const int32_t axis =
-            form.m_time_axis.has_value() ? static_cast<int32_t>(*form.m_time_axis) : -1;
+        const std::optional<size_t> axis = form.m_time_axis;
         switch (record.m_output_binding[o]) {
             case JobBinding::InPlace:
             case JobBinding::Delivered:
@@ -1210,14 +1228,14 @@ bool JobTable::run_window(SessionElement& session,
                 }
                 break;
             case JobBinding::Staged:
-                storage_end(model_end, storage, form, record.m_output_run[o]);
+                bound = storage_end(model_end, storage, form, record.m_output_run[o]) && bound;
                 if (viewed) {
                     view = JobView{.m_tensor = host, .m_axis = axis, .m_present = true};
                     ++output_copies;
                 }
                 break;
             case JobBinding::Empty:
-                storage_end(model_end, storage, form, record.m_output_run[o]);
+                bound = storage_end(model_end, storage, form, record.m_output_run[o]) && bound;
                 if (viewed) { view = JobView{.m_tensor = host, .m_axis = axis, .m_present = true}; }
                 break;
         }
@@ -1228,8 +1246,8 @@ bool JobTable::run_window(SessionElement& session,
     // its view). A session whose jobs run one at a time starts its processor's stream at every
     // job (its first window: the stamp).
     if (session.one_chunk_at_a_time()) { session.m_processor.begin_job(chunk); }
-    InferenceOutcome outcome{.m_status = session.m_processor.pre_process_job(chunk),
-                             .m_phase = ANIRA_PHASE_PRE_PROCESS};
+    InferenceOutcome outcome{.m_status = ANIRA_ERROR_UNKNOWN, .m_phase = ANIRA_PHASE_PRE_PROCESS};
+    if (bound) { outcome.m_status = session.m_processor.pre_process_job(chunk); }
     if (windows == 1 && outcome.m_status == ANIRA_OK) {
         // A staged input of a job of one window is read no more once pre_process copied its view
         // (release: the copy's reads happen before the host's look that reads it released).
@@ -1322,7 +1340,7 @@ bool JobTable::run_window(SessionElement& session,
         }
     }
     record.m_output_copies.fetch_add(output_copies, std::memory_order::relaxed);
-    record.m_chunks_done.fetch_add(1, std::memory_order::relaxed);
+    record.m_windows_done.fetch_add(1, std::memory_order::relaxed);
     return true;
 }
 
@@ -1348,7 +1366,7 @@ void JobTable::end_job(uint32_t slot, bool wake) noexcept {
     if (status == ANIRA_TICKET_DONE) {
         // Every output's extent; a Streamed destination's tail past what the windows wrote (a
         // head trim without a tail flush) zeroed: the stream's silence.
-        const uint32_t windows = record.m_chunks.load(std::memory_order::relaxed);
+        const uint32_t windows = record.m_window_count.load(std::memory_order::relaxed);
         for (size_t o = 0; o < m_form.m_outputs.size(); ++o) {
             const JobSlot& form = m_form.m_outputs[o];
             const anira_tensor& host = record.m_outputs[o];
