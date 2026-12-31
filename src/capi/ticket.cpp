@@ -1207,7 +1207,7 @@ namespace {
 // anira_handler_allocate_input and _output: a tensor of anira's for one slot (see the
 // registry's doc). The shape is the spec's, or the caller's where a Time axis the job sets (any
 // extent up to its effective maximum) or a data-dependent axis (its capacity) is free; zeroed
-// aligned host memory, packed, on the handler's largest buffer alignment.
+// aligned host memory, packed, on the boundary the session's chunks start on.
 anira_status allocate_tensor(anira_handler* handler,
                              bool input,
                              uint32_t slot,

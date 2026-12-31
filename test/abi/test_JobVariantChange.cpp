@@ -27,8 +27,10 @@
 #include <utility>
 #include <vector>
 
+#include "capi/handler.h"
 #include "handler_support.h"
 #include "job_factors.h"
+#include "scheduler/SessionElement.h"
 
 namespace {
 
@@ -649,10 +651,26 @@ TEST(AbiJobVariantChange, ARefusedAddLeavesTheHandlerAndItsJobsAsTheyWere) {
     EXPECT_EQ(anira_plan_report_num_plans(before), 2U);
     EXPECT_EQ(wait_ended(rig.h(), job.m_ticket), ANIRA_TICKET_DONE);
     EXPECT_EQ(job.factor(), 2.0F);
+
+    // A plan that binds on a coarser boundary than the handler's chunks start on. Every engine
+    // binds on the default one, so the test lowers what the session says its chunks were built
+    // with (white-box, as the Hard add's test does): the model loads, the add is refused naming
+    // the plan by its dense index, nothing is published.
+    anira::SessionElement& session = rig.h()->m_jobs->session();
+    const size_t alignment = session.m_chunk_alignment;
+    ASSERT_GE(alignment, 64U);
+    session.m_chunk_alignment = 32;
+    const anira::ModelConfig coarse = factor_model("6");
+    EXPECT_EQ(anira_handler_add_variant(rig.h(), coarse.native(), &variant, &err),
+              ANIRA_ERROR_CONFIG);
+    EXPECT_NE(std::string(err.message).find("32-byte one"), std::string::npos) << err.message;
+    session.m_chunk_alignment = alignment;
+    EXPECT_EQ(anira_handler_plan_report(rig.h()), before);
+
     const anira::ModelConfig next = factor_model("5");
     EXPECT_EQ(anira_handler_add_variant(rig.h(), next.native(), &variant, &err), ANIRA_OK)
         << err.message;
-    EXPECT_EQ(variant, 2U) << "the refused variant took no index";
+    EXPECT_EQ(variant, 2U) << "the refused variants took no index";
 }
 
 // An add's refusal under a flexible Buffer window: a variant whose only plan runs on an engine
