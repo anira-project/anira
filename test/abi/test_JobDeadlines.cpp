@@ -60,30 +60,54 @@ ModelConfig buffer_model() {
 
 constexpr int64_t k_hop = 64;
 
-/// The windowed model: a Streamed input [1, T] of a fixed window of k_hop without an overlap and a
-/// Streamed output of the hop following it 1:1; the identity over the pass-through, so that a job's
-/// destination holds its input where a window ran.
-ModelConfig stream_model() {
-    ModelConfig model = custom_model(1);
-    TensorSpec in("in", ANIRA_DTYPE_F32, ANIRA_ROLE_STREAMED);
-    in.axis(0, ANIRA_AXIS_CHANNEL, 1).axis(1, ANIRA_AXIS_TIME, k_hop).window(k_hop, k_hop, 0);
-    TensorSpec out("out", ANIRA_DTYPE_F32, ANIRA_ROLE_STREAMED);
-    out.axis(0, ANIRA_AXIS_CHANNEL, 1).axis(1, ANIRA_AXIS_TIME, k_hop).window(k_hop, k_hop, 0);
+/// A Streamed tensor [1, T] of a fixed window of k_hop without an overlap.
+TensorSpec stream_tensor(const char* name) {
+    TensorSpec spec(name, ANIRA_DTYPE_F32, ANIRA_ROLE_STREAMED);
+    spec.axis(0, ANIRA_AXIS_CHANNEL, 1).axis(1, ANIRA_AXIS_TIME, k_hop).window(k_hop, k_hop, 0);
+    return spec;
+}
+
+/// The windowed model: a Streamed input and a Streamed output of the hop following it 1:1, over
+/// `instances` instances; the identity over the pass-through, so that a job's destination holds
+/// its input where a window ran.
+ModelConfig stream_model(uint32_t instances = 1) {
+    ModelConfig model = custom_model(instances);
+    model.input(stream_tensor("in"));
+    TensorSpec out = stream_tensor("out");
     out.time_ratio(1, 1);
-    model.input(in);
     model.output(out);
     return model;
 }
 
-/// An Async contract with the late policy, the relative deadline (none by default), one parallel
-/// inference and the class: REALTIME at priority 50, or NORMAL at nice 0.
+/// The stateful windowed model: stream_model()'s tensors and a State input and output of one
+/// float (the state's source the output), so that its windows run one at a time, held by their
+/// pick (CountingGate's body).
+ModelConfig stateful_model() {
+    ModelConfig model = custom_model(1);
+    model.input(stream_tensor("in"));
+    TensorSpec state_in("state_in", ANIRA_DTYPE_F32, ANIRA_ROLE_STATE);
+    state_in.axis(0, ANIRA_AXIS_ANY, 1);
+    EXPECT_EQ(anira_tensor_spec_set_state_source(state_in.native(), "state_out"), ANIRA_OK);
+    model.input(state_in);
+    TensorSpec out = stream_tensor("out");
+    out.time_ratio(1, 1);
+    model.output(out);
+    TensorSpec state_out("state_out", ANIRA_DTYPE_F32, ANIRA_ROLE_STATE);
+    state_out.axis(0, ANIRA_AXIS_ANY, 1);
+    model.output(state_out);
+    return model;
+}
+
+/// An Async contract with the late policy, the relative deadline (none by default), the class
+/// (REALTIME at priority 50, or NORMAL at nice 0) and `parallel` inferences.
 ContractHandle contract_of(anira_late_policy on_late,
                            std::optional<std::chrono::nanoseconds> deadline = std::nullopt,
-                           anira_scheduling policy = ANIRA_SCHEDULING_REALTIME) {
+                           anira_scheduling policy = ANIRA_SCHEDULING_REALTIME,
+                           uint32_t parallel = 1) {
     anira::Async async;
     async.deadline = deadline;
     async.on_late = on_late;
-    async.parallel = 1;
+    async.parallel = parallel;
     async.scheduling = policy == ANIRA_SCHEDULING_REALTIME
                            ? anira::Scheduling{.policy = ANIRA_SCHEDULING_REALTIME, .value = 50}
                            : anira::Scheduling{.policy = ANIRA_SCHEDULING_NORMAL, .value = 0};
@@ -92,9 +116,11 @@ ContractHandle contract_of(anira_late_policy on_late,
 
 // ---- the engine ------------------------------------------------------------------------------
 
-/// The pass-through that holds one of its calls: the call of index m_hold (counted from 0 over
-/// every call of the engine; -1 holds none) waits inside the engine until m_release, every other
-/// call passes. Each call takes a stamp of a clock every engine shares (the order across handlers).
+/// The pass-through that holds some of its calls: the call of index m_hold (counted from 0 over
+/// every call of the engine; -1 holds none), or with m_hold_later every call from it on, waits
+/// inside the engine until m_release; every other call passes. A held call then fails as
+/// GateEngine's m_fail_next says, or runs. Each call takes a stamp of a clock every engine shares
+/// (the order across handlers).
 class HoldingGate : public GateEngine {
 public:
     HoldingGate() { m_flags = ANIRA_ENGINE_FLAG_DYNAMIC_TIME; }
@@ -109,63 +135,91 @@ public:
         if (index >= 0 && static_cast<size_t>(index) < m_stamps.size()) {
             m_stamps.at(static_cast<size_t>(index)).store(s_clock.fetch_add(1));
         }
-        if (index == m_hold.load()) {
-            m_holding.store(true);
+        const int hold = m_hold.load();
+        if (hold >= 0 && (index == hold || (m_hold_later.load() && index > hold))) {
+            m_held.fetch_add(1);
             while (!m_release.load()) {
                 std::this_thread::sleep_for(std::chrono::microseconds(100));
             }
         }
-        const anira_status status = run(ctx);
+        anira_status status = failure();
+        if (status == ANIRA_OK) { status = run(ctx); }
         m_calls.fetch_add(1);
         return status;
     }
 
-    /// Waits until the held call is inside the engine (10 s at most).
-    bool wait_holding() const {
+    /// Waits until `count` calls are held inside the engine (10 s at most).
+    bool wait_held(int count = 1) const {
         const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(10);
-        while (!m_holding.load()) {
+        while (m_held.load() < count) {
             if (std::chrono::steady_clock::now() >= until) { return false; }
             std::this_thread::sleep_for(std::chrono::microseconds(100));
         }
         return true;
     }
 
-    /// Holds the call of index `index` from now on (a new hold: the earlier one released).
-    void hold(int index) {
-        m_holding.store(false);
+    /// Holds the call of index `index`, and with `later` every call after it, from now on (a new
+    /// hold: the earlier one released).
+    void hold(int index, bool later = false) {
+        m_held.store(0);
         m_release.store(false);
+        m_hold_later.store(later);
         m_hold.store(index);
     }
 
     std::atomic<int> m_hold{-1};
-    std::atomic<bool> m_holding{false};
+    std::atomic<bool> m_hold_later{false};
+    std::atomic<int> m_held{0};
     std::atomic<bool> m_release{false};
     std::atomic<int> m_entered{0};
     std::array<std::atomic<uint32_t>, 16> m_stamps{};
     inline static std::atomic<uint32_t> s_clock{1};
 };
 
+/// HoldingGate over stateful_model(): element j of output 0 is input 0's plus the state, which
+/// every inference counts up by one, so window k of a NEW job adds k.
+class CountingGate : public HoldingGate {
+public:
+    anira_status run(const anira_engine_ctx& ctx) noexcept override {
+        const float* x = anira_tensor_data_f32(&ctx.inputs[0]);
+        const float* state_in = anira_tensor_data_f32(&ctx.inputs[1]);
+        float* y = anira_tensor_data_f32(&ctx.outputs[0]);
+        float* state_out = anira_tensor_data_f32(&ctx.outputs[1]);
+        if (x == nullptr || state_in == nullptr || y == nullptr || state_out == nullptr) {
+            return ANIRA_ERROR_INVALID_ARGUMENT;
+        }
+        for (size_t j = 0; j < anira_test::elements_of(ctx.outputs[0]); ++j) {
+            y[j] = x[j] + state_in[0];
+        }
+        state_out[0] = state_in[0] + 1.0F;
+        return ANIRA_OK;
+    }
+};
+
 /// The engine (declared first, so the handler goes first) and a handler of `model` over it,
 /// prepared under `contract`.
-struct Rig {
-    Rig(const Context& context, const ModelConfig& model, const ContractHandle& contract)
+template <class Engine>
+struct RigOf {
+    RigOf(const Context& context, const ModelConfig& model, const ContractHandle& contract)
         : m_handler(context, model, m_candidates, {}, m_engine.engine()) {
         m_status = m_handler.prepare(contract);
     }
-    // The held call goes on before the handler's destroy waits for the running jobs.
-    ~Rig() { m_engine.m_release.store(true); }
-    Rig(const Rig&) = delete;
-    Rig& operator=(const Rig&) = delete;
-    Rig(Rig&&) = delete;
-    Rig& operator=(Rig&&) = delete;
+    // The held calls go on before the handler's destroy waits for the running jobs.
+    ~RigOf() { m_engine.m_release.store(true); }
+    RigOf(const RigOf&) = delete;
+    RigOf& operator=(const RigOf&) = delete;
+    RigOf(RigOf&&) = delete;
+    RigOf& operator=(RigOf&&) = delete;
 
     anira_handler* get() const noexcept { return m_handler.m_handler; }
 
-    HoldingGate m_engine;
+    Engine m_engine;
     std::vector<anira_backend_id> m_candidates = custom_candidates();
     Handler m_handler;
     anira_status m_status = ANIRA_OK;
 };
+
+using Rig = RigOf<HoldingGate>;
 
 // ---- the memory of a job ---------------------------------------------------------------------
 
@@ -346,7 +400,7 @@ TEST(AbiJobDeadlines, TwoHandlersJobsOfOnePriorityStartInDeadlineOrder) {
     // Round 1: the contracts' relative deadlines.
     blocker.m_engine.hold(0);
     const anira_ticket held = submit(blocker.get(), in.row(), outs[0].row(), -1.0);
-    ASSERT_TRUE(blocker.m_engine.wait_holding()) << "the one realtime thread is busy";
+    ASSERT_TRUE(blocker.m_engine.wait_held()) << "the one realtime thread is busy";
     const anira_ticket first_later = submit(later.get(), in.row(), outs[1].row(), -1.0);
     const anira_ticket first_soon = submit(soon.get(), in.row(), outs[2].row(), -1.0);
     const anira_ticket_info later_info = info_of(later.get(), first_later);
@@ -363,7 +417,7 @@ TEST(AbiJobDeadlines, TwoHandlersJobsOfOnePriorityStartInDeadlineOrder) {
     // Round 2: the submit's absolute deadline over the contract's relative one.
     blocker.m_engine.hold(1);
     const anira_ticket held_again = submit(blocker.get(), in.row(), outs[0].row(), -1.0);
-    ASSERT_TRUE(blocker.m_engine.wait_holding());
+    ASSERT_TRUE(blocker.m_engine.wait_held());
     const anira_ticket second_soon = submit(soon.get(), in.row(), outs[3].row(), -1.0);
     const double absolute = anira_now_ms() + 10.0;
     const anira_ticket second_later = submit(later.get(), in.row(), outs[4].row(), absolute);
@@ -407,7 +461,7 @@ TEST(AbiJobDeadlines, UnderFinishAJobPastItsDeadlineIsLateAndCounted) {
         const double deadline = anira_now_ms() + 20.0;
         const anira_ticket late =
             submit(rig.get(), in.row(), late_out.row(), deadline, options.get());
-        ASSERT_TRUE(rig.m_engine.wait_holding());
+        ASSERT_TRUE(rig.m_engine.wait_held());
         sleep_past(deadline);
         rig.m_engine.m_release.store(true);
         ASSERT_EQ(wait_ended(rig.get(), late), ANIRA_TICKET_LATE);
@@ -470,7 +524,7 @@ TEST(AbiJobDeadlines, UnderDropAJobCancelledAfterKOfNWindowsWritesKWindows) {
         rig.m_engine.hold(static_cast<int>(k_ran) - 1);
         const double deadline = anira_now_ms() + 1500.0;
         const anira_ticket ticket = submit(rig.get(), in.row(), out.row(), deadline, options.get());
-        ASSERT_TRUE(rig.m_engine.wait_holding());
+        ASSERT_TRUE(rig.m_engine.wait_held());
         ASSERT_LT(anira_now_ms(), deadline) << "window k - 1 began before the deadline";
         sleep_past(deadline);
         rig.m_engine.m_release.store(true);
@@ -527,7 +581,7 @@ TEST(AbiJobDeadlines, AJobPastItsDeadlineAtItsStartIsDroppedOrRunsLate) {
 
         blocker.m_engine.hold(0);
         const anira_ticket held = submit(blocker.get(), in.row(), held_out.row(), -1.0);
-        ASSERT_TRUE(blocker.m_engine.wait_holding()) << "the one realtime thread is busy";
+        ASSERT_TRUE(blocker.m_engine.wait_held()) << "the one realtime thread is busy";
         const double deadline = anira_now_ms() + 20.0;
         const anira_ticket ticket = submit(rig.get(), in.row(), out.row(), deadline, options.get());
         sleep_past(deadline);
@@ -571,7 +625,7 @@ TEST(AbiJobDeadlines, UnderDropAJobWhoseLastWindowEndsPastItsDeadlineIsLate) {
     rig.m_engine.hold(0);
     const double deadline = anira_now_ms() + 1500.0;
     const anira_ticket ticket = submit(rig.get(), in.row(), out.row(), deadline);
-    ASSERT_TRUE(rig.m_engine.wait_holding());
+    ASSERT_TRUE(rig.m_engine.wait_held());
     ASSERT_LT(anira_now_ms(), deadline) << "the window began before the deadline";
     sleep_past(deadline);
     rig.m_engine.m_release.store(true);
@@ -604,4 +658,198 @@ TEST(AbiJobDeadlines, UnderDropAJobWithinItsDeadlineOrWithoutOneIsDone) {
         anira_handler_ticket_close(rig.get(), ticket);
     }
     EXPECT_EQ(counts_of(rig.get()).done, 2U);
+}
+
+// ============================================================================================
+// Which reason ends a job (first error first)
+// ============================================================================================
+
+namespace {
+
+/// What a DROP job ended with: its status, its ticket's error and info, the engine's calls.
+struct HeldPastTheDeadline {
+    anira_ticket_status m_status = ANIRA_TICKET_PENDING;
+    anira_error m_error = ANIRA_ERROR_INIT;
+    anira_ticket_info m_info = ANIRA_TICKET_INFO_INIT;
+    int m_calls = 0;
+};
+
+/// A DROP job of `windows` windows on stream_model() whose window 1 is held inside the engine
+/// until the job's deadline has passed, `inside(rig, ticket)` running while it is held; then the
+/// window goes on and the job ends.
+template <class Inside>
+HeldPastTheDeadline hold_window_one_past_the_deadline(uint32_t windows, Inside&& inside) {
+    HeldPastTheDeadline result;
+    const size_t length = static_cast<size_t>(k_hop) * windows;
+    const Context context(1);
+    Rig rig(context, stream_model(), contract_of(ANIRA_LATE_DROP));
+    EXPECT_EQ(rig.m_status, ANIRA_OK) << rig.m_handler.m_err.message;
+    AlignedFloats in(length);
+    fill_input(in);
+    AlignedFloats out(length, -1.0F);
+    EndWake wake;
+    const Options options(wake, /*streamed=*/true);
+    rig.m_engine.hold(1);
+    const double deadline = anira_now_ms() + 1500.0;
+    const anira_ticket ticket = submit(rig.get(), in.row(), out.row(), deadline, options.get());
+    EXPECT_TRUE(rig.m_engine.wait_held());
+    EXPECT_LT(anira_now_ms(), deadline) << "window 1 began before the deadline";
+    inside(rig, ticket);
+    sleep_past(deadline);
+    rig.m_engine.m_release.store(true);
+    result.m_status = wait_ended(rig.get(), ticket);
+    result.m_error = error_of(rig.get(), ticket);
+    result.m_info = info_of(rig.get(), ticket);
+    result.m_calls = rig.m_engine.m_calls.load();
+    anira_handler_ticket_close(rig.get(), ticket);
+    return result;
+}
+
+}  // namespace
+
+// A host's cancel that comes before the first boundary past the deadline is the job's reason: the
+// boundary reads the cancel first, and the job ends CANCELLED with ANIRA_OK ("cancelled"), not
+// ANIRA_ERROR_DEADLINE; the windows before it written.
+TEST(AbiJobDeadlines, AHostCancelBeforeABoundaryPastTheDeadlineIsTheReason) {
+    const HeldPastTheDeadline held =
+        hold_window_one_past_the_deadline(5, [](const Rig& rig, anira_ticket ticket) {
+            EXPECT_EQ(anira_handler_ticket_cancel(rig.get(), ticket), ANIRA_OK);
+        });
+    EXPECT_EQ(held.m_status, ANIRA_TICKET_CANCELLED);
+    EXPECT_EQ(held.m_error.status, ANIRA_OK);
+    EXPECT_STREQ(held.m_error.message, "cancelled");
+    EXPECT_EQ(held.m_info.chunks_done, 2U);
+    EXPECT_EQ(held.m_calls, 2);
+}
+
+// A window's failure that comes before the first boundary past the deadline is the job's reason:
+// the failure names the job's error first, the boundary finds it named, and the job ends FAILED
+// with the engine's status, the window before the failed one written.
+TEST(AbiJobDeadlines, AFailureBeforeABoundaryPastTheDeadlineIsTheReason) {
+    const HeldPastTheDeadline held =
+        hold_window_one_past_the_deadline(5, [](Rig& rig, anira_ticket /*ticket*/) {
+            rig.m_engine.m_fail_next.store(ANIRA_ERROR_ENGINE);  // the held window 1 fails
+        });
+    EXPECT_EQ(held.m_status, ANIRA_TICKET_FAILED);
+    EXPECT_EQ(held.m_error.status, ANIRA_ERROR_ENGINE);
+    EXPECT_EQ(held.m_info.chunks_done, 1U);
+    EXPECT_EQ(held.m_info.chunks_in_order, 1U);
+    EXPECT_EQ(held.m_calls, 2);
+}
+
+// A host's cancel of a job whose every window has begun comes at no boundary: the job completes,
+// and past its deadline it ends LATE, its outputs written.
+TEST(AbiJobDeadlines, ACancelledJobWhoseEveryWindowRanIsLatePastItsDeadline) {
+    const Context context(1);
+    Rig rig(context, buffer_model(), contract_of(ANIRA_LATE_FINISH));
+    ASSERT_EQ(rig.m_status, ANIRA_OK) << rig.m_handler.m_err.message;
+    AlignedFloats in(16);
+    fill_input(in);
+    AlignedFloats out(16, -1.0F);
+    rig.m_engine.hold(0);
+    const double deadline = anira_now_ms() + 20.0;
+    const anira_ticket ticket = submit(rig.get(), in.row(), out.row(), deadline);
+    ASSERT_TRUE(rig.m_engine.wait_held());
+    EXPECT_EQ(anira_handler_ticket_cancel(rig.get(), ticket), ANIRA_OK);
+    sleep_past(deadline);
+    rig.m_engine.m_release.store(true);
+    ASSERT_EQ(wait_ended(rig.get(), ticket), ANIRA_TICKET_LATE);
+    EXPECT_EQ(std::memcmp(out.data(), in.data(), in.size() * sizeof(float)), 0);
+    EXPECT_EQ(counts_of(rig.get()).late, 1U);
+    anira_handler_ticket_close(rig.get(), ticket);
+}
+
+// ============================================================================================
+// DROP beside parallel windows and a stateful model
+// ============================================================================================
+
+// Under DROP the windows of a stateless job that run at once (parallel 2, two threads, two
+// instances) finish when the deadline passes while they run, and the next boundary drops the job.
+// Window 0 runs, the next two (windows 1 and 2, whichever thread runs which) are held until past
+// the deadline, and windows 3 to 5 end without an inference: one end, one wake.
+TEST(AbiJobDeadlines, UnderDropTheRunningWindowsOfAParallelJobFinish) {
+    constexpr uint32_t k_windows = 6;
+    constexpr size_t k_length = static_cast<size_t>(k_hop) * k_windows;
+    const Context context(2);
+    Rig rig(context,
+            stream_model(2),
+            contract_of(ANIRA_LATE_DROP, std::nullopt, ANIRA_SCHEDULING_REALTIME, 2));
+    ASSERT_EQ(rig.m_status, ANIRA_OK) << rig.m_handler.m_err.message;
+    AlignedFloats in(k_length);
+    fill_input(in);
+    AlignedFloats out(k_length, -1.0F);
+    EndWake wake;
+    const Options options(wake, /*streamed=*/true);
+    rig.m_engine.hold(1, /*later=*/true);
+    const double deadline = anira_now_ms() + 1500.0;
+    const anira_ticket ticket = submit(rig.get(), in.row(), out.row(), deadline, options.get());
+    ASSERT_TRUE(rig.m_engine.wait_held(2)) << "two windows run at once";
+    ASSERT_LT(anira_now_ms(), deadline) << "both began before the deadline";
+    sleep_past(deadline);
+    rig.m_engine.m_release.store(true);
+    ASSERT_EQ(wait_ended(rig.get(), ticket), ANIRA_TICKET_CANCELLED);
+    const anira_ticket_info info = info_of(rig.get(), ticket);
+    EXPECT_EQ(info.chunks_done, 3U);
+    EXPECT_EQ(info.chunks_in_order, 3U);
+    EXPECT_EQ(rig.m_engine.m_calls.load(), 3);
+    const size_t written = static_cast<size_t>(k_hop) * 3;
+    for (size_t n = 0; n < written; ++n) {
+        ASSERT_EQ(out[n], in[n]) << "a window that began before the deadline, sample " << n;
+    }
+    for (size_t n = written; n < k_length; ++n) {
+        ASSERT_EQ(out[n], -1.0F) << "a window past the boundary, sample " << n;
+    }
+    const anira_error error = error_of(rig.get(), ticket);
+    EXPECT_EQ(error.status, ANIRA_ERROR_DEADLINE);
+    EXPECT_NE(std::string(error.message).find("after 3 of its 6 windows ran"), std::string::npos)
+        << error.message;
+    ASSERT_TRUE(wait_woken(wake));
+    EXPECT_EQ(wake.m_calls.load(), 1) << "one end, one wake";
+    anira_handler_ticket_close(rig.get(), ticket);
+}
+
+// Under DROP a stateful model's job (its windows one at a time, each held by its pick) is cut at
+// the boundary past its deadline as a stateless one is: k = 2 of n = 5 windows ran, window k with
+// the state k, and the job ends CANCELLED with ANIRA_ERROR_DEADLINE.
+TEST(AbiJobDeadlines, UnderDropAStatefulJobIsCancelledAfterKOfNWindows) {
+    constexpr uint32_t k_windows = 5;
+    constexpr size_t k_length = static_cast<size_t>(k_hop) * k_windows;
+    const Context context(1);
+    RigOf<CountingGate> rig(context, stateful_model(), contract_of(ANIRA_LATE_DROP));
+    ASSERT_EQ(rig.m_status, ANIRA_OK) << rig.m_handler.m_err.message;
+    AlignedFloats in(k_length);
+    fill_input(in);
+    AlignedFloats out(k_length, -1.0F);
+    anira_tensor none{};
+    const std::array<int64_t, 2> empty_shape{1, 0};
+    anira_tensor_init_host(&none, nullptr, ANIRA_DTYPE_F32, 2, empty_shape.data());
+    const std::array<anira_tensor, 2> inputs{in.row(), none};
+    const std::array<anira_tensor, 2> outputs{out.row(), none};
+    rig.m_engine.hold(1);
+    const double deadline = anira_now_ms() + 1500.0;
+    anira_ticket ticket = ANIRA_TICKET_INVALID;
+    ASSERT_EQ(anira_handler_submit(rig.get(),
+                                   inputs.data(),
+                                   2,
+                                   outputs.data(),
+                                   2,
+                                   nullptr,
+                                   deadline,
+                                   nullptr,
+                                   &ticket),
+              ANIRA_OK);
+    ASSERT_TRUE(rig.m_engine.wait_held());
+    ASSERT_LT(anira_now_ms(), deadline) << "window 1 began before the deadline";
+    sleep_past(deadline);
+    rig.m_engine.m_release.store(true);
+    ASSERT_EQ(wait_ended(rig.get(), ticket), ANIRA_TICKET_CANCELLED);
+    EXPECT_EQ(info_of(rig.get(), ticket).chunks_done, 2U);
+    EXPECT_EQ(error_of(rig.get(), ticket).status, ANIRA_ERROR_DEADLINE);
+    for (size_t n = 0; n < k_length; ++n) {
+        const size_t index = n / static_cast<size_t>(k_hop);  // the window of sample n
+        const auto window = static_cast<float>(index);
+        ASSERT_EQ(out[n], n < static_cast<size_t>(k_hop) * 2 ? in[n] + window : -1.0F)
+            << "sample " << n;
+    }
+    anira_handler_ticket_close(rig.get(), ticket);
 }

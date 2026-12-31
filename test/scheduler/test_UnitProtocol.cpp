@@ -69,6 +69,7 @@
 
 #if !defined(__EMSCRIPTEN__)
 
+#include <anira/abi/core.h>
 #include <anira/abi/enums.h>
 #include <anira/abi/thread.h>
 #include <gtest/gtest.h>
@@ -1005,10 +1006,11 @@ private:
         return true;
     }
 
-    /// Whether the job of several windows `ref` names (at `session`'s ring's head) is past its
-    /// deadline (a Late event stored one long passed).
+    /// Whether the job of several windows `ref` names (at `session`'s ring's head) has a deadline
+    /// that passed (the search's jobs have none until a Late event stores one long passed).
     bool past_deadline(Session session, const ChunkRef& ref) {
-        return element(session).jobs().record(ref.m_entry).m_deadline_ms.load() >= 0.0;
+        const double deadline = element(session).jobs().record(ref.m_entry).m_deadline_ms.load();
+        return deadline >= 0.0 && deadline < anira_now_ms();
     }
 
     /// Whether the deadline of `session`'s job may pass: the Async world's, a job of several
@@ -1221,11 +1223,12 @@ private:
     std::unique_ptr<anira_test::SlotsOnly> m_m2 = anira_test::slots_only(1);
     std::unique_ptr<anira_test::SlotsOnly> m_m3 = anira_test::slots_only(1);
     anira_test::StandIn m_h{80, 2, /*one_at_a_time=*/m_shape == Shape::StatefulHard};
-    // Their handlers drop late jobs (ANIRA_LATE_DROP): a job whose deadline passed (a Late event)
-    // has every window left claimed at once.
+    // R's and R2's handlers drop late jobs (ANIRA_LATE_DROP): a job whose deadline passed (a Late
+    // event) has every window left claimed at once. N's list runs R's leg of the pick, so N gets
+    // no Late event, and finishes late jobs.
     anira_test::JobStandIn m_r{60, 2, 8, /*one_at_a_time=*/false, ANIRA_LATE_DROP};
     anira_test::JobStandIn m_r2{50, 1, 8, /*one_at_a_time=*/true, ANIRA_LATE_DROP};
-    anira_test::JobStandIn m_n{0, 2, 8, /*one_at_a_time=*/false, ANIRA_LATE_DROP};
+    anira_test::JobStandIn m_n{0, 2, 8};
     RunLists m_lists;
     std::vector<Thread> m_threads;
     std::array<uint32_t, 4> m_pending{};
