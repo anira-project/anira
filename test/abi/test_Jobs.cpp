@@ -4128,12 +4128,13 @@ struct HardHandler {
     anira_status m_status = ANIRA_OK;
 };
 
-/// What a paced Hard stream saw: its blocks, those that missed, those during which `holds` said
-/// the flood beside it held its threads, whether its driver ran under anira's realtime policy,
-/// and an account of each missed block.
+/// What a paced Hard stream saw: its blocks, those that missed, those of them the account lays at
+/// the scheduler's door, those during which `holds` said the flood beside it held its threads,
+/// whether its driver ran under anira's realtime policy, and an account of each missed block.
 struct PacedStream {
     size_t m_blocks = 0;
     size_t m_missed = 0;
+    size_t m_scheduler_missed = 0;
     size_t m_held = 0;
     bool m_realtime = false;
     std::string m_misses;
@@ -4146,11 +4147,20 @@ struct PacedStream {
 /// did, it granted anira's realtime threads the same: one process, one set of rights). A missed
 /// block's account: how long after the block before it came, how late that one came, and when the
 /// chunk that one pushed began (the engine's first run from that call on), after that call began,
-/// and how long it ran: a late start is a pick or a wake that came late, a long run a preemption.
+/// and how long it ran; and whose the miss is, against the contract's `budget_ms`:
+/// - the driver's: the block came less than a budget after the block before (behind a late one),
+///   which left the chunk that one pushed less than the budget its latency is sized for;
+/// - the scheduler's (m_scheduler_missed): the driver left the chunk its budget, and it began more
+///   than a budget after its push, or never (a pick, a wake or a unit that came late or not at
+///   all);
+/// - the OS's: the chunk began in time and the block still missed (its run, microseconds of the
+///   pass-through, was preempted, or the thread was taken off its core before the chunk was marked
+///   done).
 PacedStream paced_stream(
     const HardHandler& hard,
     size_t blocks,
     size_t samples,
+    double budget_ms,
     const std::function<bool()>& holds = [] { return false; }) {
     using Clock = std::chrono::steady_clock;
     struct Call {
@@ -4191,6 +4201,12 @@ PacedStream paced_stream(
     const auto ms = [](Clock::duration span) {
         return std::chrono::duration<double, std::milli>(span).count();
     };
+    // The first block's chunk is the stream before's: no account, and it counts against the
+    // scheduler.
+    if (!calls.empty() && calls.front().m_missed) {
+        result.m_misses += "; block 0: the stream's first [no account]";
+        ++result.m_scheduler_missed;
+    }
     for (size_t block = 1; block < calls.size(); ++block) {
         if (!calls[block].m_missed) { continue; }
         const Call& before = calls[block - 1];
@@ -4223,6 +4239,15 @@ PacedStream paced_stream(
         } else {
             result.m_misses += " and whose chunk never began";
         }
+        // Whose the miss is (the function's comment).
+        if (ms(calls[block].m_start - before.m_start) < budget_ms) {
+            result.m_misses += " [the driver: less than a budget after the block before]";
+        } else if (!run.has_value() || ms(run->m_began - before.m_end) > budget_ms) {
+            result.m_misses += " [the scheduler: the chunk began late, or never]";
+            ++result.m_scheduler_missed;
+        } else {
+            result.m_misses += " [the OS: the chunk began in time]";
+        }
     }
     return result;
 }
@@ -4245,18 +4270,25 @@ PacedStream paced_stream(
 /// NORMAL work at its OS class leaves the realtime threads their cores is the kernel's (the thread
 /// policy, #334's Warning when the system did not grant the order).
 ///
-/// No block missed, only where the system grants the realtime policy (the stream's driver asks for
-/// it, paced_stream). Without it the driver and a woken inference thread wait for a core as long
-/// as the OS lets them, and a miss says nothing of the scheduler: under load on Linux, a block
-/// came 8 ms late, 2.7 ms ahead of the next, and the chunk it pushed, with both realtime threads
-/// asleep, began 4 ms after it; another came 13.7 ms late and the next 3 us after it, ahead of
-/// any chunk (#342, the iOS simulator's CI missed one of 150). Its misses and their accounts are
-/// printed then; the flood's bounds, the scheduler's part, are asserted either way.
+/// No block missed for the scheduler, only where the system grants the realtime policy (the
+/// stream's driver asks for it, paced_stream). Without it the driver and a woken inference thread
+/// wait for a core as long as the OS lets them, and a miss says nothing of the scheduler: under
+/// load on Linux, a block came 8 ms late, 2.7 ms ahead of the next, and the chunk it pushed, with
+/// both realtime threads asleep, began 4 ms after it; another came 13.7 ms late and the next 3 us
+/// after it, ahead of any chunk (#342, the iOS simulator's CI missed one of 150). Its misses and
+/// their accounts are printed then; the flood's bounds, the scheduler's part, are asserted either
+/// way. With the policy, a virtual machine still delivers the driver late (the iOS simulator, whose
+/// time-constraint threads every thread gets: a block 20 ms late, the next 0 ms behind it): the
+/// strict form counts only the misses paced_stream's account lays at the scheduler (a chunk that
+/// the driver left its budget and that began more than a budget after its push, or never), and
+/// prints the driver's and the OS's (a chunk that began in time, its run or its marking
+/// preempted).
 void expect_no_miss_beside_a_flood(anira_scheduling flood_class) {
     ASSERT_TRUE(anira_test::fresh_core()) << "the groups' shape is the first context's";
     const Context context(Context::Groups{.m_realtime = 2, .m_normal = 1});
     constexpr size_t k_block = 512;
-    const HardHandler hard(context, k_block, 5.0);
+    constexpr double k_budget_ms = 5.0;
+    const HardHandler hard(context, k_block, k_budget_ms);
     ASSERT_EQ(hard.m_status, ANIRA_OK) << hard.m_handler.m_err.message;
     SlowEngine slow;
     slow.m_hold = std::chrono::microseconds(80000);
@@ -4275,7 +4307,7 @@ void expect_no_miss_beside_a_flood(anira_scheduling flood_class) {
     EXPECT_EQ(reserve->limit(), 1U) << "two realtime threads, one held for the Hard session";
 
     constexpr size_t k_blocks = 150;
-    const PacedStream quiet = paced_stream(hard, k_blocks, k_block);
+    const PacedStream quiet = paced_stream(hard, k_blocks, k_block, k_budget_ms);
     PacedStream loud;
     {
         Flood flood(async.m_handler, 8);
@@ -4284,13 +4316,15 @@ void expect_no_miss_beside_a_flood(anira_scheduling flood_class) {
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
         reserve->reset_high_water();
-        loud = paced_stream(hard, k_blocks, k_block, [&slow] { return slow.m_running.load() > 0; });
+        loud = paced_stream(hard, k_blocks, k_block, k_budget_ms, [&slow] {
+            return slow.m_running.load() > 0;
+        });
         flood.stop();
         EXPECT_GT(flood.done(), 0U) << "the flood's jobs ran";
     }
     // A stream that missed beside the flood: the machine measured once more, quiet.
     const PacedStream after =
-        loud.m_missed > 0 ? paced_stream(hard, k_blocks, k_block) : PacedStream{};
+        loud.m_missed > 0 ? paced_stream(hard, k_blocks, k_block, k_budget_ms) : PacedStream{};
     if (quiet.m_missed > 0) {
         GTEST_SKIP() << "the machine misses without the flood (" << quiet.m_missed << " of "
                      << quiet.m_blocks << " blocks): its regime tells nothing about the flood";
@@ -4304,8 +4338,19 @@ void expect_no_miss_beside_a_flood(anira_scheduling flood_class) {
                      << loud.m_blocks << " blocks only: the case tested nothing";
     }
     if (loud.m_realtime) {
-        EXPECT_EQ(loud.m_missed, 0U)
-            << "blocks missed beside the flood, none without it" << loud.m_misses;
+        // The misses the account lays at the scheduler's door; the driver's and the OS's are
+        // printed (a VM delivers even a real-time driver late: the iOS simulator's came 20 ms
+        // late, and its next block 0 ms behind it).
+        EXPECT_EQ(loud.m_scheduler_missed, 0U)
+            << "blocks missed beside the flood for the scheduler, none without it" << loud.m_misses;
+        if (loud.m_missed > loud.m_scheduler_missed) {
+            std::printf(
+                "[ AsyncBesideHard ] %zu of %zu blocks missed beside the flood for the "
+                "driver or the OS%s\n",
+                loud.m_missed - loud.m_scheduler_missed,
+                loud.m_blocks,
+                loud.m_misses.c_str());
+        }
     } else {
         std::printf(
             "[ AsyncBesideHard ] the system did not grant the realtime policy: no zero-miss "
