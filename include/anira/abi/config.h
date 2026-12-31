@@ -1089,9 +1089,10 @@ ANIRA_API anira_status ANIRA_CALL anira_contract_async_set_window_max(anira_cont
  * continued jobs of up to 3 hops: declare the host's block when it is longer, an
  * analyser fed audio callbacks of 1024 frames at a hop of 256 for one. Read at
  * anira_handler_prepare, which refuses a block maximum where the handler has no ring to
- * size (a model without a Streamed input anchor, an unbounded effective window) and one
- * at which the ring would not fit the address space (ANIRA_ERROR_CONFIG, naming
- * host_block_max). A refusal leaves the maximum as it was.
+ * size (a model without a Streamed input anchor, an unbounded effective window, the edge
+ * cost ANIRA_EDGE_ZERO_COPY, under which no continued job runs) and one at which the
+ * ring would not fit the address space (ANIRA_ERROR_CONFIG, naming host_block_max). A
+ * refusal leaves the maximum as it was.
  * @param contract An Async contract.
  * @param host_block_max The longest continued job the host submits, in Time-axis elements of
  *        the model's anchor tensor, from 1 to 9007199254740991 (2^53 - 1); 0

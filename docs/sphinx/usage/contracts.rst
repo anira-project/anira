@@ -822,10 +822,12 @@ outlive the session (:ref:`usage-jobs`).
   host feeds its stream with, in anchor elements, from 1 to 2^53 - 1, which the stream's ring
   holds beside ``2 * parallel + 2`` of the anchor's largest hops (:ref:`usage-async-continued`).
   ``std::nullopt``, the default, declares none (the C value 0, a key left out in a file): a
-  continued job then holds up to ``2 * parallel + 1`` hops. A value not above 0 is
-  ``ANIRA_ERROR_INVALID_ARGUMENT`` (``ANIRA_ERROR_JSON`` in a file); prepare refuses one where the
-  handler has no ring to size, and one at which the ring passes the address space
-  (``ANIRA_ERROR_CONFIG``).
+  continued job then holds up to ``2 * parallel + 1`` hops. The C setter refuses a negative value
+  and one above 2^53 - 1 (``ANIRA_ERROR_INVALID_ARGUMENT``); C++ and TypeScript refuse a value not
+  above 0 as well (none has one spelling there), and a file refuses 0 (``ANIRA_ERROR_JSON``).
+  Prepare refuses one where the handler has no ring to size (no Streamed input anchor, an
+  unbounded effective window, the edge cost ``ANIRA_EDGE_ZERO_COPY``) and one at which the ring
+  passes the address space (``ANIRA_ERROR_CONFIG``).
 - **Edge cost** (``edge_cost``), as above.
 
 ``parallel``, ``max_tickets`` and the late policy are one C call,
@@ -836,5 +838,6 @@ the aggregate, a loaded contract file's alike (the deadline rounded to the nanos
 one and an unbounded ``window_max`` as ``std::nullopt``), and minting it gives an equal contract; a
 Hard handle throws ``ANIRA_ERROR_WRONG_CONTRACT``, as the Async getters answer on a Hard contract.
 On the web ``ContractHandle.async(anira, {deadlineMs, onLate, parallel, maxTickets, windowMax,
-edgeCost})`` builds one (``asyncWindowMax`` patches the limit, ``undefined`` restoring none) and
-``contract.async()`` reads it back into those options.
+hostBlockMax, edgeCost})`` builds one (``asyncWindowMax`` patches the limit and
+``asyncHostBlockMax`` the block maximum, ``undefined`` restoring none) and ``contract.async()``
+reads it back into those options.

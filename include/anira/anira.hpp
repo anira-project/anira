@@ -1134,7 +1134,8 @@ struct Async {
     /// continued job holds up to 2 * parallel + 1 hops and this. std::nullopt, the default,
     /// declares none (the C value 0; a value not above 0 is refused:
     /// Error{ANIRA_ERROR_INVALID_ARGUMENT}). Prepare refuses one where the handler has no ring
-    /// (no Streamed input anchor, an unbounded effective window).
+    /// (no Streamed input anchor, an unbounded effective window, the edge cost
+    /// ANIRA_EDGE_ZERO_COPY).
     std::optional<int64_t> host_block_max{};
     /// The worst edge class a plan may take for any slot, as Hard::edge_cost (std::nullopt: no
     /// limit).
