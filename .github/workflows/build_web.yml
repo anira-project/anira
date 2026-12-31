@@ -143,8 +143,10 @@ jobs:
       # bundled gain.model.json and gain.contract.json as they are in the repository, the ONNX
       # entry on the module's built-in ONNX Runtime engine. plan-find.html: PlanReport.find over
       # that config and a JavaScript engine's entry, setPlan on its answer. ort.html: the ONNX
-      # Runtime Web engine on a Worker. The example's check page, built and under Vite's dev
-      # server. A load the browser refuses (Firefox's file:/// security error) fails the step too.
+      # Runtime Web engine on a Worker. async.html: Async jobs from the page (submit and the end
+      # pump's wake, a frame-sized Buffer job, cancel, back-pressure, NORMAL jobs beside a Hard
+      # stream). The example's check page, built and under Vite's dev server. A load the browser
+      # refuses (Firefox's file:/// security error) fails the step too.
       - name: browser test (headless Chromium and Firefox)
         working-directory: web
         run: |
