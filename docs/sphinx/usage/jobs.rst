@@ -262,7 +262,8 @@ audio thread submits each callback's block so, and reads its results as the wind
 
 - **The copy at submit.** Each Streamed input slot has a ring, allocated at prepare from the
   effective maximum window, the overlap and ``parallel`` (``2 * parallel + 2`` of the anchor's
-  largest hops). A continued job's Streamed inputs are copied into it at ``submit``, nonblocking
+  largest hops, the overlap, and one window more behind them: a handler of a bounded window with
+  a Streamed input anchor allocates it whether it continues a stream or not). A continued job's Streamed inputs are copied into it at ``submit``, nonblocking
   and real-time safe: the host may reuse its buffer when ``submit`` returns
   (``anira_handler_ticket_input_released`` answers at once). A job's other inputs are borrowed as
   a ``NEW`` job's are, and a ``NEW`` job never touches the ring: it binds in place.
@@ -277,7 +278,10 @@ audio thread submits each callback's block so, and reads its results as the wind
   flush as a ``NEW`` job runs its stretch, and ends the stream. A ``NEW`` job ends it too (it ran
   its stretch to its end): the next continued job starts a stream with zero history, while its
   declared state carries on from the job before it. Continued jobs of any sizes, the last
-  flushing, make exactly what one ``NEW`` job over their concatenation makes.
+  flushing, make exactly what one ``NEW`` job over their concatenation makes: under a fixed window
+  always, and under a flexible one for a model whose output does not depend on where its windows
+  are cut (a continued stream runs a window as soon as it holds a legal hop, where one ``NEW`` job
+  runs the largest).
 - **The outputs.** A continued job's Streamed destination is a capacity: the outputs of the
   windows it completes go to its front, ``anira_handler_ticket_output_extent`` reads how many
   (at most the job's extent plus a hop, and the flush). A job whose windows would write more than
