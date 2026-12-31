@@ -2937,6 +2937,25 @@ public:
     anira_status output_tensor(uint32_t slot, Tensor& out) const noexcept {
         return anira_processor_output_tensor(m_ctx, slot, &out);
     }
+    /// anira_processor_input_view: fills out with the view of an input slot under an Async
+    /// contract, in pre_process: the part of the job's tensor the window reads (a Streamed slot's
+    /// window clipped to the job; a Buffer slot's whole tensor in a model without a Streamed
+    /// one), in the host's dtype, and `offset` with the index along the model end's Time axis its
+    /// first element answers (above 0 for a window that starts ahead of the job). The model end
+    /// is zeros outside it; the processor writes that part, converting where the dtypes differ.
+    /// @return ANIRA_OK; ANIRA_ERROR_INVALID_STATE for a slot without a view, another phase or a
+    /// Hard contract (recorded); ANIRA_ERROR_INVALID_ARGUMENT for a slot out of range; out is then
+    /// all-zero and `offset` 0.
+    anira_status input_view(uint32_t slot, Tensor& out, int64_t& offset) const noexcept {
+        return anira_processor_input_view(m_ctx, slot, &out, &offset);
+    }
+    /// anira_processor_output_view: fills out with the view of an output slot under an Async
+    /// contract, in post_process: the part of the job's destination the window writes, and
+    /// `offset` with the index along the model end's Time axis whose element its first element
+    /// receives. @return as input_view, against post_process.
+    anira_status output_view(uint32_t slot, Tensor& out, int64_t& offset) const noexcept {
+        return anira_processor_output_view(m_ctx, slot, &out, &offset);
+    }
 
     const anira_processor_ctx* native() const noexcept { return m_ctx; }
 
