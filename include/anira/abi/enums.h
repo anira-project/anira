@@ -826,16 +826,17 @@ typedef enum anira_late_policy : int32_t {
 typedef enum anira_late_policy {
 #endif
     /**
-     * Run every chunk (window) of the job to its end (default): a job that ends past its
-     * deadline ends ANIRA_TICKET_LATE, one that ends within it ANIRA_TICKET_DONE.
+     * Run every window of the job to its end (default): a job that ends past its deadline ends
+     * ANIRA_TICKET_LATE, one that ends within it ANIRA_TICKET_DONE.
      */
     ANIRA_LATE_FINISH = 0,
     /**
      * Cancel the job at its first chunk boundary past its deadline (the start of one of its
      * windows, its first included): ANIRA_TICKET_CANCELLED with ANIRA_ERROR_DEADLINE, the
      * windows before the boundary written and a running one finished; a job whose last window
-     * ends past the deadline has no boundary left and ends ANIRA_TICKET_LATE. Enables admission
-     * control at dispatch.
+     * ends past the deadline has no boundary left and ends ANIRA_TICKET_LATE. Admission control
+     * at dispatch (a job cancelled before its first window when the plan's measured time says
+     * it cannot end in time) is not in this pre-release.
      */
     ANIRA_LATE_DROP = 1,
     ANIRA_LATE_POLICY_FORCE32 = 0x7fffffff

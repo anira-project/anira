@@ -1006,8 +1006,8 @@ ANIRA_API anira_status ANIRA_CALL anira_contract_async_set_deadline(anira_contra
  * @param contract An Async contract.
  * @param on_late FINISH (default: every window runs, a job ends DONE or LATE by its end) or
  *        DROP (cancels a job at its first chunk boundary past its deadline,
- *        ANIRA_ERROR_DEADLINE; enables admission control). Under either class, REALTIME
- *        or NORMAL.
+ *        ANIRA_ERROR_DEADLINE; admission control is not in this pre-release). Under
+ *        either class, REALTIME or NORMAL.
  * @param parallel The most inferences of the handler that run at once, the plan row's
  *        rt_parallel; 0 (the default) = auto, the resolved instance count of the load
  *        the handler runs on (max_instances), so a stateless job's chunks fill every

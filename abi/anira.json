@@ -1431,12 +1431,12 @@
             {
               "name": "ANIRA_LATE_FINISH",
               "value": 0,
-              "doc": "Run every chunk (window) of the job to its end (default): a job that ends past its deadline ends ANIRA_TICKET_LATE, one that ends within it ANIRA_TICKET_DONE."
+              "doc": "Run every window of the job to its end (default): a job that ends past its deadline ends ANIRA_TICKET_LATE, one that ends within it ANIRA_TICKET_DONE."
             },
             {
               "name": "ANIRA_LATE_DROP",
               "value": 1,
-              "doc": "Cancel the job at its first chunk boundary past its deadline (the start of one of its windows, its first included): ANIRA_TICKET_CANCELLED with ANIRA_ERROR_DEADLINE, the windows before the boundary written and a running one finished; a job whose last window ends past the deadline has no boundary left and ends ANIRA_TICKET_LATE. Enables admission control at dispatch."
+              "doc": "Cancel the job at its first chunk boundary past its deadline (the start of one of its windows, its first included): ANIRA_TICKET_CANCELLED with ANIRA_ERROR_DEADLINE, the windows before the boundary written and a running one finished; a job whose last window ends past the deadline has no boundary left and ends ANIRA_TICKET_LATE. Admission control at dispatch (a job cancelled before its first window when the plan's measured time says it cannot end in time) is not in this pre-release."
             },
             {
               "name": "ANIRA_LATE_POLICY_FORCE32",
@@ -4618,7 +4618,7 @@
             {
               "type": "anira_late_policy",
               "name": "on_late",
-              "doc": "FINISH (default: every window runs, a job ends DONE or LATE by its end) or DROP (cancels a job at its first chunk boundary past its deadline, ANIRA_ERROR_DEADLINE; enables admission control). Under either class, REALTIME or NORMAL."
+              "doc": "FINISH (default: every window runs, a job ends DONE or LATE by its end) or DROP (cancels a job at its first chunk boundary past its deadline, ANIRA_ERROR_DEADLINE; admission control is not in this pre-release). Under either class, REALTIME or NORMAL."
             },
             {
               "type": "uint32_t",
