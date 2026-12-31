@@ -220,21 +220,23 @@ typedef struct anira_job_counts {
  * handler's class (the thread inside anira_inference_thread_execute for a host's
  * thread); a job cancelled before it started, and one whose extension nothing consumes,
  * end on one too, never inside anira_handler_submit. A job a prepare or a destroy of the
- * handler cancels while it is queued is not woken: its ticket goes stale with that call.
- * The ticket may be closed already (by a thread that read its end first, or by the wake
- * itself), and its slot taken by a later job: the function reads the job through the
- * ticket and the status it is handed, and the host's own state; it touches no memory of
- * the job's. It is real-time code: no allocation, no lock, no wait, of anira the
- * [callback-safe] entries alone (anira_handler_ended and anira_handler_ticket_close
- * among them; anira_handler_ended reads the whole ticket table per ticket it lists). A
- * control entry of the handler from inside it is refused (anira_handler_prepare,
- * anira_handler_add_variant, anira_handler_remove_variant: ANIRA_ERROR_INVALID_STATE;
- * anira_handler_destroy does nothing), and so are the waits (anira_handler_ticket_wait
- * answers ANIRA_TICKET_FAILED, anira_handler_wait_ended ANIRA_ERROR_INVALID_STATE): the
- * thread holds what the handler's next job may need until the wake returns. What it is
- * for is to wake someone: a CLAP plugin's host->request_callback(), a condition the
- * host's own thread waits on. Under clang a function converted to this type must itself
- * be declared ANIRA_NONBLOCKING. Not on WebAssembly.
+ * handler cancels with no window of it in flight (queued, or a Streamed job between two
+ * of its windows) is not woken: its ticket goes stale with that call; one with a window
+ * in flight is woken behind that window, CANCELLED. The ticket may be closed already (by
+ * a thread that read its end first, or by the wake itself), and its slot taken by a
+ * later job: the function reads the job through the ticket and the status it is handed,
+ * and the host's own state; it touches no memory of the job's. It is real-time code: no
+ * allocation, no lock, no wait, of anira the [callback-safe] entries alone
+ * (anira_handler_ended and anira_handler_ticket_close among them; anira_handler_ended
+ * reads the whole ticket table per ticket it lists). A control entry of the handler from
+ * inside it is refused (anira_handler_prepare, anira_handler_add_variant,
+ * anira_handler_remove_variant: ANIRA_ERROR_INVALID_STATE; anira_handler_destroy does
+ * nothing), and so are the waits (anira_handler_ticket_wait answers ANIRA_TICKET_FAILED,
+ * anira_handler_wait_ended ANIRA_ERROR_INVALID_STATE): the thread holds what the
+ * handler's next job may need until the wake returns. What it is for is to wake someone:
+ * a CLAP plugin's host->request_callback(), a condition the host's own thread waits on.
+ * Under clang a function converted to this type must itself be declared
+ * ANIRA_NONBLOCKING. Not on WebAssembly.
  * @param handler The handler of the job.
  * @param ticket The job's ticket.
  * @param status The status the job ended with: DONE, LATE, CANCELLED or FAILED.
@@ -253,12 +255,13 @@ typedef void (ANIRA_CALL* anira_job_end_fn)(anira_handler* handler,
  * afterwards. The wake runs behind the job's end, so a host that saw the end by a look
  * or a wait may find it still running: fn and what user_data points to stay valid until
  * the handler's next prepare or its destroy returns, which wait for every running job. A
- * job a prepare or a destroy of the handler cancels while it is queued gets no wake, and
- * its ticket answers ANIRA_ERROR_TICKET_STALE behind that call: a host that waits for a
- * wake per job it submitted stops waiting for the jobs still queued before it prepares
- * the handler again or destroys it. Natively only: on WebAssembly no thread of the page
- * may run it (a parked Worker's realm is not the host's), and a host there looks with
- * anira_handler_ended or waits on its own schedule.
+ * job a prepare or a destroy of the handler cancels with no window of it in flight
+ * (queued, or a Streamed job between two of its windows) gets no wake, and its ticket
+ * answers ANIRA_ERROR_TICKET_STALE behind that call: a host that waits for a wake per
+ * job it submitted stops waiting, once that call returns, for the jobs it has seen no
+ * wake of. Natively only: on WebAssembly no thread of the page may run it (a parked
+ * Worker's realm is not the host's), and a host there looks with anira_handler_ended or
+ * waits on its own schedule.
  * @param options The options.
  * @param fn The wake, or NULL for none (default).
  * @param user_data Handed to fn as it is; never read by anira.
@@ -297,20 +300,24 @@ ANIRA_API anira_status ANIRA_CALL anira_job_options_set_on_end(anira_job_options
  * follower's own spec, else the job is refused. A Streamed tensor is the job's whole
  * stretch (see the header): the anchor's (a Streamed input, or a generator's Streamed
  * output) sets the job's extent, every other Streamed tensor runs that extent by its
- * time ratio, exactly, a Streamed input is never empty, and the job is cut into windows
- * (anira_ticket_info.chunks); a job whose stream fits one window runs at its own extent,
- * refused or padded by its pad option where that is no legal anchor hop. A tensor that
- * conforms binds in place where the plan binds the slot in place, every other one is
- * staged (see the header); under an unbounded effective maximum anira stages nothing of
- * the job's size, and a tensor that would be staged, or a job off the grid, is refused.
- * A job whose options carry an extension nothing consumes is no refusal: the submit
- * hands out its ticket, and the job ends ANIRA_TICKET_FAILED at its start, without an
- * inference, on the inference thread that would have run it
- * (ANIRA_ERROR_EXTENSION_UNCONSUMED, anira_handler_ticket_error), its wake there too. A
- * refusal returns at once and leaves no ticket; every one but ANIRA_ERROR_CAPACITY is
- * recorded in anira_handler_rt_error and logged once through the real-time queue, naming
- * the slot, while ANIRA_ERROR_CAPACITY is back-pressure, counted as refused
- * (anira_handler_job_counts) and not recorded.
+ * time ratio, rounded up (one element of an analyser's output per hop the job starts), a
+ * Streamed input is never empty, and the job is cut into windows
+ * (anira_ticket_info.chunks); its pad option decides a job whose extent fits the largest
+ * legal anchor hop and is no legal hop (refused, or padded), and a job whose stream (its
+ * extent and its tail flush) fits one window runs in one shot at the next legal hop at
+ * or above it. Without a tail flush a head trim may not pass the job's stream, and a
+ * destination's elements past the stream are zeros. A tensor that conforms binds in
+ * place where the plan binds the slot in place, every other one is staged (see the
+ * header); under an unbounded effective maximum anira stages nothing of the job's size,
+ * and a tensor that would be staged, or a job off the grid, is refused. A job whose
+ * options carry an extension nothing consumes is no refusal: the submit hands out its
+ * ticket, and the job ends ANIRA_TICKET_FAILED at its start, without an inference, on
+ * the inference thread that would have run it (ANIRA_ERROR_EXTENSION_UNCONSUMED,
+ * anira_handler_ticket_error), its wake there too. A refusal returns at once and leaves
+ * no ticket; every one but ANIRA_ERROR_CAPACITY is recorded in anira_handler_rt_error
+ * and logged once through the real-time queue, naming the slot, while
+ * ANIRA_ERROR_CAPACITY is back-pressure, counted as refused (anira_handler_job_counts)
+ * and not recorded.
  * @param handler A handler prepared under an Async contract.
  * @param inputs One tensor per slot of the model config's input list (see the header): a Buffer
  *        input's whole tensor, a Static input's value or the empty tensor, the empty
@@ -367,17 +374,19 @@ ANIRA_API anira_status ANIRA_CALL anira_job_options_set_on_end(anira_job_options
  *         knows), an extent other than the spec's or its window's (the message names the slot,
  *         the extent and the window), a follower whose run extent is no legal window of its
  *         own, a Streamed tensor whose Time extent is not the anchor's by its time ratio, a
- *         planar Streamed tensor whose planes are its Time axis, a stream of a job that fits
- *         one window and is no legal anchor hop under ANIRA_PAD_REJECT (or under an unbounded
- *         effective window), a job of more windows than 2^32 - 1, a tensor that would be
- *         staged, in any window, under the edge cost ANIRA_EDGE_ZERO_COPY or under an unbounded
- *         effective window (the message names window_max), an empty or a strided destination of
- *         a data-dependent output, ANIRA_PAD_ZEROS padding a job over a data-dependent output
- *         with a Time axis the job sets; ANIRA_ERROR_CAPACITY when every ticket is open
- *         (back-pressure, counted as refused), when the reader slots of the plan table are all
- *         held by other submits at once, or when the session's ring has no free position
- *         because an inference thread was preempted between the two steps of a pop (rare; each
- *         counted as refused: submit again).
+ *         planar Streamed tensor whose planes are its Time axis, a job whose extent fits the
+ *         largest legal anchor hop and is no legal hop under ANIRA_PAD_REJECT, a stream with
+ *         its tail flush that is no legal hop under an unbounded effective window, a head trim
+ *         past the job's stream (the tail flush off), a stream within a window of int64, a job
+ *         of more windows than 2^32 - 1, a tensor that would be staged, in any window, under
+ *         the edge cost ANIRA_EDGE_ZERO_COPY or under an unbounded effective window (the
+ *         message names window_max), an empty or a strided destination of a data-dependent
+ *         output, ANIRA_PAD_ZEROS padding a job over a data-dependent output with a Time axis
+ *         the job sets; ANIRA_ERROR_CAPACITY when every ticket is open (back-pressure, counted
+ *         as refused), when the reader slots of the plan table are all held by other submits at
+ *         once, or when the session's ring has no free position because an inference thread was
+ *         preempted between the two steps of a pop (rare; each counted as refused: submit
+ *         again).
  * @par Thread contract
  * [thread-safe] ANIRA_NONBLOCKING
  * @since ABI 0.5

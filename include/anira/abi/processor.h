@@ -586,8 +586,9 @@ ANIRA_API anira_status ANIRA_CALL anira_processor_output_tensor(const anira_proc
  *        window reads; an all-zero record whenever the status is not ANIRA_OK.
  * @param offset Receives the index along the model end's Time axis that the view's first
  *        element answers (above 0 for a window that starts ahead of the job's first
- *        element); 0 for a view without a Time axis and whenever the status is not
- *        ANIRA_OK. NULL when the caller does not need it.
+ *        element); 0 for a view without a Time axis, for an empty view (a window past
+ *        the job's end: Time extent 0) and whenever the status is not ANIRA_OK. NULL
+ *        when the caller does not need it.
  * @return ANIRA_OK; ANIRA_ERROR_INVALID_STATE, recorded in anira_handler_rt_error with one
  *         latched record naming the entry, the slot and the phase, for a slot without a view,
  *         in a phase other than pre_process and under a Hard contract (whose host ends are
@@ -625,7 +626,8 @@ ANIRA_API anira_status ANIRA_CALL anira_processor_input_view(const anira_process
  *        whenever the status is not ANIRA_OK.
  * @param offset Receives the index along the model end's Time axis whose element the view's
  *        first element receives (an output's overlap ahead of its hop); 0 for a view
- *        without a Time axis and whenever the status is not ANIRA_OK. NULL when the
+ *        without a Time axis, for an empty view (a window outside what the destination
+ *        takes: Time extent 0) and whenever the status is not ANIRA_OK. NULL when the
  *        caller does not need it.
  * @return ANIRA_OK; ANIRA_ERROR_INVALID_STATE, recorded, for a slot without a view, in a phase
  *         other than post_process and under a Hard contract (anira_processor_output_ring);

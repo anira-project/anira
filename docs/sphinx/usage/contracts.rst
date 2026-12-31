@@ -836,16 +836,18 @@ learns of an end by looking, by waiting, or by an optional wake:
   waits. What it is for is to wake someone: a CLAP plugin's ``host->request_callback()``, whose
   main-thread callback then calls ``anira_handler_ended`` and closes. A wake may still run when a
   look or a wait already saw its job's end: ``fn`` and what ``user_data`` points to stay valid until
-  the handler's next prepare or its destroy returns. A job a prepare or a destroy cancels while it
-  is queued gets no wake (below). On WebAssembly ``set_on_end`` answers
+  the handler's next prepare or its destroy returns. A job a prepare or a destroy cancels with no
+  window of it in flight gets no wake (below). On WebAssembly ``set_on_end`` answers
   ``ANIRA_ERROR_NOT_SUPPORTED``.
 
-A prepare or a destroy of the handler ends its queued jobs ``ANIRA_TICKET_CANCELLED`` (with
-``ANIRA_ERROR_INVALID_STATE``) without their wake, waits for the running ones to end (their wakes
-run on their inference threads before the call returns), and drops the ticket table: the tickets
-do not outlive the session, and every one answers ``ANIRA_ERROR_TICKET_STALE`` after it. A host
-reaps what it wants before it prepares the handler again, and one that waits for a wake per job it
-submitted stops waiting for the jobs still queued, which get none.
+A prepare or a destroy of the handler ends its jobs with no window in flight (queued, or a
+Streamed job between two of its windows) ``ANIRA_TICKET_CANCELLED`` (with
+``ANIRA_ERROR_INVALID_STATE``) without their wake, waits for the ones with a window in flight to end
+(``CANCELLED`` too, their wakes on their inference threads before the call returns), and drops the
+ticket table: the tickets do not outlive the session, and every one answers
+``ANIRA_ERROR_TICKET_STALE`` after it. A host reaps what it wants before it prepares the handler
+again, and one that waits for a wake per job it submitted stops waiting, once the call returns,
+for the jobs it has seen no wake of.
 
 An extension on a job's options that nothing consumes (``anira_job_options_set_ext``) fails the job,
 never the submit: ``anira_handler_submit`` answers ``ANIRA_OK`` with the ticket, and the job ends

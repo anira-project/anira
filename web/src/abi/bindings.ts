@@ -8325,12 +8325,13 @@ export class AniraBindings {
    * afterwards. The wake runs behind the job's end, so a host that saw the end by a look
    * or a wait may find it still running: fn and what user_data points to stay valid until
    * the handler's next prepare or its destroy returns, which wait for every running job.
-   * A job a prepare or a destroy of the handler cancels while it is queued gets no wake,
-   * and its ticket answers ANIRA_ERROR_TICKET_STALE behind that call: a host that waits
-   * for a wake per job it submitted stops waiting for the jobs still queued before it
-   * prepares the handler again or destroys it. Natively only: on WebAssembly no thread of
-   * the page may run it (a parked Worker's realm is not the host's), and a host there
-   * looks with anira_handler_ended or waits on its own schedule.
+   * A job a prepare or a destroy of the handler cancels with no window of it in flight
+   * (queued, or a Streamed job between two of its windows) gets no wake, and its ticket
+   * answers ANIRA_ERROR_TICKET_STALE behind that call: a host that waits for a wake per
+   * job it submitted stops waiting, once that call returns, for the jobs it has seen no
+   * wake of. Natively only: on WebAssembly no thread of the page may run it (a parked
+   * Worker's realm is not the host's), and a host there looks with anira_handler_ended or
+   * waits on its own schedule.
    *
    * @param options The options.
    * @param fn The wake, or NULL for none (default).
@@ -8374,20 +8375,24 @@ export class AniraBindings {
    * window of the follower's own spec, else the job is refused. A Streamed tensor is the
    * job's whole stretch (see the header): the anchor's (a Streamed input, or a
    * generator's Streamed output) sets the job's extent, every other Streamed tensor runs
-   * that extent by its time ratio, exactly, a Streamed input is never empty, and the job
-   * is cut into windows (anira_ticket_info.chunks); a job whose stream fits one window
-   * runs at its own extent, refused or padded by its pad option where that is no legal
-   * anchor hop. A tensor that conforms binds in place where the plan binds the slot in
-   * place, every other one is staged (see the header); under an unbounded effective
-   * maximum anira stages nothing of the job's size, and a tensor that would be staged, or
-   * a job off the grid, is refused. A job whose options carry an extension nothing
-   * consumes is no refusal: the submit hands out its ticket, and the job ends
-   * ANIRA_TICKET_FAILED at its start, without an inference, on the inference thread that
-   * would have run it (ANIRA_ERROR_EXTENSION_UNCONSUMED, anira_handler_ticket_error), its
-   * wake there too. A refusal returns at once and leaves no ticket; every one but
-   * ANIRA_ERROR_CAPACITY is recorded in anira_handler_rt_error and logged once through
-   * the real-time queue, naming the slot, while ANIRA_ERROR_CAPACITY is back-pressure,
-   * counted as refused (anira_handler_job_counts) and not recorded.
+   * that extent by its time ratio, rounded up (one element of an analyser's output per
+   * hop the job starts), a Streamed input is never empty, and the job is cut into windows
+   * (anira_ticket_info.chunks); its pad option decides a job whose extent fits the
+   * largest legal anchor hop and is no legal hop (refused, or padded), and a job whose
+   * stream (its extent and its tail flush) fits one window runs in one shot at the next
+   * legal hop at or above it. Without a tail flush a head trim may not pass the job's
+   * stream, and a destination's elements past the stream are zeros. A tensor that
+   * conforms binds in place where the plan binds the slot in place, every other one is
+   * staged (see the header); under an unbounded effective maximum anira stages nothing of
+   * the job's size, and a tensor that would be staged, or a job off the grid, is refused.
+   * A job whose options carry an extension nothing consumes is no refusal: the submit
+   * hands out its ticket, and the job ends ANIRA_TICKET_FAILED at its start, without an
+   * inference, on the inference thread that would have run it
+   * (ANIRA_ERROR_EXTENSION_UNCONSUMED, anira_handler_ticket_error), its wake there too. A
+   * refusal returns at once and leaves no ticket; every one but ANIRA_ERROR_CAPACITY is
+   * recorded in anira_handler_rt_error and logged once through the real-time queue,
+   * naming the slot, while ANIRA_ERROR_CAPACITY is back-pressure, counted as refused
+   * (anira_handler_job_counts) and not recorded.
    *
    * @param handler A handler prepared under an Async contract.
    * @param inputs One tensor per slot of the model config's input list (see the header):
