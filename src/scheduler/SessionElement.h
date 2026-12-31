@@ -721,6 +721,13 @@ public:
         std::vector<uint8_t> m_in_place_inputs;
         std::vector<uint8_t> m_in_place_outputs;
         size_t m_buffer_alignment = 0;
+        /// An Async session's plan under a contract deadline (D17, #355): its figure, one window's
+        /// inference as the prepare's warm-up pass measured it (or the model's figure an earlier
+        /// prepare measured), which a submit copies into its job for admission
+        /// (scheduler::JobRecord::m_figure_ms); negative for none (no contract deadline, a dynamic
+        /// plan). Set by the C handler's Async prepare before the handler takes jobs, read by a
+        /// submit through the plan table.
+        double m_figure_ms = -1.0;
         /**
          * @brief The dispatch stamp this plan's engine last ran under: the plan's reset boundary
          *

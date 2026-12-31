@@ -1,6 +1,7 @@
 #include "Core.h"
 
 #include <anira/abi/config.h>
+#include <anira/abi/core.h>
 #include <anira/abi/engine.h>
 #include <anira/abi/enums.h>
 #include <anira/abi/export.h>
@@ -2891,6 +2892,100 @@ InferenceTimes Core::warm_up_inference(const std::shared_ptr<SessionElement>& se
 
 namespace {
 
+/// Whether a thread inside its loop may take work of `work_class` (ANIRA_THREAD_REALTIME or
+/// ANIRA_THREAD_NORMAL): one that takes REALTIME work for the first; any for the second, since
+/// NORMAL work runs on the threads that serve REALTIME work where none serves it alone.
+bool loop_serves(uint32_t work_class) noexcept {
+    return work_class == ANIRA_THREAD_REALTIME ? scheduler::InferenceThread::any_loop_active()
+                                               : scheduler::InferenceThread::get_num_loops() > 0;
+}
+
+}  // namespace
+
+WarmupFigure Core::warm_up_job_plan(const std::shared_ptr<SessionElement>& session, uint32_t plan) {
+    if (plan >= session->m_plans.size() || session->m_plans[plan] == nullptr) {
+        throw StatusError(ANIRA_ERROR_INTERNAL,
+                          "the warm-up was asked for plan " + std::to_string(plan) +
+                              ", which the session does not have");
+    }
+    // The pass's inferences are taken as jobs are: some thread that serves the session's class
+    // must be inside its loop.
+    if (!loop_serves(session->m_work_class)) {
+        const char* const group = session->m_work_class == ANIRA_THREAD_REALTIME
+                                      ? "REALTIME work (ANIRA_THREAD_REALTIME)"
+                                      : "NORMAL work (ANIRA_THREAD_NORMAL)";
+        throw StatusError(ANIRA_ERROR_INVALID_STATE,
+                          std::string("an Async contract with a deadline warms its plans up, which "
+                                      "needs a running inference thread, and none is inside its "
+                                      "loop: a context whose thread group that runs the handler's "
+                                      "class has no threads of its own needs a host thread that "
+                                      "serves ") +
+                              group + " in anira_inference_thread_run_loop before the prepare");
+    }
+    // UNTIL_STABLE (D17: the Async contract has no warm-up setting), one window length.
+    WarmupEstimator estimator(ANIRA_WARMUP_UNTIL_STABLE, 0, clock_step_ns());
+    while (!estimator.done()) { estimator.add(warm_up_job(session, plan)); }
+    WarmupFigure figure = estimator.figure();
+    // The figure's points: the anchor's one window at both ends (none without an anchor).
+    const scheduler::JobForm& form = session->jobs().form();
+    if (form.m_anchor.has_value()) {
+        figure.m_points.m_high = MeasuredPoint{.m_window = form.anchor_slot().m_window_max,
+                                               .m_ms = figure.m_measured_ms};
+        figure.m_points.m_low = figure.m_points.m_high;
+    }
+    return figure;
+}
+
+InferenceTimes Core::warm_up_job(const std::shared_ptr<SessionElement>& session, uint32_t plan) {
+    scheduler::JobTable& jobs = session->jobs();
+    SessionElement::PlanSlot* const slot = session->m_plans[plan].get();
+    jobs.arm_warm_up(plan, slot);
+    // Due at once, as a job submitted now: its deadline orders it under REALTIME alone.
+    constexpr double k_ns_per_ms = 1.0e6;
+    const int64_t order_ns = jobs.form().m_deadline_orders
+                                 ? static_cast<int64_t>(anira_now_ms() * k_ns_per_ms)
+                                 : INT64_MAX;
+    const scheduler::ChunkRef ref{
+        .m_entry = scheduler::JobTable::k_warm_up_slot,
+        .m_offer = scheduler::ChunkRef::k_job,
+        .m_model = session->inference_threads_run_own_executor() ? nullptr : slot->shared_model(),
+        .m_deadline_ns = order_ns};
+    // The ring holds twice the table and no job is on it during the prepare: room is anira's own.
+    if (!push_job(*session, ref)) {
+        throw StatusError(ANIRA_ERROR_INTERNAL,
+                          "the warm-up of plan " + std::to_string(plan) +
+                              " found no room on the session's ring of the run list");
+    }
+    const auto deadline = std::chrono::steady_clock::now() + k_warm_up_timeout;
+    detail::Backoff backoff;
+    while (!jobs.warm_up_ended()) {
+        // The reference stays the session's: its quiesce pops it unrun.
+        if (!loop_serves(session->m_work_class)) {
+            throw StatusError(ANIRA_ERROR_INVALID_STATE,
+                              "the warm-up inference of plan " + std::to_string(plan) +
+                                  " lost its inference threads: none is inside its loop");
+        }
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= deadline) {
+            throw StatusError(ANIRA_ERROR_INVALID_STATE,
+                              "the warm-up inference of plan " + std::to_string(plan) +
+                                  " did not end within " +
+                                  std::to_string(k_warm_up_timeout.count()) +
+                                  " s: is a thread of the group that runs the handler's class "
+                                  "running?");
+        }
+        backoff.pause(deadline - now);
+    }
+    if (jobs.warm_up_failed()) {
+        throw StatusError(ANIRA_ERROR_ENGINE,
+                          "the warm-up inference of plan " + std::to_string(plan) +
+                              " failed; the log record of the inference says why");
+    }
+    return jobs.warm_up_times();
+}
+
+namespace {
+
 /// Whether two weak pointers name the same object (or both none), by owner: an expired one
 /// still answers for the object it named.
 bool same_owner(const std::weak_ptr<const void>& a, const std::weak_ptr<const void>& b) noexcept {
@@ -3243,8 +3338,11 @@ void Core::quiesce_session(const std::shared_ptr<SessionElement>& session) {
             // skipped (the handler is prepared again or destroyed), and a job with no window in
             // flight (none taken, or every one taken ended) ends CANCELLED here, its plan slot's
             // count given back, without its wake; one with a window in flight ends behind it, on
-            // its inference thread (JobTable::end_unclaimed).
-            session->jobs().end_unclaimed(ref.m_entry, ref.generation());
+            // its inference thread (JobTable::end_unclaimed). A warm-up's reference names no job
+            // (its prepare failed, and quiesces the session): popped unrun.
+            if (ref.m_entry != scheduler::JobTable::k_warm_up_slot) {
+                session->jobs().end_unclaimed(ref.m_entry, ref.generation());
+            }
             continue;
         }
         if (ref.offer()) { scheduler::RunList::note_offer_dropped(); }

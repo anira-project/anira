@@ -1149,6 +1149,8 @@ anira_status ANIRA_CALL anira_handler_submit(anira_handler* handler,
         record.m_start_ms.store(-1.0, std::memory_order::relaxed);
         record.m_end_ms.store(-1.0, std::memory_order::relaxed);
         record.m_deadline_ms.store(deadline, std::memory_order::relaxed);
+        // The plan's figure, what admission estimates the job by (D17; none for a plan without).
+        record.m_figure_ms.store(plan->m_figure_ms, std::memory_order::relaxed);
         // Consumed-or-fail: nothing consumes a job's extension in this pre-release, and the check
         // fails the job, never the handler. It ends FAILED at its start (JobTable::run), on the
         // thread that ends jobs, never inside this call.
@@ -1330,6 +1332,35 @@ anira_status ANIRA_CALL anira_handler_ticket_error(const anira_handler* handler,
                               deadline_us % k_us_per_ms,
                               windows_done,
                               windows);
+                break;
+            }
+            case JobError::Admission: {
+                // The estimate admission refused (D17): the plan's figure for each of ceil(windows
+                // / parallel) rounds from the look on, how far past the deadline that would end
+                // (rounded up) and the deadline, by integer conversions alone (as above).
+                const uint32_t parallel = std::max<uint32_t>(open.m_table->parallel(), 1U);
+                const uint32_t rounds = (windows + parallel - 1U) / parallel;
+                const double figure_ms = record.m_figure_ms.load(std::memory_order::relaxed);
+                const long long figure_us = whole_microseconds(figure_ms, /*up=*/false);
+                const long long late_us = whole_microseconds(
+                    boundary_ms + (figure_ms * static_cast<double>(rounds)) - deadline_ms,
+                    /*up=*/true);
+                const long long deadline_us = whole_microseconds(deadline_ms, /*up=*/false);
+                std::snprintf(message.data(),
+                              message.size(),
+                              "the job's deadline cannot be met: ANIRA_LATE_DROP cancelled it at "
+                              "admission, no window run: its %u windows, %u at a time (parallel), "
+                              "%u rounds of the plan's figure %lld.%03lld ms, would end "
+                              "%lld.%03lld ms past its deadline (%lld.%03lld ms on anira_now_ms)",
+                              windows,
+                              parallel,
+                              rounds,
+                              figure_us / k_us_per_ms,
+                              figure_us % k_us_per_ms,
+                              late_us / k_us_per_ms,
+                              late_us % k_us_per_ms,
+                              deadline_us / k_us_per_ms,
+                              deadline_us % k_us_per_ms);
                 break;
             }
             case JobError::Phase:

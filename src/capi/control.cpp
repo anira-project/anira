@@ -4390,6 +4390,183 @@ void set_job_windows(anira_plan_report& report, const anira::scheduler::JobForm&
     }
 }
 
+// The real-time factor of an Async plan (D17): one window's figure over the contract's relative
+// deadline (a deadline of 0 counts as a nanosecond, the clock's unit: the factor stays finite).
+double job_rt_factor(double figure_ms, double deadline_ms) noexcept {
+    constexpr double k_least_ms = 1.0e-6;
+    return figure_ms / std::max(deadline_ms, k_least_ms);
+}
+
+// What a plan's row of an Async handler under a contract deadline says of its figure (D17, no new
+// field): the warm-up fields as a Hard row's (this pass, or the model's figure an earlier prepare
+// measured: ANIRA_WARMUP_OUTCOME_REUSED), the hook fields, the measured points (the anchor's one
+// window at both ends), the figure as its budget, the real-time factor of one window's figure over
+// the relative deadline (job_rt_factor), the handler's parallel, and the verdict by the
+// thresholds of anira_rt_verdict over that factor itself: a job runs one window at least, whatever
+// parallel.
+void set_job_measurement(anira_plan_info& row,
+                         const PlanMeasurement& measurement,
+                         double deadline_ms,
+                         uint32_t parallel) noexcept {
+    const anira::WarmupFigure& figure = measurement.m_figure.m_figure;
+    const bool reused = measurement.m_source == PlanMeasurement::Source::Reused;
+    row.warmup_iterations = figure.m_iterations;
+    row.warmup_outcome =
+        static_cast<uint32_t>(reused ? ANIRA_WARMUP_OUTCOME_REUSED : figure.m_outcome);
+    row.measured_ms = figure.m_measured_ms;
+    row.median_ms = figure.m_median_ms;
+    row.before_inference_ms = figure.m_before_inference_ms;
+    row.after_inference_ms = figure.m_after_inference_ms;
+    row.hook_source = static_cast<uint32_t>(measurement.m_hook_source);
+    set_measured_points(row, figure.m_points);
+    row.budget_ms = figure.m_measured_ms;
+    row.rt_parallel = std::max<uint32_t>(parallel, 1);
+    row.rt_factor = job_rt_factor(figure.m_measured_ms, deadline_ms);
+    row.rt_verdict = static_cast<uint32_t>(rt_verdict_of(row.rt_factor, 1));
+}
+
+// One plan's figure of an Async handler under a contract deadline: the model's figure where the
+// core's index has one at least as thorough as UNTIL_STABLE (another prepare's, claimed as a Hard
+// prepare's is: measure_plan), else this pass on the thread group that runs the handler
+// (Core::warm_up_job_plan), published under `key` (the handler's own: the pass calls the
+// processor's inference hooks).
+PlanMeasurement measure_job_plan(const std::shared_ptr<anira::SessionElement>& session,
+                                 uint32_t plan,
+                                 const anira::FigureKey& key) {
+    FigureClaim claim(key);
+    if (const std::optional<anira::ModelFigure> known = claim.take(ANIRA_WARMUP_UNTIL_STABLE, 0)) {
+        return {.m_source = PlanMeasurement::Source::Reused,
+                .m_hook_source = hook_source_of(key, /*reused=*/true),
+                .m_figure = *known};
+    }
+    PlanMeasurement measurement{
+        .m_source = PlanMeasurement::Source::Measured,
+        .m_hook_source = hook_source_of(key, /*reused=*/false),
+        .m_figure = {.m_figure = anira::Core::warm_up_job_plan(session, plan),
+                     .m_mode = ANIRA_WARMUP_UNTIL_STABLE,
+                     .m_fixed_iterations = 0,
+                     .m_when = std::chrono::steady_clock::now()}};
+    claim.publish(measurement.m_figure);
+    return measurement;
+}
+
+#ifdef ENABLE_LOGGING
+// Why the jobs of a dynamic form have no figure (JobForm::fixed_shape): the first slot that sets
+// its extents per job, or a data-dependent output.
+std::string dynamic_form_text(const anira::scheduler::JobForm& form,
+                              const anira_model_config& model) {
+    for (const bool is_input : {true, false}) {
+        const std::vector<anira::scheduler::JobSlot>& slots =
+            is_input ? form.m_inputs : form.m_outputs;
+        const std::vector<anira_tensor_spec>& specs = is_input ? model.m_inputs : model.m_outputs;
+        for (size_t i = 0; i < slots.size() && i < specs.size(); ++i) {
+            const anira::scheduler::JobSlot& slot = slots[i];
+            if (slot.m_data_dependent_axis.has_value()) {
+                return job_slot_text(is_input, i, specs[i]) + " is data-dependent";
+            }
+            if (slot.m_time_axis.has_value() &&
+                (slot.unbounded() || slot.m_window_min != slot.m_window_max)) {
+                return job_slot_text(is_input, i, specs[i]) + " runs windows of [" +
+                       window_bound_text(slot.m_window_min) + ", " +
+                       window_bound_text(slot.m_window_max) + "]";
+            }
+        }
+    }
+    return "its jobs set their extents";
+}
+#endif
+
+// The warm-up pass of an Async prepare under a contract deadline (D17, #355): every plan of a
+// fixed-shape form (JobForm::fixed_shape) gets its figure (measure_job_plan), its row says it
+// (set_job_measurement), with a Warning where the verdict is marginal or not real-time (the prepare
+// never fails for slowness), and its slot keeps it for admission
+// (SessionElement::PlanSlot::m_figure_ms, which a submit copies into its job). A dynamic form's
+// plans get none: their rows stay ANIRA_RT_UNMEASURED, a record says why, and their jobs are
+// cancelled at chunk boundaries alone. The pass feeds the declared state: both buffers of every
+// pair start the stream at zeros again behind it. `report` is the prepare's, built.
+void measure_job_plans(anira_handler& handler,
+                       anira_plan_report& report,
+                       double deadline_ms,
+                       uint32_t parallel) {
+    const std::shared_ptr<anira::SessionElement>& shared = handler.m_jobs->shared_session();
+    anira::SessionElement& session = *shared;
+    anira::scheduler::JobTable& jobs = session.jobs();
+    if (!jobs.form().fixed_shape()) {
+        ANIRA_LOG_INFO(
+            anira::log_group::k_capi,
+            "anira_handler_prepare: Async: no warm-up, no figure: the plans are "
+            "dynamic (%s), so their rows stay unmeasured and ANIRA_LATE_DROP cancels "
+            "their jobs at chunk boundaries alone, never at admission",
+            dynamic_form_text(jobs.form(),
+                              handler.m_pipeline.m_variants[handler.m_pipeline.first_variant()])
+                .c_str());
+        return;
+    }
+    // The scratch of a slot no job stages, on the boundary every plan's engine needs.
+    size_t alignment = alignof(std::max_align_t);
+    for (const std::shared_ptr<anira::SessionElement::PlanSlot>& slot : session.m_plans) {
+        if (slot != nullptr) { alignment = std::max(alignment, slot->m_buffer_alignment); }
+    }
+    jobs.make_warm_up_scratch(alignment);
+    const auto num_plans = static_cast<uint32_t>(handler.m_plans.size());
+    for (uint32_t plan = 0; plan < num_plans; ++plan) {
+        const anira::engine::Loaded* const loaded = loaded_of(session, plan);
+        if (loaded == nullptr) { continue; }
+        PlanMeasurement measurement =
+            measure_job_plan(shared, plan, figure_key(handler, *loaded, handler.m_plans[plan]));
+        // A test may stand a figure of its own for the measured one (never the index's).
+        measurement.m_figure.m_figure.m_measured_ms =
+            anira::scheduler::JobTable::figure_of(plan,
+                                                  measurement.m_figure.m_figure.m_measured_ms);
+        anira_plan_info& row = handler.m_plans[plan].m_info;
+        set_job_measurement(row, measurement, deadline_ms, parallel);
+        report.m_plans[plan] = row;
+        session.m_plans[plan]->m_figure_ms = row.measured_ms;
+#ifdef ENABLE_LOGGING
+        const std::string subject =
+            "anira_handler_prepare: plan " + std::to_string(plan) + " (" +
+            anira::capi::engine_label(static_cast<anira_engine>(row.engine),
+                                      row.engine_id != nullptr ? row.engine_id : "") +
+            ", " +
+            anira::capi::provider_label(static_cast<anira_provider>(row.provider),
+                                        row.provider_id != nullptr ? row.provider_id : "") +
+            ")";
+        const char* const source = measurement.m_source == PlanMeasurement::Source::Reused
+                                       ? "the model's figure from an earlier prepare"
+                                       : "warm-up on the threads of the handler's class";
+        if (row.rt_verdict == ANIRA_RT_COMFORTABLE) {
+            ANIRA_LOG_INFO(anira::log_group::k_capi,
+                           "%s: Async: one window takes %.3f ms (%s, %u inferences), %.2f of the "
+                           "contract's deadline %.3f ms: comfortable",
+                           subject.c_str(),
+                           row.measured_ms,
+                           source,
+                           row.warmup_iterations,
+                           row.rt_factor,
+                           deadline_ms);
+        } else {
+            ANIRA_LOG_WARNING(anira::log_group::k_capi,
+                              "%s: Async: one window takes %.3f ms (%s, %u inferences), %.2f of "
+                              "the contract's deadline %.3f ms: %s; the prepare stands, and a job "
+                              "of n windows takes about ceil(n / %u) times that: under "
+                              "ANIRA_LATE_DROP admission cancels a job whose estimate ends past "
+                              "its deadline, under ANIRA_LATE_FINISH it ends LATE",
+                              subject.c_str(),
+                              row.measured_ms,
+                              source,
+                              row.warmup_iterations,
+                              row.rt_factor,
+                              deadline_ms,
+                              rt_verdict_word(row.rt_verdict),
+                              row.rt_parallel);
+        }
+#endif
+    }
+    // The pass fed the declared state: both buffers of every pair start the stream at zeros
+    // again, and the port forgets the pass's generation.
+    zero_state_ports(handler);
+}
+
 // anira_handler_prepare under an Async contract (anira/abi/ticket.h): the validation, the
 // handler's own loads (D26), the ticket table, the pool of parallel chunks and the session on
 // the run list. Any throw leaves through the caller, which unprepares the handler.
@@ -4530,8 +4707,8 @@ void prepare_async_handler(anira_handler& handler, const anira_contract& contrac
     const anira::capi::HostDomains host_domains =
         anira::capi::host_domains_of(prepared_contract, model);
     set_state_domains(handler.m_input_ports, host_domains);
-    // The rows: no measurement in this pre-release (an Async prepare runs no warm-up pass), the
-    // handler's parallel inferences.
+    // The rows: the handler's parallel inferences, no measurement yet (the warm-up pass under a
+    // contract deadline writes its figures below, behind the user code's prepare).
     for (anira::capi::Plan& plan : handler.m_plans) {
         plan.m_info.rt_parallel = parallel;
         plan.m_info.rt_factor = 0.0;
@@ -4572,6 +4749,13 @@ void prepare_async_handler(anira_handler& handler, const anira_contract& contrac
     const PrepareRecord record(handler, model, templates, session, host_domains, report, 0U);
     const anira_prepare_info& info = record.m_info;
     prepare_user_code(handler, session, info, processor, *handler.m_pp);
+
+    // Under a contract deadline the warm-up pass (D17): each fixed-shape plan's figure, its row's
+    // deadline verdict, and the figure admission estimates its jobs by. Prepare never fails for
+    // slowness; a failed inference, or no thread of the handler's class, fails it.
+    if (prepared_async.m_deadline_ms >= 0.0) {
+        measure_job_plans(handler, report, prepared_async.m_deadline_ms, parallel);
+    }
 
     const std::string list_order =
         work_class == ANIRA_THREAD_REALTIME

@@ -683,6 +683,35 @@ public:
      */
     static WarmupFigure warm_up_plan(const std::shared_ptr<SessionElement>& session, uint32_t plan);
 
+    /**
+     * @brief One plan's warm-up pass of an Async session (D17, #355): inferences of the plan on
+     * the thread group that runs the session's class, under UNTIL_STABLE
+     *
+     * The session's jobs have one set of extents (scheduler::JobForm::fixed_shape: the caller
+     * measures no other). Each inference is one reference of one window naming
+     * scheduler::JobTable::k_warm_up_slot, pushed on the session's ring as a submit pushes a job
+     * (push_job: its unit on the run list of the session's class, a thread asleep there woken),
+     * so the run list takes it as a job of one window, and its taker runs it as the table's
+     * warm-up (scheduler::JobTable::run_warm_up): the chunk at the form's one window over zeros,
+     * the inference timed on its thread, no pre_process or post_process. The caller waits for its
+     * end (detail::Backoff: natively it sleeps between two looks, on WebAssembly it spins). The
+     * figure's points carry the anchor's one window at both ends (none without an anchor).
+     *
+     * Control thread of the handler's prepare, after prepare_session() and the user code's
+     * prepare, before the handler takes jobs; the table's scratch is made
+     * (scheduler::JobTable::make_warm_up_scratch). What the pass leaves (the declared state, a
+     * stateful engine's) is the caller's to clear: a stateful plan's engine resets at the first
+     * job's inference, whose stream stamp no warm-up has (scheduler::JobTable::k_warm_up_stream).
+     *
+     * @throws StatusError ANIRA_ERROR_INVALID_STATE when no inference thread is inside its loop,
+     * at once when every inference thread left its loop while the pass waits, or when an
+     * inference has not ended within k_warm_up_timeout; ANIRA_ERROR_ENGINE when an inference
+     * failed (its hook or its engine; the inference logged why); ANIRA_ERROR_INTERNAL for a plan
+     * the session does not have or a ring without room
+     */
+    static WarmupFigure warm_up_job_plan(const std::shared_ptr<SessionElement>& session,
+                                         uint32_t plan);
+
     /// How long the warm-up pass waits for one inference before the prepare fails: a hang guard
     /// (a Worker that never runs, a dead engine), far above any inference a stream could run.
     static constexpr std::chrono::seconds k_warm_up_timeout{10};
@@ -1630,6 +1659,10 @@ private:
      * processor's own call of each inference hook inside it
      * @throws StatusError as warm_up_plan() (no free struct: ANIRA_ERROR_INTERNAL)
      */
+    /// One inference of warm_up_job_plan(): the table's seat armed, the reference pushed, its end
+    /// waited for. @throws StatusError as warm_up_job_plan()
+    static InferenceTimes warm_up_job(const std::shared_ptr<SessionElement>& session,
+                                      uint32_t plan);
     static InferenceTimes warm_up_inference(const std::shared_ptr<SessionElement>& session,
                                             uint32_t plan,
                                             int64_t anchor_hop);
