@@ -56,8 +56,9 @@ within the Hard reserve (:ref:`scheduling-reserve`). A ``NORMAL`` one joins the 
 whose fair share weighs it by its nice value (:ref:`scheduling-fair-share`), and a deadline
 orders nothing there. A handler's own jobs start in submit order. Under both classes a job's
 deadline judges it: ``LATE`` when it ends past it, and, under the contract's ``ANIRA_LATE_DROP``,
-cancelled at its first chunk boundary past it (:ref:`usage-job-deadlines`). ``AUTO``, the default,
-resolves once, at prepare, from the contract alone.
+cancelled at its first chunk boundary past it, or at admission where its plan has a figure
+(:ref:`usage-job-deadlines`). ``AUTO``, the default, resolves once, at prepare, from the contract
+alone.
 The prepare's Info record names the pair (``scheduling realtime, priority 80 (auto resolves the
 contract to it)``), and ``get_scheduling()`` (``anira_handler_get_scheduling``) answers it once the
 handler is prepared.

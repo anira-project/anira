@@ -212,6 +212,16 @@ with them: every ``Ticket`` of it answers stale from then on, and the handler ca
 the jobs' tensors. Reap what you want before you prepare again, and stop waiting, once the call
 returns, for the wakes of the jobs you have seen no wake of: they get none.
 
+**Counting the jobs.** ``job_counts()`` (``anira_handler_job_counts``) answers what the
+handler's jobs did since its prepare: ``submitted``, the submits that handed out a ticket;
+``refused``, those refused with ``ANIRA_ERROR_CAPACITY`` (any other refusal counts nowhere: it
+is the call's error, and ``rt_error`` records it); ``open``, the tickets not closed yet, a
+detached one until its job ends; ``pending``, the jobs not ended yet; and the ends by status,
+``done``, ``late``, ``cancelled`` and ``failed``. Every job ends once, by the status its ticket
+and its wake report, so while no job is ending ``submitted`` is ``pending`` plus the four ends.
+Each field is one relaxed load: read while jobs end, two fields may disagree by those jobs. A
+prepare starts every count over: the jobs it ends go with the ticket table it drops.
+
 **An extension nothing consumes** on a job's options (``JobOptionsHandle::ext``) fails the job,
 never the submit: ``submit`` answers ``ANIRA_OK`` with the ticket, and the job ends
 ``ANIRA_TICKET_FAILED`` at its start, without an inference, on the inference thread that would have

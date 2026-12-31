@@ -5450,8 +5450,9 @@ public:
         return visited;
     }
 
-    /// anira_handler_job_counts: the handler's jobs, submitted, refused, open, pending, done,
-    /// late, cancelled and failed; all 0 before an Async prepare.
+    /// anira_handler_job_counts: the handler's jobs since its prepare, submitted, refused,
+    /// open, pending, done, late, cancelled and failed (while no job is ending, submitted is
+    /// pending plus the four ends); all 0 before an Async prepare.
     anira_job_counts job_counts() const noexcept ANIRA_NONBLOCKING {
         anira_job_counts out{};
         out.struct_size = sizeof(anira_job_counts);

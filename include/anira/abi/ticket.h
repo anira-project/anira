@@ -191,15 +191,20 @@ typedef struct anira_ticket_info {
 /**
  * @brief What anira_handler_job_counts reports of a handler's jobs since its prepare: every
  * submit that took a job, every one refused, the tickets open now and the jobs pending
- * now, and the ended jobs by status. Tier 2, struct_size first, filled within the
- * caller's struct_size.
+ * now, and the ended jobs by status. Every job ends once, by one status, the one its
+ * ticket and its wake report: while no job is ending, submitted is pending plus done,
+ * late, cancelled and failed. A prepare starts every count over (the jobs it ends go
+ * with the ticket table it drops). Tier 2, struct_size first, filled within the caller's
+ * struct_size.
  */
 typedef struct anira_job_counts {
     uint32_t struct_size;  /**< sizeof(anira_job_counts) of the caller's header. */
     uint32_t submitted;  /**< The submits that returned a ticket. */
     /**
      * The submits refused with ANIRA_ERROR_CAPACITY: no free ticket (back-pressure), or,
-     * rarely, no free reader slot of the plan table or ring position (anira_handler_submit).
+     * rarely, no free reader slot of the plan table or ring position (anira_handler_submit). A
+     * submit refused for anything else counts nowhere (its status is the error,
+     * anira_handler_rt_error records it).
      */
     uint32_t refused;
     /**
