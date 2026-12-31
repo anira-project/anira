@@ -17,8 +17,10 @@
 #include <anira/abi/enums.h>
 #include <anira/abi/export.h>
 #include <anira/abi/handler.h>
+#include <anira/abi/log.h>
 #include <anira/abi/status.h>
 #include <anira/abi/tensor.h>
+#include <anira/abi/thread.h>
 #include <anira/abi/ticket.h>
 #include <gtest/gtest.h>
 
@@ -31,14 +33,24 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <memory>
 #include <new>
 #include <optional>
+#include <span>
 #include <string>
 #include <thread>
 #include <vector>
 
+#include "../support/log_record_collector.h"
 #include "handler_support.h"
+#include "scheduler/Core.h"
+#include "scheduler/InferenceThread.h"
 #include "scheduler/JobTable.h"
+#include "scheduler/SessionElement.h"
+
+#ifdef USE_ONNXRUNTIME
+#include "../engines/data_dependent_models.h"
+#endif
 
 namespace {
 
@@ -171,6 +183,32 @@ public:
     }
 };
 
+/// CostEngine whose every inference fails while m_fail is set (from its construction on).
+class FailingEngine : public CostEngine {
+public:
+    FailingEngine() { m_fail.store(true); }
+};
+
+/// CostEngine that records whether every input element it saw was zero, and whether its first
+/// input started on a 64-byte boundary (the warm-up's zeros, over the chunk's storage or its
+/// scratch).
+class ZeroCheckEngine : public CostEngine {
+public:
+    anira_status run(const anira_engine_ctx& ctx) noexcept override {
+        const float* x = anira_tensor_data_f32(&ctx.inputs[0]);
+        if (x == nullptr) { return ANIRA_ERROR_INVALID_ARGUMENT; }
+        constexpr uintptr_t k_boundary = 64;
+        if (reinterpret_cast<uintptr_t>(x) % k_boundary != 0) { m_misaligned.store(true); }
+        for (size_t j = 0; j < anira_test::elements_of(ctx.inputs[0]); ++j) {
+            if (x[j] != 0.0F) { m_saw_nonzero.store(true); }
+        }
+        return anira_test::passthrough(ctx);
+    }
+
+    std::atomic<bool> m_saw_nonzero{false};
+    std::atomic<bool> m_misaligned{false};
+};
+
 /// An engine with a state of its own: element j of the output is the input's plus the count of
 /// its inferences since its last reset. anira resets it at the first inference of a new stream of
 /// a stateful handler (anira_engine_desc.reset), which runs its inferences one at a time.
@@ -227,6 +265,17 @@ private:
     anira_custom_engine* m_engine = nullptr;
 };
 
+/// The row of plan 0 in a handler's report.
+anira_plan_info row_of(const anira_handler* handler) {
+    anira_plan_info info = ANIRA_PLAN_INFO_INIT;
+    const anira_plan_report* report = anira_handler_plan_report(handler);
+    EXPECT_NE(report, nullptr);
+    if (report == nullptr) { return info; }
+    uint32_t count = 1;
+    EXPECT_EQ(anira_plan_report_plans(report, sizeof(anira_plan_info), &count, &info), ANIRA_OK);
+    return info;
+}
+
 /// The engine (declared first, so the handler goes first) and a handler of `model` over it,
 /// prepared under `contract`; the engine's calls during the prepare (the warm-up's).
 template <class Engine>
@@ -248,16 +297,7 @@ struct RigOf {
     anira_handler* get() const noexcept { return m_handler.m_handler; }
 
     /// The row of plan 0 in the handler's report.
-    anira_plan_info row() const {
-        anira_plan_info info = ANIRA_PLAN_INFO_INIT;
-        const anira_plan_report* report = anira_handler_plan_report(get());
-        EXPECT_NE(report, nullptr);
-        if (report == nullptr) { return info; }
-        uint32_t count = 1;
-        EXPECT_EQ(anira_plan_report_plans(report, sizeof(anira_plan_info), &count, &info),
-                  ANIRA_OK);
-        return info;
-    }
+    anira_plan_info row() const { return row_of(get()); }
 
     Engine m_engine;
     std::vector<anira_backend_id> m_candidates = custom_candidates();
@@ -288,7 +328,7 @@ public:
     FigureSeam& operator=(FigureSeam&&) = delete;
 
 private:
-    static double answer(void* context, uint32_t /*plan*/, double /*measured_ms*/) {
+    static double answer(void* context) {
         return static_cast<const FigureSeam*>(context)->m_figure_ms;
     }
     double m_figure_ms;
@@ -753,3 +793,269 @@ TEST(AbiJobAdmission, AJobPastItsDeadlineAtItsStartIsDroppedAtTheBoundary) {
         << error.message;
     anira_handler_ticket_close(rig.get(), ticket);
 }
+
+// ============================================================================================
+// The pass's corners and failures
+// ============================================================================================
+
+// A second handler of the model takes the figure the first one's pass measured: no pass of its own
+// (the engine not called), ANIRA_WARMUP_OUTCOME_REUSED, the same figure and its verdict.
+TEST(AbiJobAdmission, ASecondHandlerOfTheModelReusesItsFigure) {
+    const Context context(k_one_each);
+    CostEngine engine(std::chrono::milliseconds(1));
+    const std::vector<anira_backend_id> candidates = custom_candidates();
+    const ContractHandle contract = contract_of(ANIRA_LATE_DROP, std::chrono::seconds(60));
+    Handler first(context, stream_model(), candidates, {}, engine.engine());
+    ASSERT_EQ(first.prepare(contract), ANIRA_OK) << first.m_err.message;
+    const int calls = engine.m_calls.load();
+    ASSERT_GE(calls, 1);
+    const anira_plan_info measured = row_of(first.m_handler);
+    Handler second(context, stream_model(), candidates, {}, engine.engine());
+    ASSERT_EQ(second.prepare(contract), ANIRA_OK) << second.m_err.message;
+    EXPECT_EQ(engine.m_calls.load(), calls) << "the second prepare ran no pass";
+    const anira_plan_info reused = row_of(second.m_handler);
+    EXPECT_EQ(reused.warmup_outcome, static_cast<uint32_t>(ANIRA_WARMUP_OUTCOME_REUSED));
+    EXPECT_DOUBLE_EQ(reused.measured_ms, measured.measured_ms);
+    EXPECT_DOUBLE_EQ(reused.rt_factor, measured.rt_factor);
+    EXPECT_EQ(reused.rt_verdict, measured.rt_verdict);
+}
+
+// A contract deadline of 0 counts as a nanosecond: the factor stays finite, not real-time, and
+// the prepare stands.
+TEST(AbiJobAdmission, AContractDeadlineOfZeroIsNotRealTime) {
+    const Context context(k_one_each);
+    const Rig rig(context,
+                  stream_model(),
+                  contract_of(ANIRA_LATE_DROP, std::chrono::nanoseconds(0)));
+    ASSERT_EQ(rig.m_status, ANIRA_OK) << rig.m_handler.m_err.message;
+    const anira_plan_info row = rig.row();
+    EXPECT_TRUE(std::isfinite(row.rt_factor));
+    EXPECT_DOUBLE_EQ(row.rt_factor, row.measured_ms / 1.0e-6);
+    EXPECT_EQ(row.rt_verdict, static_cast<uint32_t>(ANIRA_RT_NOT_REALTIME));
+}
+
+// Under the edge cost ANIRA_EDGE_ZERO_COPY a Buffer input has no storage in the chunk (no job
+// stages it): the pass binds it to scratch of its own, zeros on the boundary the plan needs, and
+// measures the plan.
+TEST(AbiJobAdmission, AnInputNoJobStagesIsWarmedUpOverScratch) {
+    const Context context(k_one_each);
+    anira::Async async;
+    async.deadline = std::chrono::seconds(60);
+    async.on_late = ANIRA_LATE_DROP;
+    async.edge_cost = ANIRA_EDGE_ZERO_COPY;
+    const RigOf<ZeroCheckEngine> rig(context, fixed_buffer_model(), ContractHandle(async));
+    ASSERT_EQ(rig.m_status, ANIRA_OK) << rig.m_handler.m_err.message;
+    EXPECT_FALSE(rig.get()->m_jobs->session().jobs().form().m_inputs[0].has_storage());
+    ASSERT_GE(rig.m_warm_up_calls, 1);
+    EXPECT_FALSE(rig.m_engine.m_saw_nonzero.load()) << "the pass's inputs are zeros";
+    EXPECT_FALSE(rig.m_engine.m_misaligned.load());
+    EXPECT_NE(rig.row().rt_verdict, static_cast<uint32_t>(ANIRA_RT_UNMEASURED));
+}
+
+// A warm-up inference that fails fails the prepare (ANIRA_ERROR_ENGINE: a broken engine, not a
+// slow one), and leaves the handler unprepared; prepared again with an engine that works, the
+// handler warms up and runs a job.
+TEST(AbiJobAdmission, AFailedWarmUpInferenceFailsThePrepare) {
+    const Context context(k_one_each);
+    RigOf<FailingEngine> rig(context,
+                             stream_model(),
+                             contract_of(ANIRA_LATE_DROP, std::chrono::seconds(60)));
+    EXPECT_EQ(rig.m_status, ANIRA_ERROR_ENGINE);
+    EXPECT_NE(std::string(rig.m_handler.m_err.message).find("warm-up inference"), std::string::npos)
+        << rig.m_handler.m_err.message;
+    rig.m_engine.m_fail.store(false);
+    ASSERT_EQ(rig.m_handler.prepare(contract_of(ANIRA_LATE_DROP, std::chrono::seconds(60))),
+              ANIRA_OK)
+        << rig.m_handler.m_err.message;
+    AlignedFloats in(k_hop);
+    fill_input(in);
+    AlignedFloats out(k_hop, -1.0F);
+    const Options options(/*streamed=*/true);
+    const anira_ticket ticket = submit(rig.get(), in.row(), out.row(), -1.0, options.get());
+    ASSERT_EQ(wait_ended(rig.get(), ticket), ANIRA_TICKET_DONE);
+    anira_handler_ticket_close(rig.get(), ticket);
+}
+
+// The pass needs a thread inside its loop that takes the handler's class of work: a NORMAL
+// handler on a context whose only threads take REALTIME work, and a REALTIME handler on one whose
+// only threads take NORMAL work, fail at once (ANIRA_ERROR_INVALID_STATE), never after a wait.
+TEST(AbiJobAdmission, WithoutAThreadOfTheHandlersClassThePrepareFailsAtOnce) {
+    struct Case {
+        Context::Groups m_groups;
+        anira_scheduling m_policy;
+        anira_scheduling m_other;
+        const char* m_work;
+    };
+    for (const Case& the_case : {Case{.m_groups = {.m_realtime = 1, .m_normal = 0},
+                                      .m_policy = ANIRA_SCHEDULING_NORMAL,
+                                      .m_other = ANIRA_SCHEDULING_REALTIME,
+                                      .m_work = "NORMAL work"},
+                                 Case{.m_groups = {.m_realtime = 0, .m_normal = 1},
+                                      .m_policy = ANIRA_SCHEDULING_REALTIME,
+                                      .m_other = ANIRA_SCHEDULING_NORMAL,
+                                      .m_work = "REALTIME work"}}) {
+        SCOPED_TRACE(the_case.m_work);
+        // The core's thread groups are its first context's: none left from an earlier test.
+        ASSERT_TRUE(anira_test::fresh_core());
+        const Context context(the_case.m_groups);
+        // A handler of the other class (no deadline, no pass) starts the other group's threads,
+        // which take none of this class's work.
+        const Rig other(context,
+                        stream_model(),
+                        contract_of(ANIRA_LATE_DROP, std::nullopt, the_case.m_other));
+        ASSERT_EQ(other.m_status, ANIRA_OK) << other.m_handler.m_err.message;
+        ASSERT_GT(anira::scheduler::InferenceThread::get_num_loops(), 0U);
+        const auto started = std::chrono::steady_clock::now();
+        const Rig rig(context,
+                      stream_model(),
+                      contract_of(ANIRA_LATE_DROP, std::chrono::seconds(60), the_case.m_policy));
+        EXPECT_EQ(rig.m_status, ANIRA_ERROR_INVALID_STATE);
+        EXPECT_NE(std::string(rig.m_handler.m_err.message).find(the_case.m_work), std::string::npos)
+            << rig.m_handler.m_err.message;
+        EXPECT_LT(std::chrono::steady_clock::now() - started, std::chrono::seconds(5))
+            << "at once, not after a wait";
+        EXPECT_EQ(rig.m_warm_up_calls, 0);
+    }
+}
+
+// The only thread that takes the handler's class leaves its loop while the pass's inference waits
+// behind another handler's job on it: the prepare fails (ANIRA_ERROR_INVALID_STATE, its threads
+// lost) and its quiesce pops the reference left on the ring, which names no job, unrun.
+TEST(AbiJobAdmission, APassWhoseThreadsLeaveFailsThePrepare) {
+    ASSERT_TRUE(anira_test::fresh_core());
+    const Context context(Context::Groups{.m_realtime = 0, .m_normal = 0});
+    anira_inference_thread* host = nullptr;
+    anira_error err = ANIRA_ERROR_INIT;
+    ASSERT_EQ(anira_inference_thread_create(context.m_context, ANIRA_THREAD_REALTIME, &host, &err),
+              ANIRA_OK)
+        << err.message;
+    std::thread loop([host] { anira_inference_thread_run_loop(host); });
+    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (anira::scheduler::InferenceThread::get_num_loop_active() == 0 &&
+           std::chrono::steady_clock::now() < until) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    ASSERT_GT(anira::scheduler::InferenceThread::get_num_loop_active(), 0U);
+
+    // A job that holds the one thread inside its engine.
+    Rig blocker(context, fixed_buffer_model(), contract_of(ANIRA_LATE_FINISH, std::nullopt));
+    ASSERT_EQ(blocker.m_status, ANIRA_OK) << blocker.m_handler.m_err.message;
+    blocker.m_engine.m_open.store(false);
+    AlignedFloats in(k_hop);
+    fill_input(in);
+    AlignedFloats out(k_hop, -1.0F);
+    const anira_ticket held = submit(blocker.get(), in.row(), out.row(), -1.0, nullptr);
+    while (blocker.m_engine.m_in_process.load() == 0 && std::chrono::steady_clock::now() < until) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    ASSERT_EQ(blocker.m_engine.m_in_process.load(), 1) << "the thread runs the held job";
+
+    // The prepare under a contract deadline: its first warm-up reference queues behind the job.
+    CostEngine engine;
+    Handler measured(context, stream_model(), custom_candidates(), {}, engine.engine());
+    anira_status status = ANIRA_OK;
+    std::thread preparing(
+        [&] { status = measured.prepare(contract_of(ANIRA_LATE_DROP, std::chrono::seconds(60))); });
+    const auto queued = [] {
+        for (const std::shared_ptr<anira::SessionElement>& session : anira::Core::get_sessions()) {
+            if (session->has_jobs() && !session->m_actor.empty()) { return true; }
+        }
+        return false;
+    };
+    while (!queued() && std::chrono::steady_clock::now() < until) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    EXPECT_TRUE(queued()) << "the warm-up's reference waits on its ring";
+    // The thread is asked to leave its loop, then let go: it ends the held job and leaves (or
+    // runs one warm-up inference first; the next one finds no thread).
+    anira_inference_thread_stop(host);
+    blocker.m_engine.m_open.store(true);
+    preparing.join();
+    loop.join();
+    EXPECT_EQ(status, ANIRA_ERROR_INVALID_STATE);
+    EXPECT_NE(std::string(measured.m_err.message).find("lost its inference threads"),
+              std::string::npos)
+        << measured.m_err.message;
+    EXPECT_LE(engine.m_calls.load(), 1);
+    EXPECT_EQ(anira_handler_ticket_status(blocker.get(), held), ANIRA_TICKET_DONE);
+    anira_handler_ticket_close(blocker.get(), held);
+    anira_inference_thread_destroy(host);
+}
+
+#ifdef ENABLE_LOGGING
+// The prepare says at Warning what a row's verdict says: a plan one window of which takes the
+// deadline or more, and a dynamic plan that gets no figure.
+TEST(AbiJobAdmission, ThePrepareWarnsOfAnInfeasibleDeadlineAndOfADynamicPlan) {
+    anira_test::RecordCollector collector;
+    const Context context(k_one_each, ANIRA_LOG_WARNING);
+    const Rig slow(context,
+                   stream_model(),
+                   contract_of(ANIRA_LATE_DROP, std::chrono::milliseconds(5)),
+                   std::chrono::milliseconds(20));
+    ASSERT_EQ(slow.m_status, ANIRA_OK) << slow.m_handler.m_err.message;
+    const Rig dynamic(context,
+                      dynamic_buffer_model(),
+                      contract_of(ANIRA_LATE_DROP, std::chrono::seconds(60)));
+    ASSERT_EQ(dynamic.m_status, ANIRA_OK) << dynamic.m_handler.m_err.message;
+    anira_drain_log();
+    EXPECT_TRUE(collector.wait_for("not real-time; the prepare stands", "native"));
+    EXPECT_TRUE(
+        collector.wait_for("the plans are dynamic (input slot 0 'in' runs windows of [1, "
+                           "4096])",
+                           "native"));
+}
+#endif
+
+#ifdef USE_ONNXRUNTIME
+// A plan whose output's extent the model decides (ANIRA_DATA_DEPENDENT) is dynamic too: no figure,
+// its row unmeasured under a contract deadline, and its job runs.
+TEST(AbiJobAdmission, ADataDependentOutputMakesThePlanDynamic) {
+    const Context context(k_one_each);
+    ModelConfig model;
+    const std::span<const std::byte> bytes(
+        reinterpret_cast<const std::byte*>(anira_test::k_zero_positions_onnx.data()),  // NOLINT
+        anira_test::k_zero_positions_onnx.size());
+    model.add_model_bytes(ANIRA_ENGINE_ONNXRUNTIME, bytes);
+    TensorSpec data("data", ANIRA_DTYPE_F32, ANIRA_ROLE_BUFFER);
+    data.axis(0, ANIRA_AXIS_ANY, 16);
+    model.input(data);
+    TensorSpec indices("indices", ANIRA_DTYPE_I64, ANIRA_ROLE_BUFFER);
+    indices.axis(0, ANIRA_AXIS_ANY, 1).axis(1, ANIRA_AXIS_ANY, ANIRA_DATA_DEPENDENT);
+    model.output(indices);
+    const std::vector<anira_backend_id> onnxruntime{{.struct_size = sizeof(anira_backend_id),
+                                                     .engine = ANIRA_ENGINE_ONNXRUNTIME,
+                                                     .provider = ANIRA_PROVIDER_CPU,
+                                                     .engine_id = nullptr}};
+    Handler handler(context, model, onnxruntime);
+    ASSERT_EQ(handler.prepare(contract_of(ANIRA_LATE_DROP, std::chrono::seconds(60))), ANIRA_OK)
+        << handler.m_err.message;
+    const anira_plan_info row = row_of(handler.m_handler);
+    EXPECT_EQ(row.rt_verdict, static_cast<uint32_t>(ANIRA_RT_UNMEASURED));
+    EXPECT_EQ(row.warmup_outcome, static_cast<uint32_t>(ANIRA_WARMUP_OUTCOME_NONE));
+    std::array<float, 16> in{};
+    in.fill(1.0F);
+    in[3] = 0.0F;
+    std::array<int64_t, 4> positions{};
+    positions.fill(-1);
+    anira_tensor input{};
+    const std::array<int64_t, 1> input_shape{16};
+    anira_tensor_init_host(&input, in.data(), ANIRA_DTYPE_F32, 1, input_shape.data());
+    anira_tensor output{};
+    const std::array<int64_t, 2> capacity{1, 4};
+    anira_tensor_init_host(&output, positions.data(), ANIRA_DTYPE_I64, 2, capacity.data());
+    anira_ticket ticket = ANIRA_TICKET_INVALID;
+    ASSERT_EQ(anira_handler_submit(handler.m_handler,
+                                   &input,
+                                   1,
+                                   &output,
+                                   1,
+                                   nullptr,
+                                   anira_now_ms() + 500.0,
+                                   nullptr,
+                                   &ticket),
+              ANIRA_OK);
+    ASSERT_EQ(wait_ended(handler.m_handler, ticket), ANIRA_TICKET_DONE);
+    EXPECT_EQ(positions[0], 3);
+    anira_handler_ticket_close(handler.m_handler, ticket);
+}
+#endif
