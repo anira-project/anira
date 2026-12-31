@@ -11,6 +11,7 @@
 #include <anira/abi/context.h>
 #include <anira/abi/enums.h>
 #include <anira/abi/status.h>
+#include <anira/abi/ticket.h>
 
 #include <cstddef>
 #include <cstdint>
@@ -115,6 +116,9 @@ public:
     /// through its row, an unknown kind keeps the text.
     anira_status set_json(const char* kind, std::string_view utf8, anira_error* err);
 
+    /// Drops the slot of `kind`, if the bag has one: what a host's set of the kind in another
+    /// form replaces (a job's options, whose struct form is borrowed apart from this bag).
+    void erase(std::string_view kind) noexcept;
     const ExtSlot* find(std::string_view kind) const noexcept;
     template <class T>
     const T* payload(std::string_view kind) const noexcept {
@@ -169,6 +173,22 @@ struct ProviderOptionsPayload {
                                   std::string_view engine_id,
                                   anira_provider provider,
                                   std::string_view provider_id) const noexcept;
+};
+
+/// The payload of the "job_variant" kind (version 1), a job's own variant (D13).
+struct JobVariantPayload {
+    anira_ext_job_variant m_hdr = ANIRA_EXT_JOB_VARIANT_INIT;
+};
+
+/// The payload of the "job_backend" kind (version 1), a job's own backend (D13): the header's
+/// backend ids point into m_engine_id and m_provider_id (fix_header()).
+struct JobBackendPayload {
+    anira_ext_job_backend m_hdr = ANIRA_EXT_JOB_BACKEND_INIT;
+    std::string m_engine_id;    ///< empty: none (not ANIRA_ENGINE_CUSTOM)
+    std::string m_provider_id;  ///< empty: none (not ANIRA_PROVIDER_CUSTOM)
+
+    /// The header and the backend's ids over the payload's own strings.
+    void fix_header() noexcept;
 };
 
 /// The consumed-or-fail walk of section 1b over a model config (its specs, its entries, the

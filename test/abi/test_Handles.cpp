@@ -1438,15 +1438,19 @@ TEST(AbiEnums, TheJobOptionsRefuseANegativeValue) {
 TEST(AbiExtKinds, ScalarEnumerationConvention) {
     uint32_t count = 0;
     EXPECT_EQ(anira_registered_ext_kinds(&count, nullptr), ANIRA_OK);
-    EXPECT_EQ(count, 2u) << "this pre-release registers two kinds: entry, provider_options";
-    std::array<const char*, 4> kinds{};
+    EXPECT_EQ(count, 4u)
+        << "this pre-release registers four kinds: entry, provider_options, job_variant, "
+           "job_backend";
+    std::array<const char*, 6> kinds{};
     count = 0;
     EXPECT_EQ(anira_registered_ext_kinds(&count, kinds.data()), ANIRA_INCOMPLETE) << "capacity 0";
-    EXPECT_EQ(count, 2u);
+    EXPECT_EQ(count, 4u);
     count = kinds.size();
     EXPECT_EQ(anira_registered_ext_kinds(&count, kinds.data()), ANIRA_OK);
-    EXPECT_EQ(count, 2u);
+    EXPECT_EQ(count, 4u);
     EXPECT_STREQ(kinds[0], "entry");
     EXPECT_STREQ(kinds[1], "provider_options");
+    EXPECT_STREQ(kinds[2], "job_variant");
+    EXPECT_STREQ(kinds[3], "job_backend");
     EXPECT_EQ(anira_registered_ext_kinds(nullptr, nullptr), ANIRA_ERROR_INVALID_ARGUMENT);
 }

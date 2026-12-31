@@ -3,7 +3,9 @@
 #include <anira/abi/config.h>
 #include <anira/abi/context.h>
 #include <anira/abi/enums.h>
+#include <anira/abi/handler.h>
 #include <anira/abi/status.h>
+#include <anira/abi/ticket.h>
 
 #include <algorithm>
 #include <cstdint>
@@ -22,6 +24,7 @@
 #include "../utils/ContentHash.h"
 #include "capi_internal.h"
 #include "handles.h"
+#include "selection.h"
 #include "validate.h"
 #include "words.h"
 
@@ -233,31 +236,73 @@ void provider_options_destroy(void* payload) {
     delete static_cast<ProviderOptionsPayload*>(payload);
 }
 
-// A set's backend, spelled as JSON spells every pair: its "engine" (a built-in engine's word
-// or a custom engine's reverse-URI id) and its "provider" (the enum's spelling or a custom
-// provider's name in the engine's vocabulary; never "cpu", the CPU path, which takes no
-// options, nor the reserved "none" and "default"). `at` names the set in an error.
+// An "engine" key, spelled as JSON spells every pair: a built-in engine's word or a custom
+// engine's reverse-URI id (ANIRA_ENGINE_CUSTOM with the id). `at` names the key in an error.
+bool parse_engine_word(const nlohmann::json& node,
+                       const std::string& at,
+                       anira_engine& engine,
+                       std::string& engine_id,
+                       std::string& error) {
+    if (!node.is_string()) {
+        error = at + ": a string is required";
+        return false;
+    }
+    const std::string given = node.get<std::string>();
+    if (const std::optional<anira_engine> known = engine_of_word(given)) {
+        engine = *known;
+        engine_id.clear();
+        return true;
+    }
+    if (given.find('.') != std::string::npos && given.find(':') == std::string::npos) {
+        engine = ANIRA_ENGINE_CUSTOM;
+        engine_id = given;
+        return true;
+    }
+    error = at + ": '" + given +
+            "' is neither a built-in engine's word nor a custom engine's reverse-URI id "
+            "(the provider is spelled under \"provider\")";
+    return false;
+}
+
+// A "provider" key, spelled as JSON spells every pair: the enum's spelling or a custom
+// provider's name in the engine's vocabulary (ANIRA_PROVIDER_CUSTOM with the name); never the
+// reserved "none" and "default". `at` names the key in an error.
+bool parse_provider_word(const nlohmann::json& node,
+                         const std::string& at,
+                         anira_provider& provider,
+                         std::string& provider_id,
+                         std::string& error) {
+    if (!node.is_string()) {
+        error = at + ": a string is required";
+        return false;
+    }
+    const std::string given = node.get<std::string>();
+    if (given.empty()) {
+        error = at + ": must not be empty";
+        return false;
+    }
+    if (reserved_provider_word(given)) {
+        error = at + ": '" + given + "' " + k_reserved_provider_reason;
+        return false;
+    }
+    provider = provider_of_name(given);
+    provider_id = provider == ANIRA_PROVIDER_CUSTOM ? given : std::string();
+    return true;
+}
+
+// A set's backend: its "engine" and its "provider" (parse_engine_word, parse_provider_word),
+// both required; never "cpu", the CPU path, which takes no options. `at` names the set in an
+// error.
 bool parse_set_backend(const nlohmann::json& node,
                        const std::string& at,
                        ProviderOptionSet& set,
                        std::string& error) {
     const auto engine = node.find("engine");
-    if (engine == node.end() || !engine->is_string()) {
+    if (engine == node.end()) {
         error = at + ".engine: a string is required";
         return false;
     }
-    const std::string engine_given = engine->get<std::string>();
-    if (const std::optional<anira_engine> known = engine_of_word(engine_given)) {
-        set.m_engine = *known;
-        set.m_engine_id.clear();
-    } else if (engine_given.find('.') != std::string::npos &&
-               engine_given.find(':') == std::string::npos) {
-        set.m_engine = ANIRA_ENGINE_CUSTOM;
-        set.m_engine_id = engine_given;
-    } else {
-        error = at + ".engine: '" + engine_given +
-                "' is neither a built-in engine's word nor a custom engine's reverse-URI id "
-                "(the provider is spelled under \"provider\")";
+    if (!parse_engine_word(*engine, at + ".engine", set.m_engine, set.m_engine_id, error)) {
         return false;
     }
     const auto provider = node.find("provider");
@@ -267,22 +312,159 @@ bool parse_set_backend(const nlohmann::json& node,
                 "are for)";
         return false;
     }
-    const std::string provider_given = provider->get<std::string>();
-    if (provider_given.empty()) {
-        error = at + ".provider: must not be empty";
+    if (!parse_provider_word(*provider,
+                             at + ".provider",
+                             set.m_provider,
+                             set.m_provider_id,
+                             error)) {
         return false;
     }
-    if (reserved_provider_word(provider_given)) {
-        error = at + ".provider: '" + provider_given + "' " + k_reserved_provider_reason;
-        return false;
-    }
-    set.m_provider = provider_of_name(provider_given);
     if (set.m_provider == ANIRA_PROVIDER_CPU) {
         error = at + ".provider: the CPU path takes no options";
         return false;
     }
-    set.m_provider_id = set.m_provider == ANIRA_PROVIDER_CUSTOM ? provider_given : std::string();
     return true;
+}
+
+// ---- the "job_variant" row (version 1) ---------------------------------------------------
+// A job's own variant, consumed by anira_handler_submit (selection.h).
+
+void job_variant_fix_header(JobVariantPayload& payload) {
+    payload.m_hdr.header.struct_size = sizeof(anira_ext_job_variant);
+    payload.m_hdr.header.version = 1;
+    payload.m_hdr.header.kind = k_job_variant;
+    payload.m_hdr.reserved = 0;
+}
+
+anira_status job_variant_check(const anira_ext_header* header, anira_error* err) {
+    ANIRA_CAPI_REQUIRE(job_variant_of(*header).has_value(),
+                       err,
+                       ANIRA_ERROR_INVALID_ARGUMENT,
+                       "job_variant: struct_size %u ends before the variant",
+                       static_cast<unsigned>(header->struct_size));
+    return ANIRA_OK;
+}
+
+void* job_variant_clone(const anira_ext_header* header) {
+    auto* payload = new JobVariantPayload();
+    payload->m_hdr.variant = job_variant_of(*header).value_or(0U);
+    job_variant_fix_header(*payload);
+    return payload;
+}
+
+void job_variant_destroy(void* payload) {
+    delete static_cast<JobVariantPayload*>(payload);
+}
+
+void* job_variant_from_json(std::string_view utf8, std::string& error) {
+    const nlohmann::json object = nlohmann::json::parse(utf8, nullptr, false);
+    if (object.is_discarded() || !object.is_object()) {
+        error = "job_variant: not a JSON object";
+        return nullptr;
+    }
+    for (const auto& [key, value] : object.items()) {
+        if (key != "variant") {
+            error = "job_variant." + key + R"(: unknown key; the kind has "variant")";
+            return nullptr;
+        }
+    }
+    const auto variant = object.find("variant");
+    if (variant == object.end() || !variant->is_number_unsigned() ||
+        variant->get<uint64_t>() >= ANIRA_VARIANT_ANY) {
+        error =
+            "job_variant.variant: a variant's index is required (an unsigned integer below "
+            "4294967295)";
+        return nullptr;
+    }
+    auto* payload = new JobVariantPayload();
+    payload->m_hdr.variant = variant->get<uint32_t>();
+    job_variant_fix_header(*payload);
+    return payload;
+}
+
+std::string job_variant_to_json(const void* payload) {
+    const auto* variant = static_cast<const JobVariantPayload*>(payload);
+    return nlohmann::json{{"variant", variant->m_hdr.variant}}.dump();
+}
+
+// ---- the "job_backend" row (version 1) ---------------------------------------------------
+// A job's own backend, consumed by anira_handler_submit (selection.h).
+
+void* job_backend_clone(const anira_ext_header* header) {
+    auto* payload = new JobBackendPayload();
+    const anira_backend_id backend = job_backend_of(*header).value_or(anira_backend_id{});
+    payload->m_hdr.backend.engine = backend.engine;
+    payload->m_hdr.backend.provider = backend.provider;
+    payload->m_engine_id = backend.engine_id != nullptr ? backend.engine_id : "";
+    payload->m_provider_id = backend.provider_id != nullptr ? backend.provider_id : "";
+    payload->fix_header();
+    return payload;
+}
+
+anira_status job_backend_check(const anira_ext_header* header, anira_error* err) {
+    ANIRA_CAPI_REQUIRE(job_backend_of(*header).has_value(),
+                       err,
+                       ANIRA_ERROR_INVALID_ARGUMENT,
+                       "job_backend: the record ends before the backend's engine and provider "
+                       "(struct_size %u), or the backend breaks the pair rule (an id exactly "
+                       "beside its CUSTOM value)",
+                       static_cast<unsigned>(header->struct_size));
+    return ANIRA_OK;
+}
+
+void job_backend_destroy(void* payload) {
+    delete static_cast<JobBackendPayload*>(payload);
+}
+
+void* job_backend_from_json(std::string_view utf8, std::string& error) {
+    const nlohmann::json object = nlohmann::json::parse(utf8, nullptr, false);
+    if (object.is_discarded() || !object.is_object()) {
+        error = "job_backend: not a JSON object";
+        return nullptr;
+    }
+    auto payload = std::make_unique<JobBackendPayload>();
+    anira_engine engine = ANIRA_ENGINE_NONE;
+    anira_provider provider = ANIRA_PROVIDER_NONE;
+    for (const auto& [key, value] : object.items()) {
+        if (key == "engine") {
+            if (!parse_engine_word(value,
+                                   "job_backend.engine",
+                                   engine,
+                                   payload->m_engine_id,
+                                   error)) {
+                return nullptr;
+            }
+        } else if (key == "provider") {
+            if (!parse_provider_word(value,
+                                     "job_backend.provider",
+                                     provider,
+                                     payload->m_provider_id,
+                                     error)) {
+                return nullptr;
+            }
+        } else {
+            error = "job_backend." + key + R"(: unknown key; the kind has "engine" and "provider")";
+            return nullptr;
+        }
+    }
+    payload->m_hdr.backend.engine = static_cast<uint32_t>(engine);
+    payload->m_hdr.backend.provider = static_cast<uint32_t>(provider);
+    payload->fix_header();
+    return payload.release();
+}
+
+std::string job_backend_to_json(const void* payload) {
+    const auto* backend = static_cast<const JobBackendPayload*>(payload);
+    nlohmann::ordered_json object = nlohmann::ordered_json::object();
+    const auto engine = static_cast<anira_engine>(backend->m_hdr.backend.engine);
+    const auto provider = static_cast<anira_provider>(backend->m_hdr.backend.provider);
+    if (engine != ANIRA_ENGINE_NONE) {
+        object["engine"] = engine_label(engine, backend->m_engine_id);
+    }
+    if (provider != ANIRA_PROVIDER_NONE) {
+        object["provider"] = provider_label(provider, backend->m_provider_id);
+    }
+    return object.dump();
 }
 
 void* provider_options_from_json(std::string_view utf8, std::string& error) {
@@ -400,6 +582,15 @@ void ProviderOptionsPayload::fix_header() {
     m_hdr.reserved = 0;
 }
 
+void JobBackendPayload::fix_header() noexcept {
+    m_hdr.header.struct_size = sizeof(anira_ext_job_backend);
+    m_hdr.header.version = 1;
+    m_hdr.header.kind = k_job_backend;
+    m_hdr.backend.struct_size = sizeof(anira_backend_id);
+    m_hdr.backend.engine_id = m_engine_id.empty() ? nullptr : m_engine_id.c_str();
+    m_hdr.backend.provider_id = m_provider_id.empty() ? nullptr : m_provider_id.c_str();
+}
+
 const ProviderOptionSet* ProviderOptionsPayload::find(anira_engine engine,
                                                       std::string_view engine_id,
                                                       anira_provider provider,
@@ -427,6 +618,22 @@ const std::vector<ExtRow>& ext_rows() {
          .m_from_json = provider_options_from_json,
          .m_to_json = provider_options_to_json,
          .m_check = provider_options_check},
+        {.m_kind = k_job_variant,
+         .m_version = 1,
+         .m_struct_size = sizeof(anira_ext_job_variant),
+         .m_clone = job_variant_clone,
+         .m_destroy = job_variant_destroy,
+         .m_from_json = job_variant_from_json,
+         .m_to_json = job_variant_to_json,
+         .m_check = job_variant_check},
+        {.m_kind = k_job_backend,
+         .m_version = 1,
+         .m_struct_size = sizeof(anira_ext_job_backend),
+         .m_clone = job_backend_clone,
+         .m_destroy = job_backend_destroy,
+         .m_from_json = job_backend_from_json,
+         .m_to_json = job_backend_to_json,
+         .m_check = job_backend_check},
     };
     return k_rows;
 }
@@ -556,6 +763,10 @@ ExtSlot& ExtBag::slot_for(std::string_view kind) {
     m_slots.emplace_back();
     m_slots.back().m_kind = std::string(kind);
     return m_slots.back();
+}
+
+void ExtBag::erase(std::string_view kind) noexcept {
+    std::erase_if(m_slots, [kind](const ExtSlot& slot) { return slot.m_kind == kind; });
 }
 
 const ExtSlot* ExtBag::find(std::string_view kind) const noexcept {

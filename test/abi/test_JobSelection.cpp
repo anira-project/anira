@@ -1,5 +1,7 @@
-// Plans on a custom provider under a flexible window (#358): a plan keeps its provider's name
-// through the check of per-call lengths.
+// A job's own variant or backend (#358, D13): the extension kinds "job_variant" and
+// "job_backend" on a job's options, resolved at anira_handler_submit to a plan as the selection
+// entries resolve the handler's (anira_handler_set_variant, _set_backend); a pair without a plan
+// refused at submit with no ticket; the submitters' reader slots of the plan table.
 #include <anira/abi/config.h>
 #include <anira/abi/context.h>
 #include <anira/abi/engine.h>
@@ -214,6 +216,34 @@ private:
     anira_handler* m_handler = nullptr;
 };
 
+/// A job's options, destroyed with the object.
+class Options {
+public:
+    Options() { EXPECT_EQ(anira_job_options_create(&m_options, nullptr), ANIRA_OK); }
+    ~Options() { anira_job_options_destroy(m_options); }
+    Options(const Options&) = delete;
+    Options& operator=(const Options&) = delete;
+    Options(Options&&) = delete;
+    Options& operator=(Options&&) = delete;
+
+    anira_job_options* get() const noexcept { return m_options; }
+
+private:
+    anira_job_options* m_options = nullptr;
+};
+
+anira_ext_job_variant job_variant(uint32_t variant) {
+    anira_ext_job_variant record = ANIRA_EXT_JOB_VARIANT_INIT;
+    record.variant = variant;
+    return record;
+}
+
+anira_ext_job_backend job_backend(anira_backend_id backend) {
+    anira_ext_job_backend record = ANIRA_EXT_JOB_BACKEND_INIT;
+    record.backend = backend;
+    return record;
+}
+
 /// A packed host tensor [1, n] over `data`.
 anira_tensor row(float* data, int64_t n) {
     anira_tensor tensor{};
@@ -262,6 +292,12 @@ Ran run_job(anira_handler* handler, const anira_job_options* options) {
     return ran;
 }
 
+anira_job_counts counts_of(const anira_handler* handler) {
+    anira_job_counts counts = ANIRA_JOB_COUNTS_INIT;
+    EXPECT_EQ(anira_handler_job_counts(handler, &counts), ANIRA_OK);
+    return counts;
+}
+
 }  // namespace
 
 // ============================================================================================
@@ -296,4 +332,570 @@ TEST(AbiJobSelection, APlanOnACustomProviderKeepsItsNameUnderAFlexibleWindow) {
     ASSERT_GE(variant0_npu, 0);
     ASSERT_EQ(anira_handler_set_plan(rig.h(), static_cast<uint32_t>(variant0_npu)), ANIRA_OK);
     EXPECT_EQ(run_job(rig.h(), nullptr).m_factor, 32.0F) << "the load saw the provider's name";
+}
+
+// ============================================================================================
+// The job's own variant and backend
+// ============================================================================================
+
+// The acceptance of #358: a job runs on the variant its extension names while the selection names
+// another; the selection stays where it was, and a job without the extension runs the selected
+// plan. The struct form, the JSON twin and the C++ value alike.
+TEST(AbiJobSelection, AJobRunsOnTheVariantItsExtensionNamesWhileTheSelectionNamesAnother) {
+    const Rig rig;
+    ASSERT_EQ(rig.m_status, ANIRA_OK) << rig.m_message;
+    ASSERT_EQ(anira_handler_get_plan(rig.h()), 0U);
+    ASSERT_EQ(rig.plan_of(0, k_engine), 0);
+    const int variant1_cpu = rig.plan_of(1, k_engine);
+    ASSERT_GE(variant1_cpu, 0);
+
+    const Ran plain = run_job(rig.h(), nullptr);
+    ASSERT_EQ(plain.m_status, ANIRA_OK);
+    EXPECT_EQ(plain.m_ended, ANIRA_TICKET_DONE);
+    EXPECT_EQ(plain.m_factor, 2.0F) << "the selected plan: variant 0 on the CPU path";
+    EXPECT_EQ(plain.m_plan, 0);
+
+    const Options borrowed;
+    const anira_ext_job_variant second = job_variant(1);
+    ASSERT_EQ(anira_job_options_set_ext(borrowed.get(), &second.header), ANIRA_OK);
+    const Ran chosen = run_job(rig.h(), borrowed.get());
+    ASSERT_EQ(chosen.m_status, ANIRA_OK);
+    EXPECT_EQ(chosen.m_ended, ANIRA_TICKET_DONE);
+    EXPECT_EQ(chosen.m_factor, 4.0F) << "variant 1 on the backend selected (the CPU path)";
+    EXPECT_EQ(chosen.m_plan, variant1_cpu);
+    EXPECT_EQ(anira_handler_get_plan(rig.h()), 0U) << "the job's choice moves no selection";
+
+    const Options parsed;
+    const std::string_view text = R"({"version": 1, "variant": 1})";
+    ASSERT_EQ(anira_job_options_set_ext_json(parsed.get(), "job_variant", text.data(), text.size()),
+              ANIRA_OK);
+    const Ran from_json = run_job(rig.h(), parsed.get());
+    EXPECT_EQ(from_json.m_factor, 4.0F);
+    EXPECT_EQ(from_json.m_plan, variant1_cpu);
+
+    anira::JobOptionsHandle wrapped;
+    wrapped.ext(anira::ext::JobVariant{.variant = 1});
+    const Ran from_cxx = run_job(rig.h(), wrapped.native());
+    EXPECT_EQ(from_cxx.m_factor, 4.0F);
+    EXPECT_EQ(from_cxx.m_plan, variant1_cpu);
+
+    // A job after them runs the selection again.
+    EXPECT_EQ(run_job(rig.h(), nullptr).m_factor, 2.0F);
+}
+
+// A job's backend: the first plan of the selected variant on the engine and the provider it names,
+// each exact or left open; beside a variant, the pair of both. What the job keeps of the
+// selection is the selection at its submit: after set_plan moved it, the kept axis follows.
+TEST(AbiJobSelection, AJobRunsOnTheBackendItsExtensionNamesAndKeepsTheOtherAxisOfTheSelection) {
+    const Rig rig;
+    ASSERT_EQ(rig.m_status, ANIRA_OK) << rig.m_message;
+    const int variant0_npu = rig.plan_of(0, k_engine, k_npu);
+    const int variant1_cpu = rig.plan_of(1, k_engine);
+    const int variant1_npu = rig.plan_of(1, k_engine, k_npu);
+    const int variant1_other = rig.plan_of(1, k_other_engine);
+    ASSERT_GE(variant0_npu, 0);
+    ASSERT_GE(variant1_cpu, 0);
+    ASSERT_GE(variant1_npu, 0);
+    ASSERT_GE(variant1_other, 0);
+
+    const Options npu;
+    const anira_ext_job_backend on_npu = job_backend(candidate(k_engine, k_npu));
+    ASSERT_EQ(anira_job_options_set_ext(npu.get(), &on_npu.header), ANIRA_OK);
+    Ran ran = run_job(rig.h(), npu.get());
+    ASSERT_EQ(ran.m_status, ANIRA_OK);
+    EXPECT_EQ(ran.m_factor, 32.0F) << "variant 0 (selected) on k_npu";
+    EXPECT_EQ(ran.m_plan, variant0_npu);
+
+    // The provider alone: any engine on k_npu.
+    const Options provider_only;
+    anira_backend_id any_engine = ANIRA_BACKEND_ID_INIT;
+    any_engine.provider = ANIRA_PROVIDER_CUSTOM;
+    any_engine.provider_id = k_npu;
+    const anira_ext_job_backend on_any_engine = job_backend(any_engine);
+    ASSERT_EQ(anira_job_options_set_ext(provider_only.get(), &on_any_engine.header), ANIRA_OK);
+    EXPECT_EQ(run_job(rig.h(), provider_only.get()).m_plan, variant0_npu);
+
+    // Both axes: the pair the job names, whatever is selected.
+    const Options both;
+    const anira_ext_job_variant second = job_variant(1);
+    ASSERT_EQ(anira_job_options_set_ext(both.get(), &second.header), ANIRA_OK);
+    ASSERT_EQ(anira_job_options_set_ext(both.get(), &on_npu.header), ANIRA_OK);
+    ran = run_job(rig.h(), both.get());
+    EXPECT_EQ(ran.m_factor, 64.0F);
+    EXPECT_EQ(ran.m_plan, variant1_npu);
+
+    // The JSON twin and the C++ value of a backend.
+    const Options parsed;
+    const std::string_view text = R"({"engine": "org.example.job_factors_b", "provider": "cpu"})";
+    const anira_ext_job_variant first_json = job_variant(1);
+    ASSERT_EQ(anira_job_options_set_ext(parsed.get(), &first_json.header), ANIRA_OK);
+    ASSERT_EQ(anira_job_options_set_ext_json(parsed.get(), "job_backend", text.data(), text.size()),
+              ANIRA_OK);
+    ran = run_job(rig.h(), parsed.get());
+    EXPECT_EQ(ran.m_factor, 8.0F);
+    EXPECT_EQ(ran.m_plan, variant1_other);
+    anira::JobOptionsHandle wrapped;
+    wrapped.ext(anira::ext::JobBackend{.engine = ANIRA_ENGINE_CUSTOM,
+                                       .provider = ANIRA_PROVIDER_CUSTOM,
+                                       .engine_id = k_engine,
+                                       .provider_id = k_npu});
+    EXPECT_EQ(run_job(rig.h(), wrapped.native()).m_plan, variant0_npu);
+
+    // The selection moved to variant 1 on k_npu: a job's variant keeps that backend, a job's
+    // backend that variant.
+    ASSERT_EQ(anira_handler_set_plan(rig.h(), static_cast<uint32_t>(variant1_npu)), ANIRA_OK);
+    const Options first;
+    const anira_ext_job_variant zero = job_variant(0);
+    ASSERT_EQ(anira_job_options_set_ext(first.get(), &zero.header), ANIRA_OK);
+    ran = run_job(rig.h(), first.get());
+    EXPECT_EQ(ran.m_factor, 32.0F) << "variant 0 on the selected k_npu";
+    EXPECT_EQ(ran.m_plan, variant0_npu);
+    const Options cpu;
+    const anira_ext_job_backend on_cpu = job_backend(candidate(k_engine));
+    ASSERT_EQ(anira_job_options_set_ext(cpu.get(), &on_cpu.header), ANIRA_OK);
+    ran = run_job(rig.h(), cpu.get());
+    EXPECT_EQ(ran.m_factor, 4.0F) << "the selected variant 1 on the CPU path";
+    EXPECT_EQ(ran.m_plan, variant1_cpu);
+    EXPECT_EQ(anira_handler_get_plan(rig.h()), static_cast<uint32_t>(variant1_npu));
+}
+
+// The acceptance of #358: a pair without a plan refuses the submit with ANIRA_ERROR_NOT_FOUND and
+// makes no ticket (nothing submitted, nothing counted, nothing written), recorded in rt_error;
+// a variant past the list and ANIRA_VARIANT_ANY are no plan's variant, an engine no plan runs no
+// plan's backend. The pair of the same two axes that has a plan runs.
+TEST(AbiJobSelection, APairWithoutAPlanIsRefusedAtSubmitWithNoTicket) {
+    const Rig rig;
+    ASSERT_EQ(rig.m_status, ANIRA_OK) << rig.m_message;
+    const auto refused = [&rig](const anira_job_options* options, const char* what) {
+        const anira_job_counts before = counts_of(rig.h());
+        const int calls = rig.m_engine.m_calls.load() + rig.m_other.m_calls.load();
+        const Ran ran = run_job(rig.h(), options);
+        EXPECT_EQ(ran.m_status, ANIRA_ERROR_NOT_FOUND) << what;
+        EXPECT_EQ(ran.m_ticket, ANIRA_TICKET_INVALID) << what;
+        EXPECT_EQ(anira_handler_rt_error(rig.h()), ANIRA_ERROR_NOT_FOUND) << what;
+        const anira_job_counts after = counts_of(rig.h());
+        EXPECT_EQ(after.submitted, before.submitted) << what;
+        EXPECT_EQ(after.refused, before.refused) << what << ": no back-pressure";
+        EXPECT_EQ(after.open, 0U) << what;
+        EXPECT_EQ(rig.m_engine.m_calls.load() + rig.m_other.m_calls.load(), calls) << what;
+    };
+
+    // k_other_engine runs variant 1 alone: the selected variant 0 has no plan on it.
+    const Options other;
+    const anira_ext_job_backend on_other = job_backend(candidate(k_other_engine));
+    ASSERT_EQ(anira_job_options_set_ext(other.get(), &on_other.header), ANIRA_OK);
+    refused(other.get(), "variant 0 on k_other_engine");
+
+    const Options past;
+    const anira_ext_job_variant third = job_variant(2);
+    ASSERT_EQ(anira_job_options_set_ext(past.get(), &third.header), ANIRA_OK);
+    refused(past.get(), "variant 2 of two");
+
+    const Options any;
+    const anira_ext_job_variant every = job_variant(ANIRA_VARIANT_ANY);
+    ASSERT_EQ(anira_job_options_set_ext(any.get(), &every.header), ANIRA_OK);
+    refused(any.get(), "ANIRA_VARIANT_ANY");
+
+    const Options elsewhere;
+    anira_backend_id onnxruntime = ANIRA_BACKEND_ID_INIT;
+    onnxruntime.engine = ANIRA_ENGINE_ONNXRUNTIME;
+    const anira_ext_job_backend on_onnxruntime = job_backend(onnxruntime);
+    ASSERT_EQ(anira_job_options_set_ext(elsewhere.get(), &on_onnxruntime.header), ANIRA_OK);
+    refused(elsewhere.get(), "an engine without a plan");
+
+    const Options parsed;
+    const std::string_view text = R"({"variant": 7})";
+    ASSERT_EQ(anira_job_options_set_ext_json(parsed.get(), "job_variant", text.data(), text.size()),
+              ANIRA_OK);
+    refused(parsed.get(), "variant 7, JSON");
+
+    // The same backend beside variant 1 is a pair with a plan.
+    const anira_ext_job_variant second = job_variant(1);
+    ASSERT_EQ(anira_job_options_set_ext(other.get(), &second.header), ANIRA_OK);
+    const Ran ran = run_job(rig.h(), other.get());
+    ASSERT_EQ(ran.m_status, ANIRA_OK);
+    EXPECT_EQ(ran.m_factor, 8.0F);
+    EXPECT_EQ(ran.m_plan, rig.plan_of(1, k_other_engine));
+    EXPECT_EQ(counts_of(rig.h()).submitted, 1U);
+}
+
+// A record of the two kinds that cannot be read refuses the submit with
+// ANIRA_ERROR_INVALID_ARGUMENT and no ticket: a job_variant that ends before its variant, a
+// job_backend that ends before the backend's engine and provider, a backend against the pair
+// rule. The records are borrowed and read at every submit, so a record mended between two submits
+// runs.
+TEST(AbiJobSelection, AChoiceThatCannotBeReadIsRefusedAtSubmit) {
+    const Rig rig;
+    ASSERT_EQ(rig.m_status, ANIRA_OK) << rig.m_message;
+    const Options options;
+    anira_ext_job_variant variant = job_variant(1);
+    variant.header.struct_size = sizeof(anira_ext_header);
+    ASSERT_EQ(anira_job_options_set_ext(options.get(), &variant.header), ANIRA_OK);
+    EXPECT_EQ(run_job(rig.h(), options.get()).m_status, ANIRA_ERROR_INVALID_ARGUMENT);
+    EXPECT_EQ(anira_handler_rt_error(rig.h()), ANIRA_ERROR_INVALID_ARGUMENT);
+    variant.header.struct_size = sizeof(anira_ext_job_variant);
+    EXPECT_EQ(run_job(rig.h(), options.get()).m_factor, 4.0F) << "mended between two submits";
+
+    const Options unpaired;
+    anira_backend_id custom_without_id = ANIRA_BACKEND_ID_INIT;
+    custom_without_id.engine = ANIRA_ENGINE_CUSTOM;
+    anira_ext_job_backend backend = job_backend(custom_without_id);
+    ASSERT_EQ(anira_job_options_set_ext(unpaired.get(), &backend.header), ANIRA_OK);
+    EXPECT_EQ(run_job(rig.h(), unpaired.get()).m_status, ANIRA_ERROR_INVALID_ARGUMENT);
+    backend.backend = candidate(k_engine, k_npu);
+    backend.header.struct_size = offsetof(anira_ext_job_backend, backend) + sizeof(uint32_t);
+    EXPECT_EQ(run_job(rig.h(), unpaired.get()).m_status, ANIRA_ERROR_INVALID_ARGUMENT)
+        << "a record that ends inside the backend's head";
+    backend.header.struct_size = sizeof(anira_ext_job_backend);
+    EXPECT_EQ(run_job(rig.h(), unpaired.get()).m_factor, 32.0F);
+    EXPECT_EQ(counts_of(rig.h()).submitted, 2U);
+}
+
+// The submit consumes the two kinds itself, so a job with them alone runs; any other extension on
+// its options is still consumed by nothing and fails the job at its start (the ticket handed out,
+// the job FAILED with ANIRA_ERROR_EXTENSION_UNCONSUMED), and so does a record of the two kinds at
+// a version this build does not register.
+TEST(AbiJobSelection, TheTwoKindsAreConsumedAndAnyOtherStillFailsTheJobAtItsStart) {
+    const Rig rig;
+    ASSERT_EQ(rig.m_status, ANIRA_OK) << rig.m_message;
+    const auto failed = [&rig](const anira_job_options* options, const char* what) {
+        const Ran ran = run_job(rig.h(), options);
+        ASSERT_EQ(ran.m_status, ANIRA_OK) << what << ": no refusal of the submit";
+        EXPECT_EQ(ran.m_ended, ANIRA_TICKET_FAILED) << what;
+        EXPECT_EQ(ran.m_factor, -1.0F) << what << ": no inference";
+    };
+    const Options consumed;
+    const anira_ext_job_variant second = job_variant(1);
+    ASSERT_EQ(anira_job_options_set_ext(consumed.get(), &second.header), ANIRA_OK);
+    EXPECT_EQ(run_job(rig.h(), consumed.get()).m_ended, ANIRA_TICKET_DONE);
+
+    const Options beside;
+    ASSERT_EQ(anira_job_options_set_ext(beside.get(), &second.header), ANIRA_OK);
+    anira_ext_entry entry = ANIRA_EXT_ENTRY_INIT;
+    entry.name = "forward";
+    ASSERT_EQ(anira_job_options_set_ext(beside.get(), &entry.header), ANIRA_OK);
+    failed(beside.get(), "an entry beside a job_variant");
+
+    const Options later;
+    anira_ext_job_variant version2 = job_variant(1);
+    version2.header.version = 2;
+    ASSERT_EQ(anira_job_options_set_ext(later.get(), &version2.header), ANIRA_OK);
+    failed(later.get(), "a job_variant of version 2");
+
+    const anira_job_counts counts = counts_of(rig.h());
+    EXPECT_EQ(counts.done, 1U);
+    EXPECT_EQ(counts.failed, 2U);
+}
+
+// One slot per kind across the two forms of a job's options: a set of a kind replaces the kind's
+// other form, whichever came first.
+TEST(AbiJobSelection, TheStructAndTheJsonFormOfAKindAreOneSlot) {
+    const Rig rig;
+    ASSERT_EQ(rig.m_status, ANIRA_OK) << rig.m_message;
+    const Options options;
+    const std::string_view text = R"({"variant": 1})";
+    ASSERT_EQ(
+        anira_job_options_set_ext_json(options.get(), "job_variant", text.data(), text.size()),
+        ANIRA_OK);
+    EXPECT_EQ(run_job(rig.h(), options.get()).m_factor, 4.0F);
+    const anira_ext_job_variant first = job_variant(0);
+    ASSERT_EQ(anira_job_options_set_ext(options.get(), &first.header), ANIRA_OK);
+    EXPECT_EQ(run_job(rig.h(), options.get()).m_factor, 2.0F) << "the struct replaced the JSON";
+    ASSERT_EQ(
+        anira_job_options_set_ext_json(options.get(), "job_variant", text.data(), text.size()),
+        ANIRA_OK);
+    EXPECT_EQ(run_job(rig.h(), options.get()).m_factor, 4.0F) << "the JSON replaced the struct";
+}
+
+// ============================================================================================
+// Concurrent submitters and the reader slots
+// ============================================================================================
+
+// The acceptance of #358: eight submitters at once, each with a choice of its own (both axes, one
+// of them, or none) while a ninth thread moves the selection between variant 0 and variant 1 on
+// the CPU path: every job ends DONE on the plan its choice resolves to against the selection of
+// its submit, which is one of the two the mover set. A submit that finds every reader slot or
+// every ticket held answers ANIRA_ERROR_CAPACITY and is submitted again. Under ThreadSanitizer the
+// reader slots' claims, the plan table's reads and the job records.
+TEST(AbiJobSelection, EightConcurrentSubmittersEachGetThePlanOfTheirOwnChoice) {
+    const Rig rig(/*parallel=*/2, /*max_tickets=*/64, /*threads=*/2);
+    ASSERT_EQ(rig.m_status, ANIRA_OK) << rig.m_message;
+    const int variant0_cpu = rig.plan_of(0, k_engine);
+    const int variant1_cpu = rig.plan_of(1, k_engine);
+    const int variant0_npu = rig.plan_of(0, k_engine, k_npu);
+    const int variant1_npu = rig.plan_of(1, k_engine, k_npu);
+    ASSERT_GE(variant1_cpu, 0);
+
+    // Per submitter: its options and the factors its jobs may run (two where the axis it leaves
+    // to the selection is the variant, which the mover flips).
+    struct Choice {
+        std::vector<float> m_factors;
+        std::vector<int> m_plans;
+    };
+    const anira_ext_job_variant first = job_variant(0);
+    const anira_ext_job_variant second = job_variant(1);
+    const anira_ext_job_backend on_npu = job_backend(candidate(k_engine, k_npu));
+    const anira_ext_job_backend on_cpu = job_backend(candidate(k_engine));
+    constexpr int k_submitters = 8;
+    std::array<Options, k_submitters> options;
+    std::array<Choice, k_submitters> choices;
+    for (int t = 0; t < k_submitters; ++t) {
+        anira_job_options* mine = options.at(static_cast<size_t>(t)).get();
+        Choice& choice = choices.at(static_cast<size_t>(t));
+        switch (t % 4) {
+            case 0:  // both axes: the pair, whatever the selection
+                ASSERT_EQ(anira_job_options_set_ext(mine, &(t < 4 ? first : second).header),
+                          ANIRA_OK);
+                ASSERT_EQ(anira_job_options_set_ext(mine, &on_npu.header), ANIRA_OK);
+                choice.m_factors = {t < 4 ? 32.0F : 64.0F};
+                choice.m_plans = {t < 4 ? variant0_npu : variant1_npu};
+                break;
+            case 1:  // a variant: on the selected backend, the CPU path
+                ASSERT_EQ(anira_job_options_set_ext(mine, &(t < 4 ? first : second).header),
+                          ANIRA_OK);
+                choice.m_factors = {t < 4 ? 2.0F : 4.0F};
+                choice.m_plans = {t < 4 ? variant0_cpu : variant1_cpu};
+                break;
+            case 2:  // a backend: the selected variant on it
+                ASSERT_EQ(anira_job_options_set_ext(mine, &(t < 4 ? on_npu : on_cpu).header),
+                          ANIRA_OK);
+                choice.m_factors =
+                    t < 4 ? std::vector<float>{32.0F, 64.0F} : std::vector<float>{2.0F, 4.0F};
+                choice.m_plans = t < 4 ? std::vector<int>{variant0_npu, variant1_npu}
+                                       : std::vector<int>{variant0_cpu, variant1_cpu};
+                break;
+            default:  // none: the selection
+                choice.m_factors = {2.0F, 4.0F};
+                choice.m_plans = {variant0_cpu, variant1_cpu};
+                break;
+        }
+    }
+
+    constexpr int k_jobs = 60;
+    std::atomic<bool> stop{false};
+    std::atomic<int> started{0};
+    std::atomic<int> done{0};
+    std::atomic<int> refused{0};
+    std::thread mover([&] {
+        uint32_t next = 0;
+        while (!stop.load()) {
+            const auto plan = static_cast<uint32_t>(next % 2 == 0 ? variant0_cpu : variant1_cpu);
+            const anira_status status = anira_handler_set_plan(rig.h(), plan);
+            EXPECT_TRUE(status == ANIRA_OK || status == ANIRA_ERROR_CONCURRENT_CALL) << status;
+            ++next;
+            std::this_thread::sleep_for(std::chrono::microseconds(50));
+        }
+    });
+    std::vector<std::thread> submitters;
+    submitters.reserve(k_submitters);
+    for (int t = 0; t < k_submitters; ++t) {
+        submitters.emplace_back([&, t] {
+            const anira_job_options* mine = options.at(static_cast<size_t>(t)).get();
+            const Choice& choice = choices.at(static_cast<size_t>(t));
+            std::vector<float> in(k_n, 1.0F);
+            std::vector<float> out(k_n);
+            const anira_tensor input = row(in.data(), k_n);
+            const anira_tensor output = row(out.data(), k_n);
+            started.fetch_add(1);
+            while (started.load() < k_submitters) { std::this_thread::yield(); }
+            for (int job = 0; job < k_jobs; ++job) {
+                std::ranges::fill(out, -1.0F);
+                anira_ticket ticket = ANIRA_TICKET_INVALID;
+                const anira_status status = anira_handler_submit(rig.h(),
+                                                                 &input,
+                                                                 1,
+                                                                 &output,
+                                                                 1,
+                                                                 mine,
+                                                                 -1.0,
+                                                                 nullptr,
+                                                                 &ticket);
+                if (status == ANIRA_ERROR_CAPACITY) {
+                    refused.fetch_add(1);
+                    --job;
+                    std::this_thread::yield();
+                    continue;
+                }
+                ASSERT_EQ(status, ANIRA_OK);
+                ASSERT_EQ(wait_ended(rig.h(), ticket), ANIRA_TICKET_DONE);
+                anira_ticket_info info = ANIRA_TICKET_INFO_INIT;
+                EXPECT_EQ(anira_handler_ticket_info(rig.h(), ticket, &info), ANIRA_OK);
+                const auto at = std::ranges::find(choice.m_plans, static_cast<int>(info.plan));
+                EXPECT_NE(at, choice.m_plans.end()) << "submitter " << t << ": plan " << info.plan;
+                if (at != choice.m_plans.end()) {
+                    const float factor =
+                        choice.m_factors.at(static_cast<size_t>(at - choice.m_plans.begin()));
+                    EXPECT_EQ(out[0], factor) << "submitter " << t << ": the plan's own output";
+                }
+                EXPECT_EQ(anira_handler_ticket_close(rig.h(), ticket), ANIRA_OK);
+                done.fetch_add(1);
+            }
+        });
+    }
+    for (std::thread& submitter : submitters) { submitter.join(); }
+    stop.store(true);
+    mover.join();
+    EXPECT_EQ(done.load(), k_submitters * k_jobs);
+    const anira_job_counts counts = counts_of(rig.h());
+    EXPECT_EQ(counts.submitted, static_cast<uint32_t>(k_submitters * k_jobs));
+    EXPECT_EQ(counts.done, static_cast<uint32_t>(k_submitters * k_jobs));
+    EXPECT_EQ(counts.refused, static_cast<uint32_t>(refused.load()));
+    EXPECT_EQ(counts.open, 0U);
+}
+
+namespace {
+
+/// `count` threads that each hold one of the submitters' reader slots of the plan table (a read
+/// lease, JobTable::with_plans) until the object is destroyed: what as many submits inside the
+/// handler at one instant hold.
+class HeldReaders {
+public:
+    HeldReaders(const anira::scheduler::JobTable& table, size_t count) {
+        m_holders.reserve(count);
+        for (size_t i = 0; i < count; ++i) {
+            m_holders.emplace_back([this, &table] {
+                const bool leased =
+                    table.with_plans([this](const anira::SessionElement::PlanTable& /*plans*/) {
+                        m_held.fetch_add(1);
+                        while (!m_release.load()) { std::this_thread::yield(); }
+                    });
+                if (!leased) { m_refused.fetch_add(1); }
+            });
+        }
+        while (m_held.load() + m_refused.load() < static_cast<int>(count)) {
+            std::this_thread::yield();
+        }
+        EXPECT_EQ(m_refused.load(), 0) << "a reader slot was free for every holder";
+    }
+    ~HeldReaders() {
+        m_release.store(true);
+        for (std::thread& holder : m_holders) { holder.join(); }
+    }
+    HeldReaders(const HeldReaders&) = delete;
+    HeldReaders& operator=(const HeldReaders&) = delete;
+    HeldReaders(HeldReaders&&) = delete;
+    HeldReaders& operator=(HeldReaders&&) = delete;
+
+private:
+    std::atomic<int> m_held{0};
+    std::atomic<int> m_refused{0};
+    std::atomic<bool> m_release{false};
+    std::vector<std::thread> m_holders;
+};
+
+}  // namespace
+
+// When all eight of the submitters' reader slots are held, a submit answers ANIRA_ERROR_CAPACITY,
+// counted as refused, not recorded, with no ticket; with one of them free it is accepted.
+// White-box: eight threads of the test hold the leases, as eight submits inside at once would.
+TEST(AbiJobSelection, AllEightReaderSlotsHeldAnswerCapacity) {
+    const Rig rig;
+    ASSERT_EQ(rig.m_status, ANIRA_OK) << rig.m_message;
+    const anira::scheduler::JobTable& table = rig.h()->m_jobs->session().jobs();
+    ASSERT_EQ(anira::scheduler::JobTable::k_plan_readers, 8U);
+    std::vector<float> in(k_n, 1.0F);
+    std::vector<float> out(k_n, -1.0F);
+    const anira_tensor input = row(in.data(), k_n);
+    const anira_tensor output = row(out.data(), k_n);
+    const Options options;
+    const anira_ext_job_variant second = job_variant(1);
+    ASSERT_EQ(anira_job_options_set_ext(options.get(), &second.header), ANIRA_OK);
+    anira_ticket ticket = 1;
+    {
+        const HeldReaders eight(table, anira::scheduler::JobTable::k_plan_readers);
+        EXPECT_EQ(anira_handler_submit(rig.h(),
+                                       &input,
+                                       1,
+                                       &output,
+                                       1,
+                                       options.get(),
+                                       -1.0,
+                                       nullptr,
+                                       &ticket),
+                  ANIRA_ERROR_CAPACITY);
+        EXPECT_EQ(ticket, ANIRA_TICKET_INVALID);
+        EXPECT_EQ(anira_handler_rt_error(rig.h()), ANIRA_OK) << "back-pressure is not recorded";
+    }
+    {
+        const HeldReaders seven(table, anira::scheduler::JobTable::k_plan_readers - 1);
+        ASSERT_EQ(anira_handler_submit(rig.h(),
+                                       &input,
+                                       1,
+                                       &output,
+                                       1,
+                                       options.get(),
+                                       -1.0,
+                                       nullptr,
+                                       &ticket),
+                  ANIRA_OK)
+            << "the eighth slot was free";
+    }
+    ASSERT_EQ(wait_ended(rig.h(), ticket), ANIRA_TICKET_DONE);
+    EXPECT_EQ(out[0], 4.0F);
+    const anira_job_counts counts = counts_of(rig.h());
+    EXPECT_EQ(counts.refused, 1U);
+    EXPECT_EQ(counts.submitted, 1U);
+}
+
+namespace {
+
+/// Submits with a choice in either form, and one whose pair has no plan, inside a nonblocking
+/// scope: under RealtimeSanitizer (the desktop-tests-rtsan leg) an allocation, a lock or a system
+/// call in the choice's read, its resolution or the refusal aborts the test (the wake of a
+/// sleeping inference thread is outside the scope for that call alone). The two tickets in
+/// `tickets`, one per output; the refused submit's status as the result.
+anira_status submit_choices(anira_handler* handler,
+                            const anira_tensor* in,
+                            const std::array<anira_tensor, 2>& outs,
+                            const anira_job_options* borrowed,
+                            const anira_job_options* parsed,
+                            const anira_job_options* without_plan,
+                            std::array<anira_ticket, 2>& tickets) ANIRA_NONBLOCKING {
+    anira_status status =
+        anira_handler_submit(handler, in, 1, &outs[0], 1, borrowed, -1.0, nullptr, &tickets[0]);
+    if (status != ANIRA_OK) { return ANIRA_ERROR_INTERNAL; }
+    status = anira_handler_submit(handler, in, 1, &outs[1], 1, parsed, -1.0, nullptr, &tickets[1]);
+    if (status != ANIRA_OK) { return ANIRA_ERROR_INTERNAL; }
+    anira_ticket none = ANIRA_TICKET_INVALID;
+    return anira_handler_submit(handler, in, 1, &outs[1], 1, without_plan, -1.0, nullptr, &none);
+}
+
+}  // namespace
+
+TEST(AbiJobSelection, ASubmitWithAChoiceRunsInsideANonblockingScope) {
+    const Rig rig;
+    ASSERT_EQ(rig.m_status, ANIRA_OK) << rig.m_message;
+    std::vector<float> in(k_n, 1.0F);
+    std::array<std::vector<float>, 2> outs{std::vector<float>(k_n), std::vector<float>(k_n)};
+    const anira_tensor input = row(in.data(), k_n);
+    const std::array<anira_tensor, 2> outputs{row(outs[0].data(), k_n), row(outs[1].data(), k_n)};
+    const Options borrowed;
+    const anira_ext_job_variant second = job_variant(1);
+    const anira_ext_job_backend on_npu = job_backend(candidate(k_engine, k_npu));
+    ASSERT_EQ(anira_job_options_set_ext(borrowed.get(), &second.header), ANIRA_OK);
+    ASSERT_EQ(anira_job_options_set_ext(borrowed.get(), &on_npu.header), ANIRA_OK);
+    const Options parsed;
+    const std::string_view text = R"({"engine": "org.example.job_factors", "provider": "cpu"})";
+    ASSERT_EQ(anira_job_options_set_ext_json(parsed.get(), "job_backend", text.data(), text.size()),
+              ANIRA_OK);
+    const Options without_plan;
+    const anira_ext_job_backend on_other = job_backend(candidate(k_other_engine));
+    ASSERT_EQ(anira_job_options_set_ext(without_plan.get(), &on_other.header), ANIRA_OK);
+    for (int round = 0; round < 20; ++round) {
+        std::array<anira_ticket, 2> tickets{};
+        EXPECT_EQ(submit_choices(rig.h(),
+                                 &input,
+                                 outputs,
+                                 borrowed.get(),
+                                 parsed.get(),
+                                 without_plan.get(),
+                                 tickets),
+                  ANIRA_ERROR_NOT_FOUND);
+        for (const anira_ticket ticket : tickets) {
+            EXPECT_EQ(wait_ended(rig.h(), ticket), ANIRA_TICKET_DONE);
+            EXPECT_EQ(anira_handler_ticket_close(rig.h(), ticket), ANIRA_OK);
+        }
+        EXPECT_EQ(outs[0][0], 64.0F) << "variant 1 on k_npu";
+        EXPECT_EQ(outs[1][0], 2.0F) << "the selected variant 0 on the CPU path";
+    }
 }

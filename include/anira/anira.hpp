@@ -122,6 +122,7 @@
 #include <anira/abi/status.h>
 #include <anira/abi/tensor.h>
 #include <anira/abi/thread.h>
+#include <anira/abi/ticket.h>
 #include <anira/abi/version.h>
 
 #include <algorithm>
@@ -295,6 +296,31 @@ struct ProviderOptions {
     std::vector<Set> sets;
 };
 
+/// The "job_variant" kind, on a job's options (JobOptionsHandle::ext): the variant the job runs
+/// on, whatever the handler's selection names (anira_ext_job_variant). The submit resolves the
+/// job's plan as InferenceHandler::set_variant resolves the selection's: the plan of the variant
+/// on the backend selected at the submit (on the one a JobBackend beside it names instead), and
+/// the selection does not move. A variant without a plan there refuses the submit with
+/// ANIRA_ERROR_NOT_FOUND, and no ticket is made.
+struct JobVariant {
+    uint32_t variant = 0;  ///< the variant's index in the inference stage's list
+};
+
+/// The "job_backend" kind, on a job's options (JobOptionsHandle::ext): the backend the job runs
+/// on, whatever the handler's selection names (anira_ext_job_backend). The submit resolves the
+/// job's plan as InferenceHandler::set_backend resolves the selection's: the first plan of the
+/// variant selected at the submit (of the one a JobVariant beside it names instead) on the engine
+/// and the provider, each exact or left open (ANIRA_ENGINE_NONE, ANIRA_PROVIDER_NONE: any), and
+/// the selection does not move. A backend without a plan for that variant refuses the submit
+/// with ANIRA_ERROR_NOT_FOUND, and no ticket is made. The fields of PlanQuery::Backend, what
+/// set_backend takes, with the ids kept with the value (JobOptionsHandle::ext keeps a copy).
+struct JobBackend {
+    EngineKind engine = ANIRA_ENGINE_NONE;    ///< ANIRA_ENGINE_CUSTOM with engine_id
+    Provider provider = ANIRA_PROVIDER_NONE;  ///< ANIRA_PROVIDER_CUSTOM with provider_id
+    std::string engine_id{};                  ///< a custom engine's id; empty for none
+    std::string provider_id{};                ///< a custom provider's name; empty for none
+};
+
 }  // namespace ext
 
 // NOLINTEND(readability-identifier-naming)
@@ -382,6 +408,33 @@ struct ExtTraits<ext::ProviderOptions> {
         }
         native.sets = native.m_sets.empty() ? nullptr : native.m_sets.data();
         native.num_sets = static_cast<uint32_t>(native.m_sets.size());
+        return native;
+    }
+};
+
+template <>
+struct ExtTraits<ext::JobVariant> {
+    using Native = anira_ext_job_variant;
+
+    static Native mint(const ext::JobVariant& value) {
+        Native native = ANIRA_EXT_JOB_VARIANT_INIT;
+        native.variant = value.variant;
+        return native;
+    }
+};
+
+template <>
+struct ExtTraits<ext::JobBackend> {
+    using Native = anira_ext_job_backend;
+
+    /// The record's ids point into `value`, which the caller keeps (KeptExt keeps both).
+    static Native mint(const ext::JobBackend& value) {
+        Native native = ANIRA_EXT_JOB_BACKEND_INIT;
+        native.backend.engine = static_cast<uint32_t>(value.engine);
+        native.backend.provider = static_cast<uint32_t>(value.provider);
+        native.backend.engine_id = value.engine_id.empty() ? nullptr : value.engine_id.c_str();
+        native.backend.provider_id =
+            value.provider_id.empty() ? nullptr : value.provider_id.c_str();
         return native;
     }
 };
