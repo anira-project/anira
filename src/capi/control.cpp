@@ -4188,6 +4188,20 @@ void set_job_windows(anira_plan_report& report, const anira::scheduler::JobForm&
     }
 }
 
+// The owner of an Async session Core::create_session made and registered: a JobSession, which
+// releases it once (JobSession::release). The owner is allocated behind the session, so a
+// std::bad_alloc there releases the session here: it would stay registered with its loads, and the
+// core with it, past the call that failed.
+std::unique_ptr<anira::capi::JobSession> own_job_session(
+    const std::shared_ptr<anira::SessionElement>& session) {
+    try {
+        return std::make_unique<anira::capi::JobSession>(session);
+    } catch (...) {
+        anira::Core::release_session(session);
+        throw;
+    }
+}
+
 // The form an Async handler's prepare record describes (PrepareRecord): the handler's, each Time
 // axis a job sets at its effective maximum (unbounded: ANIRA_DYNAMIC).
 anira::capi::Derived job_record_form(const anira::capi::Derived& form,
@@ -4292,7 +4306,7 @@ void prepare_async_handler(anira_handler& handler, const anira_contract& contrac
     // The session: no Hard stream, the handler's own loads (D26), over every variant's plans
     // within the contract's edge cost, of the handler's class of work.
     const auto make_session = [&handler, &bounds, &prepared, &form, work_class] {
-        return std::make_unique<anira::capi::JobSession>(
+        return own_job_session(
             anira::Core::create_session(&handler,
                                         *handler.m_pp,
                                         bounds,
@@ -5710,17 +5724,16 @@ size_t add_variant_async(anira_handler& handler, const anira_model_config& added
                              handler.m_variant_derived[variant],
                              RecordTemplate{.m_execution = ANIRA_EXECUTION_WORKER, .m_jobs = &form},
                              requests);
-        return std::make_unique<anira::capi::JobSession>(
-            anira::Core::create_session(&handler,
-                                        build.m_runner,
-                                        bounds,
-                                        handler.m_derived,
-                                        nullptr,
-                                        std::move(requests),
-                                        handler.m_context->m_config,
-                                        nullptr,
-                                        nullptr,
-                                        work_class));
+        return own_job_session(anira::Core::create_session(&handler,
+                                                           build.m_runner,
+                                                           bounds,
+                                                           handler.m_derived,
+                                                           nullptr,
+                                                           std::move(requests),
+                                                           handler.m_context->m_config,
+                                                           nullptr,
+                                                           nullptr,
+                                                           work_class));
     };
     build.m_jobs = make_session_within_edge_cost(handler,
                                                  variant,
