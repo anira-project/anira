@@ -385,7 +385,12 @@ typedef enum anira_role : int32_t {
 #else
 typedef enum anira_role {
 #endif
-    ANIRA_ROLE_STREAMED = 0,  /**< Has a Time axis consumed window-wise (inputs and outputs). */
+    /**
+     * Has a Time axis consumed window-wise (inputs and outputs): a Hard handler's stream of
+     * host blocks, through its ring; an Async job's whole stretch, cut into windows, each a
+     * view of the job's tensor (anira_handler_submit).
+     */
+    ANIRA_ROLE_STREAMED = 0,
     /**
      * One inference per job: the job's whole tensor is the model tensor, never cut (a frame, an
      * image, a token sequence, a whole clip), a per-job payload of the Async contract. With a

@@ -60,10 +60,27 @@ directory decides the binary (``test/CMakeLists.txt``).
   fails, and that a log record whose dispatch cannot allocate leaves no sink counted in flight. It
   is built on Linux and macOS, and not under ThreadSanitizer or LeakSanitizer, whose runtimes define
   these operators themselves (``test/CMakeLists.txt`` has the reasons).
+- The offline oracle (``test/abi/test_OfflineOracle.cpp`` over ``test/abi/offline_oracle.h``,
+  #347) is the M3 exit: the Streamed outputs of an Async job with a head trim of -1 on every
+  output and the tail flush on equal the output of a Hard twin of the same model (a worker
+  handler whose calls wait for every inference, so both run in the inference threads'
+  floating-point mode) advanced by that
+  handler's reported latency, bit for bit. ``AbiCompat.TheNonRealtimeOutputEqualsTheAsyncRender``
+  holds the same against the 2.x shim's ``set_non_realtime`` output, the Async twin built from the
+  shim's own model configuration, for the gain model on every gain plan, the steerable-nafx CNN
+  (an overlap, where the build has one of its engines) and two inputs and two outputs with
+  declared latencies. Expected values come from
+  the twin, never from literals. Its fixtures are the gain model, the small CNN (an overlap), the
+  stateful accumulator, the typed gain models (int16, int8, float16), and two custom-row models
+  (two inputs and two outputs with a declared latency; a time ratio of 1/2), at lengths on the
+  hop, off it and shorter than a hop. The bundled models run on every built-in engine the build
+  has (a build without one runs the custom-row cases alone), and each length renders two jobs of
+  different inputs, the second checked against the first for a stale output.
 - The exhaustive searches of ``test_scheduler`` (``test/scheduler/test_UnitProtocol.cpp``,
   ``test/scheduler/test_HardShares.cpp``, #342) reach every small state of the units' protocol of
   the two run lists (thread objects of each kind made and destroyed, Async jobs of both classes, a
-  session whose jobs run one at a time, and in two more worlds a Hard session's chunks beside them,
+  session whose jobs run one at a time, jobs of two windows that stay at their ring's head between
+  their picks (#346, in the Async world), and in two more worlds a Hard session's chunks beside them,
   pushed by its driver, on an instance or one at a time; picks, races of two and three picks
   through the pick seam, and inside a pick at each seam point a thread object made or destroyed, a
   Hard place, a job submitted or a chunk pushed, or another thread's pick and the end of what it
@@ -197,7 +214,8 @@ Three sanitizer presets gate the merge queue; each reproduces locally:
    alone; that function is ``ANIRA_NONBLOCKING``, so an inference hook runs in a real-time context
    on an inference thread too, and a promised phase stays checked there). Prepare refuses an
    unpromised phase the driver thread would run, so the phases that run unpromised are
-   ``before_inference`` and ``after_inference`` under worker execution, on an inference thread; on
+   ``before_inference`` and ``after_inference`` under worker execution, and under an Async contract
+   ``pre_process`` and ``post_process`` as well (a job's windows), each on an inference thread; on
    the driver thread every phase is checked. Everything else stays checked. The compile-time half is
    ``anira_abi_rt_contract`` (``test/abi/test_rt_contract.c``) under ``-Werror=function-effects``: a
    nonblocking body calls only ``ANIRA_NONBLOCKING`` entries, and a function converted to a

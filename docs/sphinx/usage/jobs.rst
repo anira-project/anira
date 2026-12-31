@@ -7,8 +7,9 @@ A handler prepared under an **Async** contract (:ref:`usage-async`) takes jobs i
 host blocks. A **job** is one ``submit``: one tensor per slot of each of the model config's lists,
 the inputs and the destinations of the outputs, which travel with the job. anira runs it on the
 inference threads and ends it; the host collects it by its **ticket** and closes the ticket once it
-is done with the job. In this pre-release a job is one inference over Buffer, Static and State
-tensors; a model with a Streamed tensor is refused at prepare (jobs cut into windows come later).
+is done with the job. A job of a model without a Streamed tensor is one inference over its Buffer,
+Static and State tensors; a job of a model with a Streamed tensor is a whole stretch of the
+stream, cut into windows (:ref:`usage-async-windows`).
 
 The C entries are ``anira/abi/ticket.h``'s (``anira_handler_submit`` and the ``anira_handler_ticket_*``
 accessors); in C++ they are members of ``anira::InferenceHandler`` and ``anira::Ticket``, with the
@@ -70,6 +71,12 @@ rank, every extent the spec's but a Time axis the job sets.
    * - Follower
      - A Buffer tensor that follows the anchor by a time ratio has the anchor's extent by that
        ratio, exactly; the extent its inference runs at must be a legal window of its own spec.
+   * - Streamed
+     - The whole stretch of the stream: an input never empty, an output its destination or the
+       empty tensor, each the anchor's extent by its time ratio, rounded up. anira cuts the job
+       into windows at the effective maximum, each a view of the job's memory, bound in place or
+       staged; the job options ``head_trim``, ``tail_flush`` and ``pad`` decide its ends
+       (:ref:`usage-async-windows`).
    * - Static input
      - The job's value, or the empty tensor, which takes the value the handler stores
        (``set_static_input``).
@@ -135,7 +142,8 @@ The host learns of an end in one of three ways:
   it is for is to wake a thread of the host's. ``on_end`` and its user data stay valid until the
   handler's next prepare or its destroy returns. On WebAssembly there is none
   (``ANIRA_ERROR_NOT_SUPPORTED``). A job that a prepare, a destroy or a removal of its variant
-  cancels while it is queued gets none (:ref:`usage-job-variants`).
+  cancels with no window in flight (queued, or a Streamed job between two of its windows) gets none
+  (:ref:`usage-job-variants`).
 
 A ``Ticket`` closes in its destructor, and never cancels or waits there. Closing a ticket whose
 job is still pending **detaches** the job: it runs on, and the handler closes its ticket once it
@@ -150,12 +158,13 @@ A Ticket of a dropped table, or of a destroyed handler, answers ``ANIRA_ERROR_TI
 holds nothing; a Ticket that ``submit`` handed out closes its job once (the handler's record of it
 carries a serial of the submit), so an old Ticket never closes a later job that took its slot.
 
-**Prepare and destroy.** A prepare of the handler, and its destroy, end every job outstanding: a
-queued one ``ANIRA_TICKET_CANCELLED`` (``ANIRA_ERROR_INVALID_STATE``) **without a wake**, a
-running one waited for (its wake runs before the call returns). The ticket table goes with them:
-every ``Ticket`` of it answers stale from then on, and the handler calls the releases of the jobs'
-tensors. Reap what you want before you prepare again, and stop waiting for the wakes of the jobs
-still queued: they get none.
+**Prepare and destroy.** A prepare of the handler, and its destroy, end every job outstanding: one
+with no window in flight (queued, or a Streamed job between two of its windows)
+``ANIRA_TICKET_CANCELLED`` (``ANIRA_ERROR_INVALID_STATE``) **without a wake**, one with a window
+in flight waited for (``CANCELLED`` too, its wake before the call returns). The ticket table goes
+with them: every ``Ticket`` of it answers stale from then on, and the handler calls the releases
+of the jobs' tensors. Reap what you want before you prepare again, and stop waiting for the wakes
+of the jobs you have seen none of: the others get none.
 
 **An extension nothing consumes** on a job's options (``JobOptionsHandle::ext``; every kind but the
 job's own variant and backend, :ref:`usage-job-plan`) fails the job, never the submit: ``submit``
@@ -187,7 +196,9 @@ one's declared state starts: ``ANIRA_JOB_STREAM_NEW``, the default, from zeros (
 state and the processor's ``reset`` start over too); ``ANIRA_JOB_STREAM_CONTINUE`` with the state
 the handler's stream's previous job left. The choice is taken when a job starts, so a job cancelled
 before it ran leaves the stream as it was, and the first job of a prepare continues nothing.
-Without declared state the option changes nothing.
+Without declared state the option changes nothing. In this pre-release the stream carries the
+declared state alone: a Streamed job's windows span its own stretch (zero history before its first
+element), so no window spans two jobs.
 
 .. code-block:: cpp
 
@@ -265,16 +276,22 @@ keeps running the selected plan.
 
 **Removing** takes a variant out and never waits for a backlog of its jobs:
 
-- Every **queued** job of the variant ends ``ANIRA_TICKET_CANCELLED`` with
-  ``ANIRA_ERROR_NOT_FOUND`` (``ticket.error()``: the variant was removed) and leaves the run list
-  at once, **without a wake**: ``on_end`` runs on an inference thread, and these jobs end on the
-  thread that removes, inside the host's own call, as at a prepare or a destroy. A job's first
-  cause stands: one the host had cancelled keeps its ``ANIRA_OK`` "cancelled", and one whose
-  extension nothing consumes ends ``ANIRA_TICKET_FAILED`` with its own error. Their tickets stay
-  open, listed by ``handler.ended()`` in submit order, until the host closes them: a host that
-  waits for a wake per job reaps the variant's jobs behind the removal's return.
-- A **running** job of the variant runs to its end (its wake runs as usual): the call waits for
-  those alone, one inference each, then gives the variant's models back.
+- Every job of the variant leaves the run list at once, and its windows that no inference thread
+  took are **cut**: a queued job's every window, a Streamed job's rest (:ref:`usage-async-windows`;
+  only its done prefix, ``anira_ticket_info.chunks_in_order``, is final: a window a thread took
+  but had not begun at the cut is skipped too). The job ends ``ANIRA_TICKET_CANCELLED`` with
+  ``ANIRA_ERROR_NOT_FOUND`` (``ticket.error()``: the variant was removed). A job's first cause
+  stands: one the host had cancelled keeps its ``ANIRA_OK`` "cancelled", and one with a failure of
+  its own (an extension nothing consumes, a window that failed) ends ``ANIRA_TICKET_FAILED`` with
+  its own error.
+- A job with **no window in flight** (queued, or a Streamed job between two windows) ends at once,
+  **without a wake**: ``on_end`` runs on an inference thread, and such a job ends on the thread
+  that removes, inside the host's own call, as at a prepare or a destroy. A job with **a window in
+  flight** ends behind the last of them, on its inference thread, its wake there; the call waits
+  for those windows alone, one inference each, then gives the variant's models back. So every wake
+  the removal causes comes before it returns. The tickets stay open, listed by ``handler.ended()``,
+  until the host closes them: a host that waits for a wake per job reaps the variant's jobs behind
+  the removal's return.
 - The **other** variants' jobs stay queued in their order and run, while the call waits too.
 - From the removal on, a job whose options choose the variant (``ext::JobVariant``,
   ``ext::JobBackend``, :ref:`usage-job-plan`) is refused at submit with ``ANIRA_ERROR_NOT_FOUND``
@@ -284,11 +301,11 @@ keeps running the selected plan.
 .. code-block:: cpp
 
     handler.set_variant(0);                 // the selection leaves variant 1
-    handler.remove_variant(1);              // its queued jobs end CANCELLED / NOT_FOUND now
-    handler.for_each_ended([](anira::Ticket& ticket) {   // reap them: no wake came
+    handler.remove_variant(1);              // its jobs end CANCELLED / NOT_FOUND by its return
+    handler.for_each_ended([](anira::Ticket& ticket) {   // reap them: a queued one had no wake
         anira_error error = ANIRA_ERROR_INIT;
         if (ticket.error(error) == ANIRA_OK && error.status == ANIRA_ERROR_NOT_FOUND) {
-            // the variant was removed while the job was queued
+            // the variant was removed before all the job's windows ran
         }
     });
 
@@ -301,6 +318,8 @@ Four hosts
 ----------
 
 An **offline render**: submit, wait, read. The destructor closes.
+``examples/minimal-inference/async-offline/`` is this host in full, its progress read from the
+ticket while it waits; ``async-image/`` is the same host over one image (:ref:`usage-processing-jobs`).
 
 .. code-block:: cpp
 
@@ -383,9 +402,9 @@ waits for, one wake each.
         if (ended.status() == ANIRA_TICKET_DONE) { /* hand the result to the UI */ }
     }));
 
-    // deactivate() or destroy(), on the main thread, with process() stopped: the jobs still queued
-    // end CANCELLED and get no wake, the running ones are waited for (their wakes come before the
-    // call returns), and every ticket is stale behind it. Stop waiting for the wakes first.
+    // deactivate() or destroy(), on the main thread, with process() stopped: the jobs with no
+    // window in flight end CANCELLED and get no wake, the others are waited for (their wakes come
+    // before the call returns), and every ticket is stale behind it. Stop waiting for wakes first.
     jobs_in_flight.store(0);
     handler.prepare(anira::Async{.max_tickets = 16});  // or the handler's destructor
 

@@ -1156,7 +1156,9 @@ struct JobOptions {
     /// and on_end_user_data. Real-time code (declare the function ANIRA_NONBLOCKING): the
     /// callback-safe entries alone, a control entry of the handler and the waits are refused from
     /// inside it. A job a prepare, a destroy or a removal of its variant (remove_variant) cancels
-    /// while it is queued gets no wake. nullptr, the default, is none; a function on WebAssembly
+    /// with no window in flight (queued, or a Streamed job between two of its windows) gets no
+    /// wake; one with a window in flight gets it behind the last of them, before that call
+    /// returns. nullptr, the default, is none; a function on WebAssembly
     /// makes the JobOptionsHandle throw Error{ANIRA_ERROR_NOT_SUPPORTED}. The function and what
     /// on_end_user_data points to stay valid until the handler's next prepare or its destroy
     /// returns.
@@ -3043,6 +3045,25 @@ public:
     /// the outputs.
     anira_status output_tensor(uint32_t slot, Tensor& out) const noexcept {
         return anira_processor_output_tensor(m_ctx, slot, &out);
+    }
+    /// anira_processor_input_view: fills out with the view of an input slot under an Async
+    /// contract, in pre_process: the part of the job's tensor the window reads (a Streamed slot's
+    /// window clipped to the job; a Buffer slot's whole tensor in a model without a Streamed
+    /// one), in the host's dtype, and `offset` with the index along the model end's Time axis its
+    /// first element answers (above 0 for a window that starts ahead of the job). The model end
+    /// is zeros outside it; the processor writes that part, converting where the dtypes differ.
+    /// @return ANIRA_OK; ANIRA_ERROR_INVALID_STATE for a slot without a view, another phase or a
+    /// Hard contract (recorded); ANIRA_ERROR_INVALID_ARGUMENT for a slot out of range; out is then
+    /// all-zero and `offset` 0.
+    anira_status input_view(uint32_t slot, Tensor& out, int64_t& offset) const noexcept {
+        return anira_processor_input_view(m_ctx, slot, &out, &offset);
+    }
+    /// anira_processor_output_view: fills out with the view of an output slot under an Async
+    /// contract, in post_process: the part of the job's destination the window writes, and
+    /// `offset` with the index along the model end's Time axis whose element its first element
+    /// receives. @return as input_view, against post_process.
+    anira_status output_view(uint32_t slot, Tensor& out, int64_t& offset) const noexcept {
+        return anira_processor_output_view(m_ctx, slot, &out, &offset);
     }
 
     const anira_processor_ctx* native() const noexcept { return m_ctx; }
@@ -5406,14 +5427,17 @@ public:
      * internal latency. Read get_plan() again: a selection of one of the variant's plans that
      * raced the call was moved to the first ready plan.
      *
-     * On an Async handler (prepared under an Async contract) every queued job of the variant
-     * ends ANIRA_TICKET_CANCELLED with ANIRA_ERROR_NOT_FOUND (Ticket::error: the variant was
-     * removed; a job's first cause stands: one the host had cancelled keeps its cancel, one whose
-     * extension nothing consumes ends FAILED) and leaves the run list without its on_end wake; its
-     * ticket stays open, listed by ended() and for_each_ended(), until it is closed. The call waits
-     * for the variant's running jobs alone, one inference each, never for its queued ones; the
-     * other variants' jobs keep their order and run, while the call waits too. A later job whose
-     * options choose the variant is refused at submit (ANIRA_ERROR_NOT_FOUND).
+     * On an Async handler (prepared under an Async contract) every job of the variant leaves the
+     * run list and its windows that no inference thread took are cut (a queued job's every one, a
+     * Streamed job's rest): it ends ANIRA_TICKET_CANCELLED with ANIRA_ERROR_NOT_FOUND
+     * (Ticket::error: the variant was removed; a job's first cause stands: one the host had
+     * cancelled keeps its cancel, one with a failure of its own ends FAILED), at once and without
+     * its on_end wake when no window of it is in flight, else behind the last of them, its wake on
+     * its inference thread; its ticket stays open, listed by ended() and for_each_ended(), until
+     * it is closed. The call waits for the variant's windows in flight alone, one inference each,
+     * never for a backlog; the other variants' jobs keep their order and run, while the call waits
+     * too. A later job whose options choose the variant is refused at submit
+     * (ANIRA_ERROR_NOT_FOUND).
      * @throws Error with the handler as it was: ANIRA_ERROR_NOT_FOUND for an index that names
      * no variant of the handler, or one that was removed; ANIRA_ERROR_INVALID_STATE for the
      * last variant the handler has, for the variant of the selected plan (select a plan of

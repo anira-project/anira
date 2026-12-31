@@ -101,14 +101,30 @@ _Avoid_: queue, producer
 
 **Job**:
 One piece of work a host hands an Async handler with `anira_handler_submit`: its input tensors and
-the destinations of its outputs, which travel with it. In this pre-release a job is one inference
-over Buffer, Static and State tensors (one chunk); anira binds a tensor in place or stages it.
+the destinations of its outputs, which travel with it. A job without a Streamed tensor is one
+inference over its Buffer, Static and State tensors; a job with one is a whole stretch of the stream, cut
+into windows. anira binds a tensor (a window of it) in place or stages it.
 _Avoid_: request, task, offline chunk
+
+**Window (of a job)**:
+One inference of a job with a Streamed tensor: the anchor's hop at its stream position, each
+Streamed tensor's hop plus its overlap by its time ratio, at the largest legal hop under the
+effective maximum (the last window at the next legal one at or above what is left). The windows of
+a job are one reference on its session's ring, each one pick of the run list (`JobTable::claim_windows`).
+The ABI counts them under an older name: `anira_ticket_info`'s `chunks`, `chunks_done` and
+`chunks_in_order` count a job's windows; inside anira they are windows (`JobRecord::m_window_count`).
+_Avoid_: chunk (a window runs on one chunk of the pool), block, frame
+
+**View**:
+The part of a job's tensor that one window moves, a descriptor of the host's memory: what the window
+reads of an input, what it writes of an output's destination. The engine binds it in place where it
+conforms; a processor reads it in `pre_process` and `post_process` (`anira_processor_input_view`).
+_Avoid_: slice, region
 
 **Chunk**:
 The work of one inference, the unit an inference thread takes off the run list and runs: a Hard
-stream's window of samples, or a job's inference, on one of the session's pool of chunk structs (its
-storage, its descriptors and its completion word).
+stream's window of samples, or a job's window (a job without a Streamed tensor has one), on one of
+the session's pool of chunk structs (its storage, its descriptors and its completion word).
 _Avoid_: block (the host's unit of a stream), job (a host's unit of Async work), task
 
 **Ticket**:

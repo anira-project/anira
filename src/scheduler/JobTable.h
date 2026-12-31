@@ -20,10 +20,11 @@
  *   QUEUED / RUNNING --close of a job that borrows nothing--> the same state, CLOSED set; its end
  *   frees the slot (a detached ticket)
  *   QUEUED / RUNNING --cancel--> the same state, CANCEL set (read when a thread starts the job)
- *   QUEUED --the control thread ends it, its reference off the ring (a prepare, a destroy, a
- *   removal of its variant: end_unstarted())--> ENDED (CANCELLED, or FAILED for a job its submit
- *   found failed, at a removal), or FREE, generation + 1, for a ticket the host closed while it
- *   was pending
+ *   QUEUED / RUNNING --the control thread cuts its windows left, its reference off the ring (a
+ *   prepare, a destroy, a removal of its variant: end_unclaimed()), with no window in flight-->
+ *   ENDED (CANCELLED, or FAILED for a job with a failure of its own, at a removal), or FREE,
+ *   generation + 1, for a ticket the host closed while it was pending; with a window in flight
+ *   the last of them ends it, as above
  *
  * The free slots are a stack (a tagged head: a slot's index and a count that every change bumps,
  * so a slot popped and pushed back between a reader's two looks fails its compare-and-swap).
@@ -50,8 +51,10 @@
  * of the two sees the other, all sequentially consistent, and no waiter takes another's post).
  * Behind the signal the job's on_end runs on the ending thread, an inference thread, with the
  * handler, the ticket and the status, from the pair its submit copied; a job a prepare, a destroy
- * or a removal of its variant cancels while queued is not woken (end_unstarted()): the control
- * thread that ends it runs no function of the host's.
+ * or a removal of its variant cancels with no window of it in flight (queued, or between two
+ * windows) is not woken (end_unclaimed()): the control thread that ends it runs no function of the
+ * host's. One with a window in flight ends behind the last of them, on its inference thread, and
+ * is woken there.
  *
  * The stream. A job takes its stream stamp when it starts (run(), stream_for()): a NEW job a new
  * stamp, which becomes the table's current one; a CONTINUE job the current one (a new one when
@@ -59,6 +62,36 @@
  * the submit order, so the stamps follow the run order. The stamp is the job's dispatch
  * generation: a stateful model's engine, its declared state and the processor start over at a
  * stamp that differs from the previous inference's (Core::call_engine, ProcessorRunner).
+ *
+ * Windows (the ViewChunker, #346, D1). A job of a model with a Streamed anchor is a complete
+ * stretch of its stream (D5: zero history before its first element, zeros past its end) cut into
+ * windows: every window but the last advances the anchor by the full hop, the last by the last hop
+ * (submit's plan, JobRecord::m_full_hop and m_last_hop), and each Streamed slot follows by its
+ * time ratio, its window its hop plus its overlap. Window k of an input reads the slot's stream
+ * from (k * hop - overlap) on; window k of an output writes the newest hop of its model end at
+ * stream position k * hop, which the job's destination holds from the output's head trim on. A
+ * window is a view of the job's tensor where it can be: the plan binds the slot in place, the
+ * tensor conforms, the window lies inside the job and starts on the plan's boundary (an output's:
+ * no overlap, its hop inside the destination); every other window is staged through the chunk's
+ * storage, the elements outside the job zeros. A job of one window (every job without a Streamed
+ * slot) is pushed as one reference and taken by one pick. A job of several is pushed as one
+ * reference flagged ChunkRef::k_several_windows that stays at its ring's head until a pick claims
+ * its last window (claim_windows: JobRecord::m_window_claims, generation << 32 | claimed, one
+ * compare-and-swap per claim), so each window is one pick of the run list, in order, up to
+ * `parallel` at once for a stateless model and one at a time, held, for a stateful one. The pick
+ * claims behind a second look at the ring's head (the reference it read is still the head's, so
+ * read whole: a ring's peek is proved only by a pop, or by that look), and a stale reference (its
+ * job ended, the slot reused) claims nothing: open_windows stores the new generation ahead of the
+ * new count (release), which the claim reads (acquire). Each window ends (ran, failed or skipped)
+ * into the job's count of ended windows (acquire-release); the window that ends the last one ends
+ * the job: DONE, FAILED (the first failure's error) or CANCELLED (a window skipped for a cancel or
+ * a quiesce or a removal of its variant, cut()). A pick that finds the job cancelled or failed
+ * claims every window left at once, each skipped. A quiesce (prepare, destroy) and a removal of
+ * the job's variant (anira_handler_remove_variant, the job's reference withdrawn off the ring with
+ * its session set aside) claim every window left of a job and skip them: a job with a window in
+ * flight ends with that window's run, on its inference thread, its on_end there; any other
+ * (queued, or started with no window in flight) ends at the quiesce or the removal, without one
+ * (end_unclaimed).
  */
 #include <anira/abi/enums.h>
 #include <anira/abi/export.h>
@@ -76,8 +109,10 @@
 #include <optional>
 #include <vector>
 
+#include "../capi/validate.h"
 #include "../utils/Backoff.h"
 #include "../utils/RcuReaderSlot.h"
+#include "Actor.h"
 #include "SessionElement.h"
 
 #if !defined(__EMSCRIPTEN__)
@@ -128,6 +163,27 @@ void copy_box(const anira_tensor& from,
               const int64_t* extents,
               size_t element_size) noexcept ANIRA_NONBLOCKING;
 
+/// Zeroes the box `extents` of a host tensor described in any of the three ways, from its first
+/// element on. No allocation.
+void zero_box(const anira_tensor& tensor,
+              const int64_t* extents,
+              size_t element_size) noexcept ANIRA_NONBLOCKING;
+
+/// The part of a host tensor whose index along `axis` lies in [begin, end) (0 <= begin <= end <=
+/// the axis's extent), as a descriptor of the same memory: the tensor's dtype, flags and planes,
+/// its strides written out (strides_of), the axis's extent end - begin and the byte offset moved
+/// to element `begin`. `axis` is not a planar tensor's axis 0 (the planes).
+anira_tensor slice(const anira_tensor& tensor,
+                   size_t axis,
+                   int64_t begin,
+                   int64_t end,
+                   size_t element_size) noexcept ANIRA_NONBLOCKING;
+
+/// Whether every part of a host tensor along `axis` (slice()) is one packed run of its memory: the
+/// tensor is packed and not planar, and every axis ahead of `axis` has one element (the Time axis
+/// outermost of those above 1: [1, T], an interleaved [T, C]).
+bool runs_along(const anira_tensor& tensor, size_t axis) noexcept ANIRA_NONBLOCKING;
+
 }  // namespace job_tensor
 
 /// How a job carries one slot's tensor into the chunk that runs it (decided at submit).
@@ -170,6 +226,13 @@ struct JobSlot {
     int64_t m_ratio_den = 1;
     /// An output whose extent on this axis the model decides (ANIRA_DATA_DEPENDENT).
     std::optional<size_t> m_data_dependent_axis;
+    /// A Streamed slot (m_role ANIRA_ROLE_STREAMED, #346): the elements of its window ahead of
+    /// its hop (an input's receptive field, an output's older positions), and an output's own
+    /// latency in its elements (the spec's: the head trim of -1). m_window_min and m_window_max
+    /// are then the smallest and the largest window a job's windows run, its hop at the anchor's
+    /// smallest and largest legal hop plus the overlap (ANIRA_UNBOUNDED for none).
+    int64_t m_overlap = 0;
+    int64_t m_latency = 0;
     /// The chunk's buffer of the slot: the extents (the Time axis at the effective maximum), or
     /// empty for a slot without storage (an unbounded Time axis, a data-dependent output, a State
     /// slot, a Buffer input under the edge cost ANIRA_EDGE_ZERO_COPY, which no job can stage).
@@ -181,6 +244,23 @@ struct JobSlot {
     bool unbounded() const noexcept {
         return m_time_axis.has_value() && m_window_max == ANIRA_UNBOUNDED;
     }
+    /// Whether the slot is a Streamed one, cut into windows.
+    bool streamed() const noexcept { return m_role == ANIRA_ROLE_STREAMED; }
+    /// The slot's elements at the anchor's stream position `anchor` (a multiple of m_ratio_den:
+    /// every legal anchor hop is one, JobForm).
+    int64_t at_anchor(int64_t anchor) const noexcept {
+        return (anchor / m_ratio_den) * m_ratio_num;
+    }
+    /// The slot's elements in `anchor` elements of the anchor by its time ratio, rounded up (one
+    /// per hop the anchor starts, for a ratio of 1/hop); -1 past int64.
+    int64_t at_anchor_rounded_up(int64_t anchor) const noexcept ANIRA_NONBLOCKING {
+        return capi::ceil_scaled(anchor, m_ratio_num, m_ratio_den);
+    }
+    /// The anchor elements `elements` of the slot take (the ratio's inverse), rounded up; -1 past
+    /// int64.
+    int64_t anchor_elements(int64_t elements) const noexcept ANIRA_NONBLOCKING {
+        return capi::ceil_scaled(elements, m_ratio_den, m_ratio_num);
+    }
 };
 
 /// What the jobs of an Async session are, fixed at prepare.
@@ -188,8 +268,22 @@ struct JobForm {
     std::vector<JobSlot> m_inputs;
     std::vector<JobSlot> m_outputs;
     /// The anchor: an input whose Time axis the job sets, which the tensors that follow it are
-    /// measured by. None for a model without one (an image model).
+    /// measured by. None for a model without one (an image model). A Streamed anchor may be an
+    /// output (a generator: m_anchor_is_input false), whose destination's extent is the job's.
     std::optional<size_t> m_anchor;
+    bool m_anchor_is_input = true;
+    /// A Streamed anchor (#346): every job is a stretch of the stream, cut into windows of the
+    /// legal anchor hops m_hops (the model's, Derived::m_anchor_hops, capped by the effective
+    /// maximum: m_hops.m_last INT64_MAX for none, a pass-through: one window per job). A fixed
+    /// window has one legal hop (m_hops.m_step 0).
+    bool m_streamed = false;
+    anira::capi::AnchorHops m_hops;
+    /// The processor fills pre_process (post_process): it moves the bytes of every input (output)
+    /// slot with a view (a Streamed slot, a Buffer slot of a model without a Streamed one) from
+    /// its view to its model end itself, so none of them binds in place, and its view may carry
+    /// another dtype than the spec's, which the processor converts (anira never converts).
+    bool m_processor_moves_inputs = false;
+    bool m_processor_moves_outputs = false;
     /// The contract's edge cost (anira_contract_set_edge_cost): ANIRA_EDGE_ZERO_COPY refuses a
     /// tensor that would be staged.
     anira_edge_class m_edge_cost = ANIRA_EDGE_UNKNOWN;
@@ -203,6 +297,27 @@ struct JobForm {
     /// input of a job is bound in place (the host's memory is never handed to it), every one is
     /// staged.
     bool m_stage_inputs = false;
+
+    /// Whether a slot of a side has a view, the host end a processor's pre_process (an input) or
+    /// post_process (an output) reads through anira_processor_input_view (_output_view): a
+    /// Streamed slot, and a Buffer slot of a model without a Streamed anchor. A Static slot, and
+    /// a Buffer slot beside a Streamed anchor, are anira's (materialised into every window,
+    /// captured from the job's last one).
+    bool has_view(const JobSlot& slot) const noexcept { return viewed(slot.m_role, m_streamed); }
+    /// Whether a slot of `role` has a view in a model with (`streamed`) or without a Streamed
+    /// anchor: has_view()'s rule, for a prepare that has no form yet.
+    static bool viewed(anira_role role, bool streamed) noexcept {
+        return role == ANIRA_ROLE_STREAMED || (role == ANIRA_ROLE_BUFFER && !streamed);
+    }
+    /// Whether slot `i` of a side (the inputs where `input`) is the anchor.
+    bool is_anchor(bool input, size_t i) const noexcept {
+        return m_anchor.has_value() && *m_anchor == i && m_anchor_is_input == input;
+    }
+    /// The anchor's slot.
+    const JobSlot& anchor_slot() const noexcept {
+        const size_t anchor = m_anchor.value_or(0);
+        return m_anchor_is_input ? m_inputs[anchor] : m_outputs[anchor];
+    }
 };
 
 /// The state of a ticket slot (the low bits of its word).
@@ -225,6 +340,7 @@ enum class JobError : uint32_t {
     Capacity,             ///< a data-dependent output past its destination's capacity
     ExtensionUnconsumed,  ///< an extension of the job's options that nothing consumes
     NoPlan,               ///< the job's plan has no prepared handle (anira's own bug)
+    Unstaged,             ///< a window anira could not stage: past its storage (anira's own bug)
 };
 
 /**
@@ -250,6 +366,16 @@ struct JobRecord {
     /// extents the job's destinations hold.
     std::unique_ptr<int64_t[]> m_input_run;   // NOLINT(modernize-avoid-c-arrays)
     std::unique_ptr<int64_t[]> m_output_run;  // NOLINT(modernize-avoid-c-arrays)
+    /// A job of a Streamed anchor (JobForm::m_streamed): the anchor's extent in the job (an
+    /// input's, or a generator's destination's), the stream's (that extent and the tail flush:
+    /// a destination's elements past it are zeros), the anchor hop of every window but the last
+    /// and the last one's, and per output the head trim in effect (a Streamed output's, its
+    /// latency for -1; 0 for every other one).
+    int64_t m_anchor_extent = 0;
+    int64_t m_stream_extent = 0;
+    int64_t m_full_hop = 0;
+    int64_t m_last_hop = 0;
+    std::unique_ptr<int64_t[]> m_trim;  // NOLINT(modernize-avoid-c-arrays)
     /// The plan the submit stamped (its dense index and its slot, on which the job counts from
     /// the stamp until its run gives it back: SessionElement::PlanSlot::retain_chunk) and the
     /// model whose instance its inference claims (null: the session's own executor).
@@ -274,7 +400,21 @@ struct JobRecord {
     std::atomic<void*> m_user_data{nullptr};
     std::atomic<uint32_t> m_status{ANIRA_TICKET_PENDING};
     std::atomic<uint32_t> m_plan_index{0};
-    std::atomic<uint32_t> m_chunks_done{0};
+    std::atomic<uint32_t> m_windows_done{0};
+    /// The job's windows (the file's comment): how many (1 without a Streamed anchor, written
+    /// by the submitter, read by a pick of a reference that may be stale: an atomic), the
+    /// claimed ones beside the generation they belong to (generation << 32 | claimed), the ended
+    /// ones (ran, failed or skipped; the one that ends the last ends the job) and the smallest
+    /// that did not complete (failed or skipped; UINT32_MAX for none), which bounds the done
+    /// prefix (anira_ticket_info.chunks_in_order).
+    std::atomic<uint32_t> m_window_count{1};
+    std::atomic<uint64_t> m_window_claims{0};
+    std::atomic<uint32_t> m_windows_ended{0};
+    std::atomic<uint32_t> m_first_gap{UINT32_MAX};
+    /// A window was skipped for a cancel or a quiesce: the job ends CANCELLED unless one failed.
+    std::atomic<bool> m_cut{false};
+    /// The job's stream stamp (stream_for()), taken by the first of its windows to run; 0 before.
+    std::atomic<uint64_t> m_stream_stamp{0};
     std::atomic<uint32_t> m_input_copies{0};
     std::atomic<uint32_t> m_output_copies{0};
     std::atomic<double> m_submit_ms{-1.0};
@@ -398,58 +538,103 @@ public:
     /// (one system call per waiter asleep) and the host's on_end.
     void end(uint32_t slot, anira_ticket_status status) noexcept ANIRA_NONBLOCKING;
 
+    // ---- windows (#346, the file's comment) -----------------------------------------------------
+
+    /// The windows of a claimed slot's job: `count`, 1 or more (submit, ahead of publish(); the
+    /// generation the slot's word holds). A job of more than one is pushed flagged
+    /// ChunkRef::k_several_windows.
+    void open_windows(uint32_t slot, uint32_t count) noexcept ANIRA_NONBLOCKING;
+
     /**
-     * @brief Runs the job of `slot` and `generation` that a pick took, on `chunk`: the inference
-     * thread's whole part of a job
+     * @brief The pick's claim of the next window of the job of `slot` and `generation`, which it
+     * runs on `chunk` (a chunk of the session's pool it claimed)
      *
-     * Moves the job QUEUED to RUNNING (start(); a job the host cancelled before ends CANCELLED
-     * here, without an inference, as does one whose submit found it failed). Then the chunk takes
-     * the job's plan (the stamp of its submit, whose count on the plan slot the chunk carries from
-     * here), its ticket and its stream stamp (stream_for(): a NEW job's starts a stateful model's
-     * engine and declared state over, and a session whose jobs run one at a time resets its
-     * processor, ProcessorRunner::begin_job; a CONTINUE job's carries them); every
-     * slot's descriptor is the job's memory (in place), the chunk's storage (a staged tensor,
-     * copied in for an input; a discarded output; a Static input from the handler's store) or the
-     * job's destination (a data-dependent output). The inference runs (Core::run_inference) on
-     * `executor`; behind it every input is released, a staged output is copied back (trimmed to
-     * its destination under ANIRA_PAD_ZEROS) and every output's extent recorded, and the job
-     * ends DONE, or FAILED with what failed. No allocation, no lock (the store of a Static input
-     * excepted: StoreClaim).
+     * One window, the next one in order; every window left where the job is cancelled or failed
+     * (each skipped by its run). Nothing when no window is left or the slot holds another job (a
+     * stale reference). Ahead of its compare-and-swap the claim marks `chunk` with the ticket and
+     * the window (ThreadSafeStruct::m_job_window), so that a reader of the done prefix that sees
+     * the claim sees the mark. Lock-free, no allocation.
+     */
+    WindowClaim claim_windows(uint32_t slot,
+                              uint32_t generation,
+                              SessionElement::ThreadSafeStruct& chunk) noexcept ANIRA_NONBLOCKING;
+
+    /**
+     * @brief Runs windows of the job of `slot` and `generation` that a pick took, on `chunk`:
+     * the inference thread's part of a job (every window of a job of one)
      *
-     * @return The plan slot the job counts on (its submit's retain_chunk), null for none: the
+     * The first window of the job to run moves it QUEUED to RUNNING (a job the host cancelled
+     * before, or one whose submit found it failed, is skipped). The window `window` runs, or, for
+     * more than one claimed (`windows`: the pick cut a cancelled or failed job), every one of them
+     * is skipped. A run takes its own count on the job's plan slot (retain_chunk; the job's own
+     * count, its submit's, keeps the slot until the job ends), the chunk takes the job's plan,
+     * its ticket and its stream stamp (stream_for(), taken by the job's first window: a NEW job's
+     * starts a stateful model's engine and declared state over, and a session whose jobs run one
+     * at a time resets its processor, ProcessorRunner::begin_job; a CONTINUE job's carries them).
+     * Every slot's descriptor is the window's view of the job's memory (in place), the chunk's
+     * storage (staged, the elements outside the job zeros; a discarded output; a Static input from
+     * the handler's store) or the job's destination (a data-dependent output). pre_process (the
+     * processor's, or the default body, which stages the views), the inference
+     * (Core::run_inference) on `executor` and post_process (likewise) run; the job's last window
+     * captures its Static outputs (and a Buffer output beside a Streamed anchor). The window that
+     * ends the job's last one ends it: inputs released, every output's extent recorded, a
+     * destination's tail that no window wrote zeroed, the job's count on its plan slot given back,
+     * then DONE, FAILED with the first failure, or CANCELLED. No allocation, no lock (the store of
+     * a Static input excepted: StoreClaim).
+     *
+     * @return The plan slot of the run's own count, null for none (a stale reference): the
      * caller gives the count back (release_chunk) once it gave the model's instance back, as a
      * Hard chunk's taker does, since the slot keeps the model loaded.
      */
     [[nodiscard]] SessionElement::PlanSlot* run(SessionElement& session,
                                                 uint32_t slot,
                                                 uint32_t generation,
+                                                uint32_t window,
+                                                uint32_t windows,
                                                 SessionElement::ThreadSafeStruct& chunk,
                                                 uint32_t executor,
                                                 engine::StopSignal stop) noexcept;
 
     /**
-     * @brief Ends a queued job nobody started, on the control thread that took its reference off
-     * the session's ring
+     * @brief Ends what no pick claimed of a job whose reference the control thread took off the
+     * session's ring: every window left is claimed and skipped
      *
      * By a quiesce (a prepare or a destroy of the handler, `why` Quiesced:
-     * ANIRA_ERROR_INVALID_STATE; its ticket goes stale with that call) or by a removal of its
-     * variant (`why` Removed: ANIRA_ERROR_NOT_FOUND; its ticket stays open, ended, until the host
-     * closes it, so the job's first cause stands: a job the host cancelled keeps the host's
-     * ANIRA_OK, and one its submit found failed, an extension nothing consumes, ends FAILED with
-     * its own error, as the job's start would have ended each). CANCELLED with the cause's reason
-     * otherwise. Its count on its plan slot given back, the end signalled to the
-     * waiters (end_record()), without its on_end: the control thread runs no function of the
-     * host's, and the call that cancels the job is the host's own. Nothing for a job of another
-     * generation, or one not queued.
+     * ANIRA_ERROR_INVALID_STATE; its ticket goes stale with that call, so a job none of whose
+     * windows was taken takes the quiesce's reason, and one with windows taken keeps a window's
+     * failure) or by a removal of the job's variant (`why` Removed: ANIRA_ERROR_NOT_FOUND; its
+     * ticket stays open, ended, until the host closes it, so the job's first cause stands, as its
+     * own runs would have ended it: a job the host cancelled ends CANCELLED with the host's
+     * ANIRA_OK, one with a failure, its submit's (an extension nothing consumes) or a window's,
+     * FAILED with its own error). A job none of whose windows is in flight (none taken, or every
+     * one taken already ended: a job of several windows between two) ends here, CANCELLED, its
+     * count on its plan slot given back, the end signalled to the waiters, without its on_end: the
+     * control thread runs no function of the host's, and the call that cancels the job is the
+     * host's own. A job with a window in flight ends with the last of them, on its inference
+     * thread, its on_end there. Nothing for a job of another generation, or one whose every window
+     * a pick claimed. Only for a job whose reference the caller took off the ring: a job of one
+     * window claims nothing in its record (its pick pops its reference at once), so it reads as
+     * unclaimed while it runs, and a running one must never come here.
      */
-    void end_unstarted(uint32_t slot, uint32_t generation, JobError why) noexcept ANIRA_NONBLOCKING;
+    void end_unclaimed(uint32_t slot, uint32_t generation, JobError why) noexcept ANIRA_NONBLOCKING;
 
-    /// The plan slot a queued job counts on (its submit's stamp), read by the control thread that
-    /// holds the session's ring (a withdrawal of the jobs of removed plans: the session is off its
-    /// run list, so no thread starts the job meanwhile); null when `slot` holds no queued job of
-    /// `generation`.
-    SessionElement::PlanSlot* queued_plan(uint32_t slot,
-                                          uint32_t generation) const noexcept ANIRA_NONBLOCKING;
+    /// The plan slot a pending job counts on (its submit's stamp), queued or running (a job of
+    /// several windows partly claimed), read by the control thread that holds the session's ring (a
+    /// withdrawal of the jobs of removed plans: the session is off its run list, so no pick claims
+    /// a window meanwhile); null when `slot` holds no pending job of `generation`.
+    SessionElement::PlanSlot* pending_plan(uint32_t slot,
+                                           uint32_t generation) const noexcept ANIRA_NONBLOCKING;
+
+    /// Whether the job of `slot` and `generation` has a window no pick claimed yet (sequentially
+    /// consistent, as the claims): false for a job whose last window a pick claimed (and pops) and
+    /// for a stale reference. The run list's look at a head of several windows (head_may_start).
+    bool windows_left(uint32_t slot, uint32_t generation) const noexcept ANIRA_NONBLOCKING;
+
+    /// The done prefix of an open job (anira_ticket_info.chunks_in_order): every window below it
+    /// ran. `pool` is the session's chunks, read for the windows claimed and not ended.
+    uint32_t windows_in_order(uint32_t slot,
+                              const std::vector<std::shared_ptr<SessionElement::ThreadSafeStruct>>&
+                                  pool) const noexcept ANIRA_NONBLOCKING;
 
     // ---- the host's entries -------------------------------------------------------------------
 
@@ -635,6 +820,34 @@ private:
     /// Bumps the count of ends and posts the semaphore of every waiter's place marked asleep,
     /// outside RealtimeSanitizer's scope for those posts (a system call per waiter asleep).
     void signal_end() noexcept ANIRA_NONBLOCKING;
+
+    /// What the first look of a window's run finds (run()).
+    enum class Begin : uint8_t {
+        Run,   ///< the job runs (QUEUED moved to RUNNING by the job's first window to run)
+        Skip,  ///< the job was cancelled or failed: the window ends without an inference
+        Gone,  ///< no pending job of that generation (anira's own bug)
+    };
+    Begin begin_window(uint32_t slot, uint32_t generation) noexcept ANIRA_NONBLOCKING;
+    /// Counts `count` windows of `slot`'s job ended (acquire-release: every window's writes
+    /// happen before the end); whether this call ended the job's last one.
+    bool windows_ended(uint32_t slot, uint32_t count) noexcept ANIRA_NONBLOCKING;
+    /// Marks the windows from `first` on that did not complete (failed or skipped): the done
+    /// prefix ends at the smallest.
+    void mark_gap(JobRecord& record, uint32_t first) noexcept ANIRA_NONBLOCKING;
+    /// The end of a job whose last window ended: every input released, every output's extent
+    /// recorded, a Streamed destination's tail past what the windows wrote zeroed, the job's
+    /// count on its plan slot given back, then the end with its status (FAILED for a failure,
+    /// CANCELLED for a skipped window, else DONE); its on_end runs where `wake` (an inference
+    /// thread), not for a quiesce.
+    void end_job(uint32_t slot, bool wake) noexcept;
+    /// One window of a job that began runs on `chunk` (run()): whether it completed.
+    bool run_window(SessionElement& session,
+                    uint32_t slot,
+                    uint32_t generation,
+                    uint32_t window,
+                    SessionElement::ThreadSafeStruct& chunk,
+                    uint32_t executor,
+                    engine::StopSignal stop) noexcept;
 
     /// The most threads that sleep on the end signal at once (wait_for_end()); a waiter beyond
     /// them polls.

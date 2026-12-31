@@ -32,6 +32,8 @@
 #include <variant>
 #include <vector>
 
+#include "../scheduler/JobTable.h"
+#include "../scheduler/JobView.h"
 #include "../scheduler/SessionElement.h"
 #include "../scheduler/TensorRun.h"
 #include "../utils/Logger.h"
@@ -241,7 +243,11 @@ anira_status ctx_ring(const anira_processor_ctx* ctx,
     const auto ring_phase =
         static_cast<uint32_t>(input ? ANIRA_PHASE_PRE_PROCESS : ANIRA_PHASE_POST_PROCESS);
     const auto* stream = std::get_if<anira::capi::StreamPort>(port);
-    anira_ring* ring = ctx->phase == ring_phase && stream != nullptr ? &stream->m_ring : nullptr;
+    // An Async job's window has views, never a ring (its frame names them).
+    const ProcessorFrame& frame = *frame_of(ctx);
+    const bool views = (input ? frame.m_input_views : frame.m_output_views) != nullptr;
+    anira_ring* ring =
+        ctx->phase == ring_phase && stream != nullptr && !views ? &stream->m_ring : nullptr;
     if (ring == nullptr) { return no_such(ctx, slot, "ring", entry); }
     *out = ring;
     return ANIRA_OK;
@@ -273,6 +279,90 @@ anira_status ctx_tensor(const anira_processor_ctx* ctx,
     }
     *out = (*tensors)[slot];
     return ANIRA_OK;
+}
+
+// The view of a slot (#346): the part of an Async job's tensor that the window moves, in the one
+// phase that moves its side (pre_process the inputs', post_process the outputs'). A slot without a
+// view (a Static, State, a Buffer one beside a Streamed anchor), any other phase and a Hard chunk,
+// whose host ends are rings, have none to hand out.
+anira_status ctx_view(const anira_processor_ctx* ctx,
+                      bool input,
+                      uint32_t slot,
+                      anira_tensor* out,
+                      int64_t* offset,
+                      const char* entry) noexcept ANIRA_NONBLOCKING {
+    if (out != nullptr) { std::memset(out, 0, sizeof(*out)); }
+    if (offset != nullptr) { *offset = 0; }
+    const Port* port = ctx_slot(ctx, input, slot, out == nullptr, entry);
+    if (port == nullptr) { return ANIRA_ERROR_INVALID_ARGUMENT; }
+    const ProcessorFrame& frame = *frame_of(ctx);
+    const std::vector<anira::scheduler::JobView>* views =
+        input ? frame.m_input_views : frame.m_output_views;
+    if (views == nullptr || slot >= views->size() || !(*views)[slot].m_present) {
+        return no_such(ctx, slot, "view", entry);
+    }
+    const anira::scheduler::JobView& view = (*views)[slot];
+    *out = view.m_tensor;
+    if (offset != nullptr) { *offset = view.m_offset; }
+    return ANIRA_OK;
+}
+
+// The part of a model end that a view answers: along the view's Time axis from its offset for the
+// view's extent there, or the whole model end for a view without one.
+anira_tensor model_part(const anira_tensor& model_end,
+                        const anira::scheduler::JobView& view) noexcept ANIRA_NONBLOCKING {
+    if (!view.m_axis.has_value()) { return model_end; }
+    const size_t axis = *view.m_axis;
+    return anira::scheduler::job_tensor::slice(model_end,
+                                               axis,
+                                               view.m_offset,
+                                               view.m_offset + view.m_tensor.shape[axis],
+                                               anira::tensor_run::dtype_size(model_end.dtype));
+}
+
+// The default bodies of an Async job's window (#346): every view that is not the model end
+// itself is copied into its model end (an input, `input`) or out of it (an output), in the
+// view's place along its Time axis. A view of another dtype than its model end's (the host's,
+// which a processor that fills the phase converts) is left untouched, ANIRA_ERROR_CONFIG: nothing
+// converts. No allocation, no lock.
+anira_status move_views(const anira_processor_ctx* ctx,
+                        const ProcessorFrame& frame,
+                        bool input) noexcept ANIRA_NONBLOCKING {
+    const std::vector<anira::scheduler::JobView>& views =
+        input ? *frame.m_input_views : *frame.m_output_views;
+    anira_status status = ANIRA_OK;
+    for (uint32_t slot = 0; slot < views.size(); ++slot) {
+        const anira::scheduler::JobView& view = views[slot];
+        if (!view.m_present || view.m_in_place ||
+            anira::scheduler::job_tensor::is_empty(view.m_tensor)) {
+            continue;
+        }
+        anira_tensor model_end;
+        const anira_status exposed = input ? anira_processor_input_tensor(ctx, slot, &model_end)
+                                           : anira_processor_output_tensor(ctx, slot, &model_end);
+        if (exposed != ANIRA_OK) {
+            status = exposed;
+            continue;
+        }
+        if (view.m_tensor.dtype != model_end.dtype) {
+            status = ANIRA_ERROR_CONFIG;
+            continue;
+        }
+        const anira_tensor part = model_part(model_end, view);
+        const size_t element_size = anira::tensor_run::dtype_size(model_end.dtype);
+        if (input) {
+            anira::scheduler::job_tensor::copy_box(view.m_tensor,
+                                                   part,
+                                                   view.m_tensor.shape,
+                                                   element_size);
+        } else {
+            anira::scheduler::job_tensor::copy_box(part,
+                                                   view.m_tensor,
+                                                   view.m_tensor.shape,
+                                                   element_size);
+        }
+    }
+    return status;
 }
 
 // The prologue of the two pair accessors: whether a ctx may be answered. A NULL ctx and a ctx
@@ -422,6 +512,22 @@ anira_status ANIRA_CALL anira_processor_output_tensor(const anira_processor_ctx*
     return ctx_tensor(ctx, /*input=*/false, slot, out, __func__);
 }
 
+anira_status ANIRA_CALL anira_processor_input_view(const anira_processor_ctx* ctx,
+                                                   uint32_t slot,
+                                                   anira_tensor* out,
+                                                   int64_t* offset)
+    ANIRA_NOEXCEPT ANIRA_NONBLOCKING {
+    return ctx_view(ctx, /*input=*/true, slot, out, offset, __func__);
+}
+
+anira_status ANIRA_CALL anira_processor_output_view(const anira_processor_ctx* ctx,
+                                                    uint32_t slot,
+                                                    anira_tensor* out,
+                                                    int64_t* offset)
+    ANIRA_NOEXCEPT ANIRA_NONBLOCKING {
+    return ctx_view(ctx, /*input=*/false, slot, out, offset, __func__);
+}
+
 // The pairs of the chunk's plan: the record's value field and its id slot, which make_ctx
 // filled from the chunk's copies of its plan slot's (the pair rule: the id is set beside CUSTOM
 // alone). The id out-parameter may be NULL; both are reset on a refusal.
@@ -471,6 +577,8 @@ anira_status ANIRA_CALL anira_processor_default_pre_process(const anira_processo
     if (frame == nullptr || frame->m_input_ports == nullptr) {
         return ANIRA_ERROR_INVALID_ARGUMENT;
     }
+    // An Async job's window: its views, not the rings (#346).
+    if (frame->m_input_views != nullptr) { return move_views(ctx, *frame, /*input=*/true); }
     anira_status status = ANIRA_OK;
     for (uint32_t slot = 0; slot < ctx->num_inputs; ++slot) {
         anira_ring* ring = slot_ring(*frame->m_input_ports, slot);
@@ -517,6 +625,8 @@ anira_status ANIRA_CALL anira_processor_default_post_process(const anira_process
     if (frame == nullptr || frame->m_output_ports == nullptr) {
         return ANIRA_ERROR_INVALID_ARGUMENT;
     }
+    // An Async job's window: its views, not the rings (#346).
+    if (frame->m_output_views != nullptr) { return move_views(ctx, *frame, /*input=*/false); }
     anira_status status = ANIRA_OK;
     for (uint32_t slot = 0; slot < ctx->num_outputs; ++slot) {
         anira_ring* ring = slot_ring(*frame->m_output_ports, slot);
@@ -912,6 +1022,30 @@ anira_status ProcessorRunner::post_process(Chunk& chunk) noexcept {
             model_end.handle.host.ptr,
             anira_tensor_num_elements(&model_end) * tensor_run::dtype_size(model_end.dtype));
     }
+    return status;
+}
+
+anira_status ProcessorRunner::pre_process_job(Chunk& chunk) noexcept {
+    // The Static inputs are materialised already (scheduler::JobTable::run_window), the staged
+    // model ends zeroed outside their views.
+    ProcessorFrame frame = make_frame_with_inputs(chunk);
+    frame.m_input_views = &chunk.m_input_views;
+    const anira_processor_ctx ctx = make_ctx(ANIRA_PHASE_PRE_PROCESS, chunk, frame);
+    if (m_fills_pre) { return run_phase(ctx); }
+    const anira_status status = anira_processor_default_pre_process(&ctx);
+    if (status != ANIRA_OK) { fail(k_the_default, ctx.phase, status); }
+    return status;
+}
+
+anira_status ProcessorRunner::post_process_job(Chunk& chunk) noexcept {
+    // The outputs the job's last window keeps (a Static output, a Buffer one beside a Streamed
+    // anchor) are captured behind it, by the job's run.
+    ProcessorFrame frame = make_frame_with_outputs(chunk);
+    frame.m_output_views = &chunk.m_output_views;
+    const anira_processor_ctx ctx = make_ctx(ANIRA_PHASE_POST_PROCESS, chunk, frame);
+    if (m_fills_post) { return run_phase(ctx); }
+    const anira_status status = anira_processor_default_post_process(&ctx);
+    if (status != ANIRA_OK) { fail(k_the_default, ctx.phase, status); }
     return status;
 }
 

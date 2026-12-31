@@ -21,7 +21,10 @@
 //               counted out (its destruction); a job submitted (pushed, then its unit,
 //               RunLists::post_for_job) or a chunk of H pushed by its driver (pushed, then its
 //               look and its unit when the chunk may start, RunLists::post_for_chunk), at most two
-//               pending per session, and either with an idle thread's pick between its push and
+//               pending per session (in the Async world also a job of two windows of R, R2 or N,
+//               #346: one reference that stays at its ring's head until a pick claims its last
+//               window, its windows counted pending and the key telling it from two jobs), and
+//               either with an idle thread's pick between its push and
 //               its look (the driver's push racing a pick: the pick may take the chunk and the
 //               instance or the hold the look reads, #337's follow-up); a chunk of H pushed and an
 //               idle thread's pick with that push's look inside it, where its scan chose a session,
@@ -49,7 +52,10 @@
 //               session set aside, inside the aside one other thread's step (a job of the session
 //               ends and its look reads the session away, a job of it is submitted, an idle thread
 //               takes a unit and picks without seeing it) or none, the first job on its ring
-//               withdrawn or none, the session back on its list with the removal's unit;
+//               withdrawn or none (a job of two windows a pick partly claimed included: its
+//               reference at the head leaves, the rest of its windows cut, JobTable::end_unclaimed,
+//               while the window claimed runs on its thread), the session back on its list with
+//               the removal's unit;
 //   the units   on each semaphore after every event, three at most (three wake every thread):
 //               an inference thread's post never raises the count above the threads that take
 //               units there (InferenceThread::owe_unit), a driver's or a submit's may;
@@ -70,6 +76,7 @@
 #if !defined(__EMSCRIPTEN__)
 
 #include <anira/abi/enums.h>
+#include <anira/abi/status.h>
 #include <anira/abi/thread.h>
 #include <gtest/gtest.h>
 
@@ -89,6 +96,7 @@
 #include "run_list_support.h"
 #include "scheduler/Actor.h"
 #include "scheduler/InferenceThread.h"
+#include "scheduler/JobTable.h"
 #include "scheduler/Reserve.h"
 #include "scheduler/RunList.h"
 #include "scheduler/RunLists.h"
@@ -170,6 +178,8 @@ struct Event {
         Join,              ///< a thread object of m_kind counted in
         Leave,             ///< an idle one counted out
         Submit,            ///< a job of m_session (H: a chunk its driver pushes)
+        SubmitWindows,     ///< a job of two windows of m_session (R, R2, N: #346), one reference
+                           ///< that stays at its ring's head until a pick claims its last window
         SplitSubmit,       ///< the same, an idle m_kind thread picking between push and look
         Wake,              ///< an idle m_kind thread takes a unit and picks
         Race,              ///< m_kind picks; m_second (and m_third) pick inside it at m_point
@@ -226,6 +236,9 @@ std::string text_of(const Event& event) {
         case Event::Type::Leave: text << "leave " << name_of(event.m_kind); break;
         case Event::Type::Submit:
             text << verb_of(event.m_session) << name_of(event.m_session);
+            break;
+        case Event::Type::SubmitWindows:
+            text << "submit " << name_of(event.m_session) << " of two windows";
             break;
         case Event::Type::SplitSubmit:
             text << verb_of(event.m_session) << name_of(event.m_session) << ", "
@@ -395,6 +408,9 @@ std::vector<Event> every_event() {
     }
     for (const Session session : k_sessions) {
         events.push_back({.m_type = Event::Type::Submit, .m_session = session});
+        if (session != Session::H) {
+            events.push_back({.m_type = Event::Type::SubmitWindows, .m_session = session});
+        }
     }
     events.push_back({.m_type = Event::Type::HardUp});
     events.push_back({.m_type = Event::Type::HardDown});
@@ -468,10 +484,18 @@ uint64_t g_push_look_spent = 0;
 /// How often the look of a LateLook event ran inside the pick, at its point, and posted nothing,
 /// the pick taking H's chunk: the look that read the pick's claim.
 uint64_t g_late_look_spent = 0;
+/// How often a pick took a window of a job of several windows (#346) that stayed at its ring's
+/// head: the pick that owes the next window's unit where it may start (RunList::take).
+uint64_t g_window_stayed = 0;
 /// How often a removal's withdrawal ran another thread's step while its session was aside, and
 /// how many jobs the withdrawals took off (#359).
 uint64_t g_aside_steps = 0;
 uint64_t g_withdrawn_jobs = 0;
+/// How often a withdrawal took a job of several windows off with a window of it claimed (the
+/// reference at its ring's head, the rest of its windows cut), and with that window still
+/// running on a thread.
+uint64_t g_withdrawn_partly = 0;
+uint64_t g_withdrawn_running = 0;
 
 bool held_queued_without_unit(World& world);
 
@@ -536,6 +560,7 @@ public:
             ChunkRef ref;
             while (actor.peek(head, ref)) { static_cast<void>(actor.pop(head)); }
             pending(session) = 0;
+            m_next_slot = 0;
         }
         for (RunList* list : {&m_lists.m_realtime, &m_lists.m_normal}) {
             while (list->try_take_unit()) {}
@@ -550,6 +575,10 @@ public:
             case Event::Type::Join: return may_join(event.m_kind);
             case Event::Type::Leave: return find(event.m_kind, /*idle=*/true) != nullptr;
             case Event::Type::Submit: return may_submit(event.m_session);
+            case Event::Type::SubmitWindows:
+                // The Async world's alone: the Hard worlds keep their size (a window's pick takes
+                // no Hard chunk; the Async world runs every leg of RunList::take for jobs).
+                return m_shape == Shape::Async && may_submit(event.m_session, 2);
             case Event::Type::SplitSubmit:
                 return may_submit(event.m_session) && wakes(event.m_kind);
             case Event::Type::Wake: return wakes(event.m_kind);
@@ -690,11 +719,25 @@ public:
             }
             for (const uint64_t count : counts) { put(count, 2); }
         }
-        for (const Session session : k_sessions) { put(pending(session), 2); }
+        for (const Session session : k_sessions) {
+            put(pending(session), 2);
+            // Whether the pending work is a job of several windows: one reference, not two.
+            uint64_t head = 0;
+            ChunkRef ref;
+            put(element(session).m_actor.peek(head, ref) && ref.several_windows() ? 1U : 0U, 1);
+        }
         put(units(m_lists.m_realtime), 2);
         put(units(m_lists.m_normal), 2);
         put(m_hard, 2);
         return key;
+    }
+
+    /// Whether a thread runs a window of the job of `session` that names ticket slot `slot` now.
+    bool runs_window_of(Session session, uint32_t slot) {
+        return std::ranges::any_of(m_threads, [&](const Thread& thread) {
+            return thread.m_job.has_value() && thread.m_job->m_job &&
+                   session_of(*thread.m_job) == session && thread.m_job->m_ticket_slot == slot;
+        });
     }
 
     /// Whether the ring of the world's session whose work runs one at a time (R2, the stateful H)
@@ -741,6 +784,7 @@ private:
             case Event::Type::Join: return join(event.m_kind);
             case Event::Type::Leave: return leave(event.m_kind, nullptr);
             case Event::Type::Submit: return submit(event.m_session, nullptr);
+            case Event::Type::SubmitWindows: return submit(event.m_session, nullptr, 2);
             case Event::Type::SplitSubmit:
                 return submit(event.m_session, find(event.m_kind, /*idle=*/true));
             case Event::Type::Wake: return wake(event.m_kind);
@@ -787,14 +831,34 @@ private:
     struct Withdrawal {
         World* m_world = nullptr;
         Event m_event;
+        Session m_session = Session::R;
         bool m_take = false;
         bool m_taken = false;
+        uint32_t m_windows = 0;  ///< the windows the job it took off had left
 
         static bool withdrawn(void* context, const ChunkRef& ref) noexcept {
-            static_cast<void>(ref);
             auto& self = *static_cast<Withdrawal*>(context);
             if (!self.m_take || self.m_taken) { return false; }
             self.m_taken = true;
+            self.m_windows = 1;
+            if (ref.several_windows()) {
+                // A job of several windows: every window no pick claimed is cut, as Core's
+                // withdrawal cuts it (JobTable::end_unclaimed); the windows a pick claimed run
+                // on their threads, and their ends look at the ring as every job's end does.
+                anira::scheduler::JobTable& jobs = self.m_world->element(self.m_session).jobs();
+                const anira::scheduler::JobRecord& record = jobs.record(ref.m_entry);
+                const auto claimed = static_cast<uint32_t>(record.m_window_claims.load());
+                self.m_windows = record.m_window_count.load() - claimed;
+                if (claimed > 0) {
+                    ++g_withdrawn_partly;
+                    if (self.m_world->runs_window_of(self.m_session, ref.m_entry)) {
+                        ++g_withdrawn_running;
+                    }
+                }
+                jobs.end_unclaimed(ref.m_entry,
+                                   ref.generation(),
+                                   anira::scheduler::JobError::Removed);
+            }
             return true;
         }
 
@@ -817,12 +881,16 @@ private:
     /// A removal of a variant on an Async session (RunLists::withdraw_jobs): its step inside the
     /// aside, the ring's first job withdrawn or none.
     bool withdraw(const Event& event) {
-        Withdrawal withdrawal{.m_world = this, .m_event = event, .m_take = event.m_three};
+        Withdrawal withdrawal{.m_world = this,
+                              .m_event = event,
+                              .m_session = event.m_session,
+                              .m_take = event.m_three};
         RunLists::set_withdraw_seam(&Withdrawal::aside, &withdrawal);
         const uint32_t taken =
             m_lists.withdraw_jobs(element(event.m_session), &Withdrawal::withdrawn, &withdrawal);
         RunLists::set_withdraw_seam(nullptr, nullptr);
-        pending(event.m_session) -= taken;
+        // The windows the job taken off had left (one for a job of one window).
+        pending(event.m_session) -= taken > 0 ? withdrawal.m_windows : 0U;
         g_withdrawn_jobs += taken;
         return true;
     }
@@ -882,7 +950,7 @@ private:
         if (other == nullptr || !other->m_object->sleep_list().try_take_unit()) { return false; }
         Taken taken;
         if (other->m_object->pick(taken, /*looping=*/false)) {
-            --pending(session_of(taken));
+            pending(session_of(taken)) -= taken.m_window_claim.m_count;
             end_of(*other->m_object, taken);
         }
         return true;
@@ -987,8 +1055,10 @@ private:
         return std::cmp_less(of_kind, k_most_of_a_kind) && m_threads.size() < k_most_threads;
     }
 
-    bool may_submit(Session session) {
-        return holds(session) && pending(session) < k_most_pending.at(static_cast<size_t>(session));
+    /// Whether a job of `windows` windows of `session` may be submitted (its windows pending).
+    bool may_submit(Session session, uint32_t windows = 1) {
+        return holds(session) &&
+               pending(session) + windows <= k_most_pending.at(static_cast<size_t>(session));
     }
 
     /// Whether the world holds `session` (Shape).
@@ -1032,8 +1102,8 @@ private:
 
     /// A job submitted, or a chunk of H pushed by its driver: pushed, `between`'s wake and pick
     /// (if any), then the push's post or look (look_after_push()).
-    bool submit(Session session, Thread* between) {
-        if (!push(session)) { return false; }
+    bool submit(Session session, Thread* between, uint32_t windows = 1) {
+        if (!push(session, windows)) { return false; }
         bool took_it = false;
         if (between != nullptr && between->m_object->sleep_list().try_take_unit()) {
             take(*between);
@@ -1043,19 +1113,36 @@ private:
         return true;
     }
 
-    /// A job's or H's chunk's push onto its ring, without what follows it.
-    bool push(Session session) {
+    /// A job's or H's chunk's push onto its ring, without what follows it. A job of several
+    /// windows (#346) names a slot of its session's table whose windows are open (the table's
+    /// first generation, 1), one reference for all of them; a job of one names slot 0, whose
+    /// record no pick reads.
+    bool push(Session session, uint32_t windows = 1) {
         anira::SessionElement& pushed = element(session);
         const bool chunk = session == Session::H;
-        const ChunkRef ref{.m_entry = 0,
-                           .m_offer = chunk ? 0U : ChunkRef::k_job | 1U,
+        uint32_t slot = 0;
+        if (windows > 1) {
+            slot = m_next_slot++ % k_window_slots;
+            // The record's error afresh, as a submit writes it: a removal's cut of an earlier
+            // job of the slot (JobTable::end_unclaimed) left its own, which would cut this job's
+            // windows at its first claim.
+            anira::scheduler::JobRecord& record = pushed.jobs().record(slot);
+            record.m_error.store(static_cast<uint32_t>(anira::scheduler::JobError::None));
+            record.m_error_status.store(ANIRA_OK);
+            pushed.jobs().open_windows(slot, windows);
+        }
+        const ChunkRef ref{.m_entry = slot,
+                           .m_offer = chunk ? 0U
+                                            : ChunkRef::k_job |
+                                                  (windows > 1 ? ChunkRef::k_several_windows : 0U) |
+                                                  1U,
                            .m_model = model_of(session),
                            .m_deadline_ns = chunk ? 1000 : INT64_MAX};
         if (!(chunk ? pushed.m_actor.push(ref) : pushed.m_actor.push_shared(ref))) {
             ADD_FAILURE() << "the ring of " << name_of(session) << " is full";
             return false;
         }
-        ++pending(session);
+        pending(session) += windows;
         return true;
     }
 
@@ -1086,8 +1173,16 @@ private:
         if (taken.m_reserved && m_lists.m_reserve.running() > m_claim_limit) {
             m_reserve_overrun = true;
         }
-        --pending(session_of(taken));
+        const Session session = session_of(taken);
+        pending(session) -= taken.m_job ? taken.m_window_claim.m_count : 1U;
         thread->m_job = taken;
+        // A window of a job of several that stayed at the head of its ring.
+        uint64_t head = 0;
+        ChunkRef ref;
+        if (taken.m_job && element(session).m_actor.peek(head, ref) && ref.several_windows() &&
+            ref.m_entry == taken.m_ticket_slot) {
+            ++g_window_stayed;
+        }
     }
 
     /// A wake: the thread holds a unit, then picks.
@@ -1240,6 +1335,10 @@ private:
     std::vector<Thread> m_threads;
     std::array<uint32_t, 4> m_pending{};
     uint32_t m_hard = 0;
+    /// The next slot a job of several windows names (push()), cycling through the stand-ins'
+    /// tables.
+    uint32_t m_next_slot = 0;
+    static constexpr uint32_t k_window_slots = 8;
     uint32_t m_claim_limit = 0;  ///< the reserve's limit the event's claims read
     bool m_look_posted = false;  ///< whether the last Look step posted
     bool m_reserve_overrun = false;
@@ -1304,8 +1403,11 @@ void search(World& world, size_t& states) {
     g_let_go_refilled = 0;
     g_push_look_spent = 0;
     g_late_look_spent = 0;
+    g_window_stayed = 0;
     g_aside_steps = 0;
     g_withdrawn_jobs = 0;
+    g_withdrawn_partly = 0;
+    g_withdrawn_running = 0;
     const std::vector<Event> events = every_event();
     world.reset();
     std::unordered_map<uint64_t, size_t> seen{{world.key(), 0}};
@@ -1366,18 +1468,30 @@ TEST(UnitProtocol, EverySmallStateKeepsAUnitForWorkAThreadMayStart) {
     // ForTheChunkBehindIt pass without it (the stateful Hard world reaches the same window).
     EXPECT_GT(g_let_go_refilled, 0U)
         << "no pick let R2 go with a job pushed on its ring and no unit for it";
+    // A pick that took a window of a job of several, which stayed at its ring's head (#346): it
+    // owes the next window's unit where that window may start (RunList::take).
+    EXPECT_GT(g_window_stayed, 0U) << "no pick took a window of a job that stayed at the head";
     EXPECT_GT(g_aside_steps, 0U) << "no step ran while a removal held its session aside";
     EXPECT_GT(g_withdrawn_jobs, 0U) << "no removal withdrew a job";
+    // A removal of a job of several windows that a pick partly claimed (#346 beside #359): its
+    // reference at the ring's head leaves with the rest of its windows cut, while the window
+    // claimed runs on its thread.
+    EXPECT_GT(g_withdrawn_partly, 0U)
+        << "no removal withdrew a job of several windows with a window of it claimed";
+    EXPECT_GT(g_withdrawn_running, 0U)
+        << "no removal withdrew a job of several windows with a window of it running";
     RecordProperty("states", static_cast<int>(states));
     std::printf(
         "[ UnitProtocol ] %zu states; something ran inside a pick at Chosen %llu, Held %llu, "
-        "FoundEmpty %llu (a job pushed meanwhile %llu), Claimed %llu times\n",
+        "FoundEmpty %llu (a job pushed meanwhile %llu), Claimed %llu times; a window of a job "
+        "that stayed at the head taken %llu times\n",
         states,
         static_cast<unsigned long long>(g_fired.at(0)),
         static_cast<unsigned long long>(g_fired.at(1)),
         static_cast<unsigned long long>(g_fired.at(2)),
         static_cast<unsigned long long>(g_let_go_refilled),
-        static_cast<unsigned long long>(g_fired.at(3)));
+        static_cast<unsigned long long>(g_fired.at(3)),
+        static_cast<unsigned long long>(g_window_stayed));
 }
 
 // The Hard world's search (#337's follow-up): a Hard session's chunks, pushed by its driver and
