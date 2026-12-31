@@ -88,7 +88,8 @@ public:
     JobStream& operator=(JobStream&&) = delete;
 
     /// Whether a form's jobs can continue a stream: a Streamed anchor that is an input, every
-    /// window bounded (the rings' size).
+    /// window bounded (the rings' size), and an edge cost other than ANIRA_EDGE_ZERO_COPY (a
+    /// continued job's inputs are copied).
     static bool streams(const JobForm& form) noexcept;
 
     /// Claims the stream for one continued submit; false while another holds it.

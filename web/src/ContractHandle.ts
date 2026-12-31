@@ -526,15 +526,19 @@ export class ContractHandle {
    * which no number spells: 0 is refused. See `AsyncContractOptions.hostBlockMax`.
    */
   asyncHostBlockMax(hostBlockMax: number | undefined): this {
-    if (hostBlockMax !== undefined && (!Number.isSafeInteger(hostBlockMax) || hostBlockMax <= 0)) {
+    // A fractional or non-finite value, and one past Number.MAX_SAFE_INTEGER, is refused as the
+    // C entry refuses a negative one: INVALID_ARGUMENT.
+    if (hostBlockMax !== undefined && !Number.isSafeInteger(hostBlockMax)) {
       throw new AniraError(
         anira_status.ANIRA_ERROR_INVALID_ARGUMENT,
         `anira_contract_async_set_host_block_max: a host_block_max is a positive integer of at most ${Number.MAX_SAFE_INTEGER}, got ${hostBlockMax}`
       )
     }
+    // A maximum not above 0 reaches the C entry as -1, which it refuses: none (the C entry's 0) is
+    // spelled undefined here, as std::nullopt in anira::Async.
     this.abi.anira_contract_async_set_host_block_max(
       this.contract,
-      hostBlockMax === undefined ? 0n : BigInt(hostBlockMax)
+      hostBlockMax === undefined ? 0n : BigInt(hostBlockMax > 0 ? hostBlockMax : -1)
     )
     return this
   }

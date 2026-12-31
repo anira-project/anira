@@ -1000,16 +1000,16 @@ anira_status continued_status(const JobForm& form,
                               const anira_tensor* inputs,
                               int64_t extent,
                               const char*& why) noexcept ANIRA_NONBLOCKING {
-    if (stream == nullptr) {
-        why =
-            "a continued job's Streamed inputs go into the stream's ring, and under an unbounded "
-            "effective window (contract window_max) anira holds none";
-        return ANIRA_ERROR_CONFIG;
-    }
     if (form.m_edge_cost == ANIRA_EDGE_ZERO_COPY) {
         why =
             "a continued job's Streamed inputs are copied into the stream's ring at submit, and "
             "the contract's edge cost is ANIRA_EDGE_ZERO_COPY";
+        return ANIRA_ERROR_CONFIG;
+    }
+    if (stream == nullptr) {
+        why =
+            "a continued job's Streamed inputs go into the stream's ring, and under an unbounded "
+            "effective window (contract window_max) anira holds none";
         return ANIRA_ERROR_CONFIG;
     }
     if (extent > stream->max_extent()) {

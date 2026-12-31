@@ -469,7 +469,11 @@ test("an Async contract's fields reach the setters; left out, the library's defa
       `host_block_max ${refused}`
     )
   }
-  assert.equal(calls.length, 9, 'a refused maximum never reaches the C entry')
+  assert.deepEqual(
+    calls.slice(9),
+    [`host_block_max ${ASYNC} -1`, `host_block_max ${ASYNC} -1`],
+    'a maximum not above 0 reaches the C entry as -1, which refuses it; no BigInt holds the rest'
+  )
   contract.destroy()
 })
 

@@ -3163,6 +3163,20 @@ TEST(AbiJobStream, AHostBlockMaximumLetsLongerBlocksFeedTheStream) {
     }
     const Rig rig(context, filter_model(260, 4), block_contract(1024));
     ASSERT_EQ(rig.m_status, ANIRA_OK) << rig.m_handler.m_err.message;
+    {
+        // Up to 3 hops and the block maximum: 768 + 1024 = 1792 elements, one more refused.
+        Aligned<float> longest(1793);
+        Aligned<float> sink(1793 + 256);
+        const Continued along;
+        anira_status status = ANIRA_OK;
+        EXPECT_EQ(submit(rig.get(),
+                         host(longest.data(), {1, 1793}),
+                         host(sink.data(), {1, 1793 + 256}),
+                         along.m_options,
+                         &status),
+                  ANIRA_TICKET_INVALID);
+        EXPECT_EQ(status, ANIRA_ERROR_CONFIG) << "past 3 hops and the declared block";
+    }
     const Channels oracle = run_new(rig.get(), x, false, 0);
     const ContinuedRun run =
         run_continued(rig.get(), x, false, std::vector<size_t>(6, 1024), 0, 256, false);
@@ -3191,6 +3205,24 @@ TEST(AbiJobStream, PrepareRefusesAHostBlockMaximumWithoutARingToSize) {
     refused(generator, 1024, "a generator's output anchor");
     // 8192 channels and a block of 2^53 - 1 elements: the ring's bytes pass int64.
     refused(filter_model(16, 4, 8192), (int64_t{1} << 53) - 1, "a ring past the address space");
+    // A model of Buffer tensors alone: its jobs are one inference each, no stream.
+    ModelConfig buffers = custom_model(1);
+    TensorSpec in("in", ANIRA_DTYPE_F32, ANIRA_ROLE_BUFFER);
+    in.axis(0, ANIRA_AXIS_CHANNEL, 1).axis(1, ANIRA_AXIS_TIME, 16);
+    buffers.input(in);
+    TensorSpec out("out", ANIRA_DTYPE_F32, ANIRA_ROLE_BUFFER);
+    out.axis(0, ANIRA_AXIS_CHANNEL, 1).axis(1, ANIRA_AXIS_TIME, 16);
+    buffers.output(out);
+    refused(buffers, 1024, "a model without a Streamed tensor");
+    // Under the edge cost ANIRA_EDGE_ZERO_COPY no continued job runs: its inputs are copied.
+    anira::Async zero_copy;
+    zero_copy.parallel = 1;
+    zero_copy.host_block_max = 1024;
+    zero_copy.edge_cost = ANIRA_EDGE_ZERO_COPY;
+    const Rig copied(context, filter_model(16, 0), ContractHandle(zero_copy));
+    EXPECT_EQ(copied.m_status, ANIRA_ERROR_CONFIG) << "the edge cost ANIRA_EDGE_ZERO_COPY";
+    EXPECT_NE(std::string(copied.m_handler.m_err.message).find("host_block_max"), std::string::npos)
+        << copied.m_handler.m_err.message;
 }
 
 // The list of the jobs that may read a ring holds 2 * max_tickets of them, and a job with windows

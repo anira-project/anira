@@ -91,7 +91,7 @@ JobStream::JobStream(const JobForm& form, uint32_t parallel, uint32_t max_ticket
 
 bool JobStream::streams(const JobForm& form) noexcept {
     return form.m_streamed && form.m_anchor_is_input && !form.m_hops.unbounded() &&
-           form.m_hops.m_last > 0;
+           form.m_hops.m_last > 0 && form.m_edge_cost != ANIRA_EDGE_ZERO_COPY;
 }
 
 JobStream::Fit JobStream::plan(int64_t extent,
