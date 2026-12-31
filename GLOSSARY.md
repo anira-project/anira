@@ -144,7 +144,8 @@ _Avoid_: job id, handle, future
 A job's state once anira is done with it: its status is final (DONE, LATE, CANCELLED or FAILED), its
 outputs are written and anira no longer touches the host's memory. anira ends a job; the host learns
 of it by a look (`ticket_status`, `ended`), a wait (`ticket_wait`, `wait_ended`) or the native wake
-(`on_end`). An ended ticket stays listed by `ended` until it is closed.
+(`on_end`); a web page through the end pump, which settles the Ticket's `done` (the Promise of the
+final status, D20's name). An ended ticket stays listed by `ended` until it is closed.
 _Avoid_: completed, finished, delivered, done (a status, not the state)
 
 **Closed**:
@@ -155,6 +156,19 @@ job to its handler, which closes it once it ended. A prepare or a destroy of the
 job and drops the ticket table: its tickets are stale without a close.
 _Avoid_: released (a tensor's release is another call), reaped, freed
 
+**End word**:
+A handler's 32-bit word in the module's shared memory (WebAssembly, `anira_em_handler_end_word`)
+that every end of one of the handler's jobs increments and notifies. It says that an end happened,
+never which: the end pump waits on it, then looks with `ended`.
+_Avoid_: end counter, signal, flag
+
+**End pump**:
+The web package's reader of a handler's end word: while any Ticket of the package's submits is open
+it keeps one `Atomics.waitAsync` armed, and at each wake lists the ended tickets, reads each job's
+record, closes its ticket and settles its `done`. Natively the host's own look, wait or `on_end`
+takes its place.
+_Avoid_: reaper, poller
+
 ## Latency
 
 **Deadline**:
@@ -162,8 +176,24 @@ When a Hard chunk is due: the start of the first call that pops one of its sampl
 wait share under its driver ratio, for the earliest any host of its contract's grid of blocks may
 need it. A job's deadline is the submit's, or the contract's counted from the submit. Within one
 priority the run list takes the chunk or the job due first (a NORMAL handler's jobs in submit
-order, the handlers by their fair share).
+order, the handlers by their fair share). In both classes it judges a job: LATE when the job ends
+past it, and under `ANIRA_LATE_DROP` cancelled at its first chunk boundary past it (the start of
+one of its windows) or at admission.
 _Avoid_: due time, expiry
+
+**Admission**:
+Under `ANIRA_LATE_DROP`, the look when a thread is about to start a job's first window: a job whose
+plan has a figure is cancelled there when its **projected end**, now + figure × ⌈windows /
+parallel⌉, lies past its deadline, no window run. A plan without a figure (a dynamic one, or a
+contract without a deadline) is cancelled at chunk boundaries only.
+_Avoid_: admission control at dispatch, pre-emptive drop
+
+**Figure**:
+What a plan's warm-up measured for one inference (one window of an Async job): the maximum of the
+last four times, reported as the plan row's `measured_ms`. An Async contract with a deadline
+measures every fixed-shape plan (its jobs run their windows at one set of extents); a dynamic plan
+(its jobs set their extents, or an output is data-dependent) has none.
+_Avoid_: estimate (D34's line or curve through the figures), cost
 
 **Pickup margin**:
 The time a handler's latency allows, once per call, from handing an inference to an idle inference

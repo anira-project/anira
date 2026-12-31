@@ -1,10 +1,11 @@
 import { type AniraBindings, heap } from './abi/bindings'
-import { anira_status } from './abi/enums'
+import { ANIRA_DTYPE_F32, anira_domain, anira_status } from './abi/enums'
 import { anira_tensor } from './abi/layout'
 import { AniraError } from './AniraError'
 import { createAudioNode, type AniraAudioNode, type AudioNodeOptions } from './AudioNode'
 import type { Context } from './Context'
 import type { ContractHandle, Scheduling } from './ContractHandle'
+import type { JobOptionsHandle } from './JobOptions'
 import type { ModelConfig } from './ModelConfig'
 import type { Pipeline } from './Pipeline'
 import {
@@ -14,6 +15,38 @@ import {
   type PlanQueryBackend,
 } from './PlanReport'
 import { staticInputBytes, type InputSpec } from './staticInput'
+import { Tensor, type TensorSession } from './Tensor'
+import { EndPump, listEnded } from './EndPump'
+import { Ticket } from './Ticket'
+
+/**
+ * A handler's job counts since its prepare (`anira_handler_job_counts`, the web's
+ * `anira_job_counts`, camelCase): every submit that took a job, every one refused, the tickets
+ * open now and the jobs pending now, and the ended jobs by status.
+ */
+export type JobCounts = {
+  submitted: number
+  refused: number
+  open: number
+  pending: number
+  done: number
+  late: number
+  cancelled: number
+  failed: number
+}
+
+// anira_job_counts on wasm32: nine 32-bit fields (a Tier-2 record; test/abi/em_jobs.c pins them).
+const JOB_COUNTS_FIELDS = [
+  'submitted',
+  'refused',
+  'open',
+  'pending',
+  'done',
+  'late',
+  'cancelled',
+  'failed',
+] as const
+const JOB_COUNTS_SIZE = 4 * (1 + JOB_COUNTS_FIELDS.length)
 
 /**
  * A handler (`anira_handler`): one stream through a pipeline on a context's core, the web twin
@@ -24,16 +57,43 @@ import { staticInputBytes, type InputSpec } from './staticInput'
  * `setStaticInput` throws an `AniraError` where `set_static_input` returns its status (`setPlan`,
  * `setVariant`, `setBackend` and `rtError` return theirs, as in C++), and the handler is
  * destroyed with `destroy()` (no RAII): its audio nodes first, then the handler. `prepare`,
- * `addVariant`, `removeVariant` and `destroy` are the handler's control entries: each runs on
- * the main thread and blocks it until it is done. `addVariant` and `removeVariant` are made to
+ * `addVariant`, `removeVariant`, `destroy` and the `prepare` of an audio node of
+ * `createAudioNode` are the handler's control entries: each runs on the main thread and blocks
+ * it until it is done. `addVariant` and `removeVariant` are made to
  * run while an audio node streams through the handler (the worklet's render callback is the
  * driver thread); `prepare` is refused then.
+ *
+ * Under an Async contract the handler takes jobs from the main thread: `submit` hands out a
+ * `Ticket` per job, whose `done` settles once the job has ended; `ended` lists the ended
+ * tickets, `jobCounts` counts, and `allocateInput` and `allocateOutput` hand out the handler's
+ * own tensors, which bind in place. Where the web differs from `anira.hpp`: no `wait_ended` and
+ * no `for_each_ended` (the page's main thread may not block, and the handler's end pump reads
+ * every job's end itself: it waits on the handler's end word with `Atomics.waitAsync`, lists
+ * the ended tickets, closes them and settles their `done`; see `Ticket`); a refused submit
+ * throws an `AniraError` (`ANIRA_ERROR_CAPACITY` for a full ticket table, the back-pressure:
+ * await a `done` and submit again) where `submit` returns its status; `submit` refuses another
+ * handler's tensor of `allocateInput` or `allocateOutput`, which `anira_handler_submit` only
+ * documents (its handler's prepare and destroy free it without waiting for this handler's jobs);
+ * and `destroy()` inside a callback of the handler's own control entry throws, where the C entry
+ * does nothing (the package would otherwise take a live handler for destroyed) or, from a
+ * processor's `release`, destroys the handler twice.
  */
 export class InferenceHandler {
   readonly abi: AniraBindings
   private readonly handler: number
   /** The model's input specs (the same in every variant), which `setStaticInput` writes in. */
   private readonly inputs: readonly InputSpec[]
+  /** The end pump of the package's submits, made by the first. */
+  private pump: EndPump | null = null
+  /**
+   * The session the tensors of `allocateInput` and `allocateOutput` belong to, which a prepare
+   * that releases it and the destroy end for all of them at once (`releaseSession`).
+   */
+  private session: TensorSession = { live: true }
+  /** The session's tensors not given back with `freeTensor` yet. */
+  private readonly allocated = new Set<Tensor>()
+  /** The control entries of this handler on the stack now (`control`). */
+  private controlDepth = 0
 
   private constructor(abi: AniraBindings, handler: number, inputs: readonly InputSpec[]) {
     this.abi = abi
@@ -54,9 +114,41 @@ export class InferenceHandler {
    * `anira_handler_prepare`: copies the contract, which can be destroyed right after, and
    * returns the plan report of this prepare (`planReport()`). Refused while an audio node streams
    * through the handler: re-prepare through the node (`audioNode.prepare(contract)`).
+   *
+   * A prepare ends every job of the handler's ticket table, as `anira.hpp`'s does (the queued
+   * ones `CANCELLED` without a wake, the running ones waited for), and drops the table: the end
+   * pump reads the ends it can first, and the `done` of every job still open behind the call
+   * resolves `ANIRA_TICKET_FAILED` (its end is never read); await the jobs first. The tensors of
+   * `allocateInput` and `allocateOutput` go with the session (their `data()` throws) from the
+   * start of the call (the C entry frees them before a JavaScript processor's `prepare` and the
+   * inline warm-up's hooks run), also behind a refused prepare that released it; one refused
+   * before it touched the session keeps both.
    */
   prepare(contract: ContractHandle): PlanReport {
-    this.abi.anira_handler_prepare(this.handler, contract.native())
+    this.settleEnded()
+    // The session's tensors end before the C call: it frees them before it runs the processor's
+    // prepare and the inline warm-up's hooks, which may not read them. A refusal that kept the
+    // session gives them back below.
+    const session = this.session
+    session.live = false
+    let released = true
+    try {
+      this.control(() => this.abi.anira_handler_prepare(this.handler, contract.native()))
+    } catch (error) {
+      // A refusal that released the session leaves the handler unprepared; one ahead of it
+      // (a TypeScript throw, a call from inside a callback) leaves the Async session answering.
+      released = this.readJobCounts() === null
+      throw error
+    } finally {
+      // The session's tensors first, so that a deferred destroy behind a job's give-back never
+      // calls into the released session.
+      if (released) {
+        this.releaseSession()
+      } else {
+        session.live = true
+      }
+      this.pump?.forgetGone()
+    }
     return this.planReport()
   }
 
@@ -300,7 +392,9 @@ export class InferenceHandler {
    * this handler (a JavaScript processor's `prepare`).
    */
   addVariant(model: ModelConfig): number {
-    return this.abi.anira_handler_add_variant(this.handler, model.native())
+    return this.control(() =>
+      this.abi.anira_handler_add_variant(this.handler, model.native())
+    )
   }
 
   /**
@@ -334,7 +428,173 @@ export class InferenceHandler {
    * inside a callback of a control entry of this handler.
    */
   removeVariant(variant: number): void {
-    this.abi.anira_handler_remove_variant(this.handler, variant)
+    this.control(() => this.abi.anira_handler_remove_variant(this.handler, variant))
+  }
+
+  /**
+   * Submit a job (`anira_handler_submit`, as `anira::InferenceHandler::submit`) and return its
+   * `Ticket`, whose `done` settles once the job has ended (see `Ticket`). One tensor per slot of
+   * each of the model's lists, as the C entry takes them: a Buffer input's whole tensor, a Static
+   * input's value, a Streamed input's stretch, and per output its destination; `null` for the
+   * empty tensor (a State slot's, a Static input that takes the stored value, an output the job
+   * discards). `options` are a `JobOptionsHandle`'s (left out: the defaults); `deadlineMs` is
+   * absolute in `anira_now_ms`, negative (the default) for the contract's; `jobUserData` is any
+   * value, which `Ticket.userData` gives back. The job borrows the tensors until `done` settles:
+   * a `Tensor.destroy()` meanwhile waits for it. A tensor another handler's `allocateInput` or
+   * `allocateOutput` made is refused (`ANIRA_ERROR_INVALID_ARGUMENT`, naming the slot): that
+   * handler's prepare and destroy free it without waiting for this handler's jobs. Legal from
+   * the page's main thread (`ANIRA_NONBLOCKING` in C).
+   *
+   * A refused submit throws an `AniraError`, where `anira.hpp`'s returns its status, and leaves
+   * no job: `ANIRA_ERROR_CAPACITY` for a full ticket table (the back-pressure: await a `done` and
+   * submit again), and the C entry's refusals (`ANIRA_ERROR_NOT_PREPARED` before a prepare,
+   * `ANIRA_ERROR_WRONG_CONTRACT` for a handler prepared under a Hard contract,
+   * `ANIRA_ERROR_CONFIG` for a tensor its slot does not take, naming the slot, and the rest
+   * `anira_handler_submit` lists). The tensors are checked slot by slot before anything is
+   * submitted, each refusal naming its slot: a destroyed `Tensor` (or one whose handler's session
+   * went) first, `ANIRA_ERROR_INVALID_STATE`, then another handler's, as above.
+   */
+  submit(
+    inputs: readonly (Tensor | null)[],
+    outputs: readonly (Tensor | null)[],
+    options?: JobOptionsHandle,
+    deadlineMs = -1,
+    jobUserData?: unknown
+  ): Ticket {
+    const tensors = [...inputs, ...outputs]
+    // Every tensor checked before anything is submitted, slot by slot: live, and no other
+    // handler's.
+    const records = tensors.map((tensor, i) => {
+      if (tensor === null) return 0
+      const slot = i < inputs.length ? `input ${i}` : `output ${i - inputs.length}`
+      let record: number
+      try {
+        record = tensor.native()
+      } catch (error) {
+        if (!(error instanceof AniraError)) throw error
+        throw new AniraError(
+          error.status,
+          `anira: InferenceHandler.submit: ${slot}: ${error.message}`
+        )
+      }
+      const maker = tensor.handlerOf()
+      if (maker !== null && maker !== this.handler) {
+        throw new AniraError(
+          anira_status.ANIRA_ERROR_INVALID_ARGUMENT,
+          `anira: InferenceHandler.submit: ${slot}: the tensor is another handler's ` +
+            "(its allocateInput or allocateOutput), which that handler's prepare and destroy " +
+            "free without waiting for this handler's jobs"
+        )
+      }
+      return record
+    })
+    const m = this.abi.module
+    const sp = m.stackSave()
+    let value: number
+    try {
+      // The C entry copies the descriptors: one array of them on the stack, inputs first.
+      const array = m.stackAlloc(Math.max(tensors.length, 1) * anira_tensor.size)
+      const emptyShape = m.stackAlloc(8)
+      heap(m).HEAP64[emptyShape >>> 3] = 0n
+      records.forEach((record, i) => {
+        const at = array + i * anira_tensor.size
+        if (record === 0) {
+          this.abi.anira_tensor_init_host(at, 0, ANIRA_DTYPE_F32, 1, emptyShape)
+        } else {
+          heap(m).HEAPU8.copyWithin(at, record, record + anira_tensor.size)
+        }
+      })
+      value = this.abi.anira_handler_submit(
+        this.handler,
+        array,
+        inputs.length,
+        array + inputs.length * anira_tensor.size,
+        outputs.length,
+        options?.native() ?? 0,
+        deadlineMs,
+        0
+      )
+    } finally {
+      m.stackRestore(sp)
+    }
+    const borrowed = tensors.filter((tensor): tensor is Tensor => tensor !== null)
+    for (const tensor of borrowed) tensor.borrow()
+    const ticket = new Ticket(
+      this.abi,
+      this.handler,
+      value,
+      inputs.length,
+      outputs.length,
+      borrowed,
+      jobUserData
+    )
+    this.pump ??= new EndPump(this.abi, this.handler)
+    this.pump.track(ticket)
+    return ticket
+  }
+
+  /**
+   * The open tickets whose jobs have ended, earliest end first (`anira_handler_ended`, as
+   * `anira::InferenceHandler::ended`): their values, as `Ticket.native()` gives them. A ticket
+   * stays listed until it is closed; the end pump closes those of the package's submits once it
+   * has read them (behind their `done`), so the list holds them only meanwhile, and the tickets of
+   * jobs a page submitted through the raw C entry until it closes them. Returned where the C++
+   * member fills a span.
+   */
+  ended(): number[] {
+    return listEnded(this.abi, this.handler)
+  }
+
+  /**
+   * The handler's job counts since its prepare (`anira_handler_job_counts`, as
+   * `anira::InferenceHandler::job_counts`); all 0 before an Async prepare.
+   */
+  jobCounts(): JobCounts {
+    // Not prepared under an Async contract: the zeros the C++ member answers.
+    return (
+      this.readJobCounts() ??
+      (Object.fromEntries(JOB_COUNTS_FIELDS.map((field) => [field, 0])) as JobCounts)
+    )
+  }
+
+  /**
+   * A tensor of the handler's for input `slot` (`anira_handler_allocate_input`, as
+   * `anira::InferenceHandler::allocate_input`): host memory of anira's, zeroed, packed, on the
+   * plans' alignment, which every plan binds in place. `shape` left out for the spec's own (a
+   * slot whose Time axis the job sets needs one). The handler keeps it until `freeTensor` (or
+   * its `destroy()`), its next prepare or its destroy. Throws an `AniraError` with the entry's
+   * status and message.
+   */
+  allocateInput(
+    slot: number,
+    domain: number = anira_domain.ANIRA_DOMAIN_HOST,
+    shape?: readonly number[]
+  ): Tensor {
+    return this.allocate(true, slot, domain, shape)
+  }
+
+  /** As `allocateInput`, for output `slot` (`anira_handler_allocate_output`). */
+  allocateOutput(
+    slot: number,
+    domain: number = anira_domain.ANIRA_DOMAIN_HOST,
+    shape?: readonly number[]
+  ): Tensor {
+    return this.allocate(false, slot, domain, shape)
+  }
+
+  /**
+   * Give back a tensor `allocateInput` or `allocateOutput` made (`anira_handler_free_tensor`, as
+   * `anira::InferenceHandler::free_tensor`): its `destroy()`, deferred while a job borrows it.
+   * Returns `ANIRA_OK`, or `ANIRA_ERROR_INVALID_ARGUMENT` for a tensor this handler did not make,
+   * one freed or destroyed before, and one that went with its session, never thrown.
+   */
+  freeTensor(tensor: Tensor): number {
+    if (!this.allocated.has(tensor) || !tensor.ownedBy(this.handler)) {
+      return anira_status.ANIRA_ERROR_INVALID_ARGUMENT
+    }
+    this.allocated.delete(tensor)
+    tensor.destroy()
+    return anira_status.ANIRA_OK
   }
 
   /**
@@ -342,11 +602,20 @@ export class InferenceHandler {
    * handler with the geometry `measureRenderGeometry` measures on the context first: a handler
    * whose `host_block_max` is below the context's burst misses quanta live.
    */
-  createAudioNode(
+  async createAudioNode(
     audioContext: BaseAudioContext,
     options: AudioNodeOptions = {}
   ): Promise<AniraAudioNode> {
-    return createAudioNode(this, audioContext, this.handler, this.inputs, options)
+    const node = await createAudioNode(
+      this,
+      audioContext,
+      this.handler,
+      this.inputs,
+      options
+    )
+    // The node's prepare is a control entry of this handler: destroy() inside its callbacks
+    // refuses, as the C entry does.
+    return { ...node, prepare: (contract) => this.control(() => node.prepare(contract)) }
   }
 
   /** The `anira_handler*` the raw entries take. */
@@ -354,7 +623,115 @@ export class InferenceHandler {
     return this.handler
   }
 
+  /**
+   * `anira_handler_destroy`. It ends every job (the queued ones `CANCELLED` without a wake, the
+   * running ones waited for): the end pump reads the ends it can first, and the `done` of every
+   * job still open behind the call resolves `ANIRA_TICKET_FAILED`. The tensors of
+   * `allocateInput` and `allocateOutput` go with the handler, from the start of the call (a
+   * JavaScript processor's `release` may not read them). Called from inside a callback of this
+   * handler's control entries (a JavaScript processor's hook on the main thread: `prepare`,
+   * `addVariant`, `removeVariant`, the `prepare` of an audio node of `createAudioNode`, and this
+   * destroy, its processor's `release` included), it throws an `AniraError` with `ANIRA_ERROR_INVALID_STATE` and changes
+   * nothing, where the C entry does nothing or, from `release`, would destroy the handler twice.
+   */
   destroy(): void {
-    this.abi.anira_handler_destroy(this.handler)
+    if (this.controlDepth > 0) {
+      throw new AniraError(
+        anira_status.ANIRA_ERROR_INVALID_STATE,
+        'anira: InferenceHandler.destroy: called from inside a callback of a control entry of ' +
+          'this handler; nothing is destroyed'
+      )
+    }
+    this.settleEnded()
+    // The armed wait ends while the end word is still the handler's.
+    this.pump?.halt()
+    // The session's tensors end before the C call, which frees them before its processor's
+    // release runs.
+    this.releaseSession()
+    this.control(() => this.abi.anira_handler_destroy(this.handler))
+    this.pump?.forgetAll()
+  }
+
+  private allocate(
+    input: boolean,
+    slot: number,
+    domain: number,
+    shape: readonly number[] | undefined
+  ): Tensor {
+    const m = this.abi.module
+    const record = m._malloc(anira_tensor.size)
+    if (record === 0) throw new RangeError('anira: out of memory for a tensor record')
+    heap(m).HEAPU8.fill(0, record, record + anira_tensor.size)
+    const sp = m.stackSave()
+    try {
+      const extents = shape ?? []
+      const at = extents.length === 0 ? 0 : m.stackAlloc(extents.length * 8)
+      extents.forEach((extent, i) => (heap(m).HEAP64[(at >>> 3) + i] = BigInt(extent)))
+      const entry = input
+        ? this.abi.anira_handler_allocate_input.bind(this.abi)
+        : this.abi.anira_handler_allocate_output.bind(this.abi)
+      entry(this.handler, slot, domain, extents.length, at, record)
+    } catch (error) {
+      m._free(record)
+      throw error
+    } finally {
+      m.stackRestore(sp)
+    }
+    const tensor = Tensor.ofHandler(this.abi, this.handler, this.session, record)
+    this.allocated.add(tensor)
+    return tensor
+  }
+
+  /** The ends the pump can read now, ahead of a call that drops the ticket table. */
+  private settleEnded(): void {
+    try {
+      this.pump?.settleEnded()
+    } catch {
+      // Not prepared under an Async contract: no table to read.
+    }
+  }
+
+  /**
+   * `anira_handler_job_counts`'s record, or null where the C entry refuses: no Async session
+   * answers (the handler unprepared, or prepared under a Hard contract).
+   */
+  private readJobCounts(): JobCounts | null {
+    const m = this.abi.module
+    const sp = m.stackSave()
+    try {
+      const at = m.stackAlloc(JOB_COUNTS_SIZE)
+      heap(m).HEAPU32.fill(0, at >>> 2, (at >>> 2) + 1 + JOB_COUNTS_FIELDS.length)
+      heap(m).HEAPU32[at >>> 2] = JOB_COUNTS_SIZE
+      try {
+        this.abi.anira_handler_job_counts(this.handler, at)
+      } catch {
+        return null
+      }
+      return Object.fromEntries(
+        JOB_COUNTS_FIELDS.map((field, i) => [field, heap(m).HEAPU32[(at >>> 2) + 1 + i]])
+      ) as JobCounts
+    } finally {
+      m.stackRestore(sp)
+    }
+  }
+
+  /** A control entry's call, counted: `destroy()` inside one of its callbacks refuses. */
+  private control<T>(call: () => T): T {
+    ++this.controlDepth
+    try {
+      return call()
+    } finally {
+      --this.controlDepth
+    }
+  }
+
+  /**
+   * The session went (a prepare that released it, the destroy), and its tensors' elements with
+   * it: every tensor of it at once, one `freeTensor` let go of while a job borrows it included.
+   */
+  private releaseSession(): void {
+    this.session.live = false
+    this.session = { live: true }
+    this.allocated.clear()
   }
 }

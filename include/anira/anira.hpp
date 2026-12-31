@@ -1102,11 +1102,17 @@ struct Async {
     /// The per-job deadline, the clock starting at submit (anira_contract_async_set_deadline,
     /// the contract file's "deadline_ms"); std::nullopt, the default, is none. At most
     /// 9223372036854 ms (about 292 years), a little below std::chrono::nanoseconds::max(): a
-    /// longer one makes the ContractHandle throw Error{ANIRA_ERROR_INVALID_ARGUMENT}.
+    /// longer one makes the ContractHandle throw Error{ANIRA_ERROR_INVALID_ARGUMENT}. A deadline
+    /// also warms the handler's fixed-shape plans up at prepare (each plan row then reports one
+    /// window's figure and its verdict against this deadline; the prepare never fails for
+    /// slowness).
     std::optional<std::chrono::nanoseconds> deadline;
-    /// What a job past its deadline does (the contract file's "on_late"): ANIRA_LATE_FINISH, the
-    /// default, runs it to its end; ANIRA_LATE_DROP cancels it at a chunk boundary or at
-    /// admission.
+    /// What a job past its deadline does (the contract file's "on_late"), under either scheduling
+    /// class: ANIRA_LATE_FINISH, the default, runs it to its end, which judges it DONE or LATE;
+    /// ANIRA_LATE_DROP cancels it at its first chunk boundary past the deadline (CANCELLED with
+    /// ANIRA_ERROR_DEADLINE; a job whose last window ends past it is LATE), and at admission: a
+    /// job whose plan has a figure (the warm-up's under a contract deadline) is cancelled before
+    /// its first window when now + figure * ceil(windows / parallel) lies past its deadline.
     anira_late_policy on_late = ANIRA_LATE_FINISH;
     /// The most inferences of the handler that run at once (anira_contract_async_set_policy, the
     /// contract file's "parallel"): 0, the default, is auto, the instance count of the load the
@@ -5450,10 +5456,14 @@ public:
      * Beside an Async handler's jobs (prepared under an Async contract) the call builds the new
      * plans as that prepare builds the handler's: the models load as the handler's own loads,
      * each plan's binding of the jobs' slots is decided and checked, the engines' prepares see
-     * ANIRA_PREPARE_LIVE, and the jobs in flight run on, none waited for. No warm-up pass runs in
-     * this pre-release, as at an Async prepare: the new rows say ANIRA_RT_UNMEASURED. A job whose
-     * options choose the new variant (ext::JobVariant, ext::JobBackend) may be submitted from the
-     * call's return.
+     * ANIRA_PREPARE_LIVE, and the jobs in flight run on, none waited for. Under a contract
+     * deadline a fixed-shape form's new plans are warmed up as that prepare warms the handler's
+     * up, by a pass on a session of the call's own (its inferences ahead of the playing jobs
+     * queued, under REALTIME of those not due yet, one at a time, no processor's inference
+     * hook: the figure takes on the hooks' times at the prepare unless a prepare measured the
+     * model with the same processor's hooks), and admission reads their figure; without one, or
+     * for a dynamic form, the new rows say ANIRA_RT_UNMEASURED. A job whose options choose the
+     * new variant (ext::JobVariant, ext::JobBackend) may be submitted from the call's return.
      * @throws Error with the status and the reason, and the handler as it was (nothing is
      * published, everything the call built is released): ANIRA_ERROR_CONFIG for a rule the
      * model breaks, a form other than the handler's (the message names the variant, the slot
@@ -5465,8 +5475,10 @@ public:
      * the block), what a load or an engine's prepare failed with
      * (ANIRA_ERROR_NO_SUCH_FILE, ANIRA_ERROR_MODEL_LOAD, ANIRA_ERROR_ENGINE),
      * ANIRA_ERROR_EDGE_UNREACHABLE when no plan of the variant is within the contract's edge
-     * cost, and ANIRA_ERROR_INVALID_STATE when the warm-up finds no inference thread inside its
-     * loop (beside a worker stream). ANIRA_ERROR_INVALID_STATE too when called from inside a
+     * cost, ANIRA_ERROR_ENGINE when an inference of the warm-up fails, and
+     * ANIRA_ERROR_INVALID_STATE when the warm-up finds no inference thread inside its loop
+     * (beside a worker stream, or under an Async contract with a deadline no thread that takes
+     * the handler's class of work). ANIRA_ERROR_INVALID_STATE too when called from inside a
      * callback of a control entry of this handler, from inside one of its driver-thread
      * entries (a processor's phase or hook, the miss callback), or on an inference thread inside
      * a chunk of its session (a processor's inference hook, an engine's process).
@@ -5532,7 +5544,9 @@ public:
      *
      * One tensor per slot of each of the model config's lists, as the C entry takes them (see
      * anira/abi/ticket.h); options are a JobOptionsHandle's, or nullptr for the defaults;
-     * deadline_ms is absolute in anira_now_ms, negative for the contract's; job_user_data is read
+     * deadline_ms is absolute in anira_now_ms, negative for the contract's (it orders the job
+     * within a REALTIME priority and judges it under both classes: LATE past it, cancelled at a
+     * chunk boundary past it under ANIRA_LATE_DROP); job_user_data is read
      * back by Ticket::user_data. The submit takes over the release of every tensor that carries
      * one: the handler calls it once, behind the job's end and the close of its ticket, so such
      * a tensor goes into one submit and the caller calls its release on none of them; a borrowed
@@ -5618,8 +5632,9 @@ public:
         return visited;
     }
 
-    /// anira_handler_job_counts: the handler's jobs, submitted, refused, open, pending, done,
-    /// late, cancelled and failed; all 0 before an Async prepare.
+    /// anira_handler_job_counts: the handler's jobs since its prepare, submitted, refused,
+    /// open, pending, done, late, cancelled and failed (while no job is ending, submitted is
+    /// pending plus the four ends); all 0 before an Async prepare.
     anira_job_counts job_counts() const noexcept ANIRA_NONBLOCKING {
         anira_job_counts out{};
         out.struct_size = sizeof(anira_job_counts);
@@ -5630,7 +5645,8 @@ public:
     /// anira_handler_allocate_input: a tensor of anira's for input `slot`, host memory, zeroed,
     /// packed, on the plans' alignment, which every plan binds in place; `shape` empty for the
     /// spec's own (a slot whose Time axis the job sets needs one). The handler keeps it until
-    /// free_tensor, the next prepare or the destroy; its release is empty.
+    /// free_tensor, the next prepare or the destroy; its release is empty. Only this handler's
+    /// jobs carry it: its prepare and destroy free it without waiting for another handler's jobs.
     /// @throws Error with the status and the reason
     Tensor allocate_input(uint32_t slot,
                           Domain domain = ANIRA_DOMAIN_HOST,
@@ -5727,7 +5743,8 @@ public:
         detail::check(anira_inference_thread_start(m_thread, &err), err);
     }
     /// anira_inference_thread_stop: asks the loop to return and joins the thread start() started
-    /// (WebAssembly: waits for its Worker to leave the loop); a run_loop() on a thread of the
+    /// (WebAssembly: waits up to 5 s for its Worker to leave the loop, then terminates it, inside
+    /// the loop if it has not left; has_exited() is true then); a run_loop() on a thread of the
     /// host's is asked to return only (poll has_exited()).
     void stop() noexcept { anira_inference_thread_stop(m_thread); }
     /// anira_inference_thread_execute: one pick from the run list on the caller's thread; whether

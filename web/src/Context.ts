@@ -149,14 +149,16 @@ const pageUrl = (): string | undefined =>
  * its two groups of inference threads, Wasm Workers on the web. Where the web differs: the options
  * are the context config's fields in one object (`anira::ContextConfig` on the C++ side), the
  * worker module is a web-only field, the log is drained by the host (`ANIRA_LOG_DRAIN_MANUAL`:
- * `anira.startLogPump()`), the Workers of the group that runs REALTIME work (the realtime threads,
- * or the normal threads under `realtimeThreads: 'shared'`) start with the context and `ready()`
- * waits for them, since they enter their loops only once the main thread yields, and the context is
- * destroyed with `destroy()`.
+ * `anira.startLogPump()`), the Workers of every group with threads of its own (the realtime
+ * threads, and the normal threads under a `normalThreads` count) start with the context and
+ * `ready()` waits for them, since they enter their loops only once the main thread yields, and the
+ * context is destroyed with `destroy()`.
  */
 export class Context {
   readonly abi: AniraBindings
   private readonly context: number
+  /** Set by `destroy()`: a `ready()` waiting then stops. */
+  private destroyed = false
 
   private constructor(abi: AniraBindings, context: number) {
     this.abi = abi
@@ -223,7 +225,7 @@ export class Context {
   /**
    * The realtime threads anira runs (`anira_num_realtime_threads`; the free function
    * `anira::num_realtime_threads()` in C++, a member here, where the module is reached through a
-   * context). On the web the group that runs REALTIME work starts with the context.
+   * context). On the web a group with threads of its own starts with the context.
    */
   numRealtimeThreads(): number {
     return this.abi.anira_num_realtime_threads()
@@ -231,20 +233,26 @@ export class Context {
 
   /**
    * The normal threads anira runs (`anira_num_normal_threads`, `anira::num_normal_threads()`):
-   * none under the web's default `'shared'`.
+   * none under the web's default `'shared'`; under a `normalThreads` count, that many from the
+   * context's creation on (their Workers boot then, the worker module's engines included, whether
+   * or not a NORMAL handler comes).
    */
   numNormalThreads(): number {
     return this.abi.anira_num_normal_threads()
   }
 
   /**
-   * Resolve once every inference thread of the thread groups is inside its loop, and at least one:
-   * the group that runs REALTIME work starts with the context, but a Wasm Worker enters its loop
-   * only after this thread yields and imports its module first. A context without threads of its
-   * own (`realtimeThreads: 0`) resolves once one of the page's own threads is. Await it before a
-   * prepare whose contract warms up (the default: its pass runs on the Workers, else
-   * `ANIRA_ERROR_INVALID_STATE`) and before a render that waits for its inferences (an
-   * `OfflineAudioContext`).
+   * Resolve once every thread of the thread groups is inside its loop
+   * (`anira_em_group_threads_in_loop`), and at least one thread that takes REALTIME work
+   * (`anira_em_realtime_work_threads_in_loop`): every group with threads of its own starts with
+   * the context (a normal group of its own too), but a Wasm Worker enters its loop only after
+   * this thread yields and imports its module first. Under `realtimeThreads: 0` the REALTIME work
+   * runs on the page's own threads: it resolves once one of them of `ANIRA_THREAD_REALTIME` is in
+   * its loop too, so a page there that runs NORMAL work alone (no Hard handler) does not await
+   * it. Await it before a prepare whose contract warms up (the default: its pass runs on the
+   * Workers, else `ANIRA_ERROR_INVALID_STATE`) and before a render that waits for its inferences
+   * (an `OfflineAudioContext`). The groups' sizes are read at each look, so Workers a later
+   * context adds are waited for too; `destroy()` meanwhile ends the wait with an `Error`.
    *
    * The wait includes the boot of every Worker: the import of the worker module and the `init`
    * of each JavaScript engine it defines, a model the engine downloads there included (the ONNX
@@ -259,20 +267,28 @@ export class Context {
    */
   async ready(timeoutMs?: number): Promise<void> {
     const deadline = timeoutMs === undefined ? Infinity : performance.now() + timeoutMs
-    const wanted = Math.max(this.numRealtimeThreads() + this.numNormalThreads(), 1)
     while (true) {
-      // The count first: a Worker records its failure before it enters its loop, so the
+      if (this.destroyed) {
+        throw new Error(
+          'anira: the context was destroyed while ready() waited for its Workers'
+        )
+      }
+      const wanted = this.numRealtimeThreads() + this.numNormalThreads()
+      // The counts first: a Worker records its failure before it enters its loop, so the
       // failure of every Worker counted is read below.
-      const inLoop = this.abi.anira_em_inference_threads_in_loop()
+      const inLoop = this.abi.anira_em_group_threads_in_loop()
+      const realtimeWork = this.abi.anira_em_realtime_work_threads_in_loop()
       const failure = this.abi.anira_em_inference_thread_boot_failure()
       if (failure !== null) {
         throw new AniraError(anira_status.ANIRA_ERROR_INVALID_STATE, `anira: ${failure}`)
       }
-      if (inLoop >= wanted) return
+      if (inLoop >= wanted && realtimeWork >= 1) return
       if (performance.now() > deadline) {
         throw new Error(
-          `anira: the inference Workers did not start in time: ${inLoop} of ${wanted} in ` +
-            `their loops after ${timeoutMs} ms`
+          `anira: the inference threads did not start in time: ${inLoop} of the thread ` +
+            `groups' ${wanted} Workers in their loops, and threads in their loops that take ` +
+            `REALTIME work: ${realtimeWork} (one needed: under realtimeThreads 0 one of the ` +
+            `page's own, of ANIRA_THREAD_REALTIME), after ${timeoutMs} ms`
         )
       }
       await new Promise((resolve) => setTimeout(resolve, 5))
@@ -286,6 +302,7 @@ export class Context {
 
   /** Destroy the context; the last one stops the thread groups. */
   destroy(): void {
+    this.destroyed = true
     this.abi.anira_context_destroy(this.context)
   }
 }

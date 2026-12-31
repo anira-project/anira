@@ -83,6 +83,13 @@ rank, every extent the spec's but a Time axis the job sets.
        (``set_static_input``).
    * - Static output
      - The destination of the job's value, or the empty tensor.
+   * - Streamed input
+     - The job's whole stretch of the stream, never empty; the anchor's (or a generator's
+       destination) sets the job's extent, and the job is cut into windows
+       (:ref:`usage-async-windows`).
+   * - Streamed output
+     - The destination of the output's stream, the anchor's extent by the output's time ratio,
+       rounded up; or the empty tensor.
    * - State
      - The empty tensor: the declared state is the handler's (:ref:`usage-job-stream`).
    * - Streamed
@@ -172,6 +179,17 @@ with them: every ``Ticket`` of it answers stale from then on, and the handler ca
 of the jobs' tensors. Reap what you want before you prepare again, and stop waiting for the wakes
 of the jobs you have seen none of: the others get none.
 
+**Counting the jobs.** ``job_counts()`` (``anira_handler_job_counts``) answers what the
+handler's jobs did since its prepare: ``submitted``, the submits that handed out a ticket;
+``refused``, those refused with ``ANIRA_ERROR_CAPACITY`` (any other refusal counts nowhere: it
+is the call's error, and ``rt_error`` records it); ``open``, the tickets not closed yet, a
+detached one until its job ends; ``pending``, the jobs not ended yet; and the ends by status,
+``done``, ``late``, ``cancelled`` and ``failed``. Every job ends once, by the status its ticket
+reports (and its wake, where it has one), so while no job is ending ``submitted`` is ``pending``
+plus the four ends. Each field is one relaxed load: read while jobs end, two fields may disagree
+by those jobs. A prepare starts every count over: the jobs it ends go with the ticket table it
+drops.
+
 **An extension nothing consumes** on a job's options (``JobOptionsHandle::ext``; every kind but the
 job's own variant and backend, :ref:`usage-job-plan`) fails the job, never the submit: ``submit``
 answers ``ANIRA_OK`` with the ticket, and the job ends ``ANIRA_TICKET_FAILED`` at its start, without
@@ -191,6 +209,102 @@ wait spins briefly, then sleeps on a semaphore of its own, which every end of th
 posts while it sleeps (up to 64 threads sleep on one handler at once, more poll); on WebAssembly it
 polls, and a page's main thread must not wait. Both waits are refused inside a chunk of the
 handler (an ``on_end`` wake, an engine's call, a processor's hook).
+
+.. _usage-job-deadlines:
+
+Deadlines
+---------
+
+A job's **deadline** is ``submit``'s ``deadline_ms`` (absolute, in ``anira_now_ms``), else the
+submit time plus the contract's relative ``deadline`` (:ref:`usage-async`), else none. It does two
+things:
+
+- **It orders the job** within its handler's ``REALTIME`` priority: of the work of one priority the
+  job (or Hard chunk) due first starts first, a job without a deadline last (:doc:`../scheduling`).
+  A handler's own jobs still start in submit order. Under ``NORMAL`` it orders nothing: the
+  handlers share the normal threads by their nice values.
+- **It judges the job** under both classes, by the contract's late policy (``on_late``). Under
+  ``ANIRA_LATE_FINISH``, the default, every window runs and the job's end decides: ``DONE`` within
+  the deadline, ``LATE`` past it, its outputs written either way. Under ``ANIRA_LATE_DROP`` the
+  job's first **chunk boundary** past the deadline cancels it. A boundary is the start of one of
+  its windows, its first included: a job still queued when its deadline passes ends without an
+  inference, and a job of several windows keeps the windows that ran before the boundary (the done
+  prefix, ``chunks_in_order``), a running one finishing. It ends ``CANCELLED``, and
+  ``ticket.error()`` answers ``ANIRA_ERROR_DEADLINE`` with how far past the deadline the boundary
+  came and how many of its windows ran. A job whose last window ends past the deadline has no
+  boundary left: it completes, ``LATE``.
+- **Under ANIRA_LATE_DROP it also decides admission**, where the job's plan has a figure (the
+  warm-up's, below). When a thread is about to start the job's first window, the job is cancelled
+  if its **projected end**, *now + figure × ⌈windows / parallel⌉*, lies past its deadline: the
+  figure is one window's inference, and a job of *n* windows runs them ``parallel`` at a time. It
+  ends ``CANCELLED`` without running a window, and ``ticket.error()`` answers
+  ``ANIRA_ERROR_DEADLINE`` with the numbers: its windows, ``parallel``, the rounds of the figure
+  they take, the figure, how far past the deadline its projected end lies, and the deadline. A plan
+  without a figure is cancelled at boundaries only, and so is a continued job that completes no
+  window (:ref:`usage-async-continued`): it runs no inference.
+
+``job_counts()`` counts the ends (``done``, ``late``, ``cancelled``), and the wake (``on_end``) runs
+with the status on the inference thread that ended the job.
+
+.. code-block:: cpp
+
+    handler.prepare(anira::Async{.deadline = std::chrono::milliseconds{40},   // from each submit
+                                 .on_late = ANIRA_LATE_DROP});
+    anira::Ticket frame;
+    handler.submit(inputs, outputs, frame);                   // due 40 ms from now
+    // a frame later: DONE; LATE (its last window ended past 40 ms); or CANCELLED, a boundary
+    // past 40 ms or admission (frame.error(err) fills err.status == ANIRA_ERROR_DEADLINE)
+
+.. _usage-job-warm-up:
+
+The warm-up under a contract deadline
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+A contract with a ``deadline`` warms its handler up at ``prepare``, as a Hard ``MEASURED`` budget
+does. Each **fixed-shape** plan, one whose jobs all run their windows at one set of extents (no
+Time axis the job sets runs more than one window, no output is data-dependent), runs ordinary
+inferences over zeros on the thread group that runs the handler's class (the realtime threads
+unless the contract sets ``NORMAL``), under ``ANIRA_WARMUP_UNTIL_STABLE``; a plan whose model an
+earlier prepare measured takes that figure instead (``ANIRA_WARMUP_OUTCOME_REUSED``). The pass times
+the inference alone, as Hard's does: the processor's two inference hooks and the engine, no
+``pre_process`` or ``post_process``. Its plan row reports what came out:
+
+- ``measured_ms`` (and ``budget_ms``): the **figure**, one window's inference;
+- ``rt_factor``: the figure over the contract's relative deadline, 1.0 a window as long as the
+  deadline;
+- ``rt_verdict``: the thresholds of ``anira_rt_verdict`` over ``rt_factor`` itself (a job runs one
+  window at least, whatever ``parallel``), and ``rt_parallel`` the handler's ``parallel``.
+
+The prepare never fails for slowness: a deadline one window cannot meet prepares, its rows say
+``ANIRA_RT_NOT_REALTIME``, and the log says so at Warning. A **dynamic** plan, whose jobs set their
+extents, gets no figure: its rows stay ``ANIRA_RT_UNMEASURED`` (a Warning says why), and its
+jobs are cancelled at chunk boundaries only, never at admission. Without a contract deadline
+nothing is measured. The pass needs a thread inside its loop that takes the handler's class of
+work (``ANIRA_ERROR_INVALID_STATE`` at once without one), and on WebAssembly ``await
+context.ready()`` first, as every measuring prepare does; it waits as long as an inference
+takes, with no time limit. On the web every thread group with threads of its own starts with the
+context, a normal group of its own (a ``normalThreads`` count) included, and ``ready()`` awaits
+its Workers: a NORMAL handler's pass on them finds them in their loops. A thread that dies inside an inference of the pass (an engine's trap on
+the web) leaves the prepare waiting for it: the pass has no time limit.
+
+``add_variant`` on a handler prepared with a contract deadline measures the new plans the same
+way, by a pass of its own before it returns (:ref:`usage-job-variants`): their rows get the
+figure and the verdict, and admission reads the figure for the jobs that choose the new variant.
+Its session is the call's own, so the playing stream's declared state does not move. It runs no
+processor's inference hook: the figure takes on what the hooks took at the prepare (the row's
+``hook_source`` ``ANIRA_HOOK_SOURCE_ESTIMATED``, as a Hard add's), unless a prepare measured that
+model with the same processor's hooks (``ANIRA_HOOK_SOURCE_REUSED``). Its inferences, one at a
+time, go ahead of the playing jobs queued for the class's threads, behind the inference each of
+those threads runs: under ``REALTIME`` ahead of the jobs not due yet (each inference is due at
+once), under ``NORMAL`` ahead of the handler's jobs (the fair share never charges the pass).
+
+.. code-block:: cpp
+
+    handler.prepare(anira::Async{.deadline = std::chrono::milliseconds{40},
+                                 .on_late = ANIRA_LATE_DROP});
+    const anira_plan_info row = handler.plan_report().plans().front();
+    // row.measured_ms: one window's figure; row.rt_factor: that over 40 ms;
+    // row.rt_verdict: ANIRA_RT_NOT_REALTIME where one window takes 40 ms or more
 
 .. _usage-job-stream:
 
@@ -245,7 +359,8 @@ output taken from the last. anira cuts the stretch into windows:
 - The windows of a job run in order: up to ``parallel`` at once for a stateless model, one at a time
   for a stateful one. ``anira_ticket_info`` counts them (``chunks``), those that ran
   (``chunks_done``) and the done prefix (``chunks_in_order``: the destination is final up to it). A
-  cancel stops a job at its next window; the windows before it are written.
+  cancel stops a job at its next window, and so does a window's start past the job's deadline under
+  ``ANIRA_LATE_DROP`` (:ref:`usage-job-deadlines`); the windows before it are written.
 
 Each window is a **view** of the job's memory: in place where the plan binds the slot in place, the
 tensor is packed, the window lies inside the job (an output's hop inside its destination, past the
@@ -510,10 +625,11 @@ prepared Async handler while its jobs run.
 **Adding** builds the new plans as the prepare built the handler's: the models load as the
 handler's own loads, each plan's binding of the jobs' slots is decided and checked, the registered
 engines' prepares see ``ANIRA_PREPARE_LIVE``, and the plans join the table behind the others. The
-jobs in flight run on and are not waited for. No warm-up pass runs in this pre-release (an Async
-prepare runs none either): the new rows say ``ANIRA_RT_UNMEASURED``. From the call's return a job
-whose options choose the new variant (:ref:`usage-job-plan`) runs on it; a job without a choice
-keeps running the selected plan.
+jobs in flight run on and are not waited for. Under a contract deadline the new plans are
+measured as the prepare measured the handler's (:ref:`usage-job-warm-up`), before the call
+returns; without one, or for a dynamic form, the new rows say ``ANIRA_RT_UNMEASURED``. From the
+call's return a job whose options choose the new variant (:ref:`usage-job-plan`) runs on it,
+admitted by its plan's figure; a job without a choice keeps running the selected plan.
 
 **Removing** takes a variant out and never waits for a backlog of its jobs:
 

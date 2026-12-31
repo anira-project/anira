@@ -76,8 +76,8 @@ default, and both groups take ``'auto'``, ``'shared'`` or a number, with ``realt
 and ``normalThreadPolicy`` are checked as natively and without effect, since a Worker has no OS
 priority). A Worker enters its
 loop only once the page's thread yields, so the Workers boot while the page awaits its next promise,
-and :js:meth:`Context.ready` resolves once every one of them is in its loop (without Workers of its
-own, once one of the page's own threads is). A page with JavaScript engines names the module every
+and :js:meth:`Context.ready` resolves once every one of them is in its loop and one thread that
+takes REALTIME work is (under ``realtimeThreads: 0``, one of the page's own). A page with JavaScript engines names the module every
 Worker imports first, ``workerModule`` (:doc:`custom_inference_backends`); the built-in engines need
 none. The wait includes that import and the engines' ``init``, a model download among them, so it
 has no time limit unless the page passes one (``context.ready(30000)`` rejects after 30 s). A Worker

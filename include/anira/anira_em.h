@@ -365,16 +365,18 @@ ANIRA_API anira_status ANIRA_CALL anira_em_context_config_set_worker_module(anir
                                                                             anira_error* err) ANIRA_NOEXCEPT;
 
 /**
- * @brief The inference threads inside their loops now, the thread groups' and the user-driven
- * ones alike (a user-driven thread that takes none of the run list's work is not
- * counted). A Wasm Worker anira starts enters its loop asynchronously, once the browser
- * has started it (the main thread must yield to its event loop first) and its worker
- * module is imported and booted: a host that waits for the inferences of a prepared
- * handler on the main thread (an offline render, anira_handler_process_wait) first
- * waits, yielding, until this reaches anira_num_realtime_threads plus
- * anira_num_normal_threads; natively the thread groups are inside their loops by the
- * time anira_handler_prepare returns. A Worker whose boot failed enters its loop too and
- * is counted: read anira_em_inference_thread_boot_failure beside the count.
+ * @brief The inference threads inside their loops now, whatever work they take: the thread
+ * groups' (both groups, a normal group of its own included) and the user-driven ones
+ * alike (anira_em_realtime_work_threads_in_loop counts those of them that take REALTIME
+ * work). A Wasm Worker anira starts enters its loop asynchronously, once the browser has
+ * started it (the main thread must yield to its event loop first) and its worker module
+ * is imported and booted: a host that waits for the inferences of a prepared handler on
+ * the main thread (an offline render, anira_handler_process_wait) first waits, yielding,
+ * until anira_em_group_threads_in_loop reaches anira_num_realtime_threads plus
+ * anira_num_normal_threads (this count, which the user-driven threads join, can reach it
+ * first); natively the thread groups are inside their loops by the time
+ * anira_handler_prepare returns. A Worker whose boot failed enters its loop too and is
+ * counted: read anira_em_inference_thread_boot_failure beside the count.
  * @return The count.
  * @par Thread contract
  * [thread-safe] ANIRA_NONBLOCKING
@@ -384,12 +386,45 @@ ANIRA_API uint32_t ANIRA_CALL anira_em_inference_threads_in_loop(void)
                                                                  ANIRA_NOEXCEPT ANIRA_NONBLOCKING;
 
 /**
+ * @brief The threads of the two thread groups inside their loops now, the realtime and the
+ * normal threads anira started, the user-driven ones left out: a host that waits for the
+ * groups' Workers to boot (a prepare whose pass runs on them, an offline render that
+ * waits for its inferences) waits, yielding, until this reaches
+ * anira_num_realtime_threads plus anira_num_normal_threads, as Context.ready() of the
+ * web package does (anira_em_inference_threads_in_loop counts the user-driven threads
+ * beside them, so it can reach that sum first). Takes the core's lifecycle lock.
+ * @return The count.
+ * @par Thread contract
+ * [main-thread]
+ * @since ABI 0.6
+ */
+ANIRA_API uint32_t ANIRA_CALL anira_em_group_threads_in_loop(void) ANIRA_NOEXCEPT;
+
+/**
+ * @brief The inference threads inside their loops now that take REALTIME work: a thread group's
+ * that runs it (the realtime threads, or the normal threads under a realtime
+ * ANIRA_THREADS_SHARED) and a user-driven thread whose classes take REALTIME work
+ * (ANIRA_THREAD_REALTIME, or ANIRA_THREAD_NORMAL under a realtime ANIRA_THREADS_SHARED).
+ * A Hard handler's warm-up pass and the _wait twins run on one of these: a host that
+ * prepares a Hard handler whose contract warms up waits, yielding, until this is at
+ * least 1 as well (Context.ready() of the web package does); under realtime threads of 0
+ * that is one of the host's own threads. Never more than
+ * anira_em_inference_threads_in_loop.
+ * @return The count.
+ * @par Thread contract
+ * [thread-safe] ANIRA_NONBLOCKING
+ * @since ABI 0.6
+ */
+ANIRA_API uint32_t ANIRA_CALL anira_em_realtime_work_threads_in_loop(void)
+                                                                     ANIRA_NOEXCEPT ANIRA_NONBLOCKING;
+
+/**
  * @brief Why an inference thread's boot failed: the first Wasm Worker anira started (a thread
  * group's or a user-driven one) whose worker module failed to import, or whose scope
  * registry's boot rejected (a JavaScript engine's init threw), since the module started
  * or the thread groups last stopped. The Worker still enters its loop, without what the
- * module defines; it records the failure before it does, so a host that sees the count
- * of anira_em_inference_threads_in_loop reach anira_num_realtime_threads plus
+ * module defines; it records the failure before it does, so a host that sees
+ * anira_em_group_threads_in_loop reach anira_num_realtime_threads plus
  * anira_num_normal_threads sees the failure of every Worker counted there. Kept until
  * the thread groups stop (the last context destroyed, its sessions gone), when it is
  * forgotten and the next groups' Workers boot afresh; a Worker whose boot a stop
@@ -408,6 +443,32 @@ ANIRA_API uint32_t ANIRA_CALL anira_em_inference_threads_in_loop(void)
  */
 ANIRA_API const char* ANIRA_CALL anira_em_inference_thread_boot_failure(void)
                                                                         ANIRA_NOEXCEPT ANIRA_NONBLOCKING;
+
+/**
+ * @brief The handler's end word: a 32-bit counter in the module's shared memory that the thread
+ * which ends one of the handler's jobs (an inference Worker, a thread that pumps the
+ * inference with anira_inference_thread_execute, or the thread of a prepare or a destroy
+ * of the handler, which ends the queued jobs; anira_handler_ticket_cancel never ends one
+ * itself) increments, wrapping, behind the job's end, and then notifies every waiter on
+ * (memory.atomic.notify: wait-free, no message, legal on a Worker and in the worklet). A
+ * page waits on it with Atomics.waitAsync on the main thread, which may not block, and
+ * then reads anira_handler_ended: the word says that an end happened, never which, and
+ * an end that comes between a read of the word and the wait changes it, so a waiter that
+ * compares against the value it read before its look at anira_handler_ended loses none.
+ * The word belongs to the handler for its life, across its prepares; it starts at 0.
+ * Every end of a job moves it once, the ends of the queued jobs a prepare or a destroy
+ * cancels included (which get no on_end wake, anira_handler_prepare). The web package's
+ * end pump waits on it (InferenceHandler.submit, Ticket.done); natively
+ * anira_handler_wait_ended is the wait, and this entry does not exist.
+ * @param handler The handler.
+ * @return The word's address, 4-byte aligned, valid until the handler's destroy; NULL for a
+ *         NULL handler.
+ * @par Thread contract
+ * [thread-safe] [callback-safe] ANIRA_NONBLOCKING
+ * @since ABI 0.5
+ */
+ANIRA_API const uint32_t* ANIRA_CALL anira_em_handler_end_word(const anira_handler* handler)
+                                                               ANIRA_NOEXCEPT ANIRA_NONBLOCKING;
 
 /**
  * @brief Creates a Wasm Audio Worklet node that streams through the handler, asynchronously:

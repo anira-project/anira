@@ -310,7 +310,10 @@ export interface AbiModule {
   _anira_em_set_log_hook(_0: number): void
   _anira_em_context_config_set_worker_module(_0: number, _1: number, _2: number): number
   _anira_em_inference_threads_in_loop(): number
+  _anira_em_group_threads_in_loop(): number
+  _anira_em_realtime_work_threads_in_loop(): number
   _anira_em_inference_thread_boot_failure(): number
+  _anira_em_handler_end_word(_0: number): number
   _anira_em_audio_node_create(_0: number, _1: number, _2: number, _3: number, _4: number, _5: number, _6: number, _7: number, _8: number, _9: number, _10: number, _11: number, _12: number, _13: number, _14: number): number
   _anira_em_audio_node_set_static_input(_0: number, _1: number, _2: number, _3: number, _4: number): number
   _anira_em_audio_node_prepare(_0: number, _1: number, _2: number): number
@@ -1901,7 +1904,14 @@ export class AniraBindings {
   /**
    * The per-job deadline of an Async contract (the contract file's "deadline_ms" of the
    * async object); an absolute per-job override is the deadline_ms argument of
-   * anira_handler_submit. A refusal leaves the deadline as it was.
+   * anira_handler_submit. A contract deadline also warms the handler's plans up at
+   * anira_handler_prepare: each fixed-shape plan (no Time axis the job sets runs more
+   * than one window, no output is data-dependent) runs ordinary inferences on the thread
+   * group that runs the handler's class under ANIRA_WARMUP_UNTIL_STABLE (or takes the
+   * model's figure an earlier prepare measured), and its plan row reports the figure and
+   * its verdict against this deadline (anira_plan_info.rt_factor, rt_verdict); the
+   * prepare never fails for slowness, and a figure lets ANIRA_LATE_DROP cancel a job at
+   * admission. A refusal leaves the deadline as it was.
    *
    * @param contract An Async contract.
    * @param deadline_ms The relative deadline in milliseconds, the clock starting at
@@ -1928,13 +1938,18 @@ export class AniraBindings {
    * contract file's "on_late", "parallel" and "max_tickets" of the async object). Read at
    * anira_handler_prepare, which resolves the two autos and refuses a parallel above 1
    * for a stateful model (ANIRA_ERROR_NOT_SUPPORTED) and a max_tickets above 65536, the
-   * slots a ticket's 16 bits number (ANIRA_ERROR_CONFIG). In this pre-release a job past
-   * its deadline ends ANIRA_TICKET_DONE whatever on_late says. A refusal leaves the
-   * policy as it was.
+   * slots a ticket's 16 bits number (ANIRA_ERROR_CONFIG). A job's deadline is its
+   * submit's (anira_handler_submit's deadline_ms), else the submit time plus the
+   * contract's relative one (anira_contract_async_set_deadline); a job without one is
+   * never late. ANIRA_LATE_DROP cancels a job at its first chunk boundary past its
+   * deadline, and at admission where its plan has a figure (a contract deadline's
+   * warm-up, anira_contract_async_set_deadline). A refusal leaves the policy as it was.
    *
    * @param contract An Async contract.
-   * @param on_late FINISH (default) or DROP (cancels at chunk boundaries, enables
-   *   admission control).
+   * @param on_late FINISH (default: every window runs, a job ends DONE or LATE by its
+   *   end) or DROP (cancels a job at its first chunk boundary past its deadline, or at
+   *   admission when its plan's figure says it cannot end in time: ANIRA_ERROR_DEADLINE).
+   *   Under either class, REALTIME or NORMAL.
    * @param parallel The most inferences of the handler that run at once, the plan row's
    *   rt_parallel; 0 (the default) = auto, the resolved instance count of the load the
    *   handler runs on (max_instances), so a stateless job's chunks fill every instance. A
@@ -2295,10 +2310,12 @@ export class AniraBindings {
    * The realtime threads (named "anira-realtime"): the thread group that runs REALTIME
    * work, every Hard handler's, at the real-time OS class (SCHED_FIFO where the system
    * grants it, Apple's time-constraint policy, Windows' TIME_CRITICAL). The group starts
-   * at the first prepare of a handler whose work it runs and stops with the last session;
-   * each group's size is the largest count among the live contexts: a prepare grows the
-   * group to its context's count, and no running group shrinks. anira_context_create
-   * refuses both groups ANIRA_THREADS_SHARED (ANIRA_ERROR_CONFIG).
+   * at the first prepare of a handler whose work it runs and stops with the last session
+   * (on WebAssembly a group with threads of its own starts with the first context that
+   * asks for them and lives while a context does); each group's size is the largest count
+   * among the live contexts: a prepare grows the group to its context's count, and no
+   * running group shrinks. anira_context_create refuses both groups ANIRA_THREADS_SHARED
+   * (ANIRA_ERROR_CONFIG).
    *
    * @param config The config.
    * @param count The realtime threads anira starts: a count, ANIRA_THREADS_AUTO (the
@@ -2353,8 +2370,10 @@ export class AniraBindings {
    * sets them aside whenever a realtime thread needs the core. The group starts at the
    * first prepare of a handler whose work it runs, so a host of Hard handlers never has
    * normal threads, unless the realtime group is ANIRA_THREADS_SHARED (its work then runs
-   * here); it grows as the realtime group does and never shrinks while it runs.
-   * anira_context_create refuses both groups ANIRA_THREADS_SHARED (ANIRA_ERROR_CONFIG).
+   * here); on WebAssembly a count above 0 starts it with the context, as the realtime
+   * group starts there; it grows as the realtime group does and never shrinks while it
+   * runs. anira_context_create refuses both groups ANIRA_THREADS_SHARED
+   * (ANIRA_ERROR_CONFIG).
    *
    * @param config The config.
    * @param count The normal threads anira starts: a count, ANIRA_THREADS_AUTO (the
@@ -5173,14 +5192,16 @@ export class AniraBindings {
    * probes the capabilities. A device block on the config is refused in this pre-release,
    * and so are both thread groups ANIRA_THREADS_SHARED and an idle wait set for a SHARED
    * group (on WebAssembly, where the normal group's ANIRA_THREADS_AUTO is SHARED, a
-   * realtime SHARED needs a normal count). On WebAssembly the threads of the group that
-   * runs REALTIME work are Wasm Workers (anira_em_context_config_set_worker_module names
-   * the module they import), started here and kept while a context or a handler's session
-   * lives (natively a group starts at a session's prepare); a Worker enters its loop only
-   * once the main thread yields, which a prepare that warms up needs
-   * (anira_em_inference_threads_in_loop, Context.ready() of the web package); an
-   * ANIRA_WAIT_BLOCKING the config sets (the default there is SPIN_BACKOFF) and
-   * ANIRA_LOG_DRAIN_THREAD are coerced to SPIN_BACKOFF and MANUAL with a warning.
+   * realtime SHARED needs a normal count). On WebAssembly the inference threads are Wasm
+   * Workers (anira_em_context_config_set_worker_module names the module they import), and
+   * each group with threads of its own (the realtime threads, and the normal threads
+   * under a count above 0) is started here and kept while a context or a handler's
+   * session lives (natively a group starts at a session's prepare); a Worker enters its
+   * loop only once the main thread yields, which a prepare that warms up needs
+   * (anira_em_group_threads_in_loop, anira_em_realtime_work_threads_in_loop,
+   * Context.ready() of the web package); an ANIRA_WAIT_BLOCKING the config sets (the
+   * default there is SPIN_BACKOFF) and ANIRA_LOG_DRAIN_THREAD are coerced to SPIN_BACKOFF
+   * and MANUAL with a warning.
    *
    * @param config The context config; copied, destroyable right after.
    * @returns What the entry writes to out. A failed status throws an AniraError with the
@@ -5669,13 +5690,16 @@ export class AniraBindings {
 
   /**
    * Requests the loop to exit and joins the thread anira_inference_thread_start started
-   * (WebAssembly: waits for its Wasm Worker to leave the loop, then terminates it; a
-   * Worker still booting, its module's import or its engines' init in flight, is never
-   * terminated there: the stop cancels its boot and returns, the Worker finishes the boot
-   * without entering the loop, and a main-thread timer frees its region once it is done,
-   * terminating one that has not finished within 10 s and leaving its region allocated).
-   * A loop the host runs itself (anira_inference_thread_run_loop) is asked to return
-   * only; poll anira_inference_thread_has_exited.
+   * (WebAssembly: waits up to 5 s for its Wasm Worker to leave the loop, then terminates
+   * it, inside its loop if it has not left: an engine call that does not return; the
+   * thread then counts as out of its loop for every wait and warm-up, and
+   * anira_inference_thread_has_exited answers nonzero; a Worker still booting, its
+   * module's import or its engines' init in flight, is never terminated there: the stop
+   * cancels its boot and returns, the Worker finishes the boot without entering the loop,
+   * and a main-thread timer frees its region once it is done, terminating one that has
+   * not finished within 10 s and leaving its region allocated). A loop the host runs
+   * itself (anira_inference_thread_run_loop) is asked to return only; poll
+   * anira_inference_thread_has_exited.
    *
    * @param thread The object.
    * Thread: [main-thread]
@@ -5686,11 +5710,14 @@ export class AniraBindings {
   }
 
   /**
-   * Nonzero once a run of the loop returned (a shared-memory atomic, readable from every
-   * WebAssembly instance); required before anira_inference_thread_destroy on WebAssembly.
+   * Nonzero once a run of the loop returned, or (WebAssembly) once
+   * anira_inference_thread_stop terminated its Worker inside the loop (a shared-memory
+   * atomic, readable from every WebAssembly instance); required before
+   * anira_inference_thread_destroy on WebAssembly.
    *
    * @param thread The object.
-   * @returns Nonzero after the loop returned; 0 before it ran and while it runs.
+   * @returns Nonzero after the loop returned, or after anira_inference_thread_stop
+   *   terminated its Worker inside the loop; 0 before it ran and while it runs.
    * Thread: [thread-safe] ANIRA_NONBLOCKING
    */
   anira_inference_thread_has_exited(thread: number): boolean {
@@ -5742,8 +5769,8 @@ export class AniraBindings {
   /**
    * The realtime threads anira runs in this copy now: a group's threads exist while a
    * session that runs on them does, so 0 before the first prepare of a handler whose work
-   * they run, and under a count of 0 or ANIRA_THREADS_SHARED (on WebAssembly the group
-   * that runs REALTIME work starts with the first context). Host threads
+   * they run, and under a count of 0 or ANIRA_THREADS_SHARED (on WebAssembly a group with
+   * threads of its own starts with the first context that asks for them). Host threads
    * (anira_inference_thread_create) are not counted.
    *
    * @returns The realtime threads' count.
@@ -5757,9 +5784,10 @@ export class AniraBindings {
   /**
    * The normal threads anira runs in this copy now: 0 before the first prepare of a
    * handler whose work they run (NORMAL work, or REALTIME work under a realtime
-   * ANIRA_THREADS_SHARED, so a host of Hard handlers alone has none), and under a count
-   * of 0 or ANIRA_THREADS_SHARED. Host threads (anira_inference_thread_create) are not
-   * counted.
+   * ANIRA_THREADS_SHARED, so a host of Hard handlers alone has none; on WebAssembly a
+   * group of their own starts with the first context that asks for them, its Workers
+   * booting from then on), and under a count of 0 or ANIRA_THREADS_SHARED. Host threads
+   * (anira_inference_thread_create) are not counted.
    *
    * @returns The normal threads' count.
    * Thread: [thread-safe]
@@ -7027,41 +7055,46 @@ export class AniraBindings {
    * maximum is unbounded, for a data-dependent output, for a State slot, and for a Buffer
    * input under the edge cost ANIRA_EDGE_ZERO_COPY, which no job can stage), prepares the
    * registered engines and the processor, and puts the handler's session on the run list
-   * by its scheduling class; it runs no warm-up pass in this pre-release. It refuses
-   * there: beside a Streamed anchor a Buffer tensor with a Time axis the job sets and a
-   * data-dependent output (ANIRA_ERROR_NOT_SUPPORTED in this pre-release, naming the
-   * tensor: a job of several windows feeds a Buffer input whole to every window and takes
-   * a Buffer output from its last), a parallel above 1 for a stateful model
-   * (ANIRA_ERROR_NOT_SUPPORTED), a max_tickets above 65536, a window_max below the
-   * anchor's window_min (for a Streamed anchor its smallest legal hop plus its overlap),
-   * a fixed window without a time ratio beside a Streamed anchor of more than one legal
-   * hop (it keeps a hop of its own), under an unbounded effective window a slot that
-   * could need staging (a plan whose edge for it is not ANIRA_EDGE_ZERO_COPY, any input
-   * when the processor fills before_inference, which stages every input, and a Streamed
-   * slot with an overlap, a latency, or a processor that fills its side's pre_process or
-   * post_process), a slot whose bytes at the extents every plan loads at (its largest
-   * window), or a chunk whose storage, would not fit the address space
-   * (ANIRA_ERROR_CONFIG naming the slot and what bounds it: a window_max, the spec's
-   * window, or the spec's extents), a follower for which no count of the anchor's range
-   * is a multiple of its ratio's denominator, or whose own window and the anchor's range
-   * by its time ratio leave it no legal window, and one whose smallest window or, without
-   * a window of its own, whose largest window by its time ratio passes int64
-   * (ANIRA_ERROR_CONFIG naming the slot), all ahead of any load, and under the edge cost
-   * ANIRA_EDGE_ZERO_COPY what every job would stage (ANIRA_ERROR_CONFIG naming the input:
-   * no job could run): a processor that fills before_inference when the model has a
-   * Buffer or a Streamed input (every input is staged; a Static input a job leaves empty
-   * takes the store), one that fills pre_process when it has an input with a view (a
-   * Streamed one, a Buffer one of a model without a Streamed tensor), and a Streamed
-   * input with an overlap (every job's first window stages its zero history). Refused in
-   * this pre-release: a MEASURED budget whose warm-up runs no inference
-   * (ANIRA_WARMUP_NONE, FIXED 0; ANIRA_ERROR_CONFIG naming the warm-up),
-   * ANIRA_MISS_BYPASS when the anchor is an output or when a streamed output's channel
-   * count or ring dtype differs from the anchored input's, ANIRA_MISS_CALLBACK without a
-   * function (anira_contract_hard_set_miss_fn), a ring dtype that names no Streamed
-   * tensor, or one that differs from its spec's dtype while the processor does not fill
-   * the phase that moves that ring (ANIRA_ERROR_CONFIG naming the field), and a processor
-   * with a filled pre_process, post_process or reset whose bit is missing from its
-   * realtime_phases, since under a Hard contract those three phases run on the driver
+   * by its scheduling class. Under a contract deadline it then warms each fixed-shape
+   * plan up on the thread group that runs the handler's class
+   * (anira_contract_async_set_deadline: the row's figure and its verdict; never a refusal
+   * for slowness, and no time limit on an inference), and fails with
+   * ANIRA_ERROR_INVALID_STATE when no thread that takes the handler's class of work is
+   * inside its loop (or every one left it while the pass waits), and with
+   * ANIRA_ERROR_ENGINE when a warm-up inference fails. It refuses there: beside a
+   * Streamed anchor a Buffer tensor with a Time axis the job sets and a data-dependent
+   * output (ANIRA_ERROR_NOT_SUPPORTED in this pre-release, naming the tensor: a job of
+   * several windows feeds a Buffer input whole to every window and takes a Buffer output
+   * from its last), a parallel above 1 for a stateful model (ANIRA_ERROR_NOT_SUPPORTED),
+   * a max_tickets above 65536, a window_max below the anchor's window_min (for a Streamed
+   * anchor its smallest legal hop plus its overlap), a fixed window without a time ratio
+   * beside a Streamed anchor of more than one legal hop (it keeps a hop of its own),
+   * under an unbounded effective window a slot that could need staging (a plan whose edge
+   * for it is not ANIRA_EDGE_ZERO_COPY, any input when the processor fills
+   * before_inference, which stages every input, and a Streamed slot with an overlap, a
+   * latency, or a processor that fills its side's pre_process or post_process), a slot
+   * whose bytes at the extents every plan loads at (its largest window), or a chunk whose
+   * storage, would not fit the address space (ANIRA_ERROR_CONFIG naming the slot and what
+   * bounds it: a window_max, the spec's window, or the spec's extents), a follower for
+   * which no count of the anchor's range is a multiple of its ratio's denominator, or
+   * whose own window and the anchor's range by its time ratio leave it no legal window,
+   * and one whose smallest window or, without a window of its own, whose largest window
+   * by its time ratio passes int64 (ANIRA_ERROR_CONFIG naming the slot), all ahead of any
+   * load, and under the edge cost ANIRA_EDGE_ZERO_COPY what every job would stage
+   * (ANIRA_ERROR_CONFIG naming the input: no job could run): a processor that fills
+   * before_inference when the model has a Buffer or a Streamed input (every input is
+   * staged; a Static input a job leaves empty takes the store), one that fills
+   * pre_process when it has an input with a view (a Streamed one, a Buffer one of a model
+   * without a Streamed tensor), and a Streamed input with an overlap (every job's first
+   * window stages its zero history). Refused in this pre-release: a MEASURED budget whose
+   * warm-up runs no inference (ANIRA_WARMUP_NONE, FIXED 0; ANIRA_ERROR_CONFIG naming the
+   * warm-up), ANIRA_MISS_BYPASS when the anchor is an output or when a streamed output's
+   * channel count or ring dtype differs from the anchored input's, ANIRA_MISS_CALLBACK
+   * without a function (anira_contract_hard_set_miss_fn), a ring dtype that names no
+   * Streamed tensor, or one that differs from its spec's dtype while the processor does
+   * not fill the phase that moves that ring (ANIRA_ERROR_CONFIG naming the field), and a
+   * processor with a filled pre_process, post_process or reset whose bit is missing from
+   * its realtime_phases, since under a Hard contract those three phases run on the driver
    * thread (ANIRA_ERROR_CONFIG naming the phase and realtime_phases). Under an Async
    * contract with a Streamed input anchor and a bounded effective window, prepare
    * allocates the stream's ring of each Streamed input, which continued jobs feed
@@ -7092,11 +7125,12 @@ export class AniraBindings {
    *   the contract, the model or a spec that this build does not know or nothing consumes;
    *   ANIRA_ERROR_NO_SUCH_FILE, ANIRA_ERROR_MODEL_LOAD or ANIRA_ERROR_ENGINE when a model
    *   does not load; ANIRA_ERROR_ENGINE when an inference of the warm-up pass fails,
-   *   ANIRA_ERROR_INVALID_STATE when a warm-up finds no inference thread inside its loop or
-   *   an inference of it does not complete within 10 s; ANIRA_ERROR_EDGE_UNREACHABLE when
-   *   no plan is within the contract's edge cost, every dropped plan's slots named in the
-   *   message; the status a processor's prepare function returned;
-   *   ANIRA_ERROR_INVALID_STATE while an audio node streams through the handler
+   *   ANIRA_ERROR_INVALID_STATE when a warm-up finds no inference thread inside its loop
+   *   that takes the handler's class of work, or (a Hard handler's) an inference of it does
+   *   not complete within 10 s (an Async handler's pass has no time limit);
+   *   ANIRA_ERROR_EDGE_UNREACHABLE when no plan is within the contract's edge cost, every
+   *   dropped plan's slots named in the message; the status a processor's prepare function
+   *   returned; ANIRA_ERROR_INVALID_STATE while an audio node streams through the handler
    *   (WebAssembly: its render callback may be inside a process call; re-prepare through
    *   anira_em_audio_node_prepare), and when called from inside a callback of a control
    *   entry of the same handler, or from inside a driver-thread entry of it (a processor's
@@ -7583,8 +7617,25 @@ export class AniraBindings {
    * a flexible Buffer window on an engine without per-call lengths,
    * ANIRA_ERROR_NOT_SUPPORTED), a plan whose engine binds on a coarser boundary than the
    * handler's chunks is refused as above, and the registered engines' prepares receive
-   * ANIRA_PREPARE_LIVE. No warm-up pass runs in this pre-release, as at an Async prepare:
-   * each new row says ANIRA_RT_UNMEASURED, with the handler's parallel (rt_parallel) on
+   * ANIRA_PREPARE_LIVE. Under a contract deadline (anira_contract_async_set_deadline) the
+   * new plans of a fixed-shape form are warmed up as the Async prepare warms the
+   * handler's up: ordinary inferences over zeros on the thread group that runs the
+   * handler's class, under ANIRA_WARMUP_UNTIL_STABLE, through a session of the call's own
+   * (its State pairs its own, so the playing stream's declared state does not move)
+   * without the processor's inference hooks, whose times at the prepare the figure takes
+   * on (the row's hook times ANIRA_HOOK_SOURCE_ESTIMATED, as a Hard add's; a figure a
+   * prepare measured with the same processor's hooks is taken first,
+   * ANIRA_HOOK_SOURCE_REUSED), or the model's figure the core already has
+   * (ANIRA_WARMUP_OUTCOME_REUSED); each new row reports the figure, rt_factor and
+   * rt_verdict as a prepared row does, and admission reads the figure for the jobs that
+   * choose the variant. The pass's inferences, one at a time, go ahead of the playing
+   * jobs queued for the class's threads (under REALTIME of those not due yet, each
+   * inference due at once; under NORMAL of the handler's, the fair share never charging
+   * the pass) and behind the inferences those threads run, with no time limit; it fails
+   * the call, the handler as it was, with ANIRA_ERROR_INVALID_STATE when no thread that
+   * takes the handler's class of work is inside its loop and with ANIRA_ERROR_ENGINE when
+   * a warm-up inference fails. Without a contract deadline, and for a dynamic form, each
+   * new row says ANIRA_RT_UNMEASURED, with the handler's parallel (rt_parallel) on
    * ANIRA_EXECUTION_WORKER. A job whose options choose the new variant
    * (anira_ext_job_variant, anira_ext_job_backend) may be submitted from the call's
    * return; a job without a choice keeps running the selected plan. On a failure nothing
@@ -8643,8 +8694,11 @@ export class AniraBindings {
    *   without one. It orders the job among its handler's priority's jobs (earliest first)
    *   under REALTIME, and nothing under NORMAL (a handler's jobs start in submit order, the
    *   handlers by their fair share); one past the clock's range (about 292 years) is none;
-   *   not finite is refused. In this pre-release a job past it still ends
-   *   ANIRA_TICKET_DONE.
+   *   not finite is refused. Under both classes it judges the job: a job that completes
+   *   past it ends ANIRA_TICKET_LATE, and under the contract's ANIRA_LATE_DROP the job's
+   *   first chunk boundary past it cancels the job (ANIRA_TICKET_CANCELLED,
+   *   ANIRA_ERROR_DEADLINE; anira_contract_async_set_policy), as does admission where the
+   *   job's plan has a figure and the job's projected end lies past it.
    * @param job_user_data The host's pointer for the job, read back by
    *   anira_handler_ticket_user_data; never dereferenced.
    * @returns What the entry writes to out. A failed status throws an AniraError.
@@ -8759,19 +8813,26 @@ export class AniraBindings {
 
   /**
    * Why a ticket's job ended CANCELLED or FAILED. CANCELLED: ANIRA_OK with "cancelled"
-   * for the host's anira_handler_ticket_cancel; ANIRA_ERROR_NOT_FOUND for a job whose
-   * variant anira_handler_remove_variant removed before all its windows ran (the message
-   * names the job's plan; only its done prefix, anira_ticket_info.chunks_in_order, is
-   * final: a window taken but not begun at the cut is skipped too; a job the host
-   * cancelled before keeps ANIRA_OK, "cancelled"); a job a prepare or a destroy of the
-   * handler cancelled goes with the handler's ticket table in this pre-release: its
-   * ticket answers ANIRA_ERROR_TICKET_STALE. FAILED: the status of what failed with a
-   * message naming it: an engine's status (ANIRA_ERROR_ENGINE and the like, naming the
-   * plan), a processor's inference hook's, ANIRA_ERROR_CAPACITY for a data-dependent
-   * output the model made past its destination's capacity (the message names the slot,
-   * the axis, the capacity and the extent it needs), ANIRA_ERROR_EXTENSION_UNCONSUMED for
-   * an extension of the job's options that nothing consumes. The message is composed on
-   * the call, into the caller's record: no allocation, no lock.
+   * for the host's anira_handler_ticket_cancel; ANIRA_ERROR_DEADLINE for a job
+   * ANIRA_LATE_DROP cancelled at a chunk boundary past its deadline, the message naming
+   * how far past the deadline the boundary came, the deadline (anira_now_ms) and the
+   * windows that ran of the job's, or at admission, the message naming its windows,
+   * parallel, the rounds of the plan's figure they take, the figure, how far past the
+   * deadline its projected end lies and the deadline; ANIRA_ERROR_NOT_FOUND for a job
+   * whose variant anira_handler_remove_variant removed before all its windows ran (the
+   * message names the job's plan; only its done prefix,
+   * anira_ticket_info.chunks_in_order, is final: a window taken but not begun at the cut
+   * is skipped too; a job the host cancelled before keeps ANIRA_OK, "cancelled", and a
+   * job past its deadline that a boundary had cut keeps ANIRA_ERROR_DEADLINE); a job a
+   * prepare or a destroy of the handler cancelled goes with the handler's ticket table in
+   * this pre-release: its ticket answers ANIRA_ERROR_TICKET_STALE. FAILED: the status of
+   * what failed with a message naming it: an engine's status (ANIRA_ERROR_ENGINE and the
+   * like, naming the plan), a processor's inference hook's, ANIRA_ERROR_CAPACITY for a
+   * data-dependent output the model made past its destination's capacity (the message
+   * names the slot, the axis, the capacity and the extent it needs),
+   * ANIRA_ERROR_EXTENSION_UNCONSUMED for an extension of the job's options that nothing
+   * consumes. The message is composed on the call, into the caller's record: no
+   * allocation, no lock.
    *
    * @param handler A handler prepared under an Async contract.
    * @param ticket A ticket anira_handler_submit handed out.
@@ -8918,9 +8979,9 @@ export class AniraBindings {
    * Stops a job at its next chunk boundary: a job that has not started ends
    * ANIRA_TICKET_CANCELLED (its error ANIRA_OK, "cancelled") when an inference thread
    * reaches it, without an inference; a running inference finishes, and a job whose every
-   * inference completed ends ANIRA_TICKET_DONE all the same, its outputs written; an
-   * ended ticket is untouched. Never waits, and never closes the ticket: the host closes
-   * it once it has ended.
+   * inference completed ends ANIRA_TICKET_DONE all the same (ANIRA_TICKET_LATE past its
+   * deadline), its outputs written; an ended ticket is untouched. Never waits, and never
+   * closes the ticket: the host closes it once it has ended.
    *
    * @param handler A handler prepared under an Async contract.
    * @param ticket A ticket anira_handler_submit handed out.
@@ -9063,7 +9124,9 @@ export class AniraBindings {
    * (unless the processor fills before_inference, which stages every input). The handler
    * keeps it until anira_handler_free_tensor, the next prepare or the handler's destroy,
    * which free what is left (anira never calls a tensor's release: the descriptor's is
-   * empty).
+   * empty). Only this handler's jobs carry it: its prepare and its destroy free it
+   * without waiting for another handler's jobs, which anira_handler_submit does not check
+   * (the web package's submit refuses another handler's tensor).
    *
    * @param handler A handler prepared under an Async contract.
    * @param slot The input slot: a Buffer, a Static or a Streamed tensor.
@@ -9573,16 +9636,19 @@ export class AniraBindings {
   }
 
   /**
-   * The inference threads inside their loops now, the thread groups' and the user-driven
-   * ones alike (a user-driven thread that takes none of the run list's work is not
-   * counted). A Wasm Worker anira starts enters its loop asynchronously, once the browser
+   * The inference threads inside their loops now, whatever work they take: the thread
+   * groups' (both groups, a normal group of its own included) and the user-driven ones
+   * alike (anira_em_realtime_work_threads_in_loop counts those of them that take REALTIME
+   * work). A Wasm Worker anira starts enters its loop asynchronously, once the browser
    * has started it (the main thread must yield to its event loop first) and its worker
    * module is imported and booted: a host that waits for the inferences of a prepared
    * handler on the main thread (an offline render, anira_handler_process_wait) first
-   * waits, yielding, until this reaches anira_num_realtime_threads plus
-   * anira_num_normal_threads; natively the thread groups are inside their loops by the
-   * time anira_handler_prepare returns. A Worker whose boot failed enters its loop too
-   * and is counted: read anira_em_inference_thread_boot_failure beside the count.
+   * waits, yielding, until anira_em_group_threads_in_loop reaches
+   * anira_num_realtime_threads plus anira_num_normal_threads (this count, which the
+   * user-driven threads join, can reach it first); natively the thread groups are inside
+   * their loops by the time anira_handler_prepare returns. A Worker whose boot failed
+   * enters its loop too and is counted: read anira_em_inference_thread_boot_failure
+   * beside the count.
    *
    * @returns The count.
    * Thread: [thread-safe] ANIRA_NONBLOCKING
@@ -9593,12 +9659,48 @@ export class AniraBindings {
   }
 
   /**
+   * The threads of the two thread groups inside their loops now, the realtime and the
+   * normal threads anira started, the user-driven ones left out: a host that waits for
+   * the groups' Workers to boot (a prepare whose pass runs on them, an offline render
+   * that waits for its inferences) waits, yielding, until this reaches
+   * anira_num_realtime_threads plus anira_num_normal_threads, as Context.ready() of the
+   * web package does (anira_em_inference_threads_in_loop counts the user-driven threads
+   * beside them, so it can reach that sum first). Takes the core's lifecycle lock.
+   *
+   * @returns The count.
+   * Thread: [main-thread]
+   */
+  anira_em_group_threads_in_loop(): number {
+    const m = this.module
+    return m._anira_em_group_threads_in_loop() >>> 0
+  }
+
+  /**
+   * The inference threads inside their loops now that take REALTIME work: a thread
+   * group's that runs it (the realtime threads, or the normal threads under a realtime
+   * ANIRA_THREADS_SHARED) and a user-driven thread whose classes take REALTIME work
+   * (ANIRA_THREAD_REALTIME, or ANIRA_THREAD_NORMAL under a realtime
+   * ANIRA_THREADS_SHARED). A Hard handler's warm-up pass and the _wait twins run on one
+   * of these: a host that prepares a Hard handler whose contract warms up waits,
+   * yielding, until this is at least 1 as well (Context.ready() of the web package does);
+   * under realtime threads of 0 that is one of the host's own threads. Never more than
+   * anira_em_inference_threads_in_loop.
+   *
+   * @returns The count.
+   * Thread: [thread-safe] ANIRA_NONBLOCKING
+   */
+  anira_em_realtime_work_threads_in_loop(): number {
+    const m = this.module
+    return m._anira_em_realtime_work_threads_in_loop() >>> 0
+  }
+
+  /**
    * Why an inference thread's boot failed: the first Wasm Worker anira started (a thread
    * group's or a user-driven one) whose worker module failed to import, or whose scope
    * registry's boot rejected (a JavaScript engine's init threw), since the module started
    * or the thread groups last stopped. The Worker still enters its loop, without what the
-   * module defines; it records the failure before it does, so a host that sees the count
-   * of anira_em_inference_threads_in_loop reach anira_num_realtime_threads plus
+   * module defines; it records the failure before it does, so a host that sees
+   * anira_em_group_threads_in_loop reach anira_num_realtime_threads plus
    * anira_num_normal_threads sees the failure of every Worker counted there. Kept until
    * the thread groups stop (the last context destroyed, its sessions gone), when it is
    * forgotten and the next groups' Workers boot afresh; a Worker whose boot a stop
@@ -9617,6 +9719,33 @@ export class AniraBindings {
   anira_em_inference_thread_boot_failure(): string | null {
     const m = this.module
     return readCString(m, m._anira_em_inference_thread_boot_failure())
+  }
+
+  /**
+   * The handler's end word: a 32-bit counter in the module's shared memory that the
+   * thread which ends one of the handler's jobs (an inference Worker, a thread that pumps
+   * the inference with anira_inference_thread_execute, or the thread of a prepare or a
+   * destroy of the handler, which ends the queued jobs; anira_handler_ticket_cancel never
+   * ends one itself) increments, wrapping, behind the job's end, and then notifies every
+   * waiter on (memory.atomic.notify: wait-free, no message, legal on a Worker and in the
+   * worklet). A page waits on it with Atomics.waitAsync on the main thread, which may not
+   * block, and then reads anira_handler_ended: the word says that an end happened, never
+   * which, and an end that comes between a read of the word and the wait changes it, so a
+   * waiter that compares against the value it read before its look at anira_handler_ended
+   * loses none. The word belongs to the handler for its life, across its prepares; it
+   * starts at 0. Every end of a job moves it once, the ends of the queued jobs a prepare
+   * or a destroy cancels included (which get no on_end wake, anira_handler_prepare). The
+   * web package's end pump waits on it (InferenceHandler.submit, Ticket.done); natively
+   * anira_handler_wait_ended is the wait, and this entry does not exist.
+   *
+   * @param handler The handler.
+   * @returns The word's address, 4-byte aligned, valid until the handler's destroy; NULL
+   *   for a NULL handler.
+   * Thread: [thread-safe] [callback-safe] ANIRA_NONBLOCKING
+   */
+  anira_em_handler_end_word(handler: number): number {
+    const m = this.module
+    return m._anira_em_handler_end_word(handler) >>> 0
   }
 
   /**

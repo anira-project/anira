@@ -80,7 +80,9 @@ directory decides the binary (``test/CMakeLists.txt``).
   ``test/scheduler/test_HardShares.cpp``, #342) reach every small state of the units' protocol of
   the two run lists (thread objects of each kind made and destroyed, Async jobs of both classes, a
   session whose jobs run one at a time, jobs of two windows that stay at their ring's head between
-  their picks (#346, in the Async world), and in two more worlds a Hard session's chunks beside them,
+  their picks (#346, in the Async world) and whose deadline may pass under ``ANIRA_LATE_DROP``, so
+  that a pick claims every window left at once (#354), and in two more worlds a Hard session's
+  chunks beside them,
   pushed by its driver, on an instance or one at a time; picks, races of two and three picks
   through the pick seam, and inside a pick at each seam point a thread object made or destroyed, a
   Hard place, a job submitted or a chunk pushed, or another thread's pick and the end of what it
@@ -442,5 +444,12 @@ context then plays into the browser's fake output, a timer that asks for callbac
 on a regular grid, on a machine with a sound card as on a CI runner without one. ``live.html``
 compares ``measureRenderGeometry`` with the context's ``baseLatency``, which describes that output;
 a real device may hand the browser its callbacks in bunches (two or three at a time from an ALSA
-card), and the page's comparisons then fail on every run. The wasm gates are listed in
-:doc:`abi`.
+card), and the page's comparisons then fail on every run.
+
+A page that changes something in the middle of an offline render needs a known point to do it at,
+never a timer: a render runs some hundred times faster than real time, and Firefox has no
+``OfflineAudioContext.suspend``. Hold the render thread instead: with a worklet node of the page's
+ahead of anira's (``render-gate.js``, ``growth.html``), outside every anira callback, so a re-prepare
+can run while the render stands still; or with a JavaScript processor whose ``pre_process`` holds a
+chunk (``variants-worklet.js``), where a call that waits for the render callback must open the gate
+first. The wasm gates are listed in :doc:`abi`.

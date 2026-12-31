@@ -48,10 +48,10 @@ continued job, both in anchor elements, are numbers where the C entries take 64-
 bounded by ``Number.MAX_SAFE_INTEGER`` there too; ``undefined`` is no limit or none, and a value
 that is no positive safe integer throws ``ANIRA_ERROR_INVALID_ARGUMENT``), and
 a handle's ``async()`` reads an Async contract back into those options, a loaded file's alike:
-``ContractHandle.async(anira, contract.async())`` gives an equal contract. A handler prepares
-under an Async contract, whose jobs a page submits through the C entries in this pre-release (the
-TypeScript ``Ticket`` comes later in M3); the Async calls on a Hard contract, and the Hard ones on an
-Async contract, throw ``ANIRA_ERROR_WRONG_CONTRACT``.
+``ContractHandle.async(anira, contract.async())`` gives an equal contract. A handler prepared under
+an Async contract takes jobs (:js:meth:`InferenceHandler.submit`, which hands out a
+:js:class:`Ticket`); the Async calls on a Hard contract, and the Hard ones on an Async contract,
+throw ``ANIRA_ERROR_WRONG_CONTRACT``.
 
 .. js:autoclass:: ContractHandle.ContractHandle
    :short-name:

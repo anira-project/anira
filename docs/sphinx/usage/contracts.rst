@@ -776,7 +776,6 @@ no window in flight (queued, or a Streamed job between two of its windows)
 too, their wakes before the call returns), and drops the ticket table: the tickets do not outlive
 the session (:ref:`usage-jobs`).
 
-
 .. code-block:: cpp
 
     anira::Async async{
@@ -792,12 +791,23 @@ the session (:ref:`usage-jobs`).
   the time a job has from its submit. ``std::nullopt``, the default, is none. A deadline above
   9223372036854 ms (about 292 years: the range of a signed 64-bit count of nanoseconds, which the
   read-back holds it in), a NaN or an infinite one is ``ANIRA_ERROR_INVALID_ARGUMENT``
-  (``ANIRA_ERROR_JSON`` in a contract file).
+  (``ANIRA_ERROR_JSON`` in a contract file). A deadline also warms the handler's plans up at
+  prepare, and each plan row reports its verdict against it (:ref:`usage-job-warm-up`).
 - **Late policy** (``on_late``; ``"on_late"``: ``"finish"`` or ``"drop"``): ``ANIRA_LATE_FINISH``,
   the default, runs a job past its deadline to its end and ends it ``ANIRA_TICKET_LATE``;
-  ``ANIRA_LATE_DROP`` cancels it at its next chunk boundary, or at admission when the plan's
-  measured time says it cannot end in time (``ANIRA_TICKET_CANCELLED`` with
-  ``ANIRA_ERROR_DEADLINE``).
+  ``ANIRA_LATE_DROP`` cancels it at its first chunk boundary past the deadline
+  (``ANIRA_TICKET_CANCELLED`` with ``ANIRA_ERROR_DEADLINE``), and a job whose last window ends past
+  it ends ``LATE``; where the plan has a figure (the warm-up's, under a contract deadline) it also
+  cancels a job at admission, before its first window, when the figure says it cannot end in time.
+  The same under ``REALTIME`` and ``NORMAL`` (:ref:`usage-job-deadlines`).
+- **Scheduling class** (``scheduling``, as above; :doc:`../scheduling`): ``AUTO`` resolves an
+  Async contract to ``REALTIME`` 50 with a deadline and to ``NORMAL`` 0 without one. A
+  ``REALTIME`` handler's jobs run on the realtime threads beside the Hard handlers' chunks, the
+  higher priority first and, within one priority, the job due first (a job without a deadline
+  last), within the Hard reserve; a ``NORMAL`` handler's jobs run on the normal threads, shared
+  by the handlers' nice values, and a deadline orders nothing there. A handler's own jobs start
+  in submit order under both, and the class changes nothing of how a deadline judges a job:
+  ``LATE``, the late policy's cancel at a boundary and admission are the same under both.
 - **Parallel** (``parallel``; ``"parallel"``): the most inferences of the handler that run at once.
   0, the default, is auto: the instance count of the load the handler runs on, so a stateless job's
   chunks fill every instance; a stateful handler runs one at a time. A value below auto leaves

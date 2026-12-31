@@ -45,6 +45,7 @@
 
 #include "../../extras/models/model_files.h"
 #include "../support/file_contracts.h"
+#include "../support/guarded_host.h"
 #include "../support/log_record_collector.h"
 #include "capi/handler.h"
 #include "capi/handles.h"
@@ -1372,8 +1373,15 @@ private:
     void one_block(size_t index) {
         // Block 0 of the ramp starts at sample 0, which no factor shows on: the ramp starts
         // at block 1.
-        std::vector<float> block = ramp(index + 1, m_block);
-        const std::vector<float> expected = m_line.next(block);
+        const std::vector<float> input = ramp(index + 1, m_block);
+        const std::vector<float> expected = m_line.next(input);
+        // The call's memory, in place, on guarded pages (#340): writable for the call, read-only
+        // from its return. A write into it from anywhere but the call faults with the writer's
+        // backtrace; a check that reads it differently twice read it wrong, since nothing can
+        // have written it in between (the macOS x86_64 single-process pass saw a block wrong
+        // at the check and right a moment later).
+        GuardedFloats block(m_block, 0.0F);
+        std::ranges::copy(input, block.data());
         const std::array<float*, 1> planes{block.data()};
         const std::array<int64_t, 2> shape{1, static_cast<int64_t>(m_block)};
         anira_tensor io{};
@@ -1394,9 +1402,11 @@ private:
             m_entry == Entry::Process
                 ? anira_handler_process(m_handler, &io, 0, &io, 0, &delivered)
                 : anira_handler_process_wait(m_handler, &io, 0, &io, 0, &delivered, timeout_ms);
+        block.seal();
         m_inside.store(false, std::memory_order_release);
         m_statuses.push_back(status);
-        m_factors.push_back(factor_of(block, expected, index));
+        m_sealed = block.sealed();
+        m_factors.push_back(factor_of({block.data(), block.size()}, expected, index));
         if (m_entry != Entry::Process || status != ANIRA_OK) { return; }
         // The block's inference, collected, before the next call: the stream stays complete.
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(k_wait_s);
@@ -1480,11 +1490,17 @@ private:
             }
             ++off;
         }
+        // Read again for this record: on a sealed block nothing can have written it since the
+        // check, so a record that finds no sample off says the check's read went wrong (#340).
+        const char* reread = off == 0 && m_sealed
+                                 ? "; the block was read-only since the call returned: the "
+                                   "check read it wrong"
+                                 : "";
         note_break(index,
                    std::string(what) + " (out[0] " + value(out[0]) + ", expected[0] " +
                        value(expected[0]) + ", factor " + value(factor) + "; " +
                        std::to_string(off) + " of " + std::to_string(out.size()) +
-                       " samples off:" + samples + ")");
+                       " samples off:" + samples + ")" + reread);
     }
 
     void note_break(size_t index, const std::string& what) {
@@ -1503,6 +1519,7 @@ private:
     std::atomic<size_t> m_done{0};
     // The thread's own, read by the test while it is parked.
     bool m_stuck = false;
+    bool m_sealed = false;  ///< whether the block being checked is read-only (GuardedFloats)
     std::vector<anira_status> m_statuses;
     std::vector<float> m_factors;
     size_t m_broken = 0;

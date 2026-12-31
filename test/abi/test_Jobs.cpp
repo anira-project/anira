@@ -1678,12 +1678,13 @@ anira_job_options* options_waking(EndWakes& wakes) {
 // count, a short buffer answers INCOMPLETE with the count and the earliest ones written.
 TEST(AbiJobs, EndedListsTheEndedOpenTicketsEarliestFirstUntilTheyAreClosed) {
     const Context context;
+    // The jobs' memory, ahead of the handler: it outlives every job (#340).
+    AlignedFloats in(16);
+    AlignedFloats out(16);
     IdentityHandler handler(context, async_contract(1, 8));
     ASSERT_EQ(handler.m_status, ANIRA_OK);
     EnteringGate& engine = handler.m_rig.m_engine;
     engine.m_open.store(false);
-    AlignedFloats in(16);
-    AlignedFloats out(16);
     std::vector<anira_ticket> tickets;
     tickets.reserve(4);
     for (int i = 0; i < 4; ++i) {
@@ -1954,15 +1955,17 @@ TEST(AbiJobs, NoEndIsLostToAWaiter) {
 TEST(AbiJobs, OnEndRunsOnTheThreadThatEndsTheJobAndRefusesControlEntries) {
     const Context context;
     const ContractHandle contract = async_contract(1, 8);
+    // Ahead of the handler (#340): the wake's user data, which a job's on_end may write after a
+    // wait saw its end until the handler's destroy returns, and the jobs' memory.
+    EndWakes wakes;
+    AlignedFloats in(16);
+    AlignedFloats out(16);
     IdentityHandler handler(context, contract);
     ASSERT_EQ(handler.m_status, ANIRA_OK);
     EnteringGate& engine = handler.m_rig.m_engine;
-    EndWakes wakes;
     wakes.m_handler = handler.get();
     wakes.m_contract = &contract;
     anira_job_options* options = options_waking(wakes);
-    AlignedFloats in(16);
-    AlignedFloats out(16);
 
     wakes.m_call_entries.store(true);
     const anira_ticket done =
@@ -2418,12 +2421,13 @@ TEST(AbiJobs, TheRunListTakesTheJobDueFirstUnderRealtimeAndNoneUnderNormal) {
                                       nullptr,
                                       nullptr,
                                       now + 1e6);
+    // Deadlines far enough ahead that every job ends DONE, not LATE (#354).
     const anira_ticket c = submit_row(soon.get(),
                                       row(in.data(), 16),
                                       row(outs[3].data(), 16),
                                       nullptr,
                                       nullptr,
-                                      now + 1e3);
+                                      now + 6e4);
     gate.m_open.store(true);
     ASSERT_EQ(wait_ended(blocker.get(), first), ANIRA_TICKET_DONE);
     ASSERT_EQ(wait_ended(none.get(), a), ANIRA_TICKET_DONE);
@@ -2447,12 +2451,12 @@ TEST(AbiJobs, TheRunListTakesTheJobDueFirstUnderRealtimeAndNoneUnderNormal) {
                                            row(outs[1].data(), 16),
                                            nullptr,
                                            nullptr,
-                                           now + 1e3);
+                                           now + 6e4);
     uint64_t head = 0;
     anira::scheduler::ChunkRef ref;
     ASSERT_TRUE(normal.get()->m_jobs->session().m_actor.peek(head, ref));
     EXPECT_EQ(ref.m_deadline_ns, INT64_MAX);
-    EXPECT_GE(info_of(normal.get(), queued).deadline_ms, now + 1e3 - 1.0);
+    EXPECT_GE(info_of(normal.get(), queued).deadline_ms, now + 6e4 - 1.0);
     normal.m_rig.m_engine.m_open.store(true);
     EXPECT_EQ(wait_ended(normal.get(), running), ANIRA_TICKET_DONE);
     EXPECT_EQ(wait_ended(normal.get(), queued), ANIRA_TICKET_DONE);

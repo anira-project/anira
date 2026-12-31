@@ -6,6 +6,8 @@
 // chunks of no tensors, an Async stand-in of jobs, and what a thread gives back behind a chunk or
 // a job it took.
 
+#include <anira/abi/enums.h>
+
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -105,7 +107,13 @@ inline void give_back(const anira::scheduler::Taken& taken) {
 /// run one at a time where `one_at_a_time` (a stateful model's, held by the pick that takes one).
 class JobStandIn {
 public:
-    JobStandIn(int32_t priority, uint32_t parallel, uint32_t tickets, bool one_at_a_time = false)
+    /// `on_late`: what its jobs past their deadline do (a job's deadline is its record's, none
+    /// unless a test stores one).
+    JobStandIn(int32_t priority,
+               uint32_t parallel,
+               uint32_t tickets,
+               bool one_at_a_time = false,
+               anira_late_policy on_late = ANIRA_LATE_FINISH)
         : m_session(std::make_shared<anira::SessionElement>(0,
                                                             nullptr,
                                                             m_runner,
@@ -113,11 +121,11 @@ public:
                                                             m_derived,
                                                             nullptr,
                                                             1)) {
-        m_session->install_jobs(
-            std::make_unique<anira::scheduler::JobTable>(anira::scheduler::JobForm{},
-                                                         parallel,
-                                                         tickets,
-                                                         1));
+        m_session->install_jobs(std::make_unique<anira::scheduler::JobTable>(
+            anira::scheduler::JobForm{.m_on_late = on_late},
+            parallel,
+            tickets,
+            1));
         m_session->prepare();
         m_session->m_priority = priority;
         m_session->m_actor.prepare(tickets, priority, one_at_a_time, /*multi_producer=*/true);

@@ -3,7 +3,7 @@
 // browser (Playwright) and prints its checks: test/browser/index.html, ort.html, dtypes.html, config.html,
 // inline.html, warmup.html, plan-find.html, engine-loaded.html, promise.html, variants.html, variant-set.html,
 // streams.html, boot-stop.html, boot-failure.html, download-retry.html, not-isolated.html (served without the
-// two headers), concurrent.html, quanta.html, growth.html, memory.html and oom.html
+// two headers), concurrent.html, quanta.html, growth.html, memory.html, oom.html and async.html
 // (the package as built) and the check pages of the two examples, processor-and-engine and model-file (as their
 // own Vite builds bundled them). The repository's extras/models is served at /extras/models/, so a
 // page fetches the bundled model configs and their model files (cmake -P extras/fetch-models.cmake
@@ -125,6 +125,7 @@ const allPages = [
   'test/browser/growth.html',
   'test/browser/memory.html',
   'test/browser/oom.html',
+  'test/browser/async.html',
   'examples/processor-and-engine/dist/check.html',
   'examples/model-file/dist/check.html',
 ]

@@ -142,13 +142,16 @@ ANIRA_API anira_status ANIRA_CALL anira_inference_thread_start(anira_inference_t
 
 /**
  * @brief Requests the loop to exit and joins the thread anira_inference_thread_start started
- * (WebAssembly: waits for its Wasm Worker to leave the loop, then terminates it; a
- * Worker still booting, its module's import or its engines' init in flight, is never
- * terminated there: the stop cancels its boot and returns, the Worker finishes the boot
- * without entering the loop, and a main-thread timer frees its region once it is done,
- * terminating one that has not finished within 10 s and leaving its region allocated). A
- * loop the host runs itself (anira_inference_thread_run_loop) is asked to return only;
- * poll anira_inference_thread_has_exited.
+ * (WebAssembly: waits up to 5 s for its Wasm Worker to leave the loop, then terminates
+ * it, inside its loop if it has not left: an engine call that does not return; the
+ * thread then counts as out of its loop for every wait and warm-up, and
+ * anira_inference_thread_has_exited answers nonzero; a Worker still booting, its
+ * module's import or its engines' init in flight, is never terminated there: the stop
+ * cancels its boot and returns, the Worker finishes the boot without entering the loop,
+ * and a main-thread timer frees its region once it is done, terminating one that has not
+ * finished within 10 s and leaving its region allocated). A loop the host runs itself
+ * (anira_inference_thread_run_loop) is asked to return only; poll
+ * anira_inference_thread_has_exited.
  * @param thread The object.
  * @par Thread contract
  * [main-thread]
@@ -158,10 +161,13 @@ ANIRA_API void ANIRA_CALL anira_inference_thread_stop(anira_inference_thread* th
                                                       ANIRA_NOEXCEPT;
 
 /**
- * @brief Nonzero once a run of the loop returned (a shared-memory atomic, readable from every
- * WebAssembly instance); required before anira_inference_thread_destroy on WebAssembly.
+ * @brief Nonzero once a run of the loop returned, or (WebAssembly) once
+ * anira_inference_thread_stop terminated its Worker inside the loop (a shared-memory
+ * atomic, readable from every WebAssembly instance); required before
+ * anira_inference_thread_destroy on WebAssembly.
  * @param thread The object.
- * @return Nonzero after the loop returned; 0 before it ran and while it runs.
+ * @return Nonzero after the loop returned, or after anira_inference_thread_stop terminated its
+ *         Worker inside the loop; 0 before it ran and while it runs.
  * @par Thread contract
  * [thread-safe] ANIRA_NONBLOCKING
  * @since ABI 0.2
@@ -210,8 +216,8 @@ ANIRA_API void ANIRA_CALL anira_inference_thread_destroy(anira_inference_thread*
 /**
  * @brief The realtime threads anira runs in this copy now: a group's threads exist while a
  * session that runs on them does, so 0 before the first prepare of a handler whose work
- * they run, and under a count of 0 or ANIRA_THREADS_SHARED (on WebAssembly the group
- * that runs REALTIME work starts with the first context). Host threads
+ * they run, and under a count of 0 or ANIRA_THREADS_SHARED (on WebAssembly a group with
+ * threads of its own starts with the first context that asks for them). Host threads
  * (anira_inference_thread_create) are not counted.
  * @return The realtime threads' count.
  * @par Thread contract
@@ -223,9 +229,10 @@ ANIRA_API uint32_t ANIRA_CALL anira_num_realtime_threads(void) ANIRA_NOEXCEPT;
 /**
  * @brief The normal threads anira runs in this copy now: 0 before the first prepare of a
  * handler whose work they run (NORMAL work, or REALTIME work under a realtime
- * ANIRA_THREADS_SHARED, so a host of Hard handlers alone has none), and under a count of
- * 0 or ANIRA_THREADS_SHARED. Host threads (anira_inference_thread_create) are not
- * counted.
+ * ANIRA_THREADS_SHARED, so a host of Hard handlers alone has none; on WebAssembly a
+ * group of their own starts with the first context that asks for them, its Workers
+ * booting from then on), and under a count of 0 or ANIRA_THREADS_SHARED. Host threads
+ * (anira_inference_thread_create) are not counted.
  * @return The normal threads' count.
  * @par Thread contract
  * [thread-safe]

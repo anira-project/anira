@@ -439,6 +439,16 @@ public:
     static uint32_t num_realtime_units();
 
     /**
+     * @brief Waits until every pick of both run lists that began before the call has ended (their
+     * grace period, scheduler::RunList::synchronize); nothing without a core
+     *
+     * A test seam's removal while threads pick (scheduler::RunList::set_pick_seam,
+     * set_scan_seam): behind it no pick runs the removed seam any more, so what its context
+     * names may die. Control thread, never inside a pick. Diagnostic; used by the tests.
+     */
+    static void synchronize_run_lists();
+
+    /**
      * @brief The core's Hard reserve (scheduler::Reserve: its limit, its Async chunks running and
      * their high-water mark); nullptr without a core. Diagnostic; used by the tests.
      */
@@ -478,7 +488,7 @@ public:
      * ANIRA_LOG_DRAIN_THREAD, the drain thread exist while any user does. The context's two
      * thread counts join the ones a later prepare grows a group to while it lives
      * (group_target_locked). A thread group still starts at the first session that runs on it
-     * and stops with the last one (on WebAssembly the group that runs REALTIME work starts
+     * and stops with the last one (on WebAssembly every group with threads of its own starts
      * here and lives while a context does).
      *
      * @param context_config The context's configuration, the C struct itself (its
@@ -502,6 +512,12 @@ public:
 
     /// Number of registered contexts (0 without a core).
     static unsigned int get_num_contexts();
+
+    /// Number of the two thread groups' threads inside their loops now
+    /// (InferenceThread::is_in_loop), the user-driven ones left out: on WebAssembly what
+    /// Context.ready() waits for to reach the groups' sizes. Takes the lifecycle lock; 0 without
+    /// a core.
+    static unsigned int get_num_group_threads_in_loop();
 
     /**
      * @brief Registers a 3.x handler as a user of the core
@@ -683,6 +699,40 @@ public:
      * logged why)
      */
     static WarmupFigure warm_up_plan(const std::shared_ptr<SessionElement>& session, uint32_t plan);
+
+    /**
+     * @brief One plan's warm-up pass of an Async session (D17, #355, #356): inferences of the plan
+     * on the thread group that runs the session's class, under UNTIL_STABLE
+     *
+     * The session's jobs have one set of extents (scheduler::JobForm::fixed_shape: the caller
+     * measures no other). Each inference is one reference of one window naming
+     * scheduler::JobTable::k_warm_up_slot, pushed on the session's ring as a submit pushes a job
+     * (push_job, then post_job: its unit on the run list of the session's class, a thread asleep
+     * there woken), so the run list takes it as a job of one window, and its taker runs it as the
+     * table's warm-up (scheduler::JobTable::run_warm_up): the chunk at the form's one window over
+     * zeros, the inference timed on its thread, no pre_process or post_process. The caller waits
+     * for its end (detail::Backoff: natively it sleeps between two looks, on WebAssembly it spins),
+     * without a time limit (an Async inference may take minutes, and the reference may queue behind
+     * other handlers' jobs: the prepare never fails for slowness). The figure's points carry the
+     * anchor's one window at both ends (none without an anchor).
+     *
+     * Control thread of the handler's prepare, after prepare_session() and the user code's prepare,
+     * before the handler takes jobs, or of an add, on its build's own session after
+     * prepare_session() and the engines' prepares, before the commit; the table's scratch is made
+     * (scheduler::JobTable::make_warm_up_scratch). What the pass leaves (the declared state, a
+     * stateful engine's) is the caller's to clear: a stateful plan's engine resets at the first
+     * job's inference, whose stream stamp no warm-up has (scheduler::JobTable::k_warm_up_stream).
+     *
+     * @throws StatusError ANIRA_ERROR_INVALID_STATE when no inference thread inside its loop
+     * would take the session's class of work by that class's route (RunLists::route), and at
+     * once when, while the pass waits, no such thread is left (its threads left their loops,
+     * or the route moved) and none took the reference (the reference left on the ring is the
+     * quiesce's to pop);
+     * ANIRA_ERROR_ENGINE when an inference failed (its hook or its engine; the inference logged
+     * why); ANIRA_ERROR_INTERNAL for a plan the session does not have or a ring without room
+     */
+    static WarmupFigure warm_up_job_plan(const std::shared_ptr<SessionElement>& session,
+                                         uint32_t plan);
 
     /// How long the warm-up pass waits for one inference before the prepare fails: a hang guard
     /// (a Worker that never runs, a dead engine), far above any inference a stream could run.
@@ -1656,6 +1706,11 @@ private:
     static WarmupFigure warm_up_pass(const std::shared_ptr<SessionElement>& session,
                                      uint32_t plan,
                                      int64_t anchor_hop);
+
+    /// One inference of warm_up_job_plan(): the table's seat armed, the reference pushed, its end
+    /// waited for. @throws StatusError as warm_up_job_plan()
+    static InferenceTimes warm_up_job(const std::shared_ptr<SessionElement>& session,
+                                      uint32_t plan);
 
     /**
      * @brief One inference of warm_up_plan(): a free struct stamped with the plan and shaped for

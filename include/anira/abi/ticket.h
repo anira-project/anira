@@ -93,8 +93,12 @@
  * class: a REALTIME Async handler's jobs on the threads that serve REALTIME work, by its
  * priority, then by their deadlines (earliest first, a job without one last); a NORMAL one's on
  * the normal threads, in a weighted fair share among the NORMAL handlers by their nice values
- * (nice 0 against nice 5 about three to one of the threads' time; a deadline orders nothing). A
- * handler's own jobs start in submit order; at most parallel of them run at once
+ * (nice 0 against nice 5 about three to one of the threads' time; a deadline orders nothing).
+ * In both classes a job's deadline judges it: a job that completes past it ends
+ * ANIRA_TICKET_LATE, and under the contract's ANIRA_LATE_DROP the job's first chunk boundary
+ * past it (the start of one of its windows) cancels it, ANIRA_TICKET_CANCELLED with
+ * ANIRA_ERROR_DEADLINE, the windows before it written and a running one finished. A handler's
+ * own jobs start in submit order; at most parallel of them run at once
  * (anira_contract_async_set_policy), each on a chunk of the handler's pool of parallel chunks
  * (anira_handler_num_entries) and an instance of the plan's model; and on the threads that
  * serve REALTIME work the Async jobs of every handler run at most those threads minus the
@@ -233,15 +237,21 @@ typedef struct anira_ticket_info {
 /**
  * @brief What anira_handler_job_counts reports of a handler's jobs since its prepare: every
  * submit that took a job, every one refused, the tickets open now and the jobs pending
- * now, and the ended jobs by status. Tier 2, struct_size first, filled within the
- * caller's struct_size.
+ * now, and the ended jobs by status. Every job ends once, by one status, the one its
+ * ticket reports (and its wake, where it has one: a job a removal, a prepare or a
+ * destroy ends with no window in flight has none): while no job is ending, submitted is
+ * pending plus done, late, cancelled and failed. A prepare starts every count over (the
+ * jobs it ends go with the ticket table it drops). Tier 2, struct_size first, filled
+ * within the caller's struct_size.
  */
 typedef struct anira_job_counts {
     uint32_t struct_size;  /**< sizeof(anira_job_counts) of the caller's header. */
     uint32_t submitted;  /**< The submits that returned a ticket. */
     /**
      * The submits refused with ANIRA_ERROR_CAPACITY: no free ticket (back-pressure), or,
-     * rarely, no free reader slot of the plan table or ring position (anira_handler_submit).
+     * rarely, no free reader slot of the plan table or ring position (anira_handler_submit). A
+     * submit refused for anything else counts nowhere (its status is the error,
+     * anira_handler_rt_error records it).
      */
     uint32_t refused;
     /**
@@ -493,8 +503,13 @@ typedef struct anira_ext_job_backend {
  *        without one. It orders the job among its handler's priority's jobs
  *        (earliest first) under REALTIME, and nothing under NORMAL (a handler's
  *        jobs start in submit order, the handlers by their fair share); one past
- *        the clock's range (about 292 years) is none; not finite is refused. In
- *        this pre-release a job past it still ends ANIRA_TICKET_DONE.
+ *        the clock's range (about 292 years) is none; not finite is refused. Under
+ *        both classes it judges the job: a job that completes past it ends
+ *        ANIRA_TICKET_LATE, and under the contract's ANIRA_LATE_DROP the job's
+ *        first chunk boundary past it cancels the job (ANIRA_TICKET_CANCELLED,
+ *        ANIRA_ERROR_DEADLINE; anira_contract_async_set_policy), as does admission
+ *        where the job's plan has a figure and the job's projected end lies past
+ *        it.
  * @param job_user_data The host's pointer for the job, read back by
  *        anira_handler_ticket_user_data; never dereferenced.
  * @param out Receives the ticket; ANIRA_TICKET_INVALID on every failure.
@@ -626,12 +641,18 @@ ANIRA_API anira_status ANIRA_CALL anira_handler_ticket_info(const anira_handler*
 
 /**
  * @brief Why a ticket's job ended CANCELLED or FAILED. CANCELLED: ANIRA_OK with "cancelled" for
- * the host's anira_handler_ticket_cancel; ANIRA_ERROR_NOT_FOUND for a job whose variant
+ * the host's anira_handler_ticket_cancel; ANIRA_ERROR_DEADLINE for a job ANIRA_LATE_DROP
+ * cancelled at a chunk boundary past its deadline, the message naming how far past the
+ * deadline the boundary came, the deadline (anira_now_ms) and the windows that ran of
+ * the job's, or at admission, the message naming its windows, parallel, the rounds of
+ * the plan's figure they take, the figure, how far past the deadline its projected end
+ * lies and the deadline; ANIRA_ERROR_NOT_FOUND for a job whose variant
  * anira_handler_remove_variant removed before all its windows ran (the message names the
  * job's plan; only its done prefix, anira_ticket_info.chunks_in_order, is final: a
  * window taken but not begun at the cut is skipped too; a job the host cancelled before
- * keeps ANIRA_OK, "cancelled"); a job a prepare or a destroy of the handler cancelled
- * goes with the handler's ticket table in this pre-release: its ticket answers
+ * keeps ANIRA_OK, "cancelled", and a job past its deadline that a boundary had cut keeps
+ * ANIRA_ERROR_DEADLINE); a job a prepare or a destroy of the handler cancelled goes with
+ * the handler's ticket table in this pre-release: its ticket answers
  * ANIRA_ERROR_TICKET_STALE. FAILED: the status of what failed with a message naming it:
  * an engine's status (ANIRA_ERROR_ENGINE and the like, naming the plan), a processor's
  * inference hook's, ANIRA_ERROR_CAPACITY for a data-dependent output the model made past
@@ -753,9 +774,9 @@ ANIRA_API anira_status ANIRA_CALL anira_handler_ticket_output_extent(const anira
  * @brief Stops a job at its next chunk boundary: a job that has not started ends
  * ANIRA_TICKET_CANCELLED (its error ANIRA_OK, "cancelled") when an inference thread
  * reaches it, without an inference; a running inference finishes, and a job whose every
- * inference completed ends ANIRA_TICKET_DONE all the same, its outputs written; an ended
- * ticket is untouched. Never waits, and never closes the ticket: the host closes it once
- * it has ended.
+ * inference completed ends ANIRA_TICKET_DONE all the same (ANIRA_TICKET_LATE past its
+ * deadline), its outputs written; an ended ticket is untouched. Never waits, and never
+ * closes the ticket: the host closes it once it has ended.
  * @param handler A handler prepared under an Async contract.
  * @param ticket A ticket anira_handler_submit handed out.
  * @return ANIRA_OK (also for an ended ticket); ANIRA_ERROR_INVALID_ARGUMENT for a NULL handler;
@@ -869,7 +890,9 @@ ANIRA_API anira_status ANIRA_CALL anira_handler_job_counts(const anira_handler* 
  * (unless the processor fills before_inference, which stages every input). The handler
  * keeps it until anira_handler_free_tensor, the next prepare or the handler's destroy,
  * which free what is left (anira never calls a tensor's release: the descriptor's is
- * empty).
+ * empty). Only this handler's jobs carry it: its prepare and its destroy free it without
+ * waiting for another handler's jobs, which anira_handler_submit does not check (the web
+ * package's submit refuses another handler's tensor).
  * @param handler A handler prepared under an Async contract.
  * @param slot The input slot: a Buffer, a Static or a Streamed tensor.
  * @param domain Where the memory lives: ANIRA_DOMAIN_HOST in this pre-release.
