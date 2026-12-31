@@ -107,7 +107,10 @@ Ownership, release and sync tokens
   producer attached through ``manager_ctx``. No entry takes ownership of a tensor, so anira never
   calls it: the holder calls it once itself, under an Async contract once the job's ticket has ended
   (anira no longer touches the memory then), never on the driver thread (it may block and free). A
-  DLPack tensor's ``release`` disarms the record before it calls the deleter.
+  DLPack tensor's ``release`` disarms the record before it calls the deleter. In C++,
+  ``InferenceHandler::submit`` takes over the release of every tensor of the job that has one: the
+  handler calls it once, behind the job's end and the close of its ticket (or behind the prepare or
+  the destroy that ended the job), and the caller calls it on none of them (:ref:`usage-jobs`).
 
 .. warning::
     A DLPack deleter is not real-time safe (it frees memory; a Python producer's takes the
@@ -157,4 +160,6 @@ the typed planar spellings (the element type names the dtype, a const element se
 ``ANIRA_TENSOR_READ_ONLY``); ``from_dlpack`` throws ``anira::Error``; ``data_f32()``, ``data(dtype)``,
 ``num_elements()`` and ``extent(axis)`` are the reads, ``SyncToken::reset()`` and ``dup()`` the two
 token calls. The draft factories have no C++ spelling: call ``anira_tensor_init_metal(&tensor, ...)``
-on a ``Tensor``.
+on a ``Tensor``. Under an Async contract ``InferenceHandler::allocate_input`` and
+``allocate_output`` hand out tensors of anira's that every plan binds in place, given back with
+``free_tensor`` (:ref:`usage-jobs`).
