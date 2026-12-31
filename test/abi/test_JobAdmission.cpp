@@ -5,7 +5,8 @@
 // figure is cancelled when a thread is about to start its first window if now + figure *
 // ceil(windows / parallel) lies past its deadline: CANCELLED, ANIRA_ERROR_DEADLINE with the
 // numbers, no window run. A dynamic plan (its jobs set their extents) gets no figure and is
-// cancelled at chunk boundaries only.
+// cancelled at chunk boundaries only. The plans anira_handler_add_variant adds under a
+// contract deadline are measured the same way, by a pass of the call's own (#356).
 //
 // No test reads a measured figure against an upper bound (busy runners make those flaky): an
 // engine of known cost bounds a figure from below, and admission's numbers come from a figure the
@@ -45,6 +46,7 @@
 
 #include "../support/log_record_collector.h"
 #include "handler_support.h"
+#include "job_factors.h"
 #include "scheduler/Core.h"
 #include "scheduler/InferenceThread.h"
 #include "scheduler/JobTable.h"
@@ -1173,3 +1175,240 @@ TEST(AbiJobAdmission, ADataDependentOutputMakesThePlanDynamic) {
     anira_handler_ticket_close(handler.m_handler, ticket);
 }
 #endif
+
+// ============================================================================================
+// An add under a contract deadline (#356)
+// ============================================================================================
+
+namespace {
+
+using anira_test::job_factors::FactorEngine;
+
+/// A handler over one variant of the factor engine (job_factors.h: a gain of 2), Streamed jobs in
+/// windows of k_hop, or, `streamed` false, Buffer jobs of a flexible window (a dynamic form),
+/// prepared under `contract`. add() adds a variant of another gain beside it.
+class AddRig {
+public:
+    AddRig(const Context& context, const ContractHandle& contract, bool streamed = true)
+        : m_streamed(streamed) {
+        anira_error err = ANIRA_ERROR_INIT;
+        EXPECT_EQ(anira_pipeline_create(&m_pipeline, &err), ANIRA_OK) << err.message;
+        anira_custom_engine* const engine =
+            anira_test::job_factors::make_factor_engine(m_engine,
+                                                        anira_test::job_factors::k_engine);
+        anira_test::add_engine(m_pipeline, engine);
+        anira_custom_engine_destroy(engine);
+        const ModelConfig first = model_of("2");
+        const std::array<const anira_model_config*, 1> variants{first.native()};
+        const std::array<anira_backend_id, 1> candidates{
+            anira_test::job_factors::candidate(anira_test::job_factors::k_engine)};
+        EXPECT_EQ(anira_pipeline_add_inference(m_pipeline,
+                                               variants.data(),
+                                               static_cast<uint32_t>(variants.size()),
+                                               candidates.data(),
+                                               static_cast<uint32_t>(candidates.size()),
+                                               &err),
+                  ANIRA_OK)
+            << err.message;
+        EXPECT_EQ(anira_handler_create(context.m_context, m_pipeline, &m_handler, &err), ANIRA_OK)
+            << err.message;
+        m_status = anira_handler_prepare(m_handler, contract.native(), &err);
+        m_message = err.message;
+    }
+    ~AddRig() {
+        anira_handler_destroy(m_handler);
+        anira_pipeline_destroy(m_pipeline);
+    }
+    AddRig(const AddRig&) = delete;
+    AddRig& operator=(const AddRig&) = delete;
+    AddRig(AddRig&&) = delete;
+    AddRig& operator=(AddRig&&) = delete;
+
+    anira_handler* get() const noexcept { return m_handler; }
+
+    /// The model of the gain `factor` in this rig's form.
+    ModelConfig model_of(const char* factor) const {
+        return m_streamed ? anira_test::job_factors::streamed_factor_model(factor, k_hop)
+                          : anira_test::job_factors::factor_model(factor);
+    }
+
+    /// Adds a variant of the gain `factor`: the call's status, the variant's index in `variant`.
+    anira_status add(const char* factor, uint32_t& variant) {
+        const ModelConfig model = model_of(factor);
+        anira_error err = ANIRA_ERROR_INIT;
+        const anira_status status =
+            anira_handler_add_variant(m_handler, model.native(), &variant, &err);
+        m_message = err.message;
+        return status;
+    }
+
+    /// The row of plan `plan` in the handler's report.
+    anira_plan_info row(uint32_t plan) const {
+        const anira_plan_report* report = anira_handler_plan_report(m_handler);
+        EXPECT_NE(report, nullptr);
+        uint32_t count = 0;
+        if (report == nullptr ||
+            anira_plan_report_plans(report, sizeof(anira_plan_info), &count, nullptr) != ANIRA_OK ||
+            plan >= count) {
+            ADD_FAILURE() << "no row " << plan;
+            return ANIRA_PLAN_INFO_INIT;
+        }
+        std::vector<anira_plan_info> rows(count, ANIRA_PLAN_INFO_INIT);
+        EXPECT_EQ(anira_plan_report_plans(report, sizeof(anira_plan_info), &count, rows.data()),
+                  ANIRA_OK);
+        return rows.at(plan);
+    }
+
+    FactorEngine m_engine;  ///< before the handler, which goes first
+    anira_status m_status = ANIRA_OK;
+    std::string m_message;
+
+private:
+    bool m_streamed;
+    anira_pipeline* m_pipeline = nullptr;
+    anira_handler* m_handler = nullptr;
+};
+
+/// Job options of a Streamed job (no head trim, no tail flush) that chooses `variant`.
+class VariantOptions {
+public:
+    explicit VariantOptions(uint32_t variant) {
+        EXPECT_EQ(anira_job_options_create(&m_options, nullptr), ANIRA_OK);
+        const int64_t trim = 0;
+        EXPECT_EQ(anira_job_options_set_head_trim(m_options, 1, &trim), ANIRA_OK);
+        EXPECT_EQ(anira_job_options_set_tail_flush(m_options, 0U), ANIRA_OK);
+        m_variant.variant = variant;
+        EXPECT_EQ(anira_job_options_set_ext(m_options, &m_variant.header), ANIRA_OK);
+    }
+    ~VariantOptions() { anira_job_options_destroy(m_options); }
+    VariantOptions(const VariantOptions&) = delete;
+    VariantOptions& operator=(const VariantOptions&) = delete;
+    VariantOptions(VariantOptions&&) = delete;
+    VariantOptions& operator=(VariantOptions&&) = delete;
+
+    const anira_job_options* get() const noexcept { return m_options; }
+
+private:
+    anira_ext_job_variant m_variant = ANIRA_EXT_JOB_VARIANT_INIT;
+    anira_job_options* m_options = nullptr;
+};
+
+}  // namespace
+
+// Under a contract deadline an add warms its new plans up as the prepare does (D17), both
+// classes: the added variant's engine runs during the call (the pass, on the threads of the
+// handler's class), the new row reports the figure (10 s, stood in for the measured one), its
+// real-time factor over the 60 s deadline and the prepared row's verdict, and admission reads
+// the figure for the jobs that choose the variant: one of 5 windows due 30 s ahead is cancelled
+// at admission, one of a single window is admitted and done.
+TEST(AbiJobAdmission, AnAddUnderAContractDeadlineWarmsUpItsPlans) {
+    for (const anira_scheduling policy : k_classes) {
+        SCOPED_TRACE(policy);
+        // No figure of the model left in the core's index by an earlier test: the add measures.
+        ASSERT_TRUE(anira_test::fresh_core());
+        const FigureSeam seam(10000.0);
+        const Context context(k_one_each);
+        AddRig rig(context, contract_of(ANIRA_LATE_DROP, std::chrono::seconds(60), policy));
+        ASSERT_EQ(rig.m_status, ANIRA_OK) << rig.m_message;
+        EXPECT_EQ(rig.m_engine.calls_of(5), 0);
+        uint32_t variant = 0;
+        ASSERT_EQ(rig.add("5", variant), ANIRA_OK) << rig.m_message;
+        EXPECT_EQ(variant, 1U);
+        EXPECT_GE(rig.m_engine.calls_of(5), 1) << "the add's pass ran the new plan";
+        const int warm_up_calls = rig.m_engine.calls_of(5);
+        const anira_plan_info prepared = rig.row(0);
+        const anira_plan_info added = rig.row(1);
+        EXPECT_EQ(added.variant, 1U);
+        EXPECT_NE(added.warmup_outcome, static_cast<uint32_t>(ANIRA_WARMUP_OUTCOME_NONE));
+        EXPECT_GE(added.warmup_iterations, 1U);
+        EXPECT_DOUBLE_EQ(added.measured_ms, 10000.0);
+        EXPECT_DOUBLE_EQ(added.budget_ms, 10000.0);
+        EXPECT_DOUBLE_EQ(added.rt_factor, 10000.0 / 60000.0);
+        EXPECT_EQ(added.rt_parallel, 1U);
+        EXPECT_NE(added.rt_verdict, static_cast<uint32_t>(ANIRA_RT_UNMEASURED));
+        EXPECT_EQ(added.rt_verdict, prepared.rt_verdict) << "the prepare's verdict rules";
+
+        const VariantOptions chooses(variant);
+        constexpr size_t k_windows = 5;
+        AlignedFloats in(k_windows * k_hop);
+        fill_input(in);
+        AlignedFloats refused_out(k_windows * k_hop, -1.0F);
+        const anira_ticket refused =
+            submit(rig.get(), in.row(), refused_out.row(), anira_now_ms() + 30000.0, chooses.get());
+        ASSERT_EQ(wait_ended(rig.get(), refused), ANIRA_TICKET_CANCELLED);
+        const anira_error error = error_of(rig.get(), refused);
+        EXPECT_EQ(error.status, ANIRA_ERROR_DEADLINE);
+        EXPECT_NE(std::string(error.message).find("at admission"), std::string::npos)
+            << error.message;
+        EXPECT_EQ(rig.m_engine.calls_of(5), warm_up_calls) << "no window of it ran";
+        AlignedFloats one(k_hop);
+        fill_input(one);
+        AlignedFloats admitted_out(k_hop, -1.0F);
+        const anira_ticket admitted = submit(rig.get(),
+                                             one.row(),
+                                             admitted_out.row(),
+                                             anira_now_ms() + 30000.0,
+                                             chooses.get());
+        ASSERT_EQ(wait_ended(rig.get(), admitted), ANIRA_TICKET_DONE);
+        EXPECT_EQ(admitted_out[0], one[0] * 5.0F) << "it ran on the added variant";
+        anira_handler_ticket_close(rig.get(), refused);
+        anira_handler_ticket_close(rig.get(), admitted);
+    }
+}
+
+// Without a contract deadline an add measures nothing, as the prepare does: the new row stays
+// ANIRA_RT_UNMEASURED, and the variant's engine is not called by the add.
+TEST(AbiJobAdmission, AnAddWithoutAContractDeadlineRunsNoPass) {
+    const Context context(k_one_each);
+    AddRig rig(context, contract_of(ANIRA_LATE_DROP, std::nullopt));
+    ASSERT_EQ(rig.m_status, ANIRA_OK) << rig.m_message;
+    uint32_t variant = 0;
+    ASSERT_EQ(rig.add("5", variant), ANIRA_OK) << rig.m_message;
+    EXPECT_EQ(rig.m_engine.calls_of(5), 0) << "no pass";
+    const anira_plan_info added = rig.row(1);
+    EXPECT_EQ(added.warmup_outcome, static_cast<uint32_t>(ANIRA_WARMUP_OUTCOME_NONE));
+    EXPECT_EQ(added.rt_verdict, static_cast<uint32_t>(ANIRA_RT_UNMEASURED));
+}
+
+// A dynamic form's add under a contract deadline measures nothing either: its plans get no
+// figure, their rows stay ANIRA_RT_UNMEASURED.
+TEST(AbiJobAdmission, AnAddOfADynamicFormRunsNoPass) {
+    const Context context(k_one_each);
+    AddRig rig(context,
+               contract_of(ANIRA_LATE_DROP, std::chrono::seconds(60)),
+               /*streamed=*/false);
+    ASSERT_EQ(rig.m_status, ANIRA_OK) << rig.m_message;
+    uint32_t variant = 0;
+    ASSERT_EQ(rig.add("5", variant), ANIRA_OK) << rig.m_message;
+    EXPECT_EQ(rig.m_engine.calls_of(5), 0) << "no pass";
+    EXPECT_EQ(rig.row(1).rt_verdict, static_cast<uint32_t>(ANIRA_RT_UNMEASURED));
+}
+
+// An add whose model a prepare has measured reuses that figure (ANIRA_WARMUP_OUTCOME_REUSED),
+// as a second prepare of the model does: a handler prepared over the gain of 5 measured it, and
+// the add of that model to another handler runs no inference of it.
+TEST(AbiJobAdmission, AnAddReusesTheFigureAPrepareMeasured) {
+    ASSERT_TRUE(anira_test::fresh_core());
+    const Context context(k_one_each);
+    const ContractHandle contract = contract_of(ANIRA_LATE_DROP, std::chrono::seconds(60));
+    AddRig rig(context, contract);
+    ASSERT_EQ(rig.m_status, ANIRA_OK) << rig.m_message;
+    const ModelConfig five = rig.model_of("5");
+    FactorEngine engine;
+    anira_custom_engine* const custom =
+        anira_test::job_factors::make_factor_engine(engine, anira_test::job_factors::k_engine);
+    const std::array<anira_backend_id, 1> candidates{
+        anira_test::job_factors::candidate(anira_test::job_factors::k_engine)};
+    Handler measuring(context, five, candidates, {}, custom);
+    anira_custom_engine_destroy(custom);
+    ASSERT_EQ(measuring.prepare(contract), ANIRA_OK) << measuring.m_err.message;
+    ASSERT_GE(engine.calls_of(5), 1) << "the other handler's prepare measured the model";
+    const int measured_calls = engine.calls_of(5);
+    uint32_t variant = 0;
+    ASSERT_EQ(rig.add("5", variant), ANIRA_OK) << rig.m_message;
+    EXPECT_EQ(rig.m_engine.calls_of(5), 0) << "the add reused the figure";
+    EXPECT_EQ(engine.calls_of(5), measured_calls) << "on either handler's engine";
+    const anira_plan_info added = rig.row(1);
+    EXPECT_EQ(added.warmup_outcome, static_cast<uint32_t>(ANIRA_WARMUP_OUTCOME_REUSED));
+    EXPECT_NE(added.rt_verdict, static_cast<uint32_t>(ANIRA_RT_UNMEASURED));
+}
