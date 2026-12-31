@@ -1077,20 +1077,16 @@ bool JobTable::run_window(SessionElement& session,
     // the slot reports, copied as a stream's stamp copies it.
     SessionElement::stamp_counted_slot(chunk, record.m_plan, plan);
     chunk.m_ticket = (generation << k_generation_shift) | slot;
-    // The chunk's continuity (D32): the window's index in its stream; a break ahead of the first
-    // window of a job whose stream restarted behind a broken one.
-    chunk.m_sequence = record.m_sequence.load(std::memory_order::relaxed) + window;
-    // The job's first window carries the break bit where its stream restarted, and reports a
-    // loss of its stream that no job reported yet (a job lost while this one was on the run
-    // list: the stream goes on, its history kept; D9).
+    // The chunk's continuity (D32): the window's index in its stream, and a break ahead of the
+    // first window of a job behind a lost one of its stream, which reports the loss (D9): the
+    // stream goes on, the lost job's input in the ring the history of the windows behind it.
+    const uint32_t first = record.m_sequence.load(std::memory_order::relaxed);
+    chunk.m_sequence = first + window;
     bool discontinuity = false;
-    if (window == 0) {
-        discontinuity = record.m_window_bit;
-        if (record.m_feeds_stream && m_stream != nullptr &&
-            m_stream->take_loss(record.m_stream_epoch)) {
-            record.m_discontinuity.store(true, std::memory_order::relaxed);
-            discontinuity = true;
-        }
+    if (window == 0 && record.m_feeds_stream && m_stream != nullptr &&
+        m_stream->take_loss(record.m_stream_epoch, first)) {
+        record.m_discontinuity.store(true, std::memory_order::relaxed);
+        discontinuity = true;
     }
     chunk.m_discontinuity = discontinuity;
     // The job's stream stamp, taken by its first window to run (stream_for()): a NEW job's starts
@@ -1475,12 +1471,16 @@ void JobTable::end_job(uint32_t slot, bool wake) noexcept {
                              std::memory_order::relaxed);
         status = ANIRA_TICKET_CANCELLED;
     }
-    // A continued job that lost its samples (cancelled, failed) breaks its stream: the next
-    // continued submit restarts it with zero history and reports it (D5, D9). A quiesce takes the
+    // A continued job with windows that ended cancelled or failed loses their output: the first
+    // window of a job of its stream behind it reports the loss, the stream going on (D5, D9). One
+    // without a window loses nothing (its input is the next window's), and a quiesce takes the
     // stream with the table.
     if ((status == ANIRA_TICKET_CANCELLED || status == ANIRA_TICKET_FAILED) &&
-        error != JobError::Quiesced && record.m_feeds_stream && m_stream != nullptr) {
-        m_stream->note_loss(record.m_stream_epoch);
+        error != JobError::Quiesced && record.m_feeds_stream && m_stream != nullptr &&
+        !record.m_no_window.load(std::memory_order::relaxed)) {
+        m_stream->note_loss(record.m_stream_epoch,
+                            record.m_sequence.load(std::memory_order::relaxed) +
+                                record.m_window_count.load(std::memory_order::relaxed));
     }
     if (status == ANIRA_TICKET_DONE) {
         // Every output's extent; a Streamed destination's tail past the stream (a head trim

@@ -350,7 +350,7 @@ public:
     /// The stream's continuity (D32): the chunks formed since the prepare or the last reset (the
     /// next one's sequence, modulo 2^32), and whether a break comes ahead of the next one (hops
     /// dropped under overload, a chunk whose pre_process failed or that found no room on the run
-    /// list). Plain fields of the driver thread, as the others here.
+    /// list or in its call's batch). Plain fields of the driver thread, as the others here.
     uint32_t m_chunk_sequence = 0;
     bool m_discontinuity = false;
     size_t m_pending_pull_samples = 0;  ///< Generator sessions only (!m_input_driven): samples of

@@ -1558,10 +1558,8 @@ anira_status ANIRA_CALL anira_handler_submit(anira_handler* handler,
                                  std::memory_order::relaxed);
         record.m_sequence.store(continued ? stream_plan.m_sequence : 0U,
                                 std::memory_order::relaxed);
-        record.m_discontinuity.store(continued && stream_plan.m_discontinuity,
-                                     std::memory_order::relaxed);
+        record.m_discontinuity.store(false, std::memory_order::relaxed);
         record.m_stream_epoch = continued ? stream_plan.m_epoch : 0U;
-        record.m_window_bit = continued && stream_plan.m_window_bit;
         record.m_stream_start = 0;
         record.m_stream_origin = 0;
         record.m_data_end = 0;

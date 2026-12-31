@@ -2921,28 +2921,34 @@ TEST(AbiJobStream, AContinuedJobPastItsDestinationsCapacityFails) {
         << error.message;
     for (size_t t = 0; t < 30; ++t) { ASSERT_EQ(out[t], -1.0F) << "nothing written, frame " << t; }
     anira_handler_ticket_close(rig.get(), short_job);
-    // Its samples are lost: the next continued job restarts the stream with zero history, its
-    // first window the stream's first again, and reports the break (D5, D9).
+    // Its windows' output is lost and the stream goes on (D5, D9): the next continued job's
+    // windows read the failed job's input as their history, its sequence counts the lost windows,
+    // and it reports the break, on its ticket and on its first window's engine call.
     pack(x, 24, 24, false, in.data());
-    const std::vector<float> fresh =
-        filtered(std::vector<float>(x.front().begin() + 24, x.front().begin() + 48), 4);
+    const std::vector<float> want =
+        filtered(std::vector<float>(x.front().begin(), x.front().begin() + 48), 4);
     const anira_ticket next =
         submit(rig.get(), host(in.data(), {1, 24}), host(out.data(), {1, 30}), along.m_options);
     ASSERT_EQ(wait_ended(rig.get(), next), ANIRA_TICKET_DONE);
     EXPECT_EQ(output_extent(rig.get(), next), 24U);
-    for (size_t t = 0; t < 24; ++t) { ASSERT_EQ(out[t], fresh[t]) << "frame " << t; }
+    for (size_t t = 0; t < 24; ++t) { ASSERT_EQ(out[t], want[24 + t]) << "frame " << t; }
     const anira_ticket_info info = info_of(rig.get(), next);
     EXPECT_EQ(info.discontinuity, 1U);
-    EXPECT_EQ(info.sequence, 0U);
+    EXPECT_EQ(info.sequence, 2U) << "behind the failed job's two windows";
     anira_handler_ticket_close(rig.get(), next);
+    const auto calls = rig.m_engine.continuity();
+    ASSERT_EQ(calls.size(), 2U) << "the failed job ran no inference";
+    EXPECT_EQ(calls[0], std::make_pair(uint32_t{2}, true));
+    EXPECT_EQ(calls[1], std::make_pair(uint32_t{3}, false));
 }
 
-// A cancelled continued job breaks its stream (D5, D9, D32): its successor, submitted once it
-// ended, restarts with zero history, reports the discontinuity and sequence 0 on its ticket, and
-// its first window's engine call carries ANIRA_ENGINE_CALL_DISCONTINUITY and sequence 0; the one
-// behind it continues it, its sequence consecutive. Before the break the windows count on from
+// A cancelled continued job breaks its stream (D5, D9, D32), which goes on: its successor,
+// submitted once it ended, makes what the stream with the lost windows skipped makes (its windows
+// read the lost job's input as their history), reports the discontinuity on its ticket, and its
+// first window's engine call carries ANIRA_ENGINE_CALL_DISCONTINUITY; its sequence counts the lost
+// windows, and the one behind it reports nothing more. Before the break the windows count on from
 // the stream's first.
-TEST(AbiJobStream, ACancelledJobsSuccessorRestartsTheStreamAndSaysSo) {
+TEST(AbiJobStream, ACancelledJobsSuccessorContinuesTheStreamAndSaysSo) {
     const Context context;
     Rig rig(context, filter_model(16, 4), async_contract(1));
     ASSERT_EQ(rig.m_status, ANIRA_OK) << rig.m_handler.m_err.message;
@@ -2971,19 +2977,20 @@ TEST(AbiJobStream, ACancelledJobsSuccessorRestartsTheStreamAndSaysSo) {
     ASSERT_EQ(wait_ended(rig.get(), cancelled), ANIRA_TICKET_CANCELLED);
     anira_handler_ticket_close(rig.get(), cancelled);
     rig.m_engine.forget_continuity();
-    const anira_ticket_info restarted = run(72);
-    EXPECT_EQ(restarted.discontinuity, 1U);
-    EXPECT_EQ(restarted.sequence, 0U);
-    const std::vector<float> fresh =
-        filtered(std::vector<float>(x.front().begin() + 72, x.front().begin() + 96), 4);
-    for (size_t t = 0; t < 24; ++t) { ASSERT_EQ(out[t], fresh[t]) << "zero history, frame " << t; }
+    const anira_ticket_info successor = run(72);
+    EXPECT_EQ(successor.discontinuity, 1U);
+    EXPECT_EQ(successor.sequence, 6U) << "behind the cancelled job's two windows";
+    const std::vector<float> want = filtered(x.front(), 4);
+    for (size_t t = 0; t < 24; ++t) {
+        ASSERT_EQ(out[t], want[72 + t]) << "the stream goes on, frame " << t;
+    }
     const auto calls = rig.m_engine.continuity();
     ASSERT_EQ(calls.size(), 2U);
-    EXPECT_EQ(calls[0], std::make_pair(uint32_t{0}, true)) << "the first window after the break";
-    EXPECT_EQ(calls[1], std::make_pair(uint32_t{1}, false));
+    EXPECT_EQ(calls[0], std::make_pair(uint32_t{6}, true)) << "the first window after the break";
+    EXPECT_EQ(calls[1], std::make_pair(uint32_t{7}, false));
     const anira_ticket_info behind = run(0);
     EXPECT_EQ(behind.discontinuity, 0U);
-    EXPECT_EQ(behind.sequence, 2U);
+    EXPECT_EQ(behind.sequence, 8U);
 }
 
 // A job already on the run list behind a lost one (the analyser's case: jobs in flight) reports
@@ -3044,11 +3051,11 @@ TEST(AbiJobStream, AJobInFlightBehindALostOneReportsTheBreakAtItsRun) {
     for (const anira_ticket ticket : tickets) { anira_handler_ticket_close(rig.get(), ticket); }
 }
 
-// The breaks a submit takes (D9): a restarting job that completes no window reports the loss on
-// its ticket and leaves the bit to its stream's first window, the next job's; a NEW job between
-// a loss and the next continued job ends the lost stream, and the next one reports nothing; a
-// submit refused after it took the loss leaves it to the next submit.
-TEST(AbiJobStream, ASubmitsBreakSurvivesWhatComesBeforeItsFirstWindow) {
+// Where a loss is reported (D9): a job that completes no window reports nothing and leaves the
+// loss to the stream's next window, whose job reports it; a NEW job between a loss and the next
+// continued job ends the lost stream, and the next one reports nothing; a submit refused behind a
+// loss leaves it to the next job.
+TEST(AbiJobStream, ALossWaitsForTheNextWindowOfItsStream) {
     const Context context;
     Rig rig(context, filter_model(16, 4), async_contract(1));
     ASSERT_EQ(rig.m_status, ANIRA_OK) << rig.m_handler.m_err.message;
@@ -3081,14 +3088,15 @@ TEST(AbiJobStream, ASubmitsBreakSurvivesWhatComesBeforeItsFirstWindow) {
     lose();
     rig.m_engine.forget_continuity();
     const anira_ticket_info windowless = run(5, along);
-    EXPECT_EQ(windowless.discontinuity, 1U);
+    EXPECT_EQ(windowless.discontinuity, 0U);
     EXPECT_EQ(windowless.chunks, 0U);
-    const anira_ticket_info first = run(24, along);
-    EXPECT_EQ(first.discontinuity, 0U);
-    EXPECT_EQ(first.sequence, 0U);
+    EXPECT_EQ(windowless.sequence, 4U);
+    const anira_ticket_info next = run(24, along);
+    EXPECT_EQ(next.discontinuity, 1U);
+    EXPECT_EQ(next.sequence, 4U);
     const auto calls = rig.m_engine.continuity();
     ASSERT_FALSE(calls.empty());
-    EXPECT_EQ(calls.front(), std::make_pair(uint32_t{0}, true)) << "the bit waited for a window";
+    EXPECT_EQ(calls.front(), std::make_pair(uint32_t{4}, true)) << "the loss waited for a window";
 
     // A loss, then a NEW job: the next continued job starts a stream behind a clean end.
     lose();
@@ -3102,18 +3110,120 @@ TEST(AbiJobStream, ASubmitsBreakSurvivesWhatComesBeforeItsFirstWindow) {
     ASSERT_EQ(status, ANIRA_OK);
     ASSERT_EQ(wait_ended(rig.get(), fresh), ANIRA_TICKET_DONE);
     anira_handler_ticket_close(rig.get(), fresh);
-    EXPECT_EQ(run(24, along).discontinuity, 0U) << "behind a NEW job";
+    const anira_ticket_info behind_new = run(24, along);
+    EXPECT_EQ(behind_new.discontinuity, 0U) << "behind a NEW job";
+    EXPECT_EQ(behind_new.sequence, 0U);
 
-    // A loss, then a continued submit refused behind the look that took it (a flush past int64).
+    // A loss, then a continued submit refused (longer than the ring takes: 3 hops of 12 at
+    // parallel 1): the next job reports it.
     lose();
+    Aligned<float> longer(48);
     EXPECT_EQ(submit(rig.get(),
-                     host(in.data(), {1, 24}),
+                     host(longer.data(), {1, 48}),
                      host(out.data(), {1, 48}),
-                     Continued(true, INT64_MAX).m_options,
+                     along.m_options,
                      &status),
               ANIRA_TICKET_INVALID);
     EXPECT_EQ(status, ANIRA_ERROR_CONFIG);
-    EXPECT_EQ(run(24, along).discontinuity, 1U) << "the refused submit left the break";
+    EXPECT_EQ(run(24, along).discontinuity, 1U) << "the refused submit left the loss";
+}
+
+// A loss never restarts a stream (D9): a continued job that ends cancelled loses its windows'
+// output alone, and the stream goes on as if those windows were skipped, here for a stateful
+// model whose declared state counts its inferences. The job of the stream behind the lost one
+// reports the break, whether it was on the run list already or was submitted once the lost one
+// ended: its windows read the lost job's input as their history, its state is what the windows
+// that ran left, and its sequence counts the lost windows. A cancelled job that completes no
+// window loses nothing: its input is the next window's.
+TEST(AbiJobStream, AStatefulStreamGoesOnPastALostJobAsIfItsWindowsWereSkipped) {
+    const Context context;
+    StatefulFilter engine;
+    const std::vector<anira_backend_id> candidates = custom_candidates();
+    Handler handler(context, stateful_filter_model(), candidates, {}, engine.engine());
+    ASSERT_EQ(handler.prepare(async_contract()), ANIRA_OK) << handler.m_err.message;
+    const Channels x = signal_of(1, 108);
+    const std::vector<float> f = filtered(x.front(), 4);
+    const anira_tensor none = empty_tensor();
+    const Continued along;
+    std::vector<std::unique_ptr<Aligned<float>>> outs;
+    struct Job {
+        anira_ticket m_ticket = ANIRA_TICKET_INVALID;
+        Aligned<float>* m_out = nullptr;
+    };
+    // A continued job of x's frames [from, from + frames), its destination 24 frames.
+    const auto job = [&](size_t from, size_t frames) {
+        Aligned<float> in(frames);
+        pack(x, from, frames, false, in.data());
+        outs.push_back(std::make_unique<Aligned<float>>(24));
+        const std::array<anira_tensor, 2> inputs{host(in.data(), {1, static_cast<int64_t>(frames)}),
+                                                 none};
+        const std::array<anira_tensor, 2> outputs{host(outs.back()->data(), {1, 24}), none};
+        Job made{.m_ticket = ANIRA_TICKET_INVALID, .m_out = outs.back().get()};
+        EXPECT_EQ(anira_handler_submit(handler.m_handler,
+                                       inputs.data(),
+                                       2,
+                                       outputs.data(),
+                                       2,
+                                       along.m_options,
+                                       -1.0,
+                                       nullptr,
+                                       &made.m_ticket),
+                  ANIRA_OK);
+        return made;
+    };
+    // A job that ends DONE: its sequence, whether it reports a loss, and its one window, the
+    // filter at its stream position `at` plus the state, the inferences that ran before it.
+    const auto check =
+        [&](const Job& done, size_t at, uint32_t sequence, bool reports, float state) {
+            ASSERT_EQ(wait_ended(handler.m_handler, done.m_ticket), ANIRA_TICKET_DONE);
+            const anira_ticket_info info = info_of(handler.m_handler, done.m_ticket);
+            EXPECT_EQ(info.sequence, sequence) << "frame " << at;
+            EXPECT_EQ(info.discontinuity, reports ? 1U : 0U) << "frame " << at;
+            ASSERT_EQ(output_extent(handler.m_handler, done.m_ticket), 12U);
+            for (size_t t = 0; t < 12; ++t) {
+                ASSERT_NEAR((*done.m_out)[t], f[at + t] + state, 1.0e-4F) << "frame " << at + t;
+            }
+            anira_handler_ticket_close(handler.m_handler, done.m_ticket);
+        };
+    const auto cancelled = [&](const Job& lost) {
+        EXPECT_EQ(wait_ended(handler.m_handler, lost.m_ticket), ANIRA_TICKET_CANCELLED);
+        const anira_ticket_info info = info_of(handler.m_handler, lost.m_ticket);
+        anira_handler_ticket_close(handler.m_handler, lost.m_ticket);
+        return info;
+    };
+    check(job(0, 12), 0, 0, false, 0.0F);
+
+    // A job on the run list behind the lost one reports the loss: the stateful jobs start one at
+    // a time in submit order, the first one held at the gate.
+    engine.m_open.store(false);
+    const Job ahead = job(12, 12);
+    const Job lost = job(24, 12);
+    const Job behind = job(36, 12);
+    ASSERT_EQ(anira_handler_ticket_cancel(handler.m_handler, lost.m_ticket), ANIRA_OK);
+    engine.m_open.store(true);
+    check(ahead, 12, 1, false, 1.0F);
+    cancelled(lost);
+    check(behind, 36, 3, true, 2.0F);
+
+    // A job submitted once the lost one ended reports it.
+    engine.m_open.store(false);
+    const Job held = job(48, 12);
+    const Job dropped = job(60, 12);
+    ASSERT_EQ(anira_handler_ticket_cancel(handler.m_handler, dropped.m_ticket), ANIRA_OK);
+    engine.m_open.store(true);
+    check(held, 48, 4, false, 3.0F);
+    cancelled(dropped);
+    check(job(72, 12), 72, 6, true, 4.0F);
+
+    // A cancelled job that completes no window loses nothing.
+    engine.m_open.store(false);
+    const Job before = job(84, 12);
+    const Job windowless = job(96, 6);
+    ASSERT_EQ(anira_handler_ticket_cancel(handler.m_handler, windowless.m_ticket), ANIRA_OK);
+    engine.m_open.store(true);
+    check(before, 84, 7, false, 5.0F);
+    EXPECT_EQ(cancelled(windowless).chunks, 0U);
+    check(job(102, 6), 96, 8, false, 6.0F);
 }
 
 /// What a processor's pre_process saw of each chunk's continuity (anira_processor_continuity).
