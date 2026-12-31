@@ -698,6 +698,19 @@ anira_status ANIRA_CALL anira_contract_async_set_window_max(anira_contract* cont
     return ANIRA_OK;
 } catch (...) { return translate_exception(nullptr, __func__); }
 
+anira_status ANIRA_CALL anira_contract_async_set_host_block_max(anira_contract* contract,
+                                                                int64_t host_block_max)
+    ANIRA_NOEXCEPT try {
+    if (contract == nullptr) { return ANIRA_ERROR_INVALID_ARGUMENT; }
+    anira::capi::AsyncContract* async_part = contract->asynchronous();
+    if (async_part == nullptr) { return ANIRA_ERROR_WRONG_CONTRACT; }
+    if (!anira::capi::valid_async_host_block_max(host_block_max)) {
+        return ANIRA_ERROR_INVALID_ARGUMENT;
+    }
+    async_part->m_host_block_max = host_block_max;
+    return ANIRA_OK;
+} catch (...) { return translate_exception(nullptr, __func__); }
+
 anira_status ANIRA_CALL anira_contract_set_edge_cost(anira_contract* contract,
                                                      anira_edge_class worst_allowed) ANIRA_NOEXCEPT
     try {
@@ -1436,7 +1449,7 @@ anira_status ANIRA_CALL anira_job_options_set_head_trim(anira_job_options* optio
 anira_status ANIRA_CALL anira_job_options_set_tail_flush(anira_job_options* options,
                                                          anira_bool tail_flush) ANIRA_NOEXCEPT try {
     if (options == nullptr) { return ANIRA_ERROR_INVALID_ARGUMENT; }
-    options->m_tail_flush = tail_flush != 0;
+    options->m_tail_flush = tail_flush != 0;  // set, whichever the job's stream
     return ANIRA_OK;
 } catch (...) { return translate_exception(nullptr, __func__); }
 
@@ -1894,6 +1907,16 @@ anira_status ANIRA_CALL anira_contract_async_policy(const anira_contract* contra
     *on_late = async_part->m_on_late;
     *parallel = async_part->m_parallel;
     *max_tickets = async_part->m_max_tickets;
+    return ANIRA_OK;
+} catch (...) { return translate_exception(nullptr, __func__); }
+
+anira_status ANIRA_CALL anira_contract_async_host_block_max(const anira_contract* contract,
+                                                            int64_t* host_block_max) ANIRA_NOEXCEPT
+    try {
+    if (contract == nullptr || host_block_max == nullptr) { return ANIRA_ERROR_INVALID_ARGUMENT; }
+    const anira::capi::AsyncContract* async_part = contract->asynchronous();
+    if (async_part == nullptr) { return ANIRA_ERROR_WRONG_CONTRACT; }
+    *host_block_max = async_part->m_host_block_max;
     return ANIRA_OK;
 } catch (...) { return translate_exception(nullptr, __func__); }
 

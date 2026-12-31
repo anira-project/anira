@@ -55,7 +55,8 @@ The conventions every entry follows:
   ``ANIRA_ENGINE_NONE``, a ``_FORCE32`` constant); anything else comes through out-parameters behind
   a status, written on success only (the Hard getters answer ``ANIRA_ERROR_WRONG_CONTRACT`` on an
   Async contract, and the Async getters, ``anira_contract_async_deadline``,
-  ``anira_contract_async_policy`` and ``anira_contract_async_window_max``, on a Hard one). What
+  ``anira_contract_async_policy``, ``anira_contract_async_window_max`` and
+  ``anira_contract_async_host_block_max``, on a Hard one). What
   comes back is the handle's: a spec pointer from ``anira_model_config_input`` lives until the
   config's next ``add_input`` or ``add_output``.
 - **Enumerations** (the plan report's rows, the capabilities, the latencies) are stride-explicit:

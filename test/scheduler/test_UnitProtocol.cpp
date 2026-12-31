@@ -882,7 +882,8 @@ private:
                 }
                 jobs.end_unclaimed(ref.m_entry,
                                    ref.generation(),
-                                   anira::scheduler::JobError::Removed);
+                                   anira::scheduler::JobError::Removed,
+                                   ref.several_windows());
             }
             return true;
         }

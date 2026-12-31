@@ -579,6 +579,14 @@ public:
         // The struct's position in SessionElement::m_struct_pool: the chunk's entry
         // (anira_engine_ctx::entry, anira_processor_ctx::entry), set by prepare with the pool.
         uint32_t m_entry{0};
+        // The chunk's continuity (D32; anira_engine_ctx::sequence, ANIRA_ENGINE_CALL_DISCONTINUITY,
+        // anira_processor_continuity): its index in its stream (a Hard session's chunks since its
+        // prepare or reset; an Async job's window in its stream) and whether a break comes ahead
+        // of it. Plain fields of the thread that forms the chunk (the driver thread; an Async
+        // window's runner), read by its engine call and its processor's phases, which follow on
+        // the same thread or behind the push that hands the chunk over.
+        uint32_t m_sequence{0};
+        bool m_discontinuity{false};
         // The ticket of the job the chunk runs (anira_engine_ctx::ticket,
         // anira_processor_ctx::ticket): an Async job's, set by its run (scheduler::JobTable);
         // ANIRA_TICKET_INVALID for a Hard stream's chunk. Plain field of the thread that holds

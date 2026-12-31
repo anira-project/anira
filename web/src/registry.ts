@@ -1,5 +1,5 @@
 import { AniraBindings, type AbiModule, heap } from './abi/bindings'
-import { anira_phase, anira_status } from './abi/enums'
+import { ANIRA_ENGINE_CALL_DISCONTINUITY, anira_phase, anira_status } from './abi/enums'
 import { anira_engine_ctx, anira_log_record, anira_tensor } from './abi/layout'
 import { errorText } from './errorText'
 import { consoleLogSink, logRtError } from './log'
@@ -636,6 +636,31 @@ export const engineTensors = (
       heap(m).HEAPU32[(ctx + f.outputs.offset) >>> 2],
       heap(m).HEAPU32[(ctx + f.num_outputs.offset) >>> 2]
     ),
+  }
+}
+
+/**
+ * A chunk's place in its stream (D32; `anira::Continuity`): its index in its stream, modulo 2^32,
+ * and whether a break comes ahead of it.
+ */
+export type Continuity = {
+  sequence: number
+  discontinuity: boolean
+}
+
+/**
+ * The continuity of an engine call's chunk (D32; `anira_engine_ctx.sequence` and the
+ * `ANIRA_ENGINE_CALL_DISCONTINUITY` bit of its flags; `anira::EngineContext::continuity()`): its
+ * index in its stream, modulo 2^32, and whether a break comes ahead of it, chunks of its stream
+ * that did not run (hops a Hard session dropped under overload, a Hard chunk completed as zeros,
+ * the windows of a continued Async job that was cancelled or failed).
+ */
+export const engineContinuity = (env: ScopeEnv, ctx: number): Continuity => {
+  const f = anira_engine_ctx.fields
+  const words = heap(env.module).HEAPU32
+  return {
+    sequence: words[(ctx + f.sequence.offset) >>> 2],
+    discontinuity: (words[(ctx + f.flags.offset) >>> 2] & ANIRA_ENGINE_CALL_DISCONTINUITY) !== 0,
   }
 }
 

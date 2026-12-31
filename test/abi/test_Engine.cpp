@@ -563,10 +563,12 @@ anira_status ANIRA_CALL gain_process(const anira_engine_ctx* ctx, void* prepared
     } else {
         engine->m_shared_calls.fetch_add(1);
     }
-    const bool instance_ok =
-        exclusive_call ? ctx->flags == ANIRA_ENGINE_CALL_OWN_EXECUTOR && ctx->instance == 0
-                       : ctx->flags == 0 && ctx->instance < kept->m_instances;
-    if (ctx->ticket != ANIRA_TICKET_INVALID || ctx->reserved0 != 0 || ctx->reserved1 != 0 ||
+    // The call's own bits (D32's continuity bit aside: a break may come ahead of any chunk).
+    const uint32_t own = ctx->flags & ~ANIRA_ENGINE_CALL_DISCONTINUITY;
+    const bool instance_ok = exclusive_call
+                                 ? own == ANIRA_ENGINE_CALL_OWN_EXECUTOR && ctx->instance == 0
+                                 : own == 0 && ctx->instance < kept->m_instances;
+    if (ctx->ticket != ANIRA_TICKET_INVALID || ctx->reserved1 != 0 ||
         ctx->reserved_ptr1 != nullptr || (exclusive_call && !handle->m_own_executor) ||
         !instance_ok) {
         engine->m_bad_scalars.fetch_add(1);

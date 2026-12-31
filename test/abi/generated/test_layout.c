@@ -453,8 +453,8 @@ _Static_assert(offsetof(anira_engine_ctx, ticket) == 16, "anira_engine_ctx.ticke
 _Static_assert(sizeof(((const anira_engine_ctx*)0)->ticket) == 4, "anira_engine_ctx.ticket size");
 _Static_assert(offsetof(anira_engine_ctx, flags) == 20, "anira_engine_ctx.flags offset");
 _Static_assert(sizeof(((const anira_engine_ctx*)0)->flags) == 4, "anira_engine_ctx.flags size");
-_Static_assert(offsetof(anira_engine_ctx, reserved0) == 24, "anira_engine_ctx.reserved0 offset");
-_Static_assert(sizeof(((const anira_engine_ctx*)0)->reserved0) == 4, "anira_engine_ctx.reserved0 size");
+_Static_assert(offsetof(anira_engine_ctx, sequence) == 24, "anira_engine_ctx.sequence offset");
+_Static_assert(sizeof(((const anira_engine_ctx*)0)->sequence) == 4, "anira_engine_ctx.sequence size");
 _Static_assert(offsetof(anira_engine_ctx, reserved1) == 28, "anira_engine_ctx.reserved1 offset");
 _Static_assert(sizeof(((const anira_engine_ctx*)0)->reserved1) == 4, "anira_engine_ctx.reserved1 size");
 _Static_assert(offsetof(anira_engine_ctx, inputs) == 32, "anira_engine_ctx.inputs offset");
@@ -647,7 +647,7 @@ int main(void) {
     printf("field anira_engine_ctx.num_outputs offset %u size %u\n", (unsigned)offsetof(anira_engine_ctx, num_outputs), (unsigned)sizeof(((const anira_engine_ctx*)0)->num_outputs));
     printf("field anira_engine_ctx.ticket offset %u size %u\n", (unsigned)offsetof(anira_engine_ctx, ticket), (unsigned)sizeof(((const anira_engine_ctx*)0)->ticket));
     printf("field anira_engine_ctx.flags offset %u size %u\n", (unsigned)offsetof(anira_engine_ctx, flags), (unsigned)sizeof(((const anira_engine_ctx*)0)->flags));
-    printf("field anira_engine_ctx.reserved0 offset %u size %u\n", (unsigned)offsetof(anira_engine_ctx, reserved0), (unsigned)sizeof(((const anira_engine_ctx*)0)->reserved0));
+    printf("field anira_engine_ctx.sequence offset %u size %u\n", (unsigned)offsetof(anira_engine_ctx, sequence), (unsigned)sizeof(((const anira_engine_ctx*)0)->sequence));
     printf("field anira_engine_ctx.reserved1 offset %u size %u\n", (unsigned)offsetof(anira_engine_ctx, reserved1), (unsigned)sizeof(((const anira_engine_ctx*)0)->reserved1));
     printf("field anira_engine_ctx.inputs offset %u size %u\n", (unsigned)offsetof(anira_engine_ctx, inputs), 8u);
     printf("field anira_engine_ctx.outputs offset %u size %u\n", (unsigned)offsetof(anira_engine_ctx, outputs), 8u);

@@ -1362,7 +1362,9 @@ typedef enum anira_job_stream {
     /**
      * The job continues the handler's stream: it runs with the declared state the stream's
      * previous job left, a stateful model's jobs starting one at a time in submit order. The
-     * first job of a prepare continues nothing and starts from zeros.
+     * first job of a prepare continues nothing and starts from zeros. A job of a model whose
+     * Streamed anchor is an input carries the Streamed history too: its Streamed inputs go into
+     * the stream's ring at submit and its windows span jobs (anira_handler_submit).
      */
     ANIRA_JOB_STREAM_CONTINUE = 1,
     ANIRA_JOB_STREAM_FORCE32 = 0x7fffffff
@@ -1676,6 +1678,25 @@ typedef enum anira_phase {
  * slots. For a processor the bit is informational.
  */
 #define ANIRA_PREPARE_OWN_EXECUTOR 4u
+
+/**
+ * @brief anira_engine_ctx.flags bit (D32): a break comes ahead of the chunk in its stream,
+ * chunks between the one before it and this one having not run, which an engine that
+ * keeps state across calls may want to know of, to start it over. Under a Hard contract:
+ * hops a Hard session dropped under overload (no free chunk), or a chunk of it that
+ * found no room on the run list, failed its pre_process or found no room in its call's
+ * batch (those complete as zeros); a chunk that skips its inference after it was formed
+ * (a failed before_inference, a stop) is no break the next chunk carries, and one that
+ * carried the bit takes it along: no engine call sees that break, only the processor
+ * phases of the chunk that ran. Under an Async one: the first window of the continued
+ * job that reports a loss of its stream (anira_ticket_info.discontinuity: the first
+ * window behind a continued job of the stream that ended cancelled or failed); the
+ * stream goes on, the lost job's input its history, the declared state as the windows
+ * that ran left it. The sequence counts on across a break under Hard
+ * (anira_engine_ctx.sequence: dropped hops are no chunks) and skips the lost job's
+ * windows under Async. The processor's twin: anira_processor_continuity.
+ */
+#define ANIRA_ENGINE_CALL_DISCONTINUITY 2u
 
 /**
  * @brief anira_engine_ctx.flags bit: the call runs on the executor of the handler's own that

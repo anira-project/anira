@@ -990,6 +990,16 @@ void load_async_v3(const Json& node,
                 }
                 async_part.m_window_max = window_max;
             }
+        } else if (key == "host_block_max") {
+            // The setter's rule (valid_async_host_block_max) but for 0: leaving the key out is
+            // the one spelling of none.
+            const int64_t host_block_max = require_i64(value, key_path);
+            if (!anira::capi::valid_async_host_block_max(host_block_max) || host_block_max == 0) {
+                fail_json(key_path,
+                          "a host_block_max is a positive integer of at most 9007199254740991 "
+                          "(2^53 - 1)");
+            }
+            async_part.m_host_block_max = host_block_max;
         } else {
             fail_json(key_path, "unknown async contract key");
         }

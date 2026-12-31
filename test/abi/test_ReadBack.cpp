@@ -1626,6 +1626,7 @@ void expect_same_async(const anira::Async& back, const anira::Async& async) {
     EXPECT_EQ(back.parallel, async.parallel);
     EXPECT_EQ(back.max_tickets, async.max_tickets);
     EXPECT_EQ(back.window_max, async.window_max);
+    EXPECT_EQ(back.host_block_max, async.host_block_max);
     EXPECT_EQ(back.edge_cost, async.edge_cost);
     EXPECT_EQ(back.scheduling, async.scheduling);
 }
@@ -1641,6 +1642,7 @@ TEST(AbiReadBackCxx, AsyncRoundTripsFieldByField) {
         .parallel = 3,
         .max_tickets = 8,
         .window_max = 48000,
+        .host_block_max = 1024,
         .edge_cost = ANIRA_EDGE_ZERO_COPY,
         .scheduling = {.policy = ANIRA_SCHEDULING_NORMAL, .value = 5},
     };
@@ -1655,6 +1657,7 @@ TEST(AbiReadBackCxx, AsyncRoundTripsFieldByField) {
     EXPECT_EQ(defaults.parallel, 0u) << "auto";
     EXPECT_EQ(defaults.max_tickets, 0u) << "auto";
     EXPECT_FALSE(defaults.window_max.has_value()) << "no limit";
+    EXPECT_FALSE(defaults.host_block_max.has_value()) << "none";
     EXPECT_FALSE(defaults.edge_cost.has_value()) << "no limit";
 
     anira::ContractHandle patched(anira::Async{});
@@ -1697,6 +1700,18 @@ TEST(AbiReadBackCxx, AsyncRoundTripsFieldByField) {
     // A negative deadline the C setter stored is none, and mints as none.
     ASSERT_EQ(anira_contract_async_set_deadline(patched.native(), -5.0), ANIRA_OK);
     EXPECT_FALSE(patched.async().deadline.has_value());
+    // The host's block maximum: set, read back, none again; std::nullopt is its one spelling of
+    // none (a value not above 0 is refused, minted or set).
+    patched.async_host_block_max(1024);
+    EXPECT_EQ(patched.async().host_block_max, std::optional<int64_t>(1024));
+    EXPECT_EQ(status_of([&] { patched.async_host_block_max(0); }), ANIRA_ERROR_INVALID_ARGUMENT);
+    EXPECT_EQ(
+        status_of([] { const anira::ContractHandle refused(anira::Async{.host_block_max = 0}); }),
+        ANIRA_ERROR_INVALID_ARGUMENT);
+    EXPECT_EQ(patched.async().host_block_max, std::optional<int64_t>(1024)) << "left as it was";
+    patched.async_host_block_max(std::nullopt);
+    EXPECT_FALSE(patched.async().host_block_max.has_value());
+    EXPECT_EQ(status_of([&] { hard.async_host_block_max(1024); }), ANIRA_ERROR_WRONG_CONTRACT);
 }
 
 // The handle stores the deadline as double milliseconds, read back rounded to the nanosecond,
