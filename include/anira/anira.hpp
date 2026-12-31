@@ -5503,7 +5503,8 @@ public:
      * removed; a job's first cause stands: one the host had cancelled keeps its cancel, one whose
      * extension nothing consumes ends FAILED) and leaves the run list without its on_end wake; its
      * ticket stays open, listed by ended() and for_each_ended(), until it is closed. The call waits
-     * for the variant's running jobs alone, one inference each, never for its queued ones; the
+     * for the variant's running jobs alone, each to its end (one inference, or a Streamed job's
+     * windows left, which may be many), never for its queued ones; the
      * other variants' jobs keep their order and run, while the call waits too. A later job whose
      * options choose the variant is refused at submit (ANIRA_ERROR_NOT_FOUND).
      * @throws Error with the handler as it was: ANIRA_ERROR_NOT_FOUND for an index that names
