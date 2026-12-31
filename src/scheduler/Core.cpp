@@ -3398,7 +3398,7 @@ void Core::quiesce_session(const std::shared_ptr<SessionElement>& session) {
             // flight (none taken, or every one taken ended) ends CANCELLED here, its plan slot's
             // count given back, without its wake; one with a window in flight ends behind it, on
             // its inference thread (JobTable::end_unclaimed). A warm-up's reference names no job
-            // (its prepare failed, and quiesces the session): popped unrun.
+            // (its prepare or its add failed, and quiesces the session): popped unrun.
             if (ref.m_entry != scheduler::JobTable::k_warm_up_slot) {
                 session->jobs().end_unclaimed(ref.m_entry,
                                               ref.generation(),

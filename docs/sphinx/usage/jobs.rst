@@ -282,6 +282,14 @@ handler with a contract deadline the REALTIME class, or create its context with 
 ``ANIRA_THREADS_SHARED``. A thread that dies inside an inference of the pass (an engine's trap on
 the web) leaves the prepare waiting for it: the pass has no time limit.
 
+``add_variant`` on a handler prepared with a contract deadline measures the new plans the same
+way, by a pass of its own before it returns (:ref:`usage-job-variants`): their rows get the
+figure and the verdict, and admission reads the figure for the jobs that choose the new variant.
+Its session is the call's own, so the playing stream's declared state does not move, and it runs
+no processor's inference hook (a figure the handler's own prepare measured with the hooks is
+taken first). The pass waits for a thread of the handler's class as a job does: behind the
+inference that thread runs.
+
 .. code-block:: cpp
 
     handler.prepare(anira::Async{.deadline = std::chrono::milliseconds{40},
@@ -373,10 +381,11 @@ prepared Async handler while its jobs run.
 **Adding** builds the new plans as the prepare built the handler's: the models load as the
 handler's own loads, each plan's binding of the jobs' slots is decided and checked, the registered
 engines' prepares see ``ANIRA_PREPARE_LIVE``, and the plans join the table behind the others. The
-jobs in flight run on and are not waited for. No warm-up pass runs in this pre-release (an Async
-prepare runs none either): the new rows say ``ANIRA_RT_UNMEASURED``. From the call's return a job
-whose options choose the new variant (:ref:`usage-job-plan`) runs on it; a job without a choice
-keeps running the selected plan.
+jobs in flight run on and are not waited for. Under a contract deadline the new plans are
+measured as the prepare measured the handler's (:ref:`usage-job-warm-up`), before the call
+returns; without one, or for a dynamic form, the new rows say ``ANIRA_RT_UNMEASURED``. From the
+call's return a job whose options choose the new variant (:ref:`usage-job-plan`) runs on it,
+admitted by its plan's figure; a job without a choice keeps running the selected plan.
 
 **Removing** takes a variant out and never waits for a backlog of its jobs:
 

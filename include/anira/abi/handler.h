@@ -1558,11 +1558,22 @@ ANIRA_API anira_status ANIRA_CALL anira_handler_set_backend(anira_handler* handl
  * window a slot the plan would stage, ANIRA_ERROR_CONFIG; a flexible Buffer window on an
  * engine without per-call lengths, ANIRA_ERROR_NOT_SUPPORTED), a plan whose engine binds
  * on a coarser boundary than the handler's chunks is refused as above, and the
- * registered engines' prepares receive ANIRA_PREPARE_LIVE. No warm-up pass runs in this
- * pre-release, as at an Async prepare: each new row says ANIRA_RT_UNMEASURED, with the
- * handler's parallel (rt_parallel) on ANIRA_EXECUTION_WORKER. A job whose options choose
- * the new variant (anira_ext_job_variant, anira_ext_job_backend) may be submitted from
- * the call's return; a job without a choice keeps running the selected plan. On a
+ * registered engines' prepares receive ANIRA_PREPARE_LIVE. Under a contract deadline
+ * (anira_contract_async_set_deadline) the new plans of a fixed-shape form are warmed up
+ * as the Async prepare warms the handler's up: ordinary inferences over zeros on the
+ * thread group that runs the handler's class, under ANIRA_WARMUP_UNTIL_STABLE, through a
+ * session of the call's own (its State pairs its own, so the playing stream's declared
+ * state does not move; no processor's inference hook runs), or the model's figure the
+ * core already has (ANIRA_WARMUP_OUTCOME_REUSED); each new row reports the figure,
+ * rt_factor and rt_verdict as a prepared row does, and admission reads the figure for
+ * the jobs that choose the variant. The pass waits for a thread of the class as a job
+ * does, with no time limit, and fails the call, the handler as it was, with
+ * ANIRA_ERROR_INVALID_STATE when no thread that takes the handler's class of work is
+ * inside its loop and with ANIRA_ERROR_ENGINE when a warm-up inference fails. Without a
+ * contract deadline, and for a dynamic form, each new row says ANIRA_RT_UNMEASURED, with
+ * the handler's parallel (rt_parallel) on ANIRA_EXECUTION_WORKER. A job whose options
+ * choose the new variant (anira_ext_job_variant, anira_ext_job_backend) may be submitted
+ * from the call's return; a job without a choice keeps running the selected plan. On a
  * failure nothing is published and everything the call built is released: the report,
  * the plan count, the latency, the entry count and anira_handler_rt_error are as before
  * the call. So it is when the call runs out of memory (ANIRA_ERROR_OUT_OF_MEMORY):

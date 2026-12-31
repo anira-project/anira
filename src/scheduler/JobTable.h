@@ -109,24 +109,26 @@
  * ANIRA_LATE_DROP with a deadline, and once at every end.
  *
  * Admission (D17, #355). Under ANIRA_LATE_DROP a job whose plan has a figure (one window's
- * inference, measured by the warm-up pass of a prepare under a contract deadline: the plan's
- * SessionElement::PlanSlot::m_figure_ms, which the submit copies into JobRecord::m_figure_ms) is
- * cancelled when a thread is about to start its first window if now + figure * ceil(windows /
- * parallel) lies past its deadline: ANIRA_ERROR_DEADLINE with the numbers (JobError::Admission),
- * no window run. A job of one window is admitted at its run's first look (begin_window); a job of
- * several at the claim of its window 0 (claim_windows: refused, every window is claimed at once,
- * and the run's first look finds the same, the clock having only moved on; admitted, no later
- * look asks again, so a window claimed behind it never runs ahead of a refusal). A plan without a
- * figure (a dynamic one, or a contract without a deadline) is cancelled at boundaries only.
+ * inference, measured by the warm-up pass of a prepare, or of an add, under a contract deadline:
+ * the plan's SessionElement::PlanSlot::m_figure_ms, which the submit copies into
+ * JobRecord::m_figure_ms) is cancelled when a thread is about to start its first window if now +
+ * figure * ceil(windows / parallel) lies past its deadline: ANIRA_ERROR_DEADLINE with the numbers
+ * (JobError::Admission), no window run. A job of one window is admitted at its run's first look
+ * (begin_window); a job of several at the claim of its window 0 (claim_windows: refused, every
+ * window is claimed at once, and the run's first look finds the same, the clock having only moved
+ * on; admitted, no later look asks again, so a window claimed behind it never runs ahead of a
+ * refusal). A plan without a figure (a dynamic one, or a contract without a deadline) is cancelled
+ * at boundaries only.
  *
- * The warm-up pass (D17, #355). A prepare under a contract deadline measures each fixed-shape plan
- * (JobForm::fixed_shape) on the thread group that runs the handler's class: one inference at a
- * time, pushed on the session's ring as a reference of one window naming k_warm_up_slot (no
- * ticket's), so the run list takes it as it takes a job (a chunk of the pool, a place of the
- * reserve, an instance, the hold; the same give-backs and looks behind it) and the taker runs it
- * here (run(): run_warm_up()) instead of a job's window: the chunk shaped at the plan's one window
- * over its storage, zeros (a slot without storage over the seat's scratch), the inference timed on
- * its thread (Core::run_inference), the times left in the seat (arm_warm_up(), warm_up_ended()).
+ * The warm-up pass (D17, #355, #356). A prepare under a contract deadline measures each fixed-shape
+ * plan (JobForm::fixed_shape), and an add each new one on its build's session, on the thread group
+ * that runs the handler's class: one inference at a time, pushed on the session's ring as a
+ * reference of one window naming k_warm_up_slot (no ticket's), so the run list takes it as it takes
+ * a job (a chunk of the pool, a place of the reserve, an instance, the hold; the same give-backs
+ * and looks behind it) and the taker runs it here (run(): run_warm_up()) instead of a job's window:
+ * the chunk shaped at the plan's one window over its storage, zeros (a slot without storage over
+ * the seat's scratch), the inference timed on its thread (Core::run_inference), the times left in
+ * the seat (arm_warm_up(), warm_up_ended()).
  */
 #include <anira/abi/enums.h>
 #include <anira/abi/export.h>
