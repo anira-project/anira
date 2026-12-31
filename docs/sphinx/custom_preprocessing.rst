@@ -120,7 +120,10 @@ Every phase receives an ``anira_processor_ctx`` (C++ :cpp:class:`anira::Processo
 on anira's stack for the call: ``phase``, the plan's ``engine`` and ``provider`` (whole through
 ``anira_processor_engine`` / ``_provider``, ``ctx.engine()`` / ``ctx.provider()``), ``variant``, the
 two lists' lengths, ``ticket`` (``ANIRA_TICKET_INVALID`` under Hard), ``entry`` and an opaque
-``frame``. ``variant`` (``ctx.variant()``) is the variant of the chunk's plan, its index in the
+``frame``. The chunk's continuity comes through ``anira_processor_continuity`` (``ctx.sequence()``,
+``ctx.discontinuity()``): its index in its stream and whether a break comes ahead of it (hops a
+Hard session dropped under overload, a continued job that restarted its stream,
+:ref:`usage-async-continued`), for a processor that starts its own state over at a break. ``variant`` (``ctx.variant()``) is the variant of the chunk's plan, its index in the
 inference stage (:ref:`usage-variants`): the same in every phase of a chunk, also when the
 selection moves while the chunk is in flight. The variants of a stage have one form, so every
 tensor and every ring is the same under each of them, and one prepared object serves them all; a

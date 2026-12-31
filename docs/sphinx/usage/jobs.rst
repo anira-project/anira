@@ -319,9 +319,17 @@ one at which the ring passes the address space.
     // An analyser at a hop of 256, fed the audio callback's 1024 frames as continued jobs.
     handler.prepare(anira::Async{.host_block_max = 1024});
 
-In this pre-release ``anira_ticket_info.sequence`` and ``discontinuity`` stay 0, and a cancelled
-or failed continued job does not break the stream yet: the windows behind it read its elements as
-their history.
+**Where a stream broke.** ``anira_ticket_info.sequence`` is the index of a continued job's first
+window in its stream, consecutive across its jobs (0 for a job that starts a stream). A continued
+job that ends ``CANCELLED`` (``ticket.cancel()``, ``ANIRA_LATE_DROP``) or ``FAILED`` loses its
+samples, and the first continued job submitted after its end restarts the stream: zero Streamed
+history, ``sequence`` 0, and ``discontinuity`` 1 on its ticket (the declared state carries on as
+the lost job left it). A job submitted while the lost one was still pending continues the stream,
+its windows reading the lost job's input, and the one behind it restarts. Engines and processors
+see the same inside each chunk: ``anira_engine_ctx.sequence`` and the
+``ANIRA_ENGINE_CALL_DISCONTINUITY`` bit of its flags (``anira::EngineContext::sequence`` and
+``discontinuity``), and ``anira_processor_continuity`` (``anira::ProcessorContext::sequence`` and
+``discontinuity``), under a Hard contract too, where hops dropped under overload are the break.
 
 Four hosts
 ----------
