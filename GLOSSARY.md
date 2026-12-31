@@ -102,9 +102,15 @@ _Avoid_: queue, producer
 **Job**:
 One piece of work a host hands an Async handler with `anira_handler_submit`: its input tensors and
 the destinations of its outputs, which travel with it. A job without a Streamed tensor is one
-inference over its Buffer and Static tensors; a job with one is a whole stretch of the stream, cut
-into windows. anira binds a tensor (a window of it) in place or stages it.
+inference (one chunk) over its Buffer, Static and State tensors; a job with one is a whole stretch of
+the stream, cut into windows. anira binds a tensor (a window of it) in place or stages it.
 _Avoid_: request, task, offline chunk
+
+**Chunk**:
+The work of one inference, the unit an inference thread takes off the run list and runs: a Hard
+stream's window of samples, or a job's inference (a window of a Streamed job), on one of the
+session's pool of chunk structs (its storage, its descriptors and its completion word).
+_Avoid_: block (the host's unit of a stream), job (a host's unit of Async work), task
 
 **Window (of a job)**:
 One inference of a job with a Streamed tensor: the anchor's hop at its stream position, each
@@ -124,8 +130,23 @@ _Avoid_: slice, region
 **Ticket**:
 The handle of a submitted job: its slot in the handler's ticket table and the slot's generation.
 The host reads the job's status and progress through it, cancels it, and closes it once the job has
-ended; a closed ticket is stale.
+ended; a closed ticket is stale. In C++ a `Ticket` object, whose destructor closes it.
 _Avoid_: job id, handle, future
+
+**Ended**:
+A job's state once anira is done with it: its status is final (DONE, LATE, CANCELLED or FAILED), its
+outputs are written and anira no longer touches the host's memory. anira ends a job; the host learns
+of it by a look (`ticket_status`, `ended`), a wait (`ticket_wait`, `wait_ended`) or the native wake
+(`on_end`). An ended ticket stays listed by `ended` until it is closed.
+_Avoid_: completed, finished, delivered, done (a status, not the state)
+
+**Closed**:
+A ticket's state once the host is done with it: its slot is free for the next submit and its value
+is stale. The host closes a ticket; closing never cancels. A pending ticket whose job borrows host
+memory is not closed in C (cancel it, then close it once it ended); the C++ `Ticket` detaches such a
+job to its handler, which closes it once it ended. A prepare or a destroy of the handler ends every
+job and drops the ticket table: its tickets are stale without a close.
+_Avoid_: released (a tensor's release is another call), reaped, freed
 
 ## Latency
 
