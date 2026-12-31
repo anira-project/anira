@@ -1021,9 +1021,17 @@ Run async_add_with_failing_request(uint64_t fail_in, double deadline_ms = -1.0) 
     EXPECT_EQ(states_of(anira_handler_plan_report(rig.h())),
               (std::vector<uint32_t>{k_ready, k_ready}));
     if (deadline_ms >= 0.0) {
-        EXPECT_NE(rows_of(anira_handler_plan_report(rig.h())).at(1).rt_verdict,
-                  static_cast<uint32_t>(ANIRA_RT_UNMEASURED))
-            << "the add's pass measured the new plan";
+        const anira_plan_info added = rows_of(anira_handler_plan_report(rig.h())).at(1);
+        EXPECT_NE(added.rt_verdict, static_cast<uint32_t>(ANIRA_RT_UNMEASURED))
+            << "the new plan has a figure";
+        // A call that went through at once ran its own pass (the sweep's core is fresh); a
+        // call behind a failed one may reuse the figure that one's pass published.
+        if (!run.m_failed) {
+            EXPECT_TRUE(added.warmup_outcome ==
+                            static_cast<uint32_t>(ANIRA_WARMUP_OUTCOME_STABLE) ||
+                        added.warmup_outcome == static_cast<uint32_t>(ANIRA_WARMUP_OUTCOME_CAPPED))
+                << "the add's own pass ran: " << added.warmup_outcome;
+        }
     }
     EXPECT_EQ(job_factor(rig, 1U), 3.0F);
     EXPECT_EQ(job_factor(rig), 2.0F);
