@@ -121,6 +121,13 @@ reads of an input, what it writes of an output's destination. The engine binds i
 conforms; a processor reads it in `pre_process` and `post_process` (`anira_processor_input_view`).
 _Avoid_: slice, region
 
+**Continued stream**:
+The handler's stream that its continued jobs (`ANIRA_JOB_STREAM_CONTINUE`) of a Streamed input anchor
+feed: their Streamed inputs are copied at submit into the stream's ring (one per Streamed input
+slot, `JobStream`), so the history carries across the boundary and windows span jobs. It starts at
+its first continued job and ends at a tail flush or a NEW job.
+_Avoid_: push stream, session stream
+
 **Chunk**:
 The work of one inference, the unit an inference thread takes off the run list and runs: a Hard
 stream's window of samples, or a job's window, on one of the session's pool of chunk structs (its
