@@ -1005,8 +1005,11 @@ void check_per_call_lengths(const anira_pipeline& pipeline,
         }
         dropped.append(dropped.empty() ? "" : "; ").append(plan);
     }
-    if (kept.size() == derived.m_plans.size()) { return; }
+    // The kept keys were moved out of the list (a custom provider's name with them): the list is
+    // the kept one whether or not a plan was dropped, as check_providers keeps it.
+    const bool any_dropped = kept.size() != derived.m_plans.size();
     derived.m_plans = std::move(kept);
+    if (!any_dropped) { return; }
     keep_rows_with_plans(derived);
     if (derived.m_plans.empty()) {
         throw StatusError(ANIRA_ERROR_NOT_SUPPORTED,
