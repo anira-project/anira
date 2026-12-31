@@ -27,6 +27,21 @@
 #include <stdio.h>
 #include <string.h>
 
+/* The wasm32 layout of anira_thread_policy, which the package writes by offset
+   (web/src/Context.ts THREAD_POLICY; docs/anira-v3-architecture.md invariant 11): a field that
+   moves fails this build instead of the package's writes. */
+#define POOL_FIELD(field, offset)                                    \
+    _Static_assert(offsetof(anira_thread_policy, field) == (offset), \
+                   "Context.ts writes anira_thread_policy." #field)
+_Static_assert(sizeof(anira_thread_policy) == 48u, "Context.ts writes 48 bytes");
+POOL_FIELD(priority, 4u);
+POOL_FIELD(linux_fifo_priority, 8u);
+POOL_FIELD(linux_nice, 12u);
+POOL_FIELD(apple_computation_ms, 16u);
+POOL_FIELD(apple_constraint_ms, 24u);
+POOL_FIELD(apple_period_ms, 32u);
+POOL_FIELD(apple_relative_priority, 40u);
+
 #define POOL_THREADS 2u
 #define POOL_BLOCK 128u
 #define POOL_BLOCKS 32u

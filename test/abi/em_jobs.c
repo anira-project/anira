@@ -68,7 +68,8 @@ JOBS_FIELD(anira_job_counts, done, 20u);
 JOBS_FIELD(anira_job_counts, late, 24u);
 JOBS_FIELD(anira_job_counts, cancelled, 28u);
 JOBS_FIELD(anira_job_counts, failed, 32u);
-_Static_assert(sizeof(anira_backend_id) == 20u, "PlanReport.ts writes 20 bytes of anira_backend_id");
+_Static_assert(sizeof(anira_backend_id) == 20u,
+               "PlanReport.ts writes 20 bytes of anira_backend_id");
 JOBS_FIELD(anira_backend_id, engine, 4u);
 JOBS_FIELD(anira_backend_id, provider, 8u);
 JOBS_FIELD(anira_backend_id, engine_id, 12u);
