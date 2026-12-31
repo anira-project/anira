@@ -2,8 +2,8 @@ name: build_examples
 
 # Builds every enabled example (JUCE/CLAP plugins, minimal-inference,
 # async-stream) per platform and linkage in the merge queue, and runs the
-# per-call windows and the async stream examples; pull requests report only
-# the result stub.
+# per-call windows, image job, offline render and async stream examples;
+# pull requests report only the result stub.
 
 on:
   # PR runs are stubs: only the result job reports (queue entry requires it);
@@ -91,8 +91,22 @@ jobs:
         shell: bash
         run: |
           "${{ matrix.tree }}/examples/minimal-inference/per-call-windows/minimal-per-call-windows"
-      # The other: it feeds a generated file to an Async handler in blocks as continued jobs,
-      # reaps them with ended() and fails unless they make what one job over the file makes.
+      # The Async examples, over bundled models. The image job (ONNX Runtime, on every leg) fails
+      # unless its one inference staged no copy and its output equals the closed form.
+      - name: run the image job example
+        shell: bash
+        run: |
+          "${{ matrix.tree }}/examples/minimal-inference/async-image/minimal-async-image"
+      # The offline render (RAVE, LibTorch: the shared legs, as validate-options.cmake turns
+      # LibTorch off in static builds) fails unless the whole buffer rendered in one job.
+      - name: run the offline render example
+        if: contains(matrix.name, 'shared')
+        shell: bash
+        run: |
+          "${{ matrix.tree }}/examples/minimal-inference/async-offline/minimal-async-offline"
+      # The other example without a model file: it feeds a generated file to an Async handler
+      # in blocks as continued jobs, reaps them with ended() and fails unless they make what
+      # one job over the file makes.
       - name: run the async stream example
         shell: bash
         run: |

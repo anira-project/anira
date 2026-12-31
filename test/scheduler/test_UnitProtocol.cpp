@@ -52,7 +52,10 @@
 //               session set aside, inside the aside one other thread's step (a job of the session
 //               ends and its look reads the session away, a job of it is submitted, an idle thread
 //               takes a unit and picks without seeing it) or none, the first job on its ring
-//               withdrawn or none, the session back on its list with the removal's unit;
+//               withdrawn or none (a job of two windows a pick partly claimed included: its
+//               reference at the head leaves, the rest of its windows cut, JobTable::end_unclaimed,
+//               while the window claimed runs on its thread), the session back on its list with
+//               the removal's unit;
 //   the units   on each semaphore after every event, three at most (three wake every thread):
 //               an inference thread's post never raises the count above the threads that take
 //               units there (InferenceThread::owe_unit), a driver's or a submit's may;
@@ -73,6 +76,7 @@
 #if !defined(__EMSCRIPTEN__)
 
 #include <anira/abi/enums.h>
+#include <anira/abi/status.h>
 #include <anira/abi/thread.h>
 #include <gtest/gtest.h>
 
@@ -92,6 +96,7 @@
 #include "run_list_support.h"
 #include "scheduler/Actor.h"
 #include "scheduler/InferenceThread.h"
+#include "scheduler/JobTable.h"
 #include "scheduler/Reserve.h"
 #include "scheduler/RunList.h"
 #include "scheduler/RunLists.h"
@@ -486,6 +491,11 @@ uint64_t g_window_stayed = 0;
 /// how many jobs the withdrawals took off (#359).
 uint64_t g_aside_steps = 0;
 uint64_t g_withdrawn_jobs = 0;
+/// How often a withdrawal took a job of several windows off with a window of it claimed (the
+/// reference at its ring's head, the rest of its windows cut), and with that window still
+/// running on a thread.
+uint64_t g_withdrawn_partly = 0;
+uint64_t g_withdrawn_running = 0;
 
 bool held_queued_without_unit(World& world);
 
@@ -722,6 +732,14 @@ public:
         return key;
     }
 
+    /// Whether a thread runs a window of the job of `session` that names ticket slot `slot` now.
+    bool runs_window_of(Session session, uint32_t slot) {
+        return std::ranges::any_of(m_threads, [&](const Thread& thread) {
+            return thread.m_job.has_value() && thread.m_job->m_job &&
+                   session_of(*thread.m_job) == session && thread.m_job->m_ticket_slot == slot;
+        });
+    }
+
     /// Whether the ring of the world's session whose work runs one at a time (R2, the stateful H)
     /// holds work and the REALTIME semaphore no unit.
     bool held_queued_without_unit() {
@@ -813,14 +831,34 @@ private:
     struct Withdrawal {
         World* m_world = nullptr;
         Event m_event;
+        Session m_session = Session::R;
         bool m_take = false;
         bool m_taken = false;
+        uint32_t m_windows = 0;  ///< the windows the job it took off had left
 
         static bool withdrawn(void* context, const ChunkRef& ref) noexcept {
-            static_cast<void>(ref);
             auto& self = *static_cast<Withdrawal*>(context);
             if (!self.m_take || self.m_taken) { return false; }
             self.m_taken = true;
+            self.m_windows = 1;
+            if (ref.several_windows()) {
+                // A job of several windows: every window no pick claimed is cut, as Core's
+                // withdrawal cuts it (JobTable::end_unclaimed); the windows a pick claimed run
+                // on their threads, and their ends look at the ring as every job's end does.
+                anira::scheduler::JobTable& jobs = self.m_world->element(self.m_session).jobs();
+                const anira::scheduler::JobRecord& record = jobs.record(ref.m_entry);
+                const auto claimed = static_cast<uint32_t>(record.m_window_claims.load());
+                self.m_windows = record.m_window_count.load() - claimed;
+                if (claimed > 0) {
+                    ++g_withdrawn_partly;
+                    if (self.m_world->runs_window_of(self.m_session, ref.m_entry)) {
+                        ++g_withdrawn_running;
+                    }
+                }
+                jobs.end_unclaimed(ref.m_entry,
+                                   ref.generation(),
+                                   anira::scheduler::JobError::Removed);
+            }
             return true;
         }
 
@@ -843,12 +881,16 @@ private:
     /// A removal of a variant on an Async session (RunLists::withdraw_jobs): its step inside the
     /// aside, the ring's first job withdrawn or none.
     bool withdraw(const Event& event) {
-        Withdrawal withdrawal{.m_world = this, .m_event = event, .m_take = event.m_three};
+        Withdrawal withdrawal{.m_world = this,
+                              .m_event = event,
+                              .m_session = event.m_session,
+                              .m_take = event.m_three};
         RunLists::set_withdraw_seam(&Withdrawal::aside, &withdrawal);
         const uint32_t taken =
             m_lists.withdraw_jobs(element(event.m_session), &Withdrawal::withdrawn, &withdrawal);
         RunLists::set_withdraw_seam(nullptr, nullptr);
-        pending(event.m_session) -= taken;
+        // The windows the job taken off had left (one for a job of one window).
+        pending(event.m_session) -= taken > 0 ? withdrawal.m_windows : 0U;
         g_withdrawn_jobs += taken;
         return true;
     }
@@ -1081,6 +1123,12 @@ private:
         uint32_t slot = 0;
         if (windows > 1) {
             slot = m_next_slot++ % k_window_slots;
+            // The record's error afresh, as a submit writes it: a removal's cut of an earlier
+            // job of the slot (JobTable::end_unclaimed) left its own, which would cut this job's
+            // windows at its first claim.
+            anira::scheduler::JobRecord& record = pushed.jobs().record(slot);
+            record.m_error.store(static_cast<uint32_t>(anira::scheduler::JobError::None));
+            record.m_error_status.store(ANIRA_OK);
             pushed.jobs().open_windows(slot, windows);
         }
         const ChunkRef ref{.m_entry = slot,
@@ -1358,6 +1406,8 @@ void search(World& world, size_t& states) {
     g_window_stayed = 0;
     g_aside_steps = 0;
     g_withdrawn_jobs = 0;
+    g_withdrawn_partly = 0;
+    g_withdrawn_running = 0;
     const std::vector<Event> events = every_event();
     world.reset();
     std::unordered_map<uint64_t, size_t> seen{{world.key(), 0}};
@@ -1423,6 +1473,13 @@ TEST(UnitProtocol, EverySmallStateKeepsAUnitForWorkAThreadMayStart) {
     EXPECT_GT(g_window_stayed, 0U) << "no pick took a window of a job that stayed at the head";
     EXPECT_GT(g_aside_steps, 0U) << "no step ran while a removal held its session aside";
     EXPECT_GT(g_withdrawn_jobs, 0U) << "no removal withdrew a job";
+    // A removal of a job of several windows that a pick partly claimed (#346 beside #359): its
+    // reference at the ring's head leaves with the rest of its windows cut, while the window
+    // claimed runs on its thread.
+    EXPECT_GT(g_withdrawn_partly, 0U)
+        << "no removal withdrew a job of several windows with a window of it claimed";
+    EXPECT_GT(g_withdrawn_running, 0U)
+        << "no removal withdrew a job of several windows with a window of it running";
     RecordProperty("states", static_cast<int>(states));
     std::printf(
         "[ UnitProtocol ] %zu states; something ran inside a pick at Chosen %llu, Held %llu, "

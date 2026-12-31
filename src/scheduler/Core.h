@@ -797,23 +797,26 @@ public:
     static void post_job(const SessionElement& session) noexcept ANIRA_NONBLOCKING;
 
     /**
-     * @brief Ends the queued jobs of an Async session stamped with one of `plans` and takes them
-     * off its ring, the other jobs kept in submit order (a removal of a variant with jobs in
-     * flight, #359); how many it ended
+     * @brief Cuts the jobs on an Async session's ring stamped with one of `plans` and takes them
+     * off it, the other jobs kept in submit order (a removal of a variant with jobs in flight,
+     * #359); how many references it took off
      *
      * The removal's step behind its table without the plans and the wait for the submitters'
      * leases (SessionElement::synchronize_plans), behind which every job of the plans is on the
-     * ring (push_job) or taken by a thread. The session set aside off its run list, each queued
-     * job of the plans (no window of it began) ends CANCELLED with ANIRA_ERROR_NOT_FOUND, its
-     * windows skipped, its count on its plan slot given back, without its on_end
-     * (scheduler::JobTable::end_unclaimed, JobError::Removed; behind a window a pick claimed
-     * before, on that window's thread), and the session goes back with a unit
-     * (scheduler::RunLists::withdraw_jobs). A job a window of which began keeps its count until
-     * its last window ends: the caller waits for it (wait_until_unused). A job whose end an
-     * earlier cause decided keeps it: one the host cancelled ends with the host's ANIRA_OK, one
-     * its submit found failed FAILED with its own error. Control thread of the session's handler;
-     * blocks for one pick at most and for a submit between its claim of a ring position and its
-     * publication (a few stores). No allocation.
+     * ring (push_job) or taken by a thread. The session set aside off its run list, every window
+     * of a job of the plans that no pick claimed is cut, a queued job's every window and a
+     * partly claimed job's rest (a job of several windows stays at the ring's head until a pick
+     * claims its last one, #346): a job with no window in flight ends CANCELLED with
+     * ANIRA_ERROR_NOT_FOUND, its count on its plan slot given back, without its on_end; one with
+     * a window in flight ends behind the last of them, on its inference thread, its on_end there
+     * (scheduler::JobTable::end_unclaimed, JobError::Removed). The session goes back with a unit
+     * (scheduler::RunLists::withdraw_jobs). A window a thread took before keeps its job's count
+     * until its run ends: the caller waits for the windows in flight (wait_until_unused), one
+     * inference each. A job whose end an earlier cause decided keeps it: one the host cancelled
+     * ends with the host's ANIRA_OK, one with a failure, its submit's or a window's, FAILED with
+     * its own error. Control thread of the session's handler; blocks for one pick at most and for
+     * a submit between its claim of a ring position and its publication (a few stores). No
+     * allocation.
      */
     static uint32_t withdraw_jobs(
         SessionElement& session,

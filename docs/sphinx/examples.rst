@@ -50,15 +50,21 @@ the tests by ``extras/models/model_files.h``:
      - TypedGainNetwork at ``int16``, ``int8`` and ``float16`` on every engine; the ``_unplanned``
        files run an ExecuTorch export whose I/O the memory plan leaves to the caller, bound in place
      - the default fill (model files only)
+   * - ``model-pool/tiny_image``
+     - TinyImageNetwork, an image model (ONNX Runtime only): a Buffer image ``[1, 3, 32, 32]`` in,
+       a Buffer luma ``[1, 1, 16, 16]`` out, exact for 8-bit pixels; the contract file is an Async
+       contract (:ref:`usage-async`)
+     - the default fill
    * - ``third-party/ircam-acids/rave_funk_drum``, ``_encoder``, ``_decoder``
      - RAVE funk drum whole, as an encoder and as a decoder (LibTorch only; the encoder's and the
        decoder's contracts add ``"on_miss": "zeros"``)
      - the default fill
 
 For the tests, ``model-pool/`` also holds an ONNX model per dtype anira names and a TFLite model with
-quantised int8 I/O. The contract files run the defaults (a measured budget, ``UNTIL_STABLE``), so a
-model's latency depends on the machine (:ref:`latency-measured`). Every example loads a model in a
-few lines:
+quantised int8 I/O. The Hard contract files run the defaults (a measured budget, ``UNTIL_STABLE``), so
+a model's latency depends on the machine (:ref:`latency-measured`); ``tiny_image.contract.json`` is
+an Async contract on its defaults, which a handler prepares as it is (``handler.prepare(contract)``).
+Every example loads a model in a few lines:
 
 .. code-block:: cpp
 
@@ -194,6 +200,20 @@ Benchmarks, minimal inference, C
   latency is 0. It streams the grid's blocks in any order, prints the windows each call ran and
   the warm-up's three points, and fails unless every block comes back at once, unchanged but
   for the gain; the examples legs of CI run it on Linux, macOS and Windows, shared and static.
+- ``examples/minimal-inference/async-offline/`` (target ``minimal-async-offline``, built with
+  LibTorch): an offline render under an Async contract (:ref:`usage-processing-jobs`). A whole
+  buffer of 96000 samples through RAVE funk drum as one job, its windows run one at a time (a
+  stateful model), the head trim ``-1`` dropping the model's 2048 samples of latency and the tail
+  flush rendering the last ones. It prints the model's latency (its output spec's), the progress
+  from the ticket's info while it waits and the windows anira staged (:ref:`usage-edges-jobs`), and
+  fails unless the job ends ``DONE`` with every window done, every sample finite and the
+  destination's last 2048 samples rendered (without the flush they stay zeros); the shared
+  examples legs of CI run it (the static builds have no LibTorch).
+- ``examples/minimal-inference/async-image/`` (target ``minimal-async-image``, built with ONNX
+  Runtime): one image through TinyImageNetwork as one Buffer job (:ref:`usage-edges-jobs`), its
+  tensors from ``allocate_input`` and ``allocate_output``, the destination in the model's output
+  shape. It prints the plan's edge rows and the ticket's copy counts and fails unless the job
+  staged no copy and the output equals the model's closed form; every examples leg of CI runs it.
 - ``test/contracts/install/main_c.c`` (``consumer_c``): a C host against the installed package, a
   registered engine, a handler prepared on the defaults, every plan's figure, factor and verdict
   printed, one block through ``anira_handler_process``.

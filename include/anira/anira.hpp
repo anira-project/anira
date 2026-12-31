@@ -1170,7 +1170,9 @@ struct JobOptions {
     /// and on_end_user_data. Real-time code (declare the function ANIRA_NONBLOCKING): the
     /// callback-safe entries alone, a control entry of the handler and the waits are refused from
     /// inside it. A job a prepare, a destroy or a removal of its variant (remove_variant) cancels
-    /// while it is queued gets no wake. nullptr, the default, is none; a function on WebAssembly
+    /// with no window in flight (queued, or a Streamed job between two of its windows) gets no
+    /// wake; one with a window in flight gets it behind the last of them, before that call
+    /// returns. nullptr, the default, is none; a function on WebAssembly
     /// makes the JobOptionsHandle throw Error{ANIRA_ERROR_NOT_SUPPORTED}. The function and what
     /// on_end_user_data points to stay valid until the handler's next prepare or its destroy
     /// returns.
@@ -5498,15 +5500,17 @@ public:
      * internal latency. Read get_plan() again: a selection of one of the variant's plans that
      * raced the call was moved to the first ready plan.
      *
-     * On an Async handler (prepared under an Async contract) every queued job of the variant
-     * ends ANIRA_TICKET_CANCELLED with ANIRA_ERROR_NOT_FOUND (Ticket::error: the variant was
-     * removed; a job's first cause stands: one the host had cancelled keeps its cancel, one whose
-     * extension nothing consumes ends FAILED) and leaves the run list without its on_end wake; its
-     * ticket stays open, listed by ended() and for_each_ended(), until it is closed. The call waits
-     * for the variant's running jobs alone, each to its end (one inference, or a Streamed job's
-     * windows left, which may be many), never for its queued ones; the
-     * other variants' jobs keep their order and run, while the call waits too. A later job whose
-     * options choose the variant is refused at submit (ANIRA_ERROR_NOT_FOUND).
+     * On an Async handler (prepared under an Async contract) every job of the variant leaves the
+     * run list and its windows that no inference thread took are cut (a queued job's every one, a
+     * Streamed job's rest): it ends ANIRA_TICKET_CANCELLED with ANIRA_ERROR_NOT_FOUND
+     * (Ticket::error: the variant was removed; a job's first cause stands: one the host had
+     * cancelled keeps its cancel, one with a failure of its own ends FAILED), at once and without
+     * its on_end wake when no window of it is in flight, else behind the last of them, its wake on
+     * its inference thread; its ticket stays open, listed by ended() and for_each_ended(), until
+     * it is closed. The call waits for the variant's windows in flight alone, one inference each,
+     * never for a backlog; the other variants' jobs keep their order and run, while the call waits
+     * too. A later job whose options choose the variant is refused at submit
+     * (ANIRA_ERROR_NOT_FOUND).
      * @throws Error with the handler as it was: ANIRA_ERROR_NOT_FOUND for an index that names
      * no variant of the handler, or one that was removed; ANIRA_ERROR_INVALID_STATE for the
      * last variant the handler has, for the variant of the selected plan (select a plan of

@@ -45,8 +45,11 @@ using anira::TensorSpec;
 using anira_test::Context;
 using anira_test::custom_candidates;
 using anira_test::custom_model;
+using anira_test::empty_tensor;
 using anira_test::GateEngine;
 using anira_test::Handler;
+using anira_test::realtime_async_contract;
+using anira_test::window_stream;
 
 // ---- the memory of a job ---------------------------------------------------------------------
 
@@ -77,22 +80,11 @@ private:
 
 /// A packed host tensor of the given shape and dtype over `data`.
 anira_tensor host(void* data, std::initializer_list<int64_t> extents, anira_dtype dtype) {
-    anira_tensor tensor{};
-    const std::vector<int64_t> shape(extents);
-    anira_tensor_init_host(&tensor, data, dtype, static_cast<uint32_t>(shape.size()), shape.data());
-    return tensor;
+    return anira_test::host_tensor(data, dtype, std::vector<int64_t>(extents));
 }
 
 anira_tensor host(float* data, std::initializer_list<int64_t> extents) {
     return host(data, extents, ANIRA_DTYPE_F32);
-}
-
-/// The empty tensor: a slot the job leaves out.
-anira_tensor empty_tensor() {
-    anira_tensor tensor{};
-    const std::array<int64_t, 2> shape{1, 0};
-    anira_tensor_init_host(&tensor, nullptr, ANIRA_DTYPE_F32, 2, shape.data());
-    return tensor;
 }
 
 /// The input stream every test feeds: distinct values, none of them 0.
@@ -112,27 +104,6 @@ anira_ticket_info info_of(const anira_handler* handler, anira_ticket ticket) {
 }
 
 // ---- the models ------------------------------------------------------------------------------
-
-/// A Streamed tensor of `channels` channels, [Channel, Time] (`interleaved`: [Time, Channel]),
-/// whose window is [window_min, window_max] with `overlap`, on `quantum`'s grid.
-TensorSpec stream(const char* name,
-                  int64_t channels,
-                  int64_t window_min,
-                  int64_t window_max,
-                  int64_t overlap,
-                  bool interleaved = false,
-                  int64_t quantum = 0) {
-    TensorSpec spec(name, ANIRA_DTYPE_F32, ANIRA_ROLE_STREAMED);
-    const int64_t time = window_min == window_max ? window_min : ANIRA_DYNAMIC;
-    if (interleaved) {
-        spec.axis(0, ANIRA_AXIS_TIME, time).axis(1, ANIRA_AXIS_CHANNEL, channels);
-    } else {
-        spec.axis(0, ANIRA_AXIS_CHANNEL, channels).axis(1, ANIRA_AXIS_TIME, time);
-    }
-    spec.window(window_min, window_max, overlap);
-    if (quantum > 0) { spec.window_quantum(quantum); }
-    return spec;
-}
 
 /// A filter over the receptive field, the model every Streamed test runs: per channel, output
 /// element j of a window of hop H is sum over m of in[overlap + j - m] / (m + 1), m from 0 to the
@@ -249,28 +220,16 @@ ModelConfig filter_model(int64_t window,
                          uint32_t max_instances = 2) {
     ModelConfig model = custom_model(max_instances);
     const int64_t largest = window_max > 0 ? window_max : window;
-    model.input(stream("in", channels, window, largest, overlap, interleaved, quantum));
-    TensorSpec out = stream("out",
-                            channels,
-                            window - overlap,
-                            largest == ANIRA_UNBOUNDED ? ANIRA_UNBOUNDED : largest - overlap,
-                            0,
-                            interleaved);
+    model.input(window_stream("in", channels, window, largest, overlap, interleaved, quantum));
+    TensorSpec out = window_stream("out",
+                                   channels,
+                                   window - overlap,
+                                   largest == ANIRA_UNBOUNDED ? ANIRA_UNBOUNDED : largest - overlap,
+                                   0,
+                                   interleaved);
     out.time_ratio(1, 1);
     model.output(out);
     return model;
-}
-
-/// An Async contract, REALTIME 50, with the given parallel, window_max and edge cost.
-ContractHandle async_contract(uint32_t parallel = 0,
-                              std::optional<int64_t> window_max = {},
-                              std::optional<anira_edge_class> edge_cost = {}) {
-    anira::Async async;
-    async.parallel = parallel;
-    async.window_max = window_max;
-    async.edge_cost = edge_cost;
-    async.scheduling = anira::Scheduling{.policy = ANIRA_SCHEDULING_REALTIME, .value = 50};
-    return ContractHandle(async);
 }
 
 /// The engine (declared first, so the handler goes first) and a handler of `model` over it,
@@ -378,7 +337,7 @@ TEST(AbiJobWindows, TheRawStreamEqualsTheHardPathsFirstSamples) {
     }
 
     // The Async job: the first k_length samples, the raw stream.
-    const Rig rig(context, model, async_contract());
+    const Rig rig(context, model, realtime_async_contract());
     ASSERT_EQ(rig.m_status, ANIRA_OK) << rig.m_handler.m_err.message;
     Aligned<float> in(k_length);
     Aligned<float> out(k_length);
@@ -414,7 +373,7 @@ TEST(AbiJobWindows, AHeadTrimAndATailFlushAlignTheOutput) {
     constexpr int64_t k_trim = 20;
     constexpr size_t k_length = 200;
     const Context context;
-    const Rig rig(context, filter_model(k_window, 0), async_contract());
+    const Rig rig(context, filter_model(k_window, 0), realtime_async_contract());
     ASSERT_EQ(rig.m_status, ANIRA_OK) << rig.m_handler.m_err.message;
     Aligned<float> in(k_length);
     for (size_t i = 0; i < k_length; ++i) { in[i] = sample(i); }
@@ -485,13 +444,13 @@ TEST(AbiJobWindows, ATrimOfItsLatencyAlignsTheOutputWithTheInput) {
     const Context context;
     Delay engine(k_delay);
     ModelConfig model = custom_model(2);
-    model.input(stream("in", 1, 48, 48, 16));
-    TensorSpec delayed = stream("out", 1, 32, 32, 0);
+    model.input(window_stream("in", 1, 48, 48, 16));
+    TensorSpec delayed = window_stream("out", 1, 32, 32, 0);
     delayed.time_ratio(1, 1).latency(k_delay);
     model.output(delayed);
     const std::vector<anira_backend_id> candidates = custom_candidates();
     Handler handler(context, model, candidates, {}, engine.engine());
-    ASSERT_EQ(handler.prepare(async_contract()), ANIRA_OK) << handler.m_err.message;
+    ASSERT_EQ(handler.prepare(realtime_async_contract()), ANIRA_OK) << handler.m_err.message;
     constexpr size_t k_length = 250;
     Aligned<float> in(k_length);
     Aligned<float> out(k_length);
@@ -579,7 +538,7 @@ TEST(AbiJobWindows, TheStagedCountsFollowTheConformanceRule) {
         SCOPED_TRACE(c.m_name);
         const Rig rig(context,
                       filter_model(k_hop + c.m_overlap, c.m_overlap, c.m_channels, c.m_interleaved),
-                      async_contract(),
+                      realtime_async_contract(),
                       c.m_interleaved ? 0 : 1);
         ASSERT_EQ(rig.m_status, ANIRA_OK) << rig.m_handler.m_err.message;
         const auto channels = static_cast<size_t>(c.m_channels);
@@ -654,7 +613,9 @@ TEST(AbiJobWindows, TheStagedCountsFollowTheConformanceRule) {
 // a window that would be staged is refused at submit, naming why.
 TEST(AbiJobWindows, ZeroCopyRefusesAJobWithAStagedWindow) {
     const Context context;
-    const Rig rig(context, filter_model(64, 0), async_contract(0, {}, ANIRA_EDGE_ZERO_COPY));
+    const Rig rig(context,
+                  filter_model(64, 0),
+                  realtime_async_contract(0, {}, ANIRA_EDGE_ZERO_COPY));
     ASSERT_EQ(rig.m_status, ANIRA_OK) << rig.m_handler.m_err.message;
     Aligned<float> in(640);
     Aligned<float> out(640);
@@ -694,7 +655,7 @@ TEST(AbiJobWindows, AContractWindowMaxCutsALongJobIntoLegalWindows) {
     // the largest legal window below is 256 (a hop of 248).
     const Rig rig(context,
                   filter_model(32, k_overlap, 1, false, 4096, k_quantum),
-                  async_contract(0, 270));
+                  realtime_async_contract(0, 270));
     ASSERT_EQ(rig.m_status, ANIRA_OK) << rig.m_handler.m_err.message;
     Aligned<float> in(k_length);
     Aligned<float> out(k_length);
@@ -729,7 +690,9 @@ TEST(AbiJobWindows, AContractWindowMaxCutsALongJobIntoLegalWindows) {
 // zeros up to the next legal one (ANIRA_PAD_ZEROS), its output trimmed back.
 TEST(AbiJobWindows, AJobWithinOneWindowRunsInOneShot) {
     const Context context;
-    const Rig rig(context, filter_model(16, 0, 1, false, 4096, 16), async_contract(0, 4096));
+    const Rig rig(context,
+                  filter_model(16, 0, 1, false, 4096, 16),
+                  realtime_async_contract(0, 4096));
     ASSERT_EQ(rig.m_status, ANIRA_OK) << rig.m_handler.m_err.message;
     Aligned<float> in(256);
     Aligned<float> out(256);
@@ -774,7 +737,9 @@ TEST(AbiJobWindows, AStatelessModelsWindowsRunInParallel) {
     const Context context(3);
     for (const uint32_t parallel : {2U, 1U}) {
         SCOPED_TRACE(parallel);
-        Rig rig(context, filter_model(64, 0, 1, false, 64, 0, 2), async_contract(parallel));
+        Rig rig(context,
+                filter_model(64, 0, 1, false, 64, 0, 2),
+                realtime_async_contract(parallel));
         ASSERT_EQ(rig.m_status, ANIRA_OK) << rig.m_handler.m_err.message;
         rig.m_engine.m_open.store(false);
         Aligned<float> in(size_t{64} * 8);
@@ -804,7 +769,7 @@ TEST(AbiJobWindows, AStatelessModelsWindowsRunInParallel) {
 // prefix of the windows that ran.
 TEST(AbiJobWindows, ACancelStopsAJobAtItsNextWindow) {
     const Context context;
-    Rig rig(context, filter_model(64, 0), async_contract(1));
+    Rig rig(context, filter_model(64, 0), realtime_async_contract(1));
     ASSERT_EQ(rig.m_status, ANIRA_OK) << rig.m_handler.m_err.message;
     rig.m_engine.m_open.store(false);
     Aligned<float> in(size_t{64} * 6);
@@ -863,10 +828,10 @@ TEST(AbiJobWindows, AGeneratorFillsItsDestination) {
     Generator engine;
     ModelConfig model = custom_model(1);
     model.input(anira_test::static_tensor("value", {1}));
-    model.output(stream("out", 1, 32, 32, 0));
+    model.output(window_stream("out", 1, 32, 32, 0));
     const std::vector<anira_backend_id> candidates = custom_candidates();
     Handler handler(context, model, candidates, {}, engine.engine());
-    ASSERT_EQ(handler.prepare(async_contract()), ANIRA_OK) << handler.m_err.message;
+    ASSERT_EQ(handler.prepare(realtime_async_contract()), ANIRA_OK) << handler.m_err.message;
     Aligned<float> value(1);
     value[0] = 0.25F;
     Aligned<float> out(100);
@@ -891,10 +856,10 @@ TEST(AbiJobWindows, ZeroCopyTakesTheWrittenPartOfAGeneratorsDestination) {
     Generator engine;
     ModelConfig model = custom_model(1);
     model.input(anira_test::static_tensor("value", {1}));
-    model.output(stream("out", 1, 32, 32, 0));
+    model.output(window_stream("out", 1, 32, 32, 0));
     const std::vector<anira_backend_id> candidates = custom_candidates();
     Handler handler(context, model, candidates, {}, engine.engine());
-    ASSERT_EQ(handler.prepare(async_contract(0, {}, ANIRA_EDGE_ZERO_COPY)), ANIRA_OK)
+    ASSERT_EQ(handler.prepare(realtime_async_contract(0, {}, ANIRA_EDGE_ZERO_COPY)), ANIRA_OK)
         << handler.m_err.message;
     Aligned<float> value(1);
     value[0] = 0.25F;
@@ -954,11 +919,11 @@ TEST(AbiJobWindows, AnAnalysersStaticOutputHoldsTheLastWindowsValue) {
     const Context context;
     Analyser engine;
     ModelConfig model = custom_model(2);
-    model.input(stream("in", 1, 32, 32, 0));
+    model.input(window_stream("in", 1, 32, 32, 0));
     model.output(anira_test::static_tensor("sum", {1}));
     const std::vector<anira_backend_id> candidates = custom_candidates();
     Handler handler(context, model, candidates, {}, engine.engine());
-    ASSERT_EQ(handler.prepare(async_contract()), ANIRA_OK) << handler.m_err.message;
+    ASSERT_EQ(handler.prepare(realtime_async_contract()), ANIRA_OK) << handler.m_err.message;
     Aligned<float> in(100);
     float want = 0.0F;
     for (size_t i = 0; i < 100; ++i) {
@@ -1062,8 +1027,8 @@ TEST(AbiJobWindows, AProcessorReadingItsViewsConvertsASlotItFills) {
     // passes its hop through (the filter of no overlap would not: here the output is the last hop
     // of the input window, the filter's first tap).
     ModelConfig model = custom_model(2);
-    model.input(stream("in", 1, 48, 48, 16));
-    TensorSpec output = stream("out", 1, 32, 32, 0);
+    model.input(window_stream("in", 1, 48, 48, 16));
+    TensorSpec output = window_stream("out", 1, 32, 32, 0);
     output.time_ratio(1, 1);
     model.output(output);
     class Hop : public GateEngine {
@@ -1078,7 +1043,7 @@ TEST(AbiJobWindows, AProcessorReadingItsViewsConvertsASlotItFills) {
     } engine;
     const std::vector<anira_backend_id> candidates = custom_candidates();
     Handler handler(context, model, candidates, std::span(&desc, 1), engine.engine());
-    ASSERT_EQ(handler.prepare(async_contract()), ANIRA_OK) << handler.m_err.message;
+    ASSERT_EQ(handler.prepare(realtime_async_contract()), ANIRA_OK) << handler.m_err.message;
     constexpr size_t k_length = size_t{32} * 5;
     Aligned<int16_t> in(k_length);
     Aligned<int16_t> out(k_length);
@@ -1131,7 +1096,7 @@ TEST(AbiJobWindows, TheDefaultBodiesMoveTheViews) {
     anira_processor_desc desc = ANIRA_PROCESSOR_DESC_INIT;
     desc.pre_process = &super_pre;
     desc.post_process = &super_post;
-    const Rig rig(context, filter_model(64, 16), async_contract(), 1, std::span(&desc, 1));
+    const Rig rig(context, filter_model(64, 16), realtime_async_contract(), 1, std::span(&desc, 1));
     ASSERT_EQ(rig.m_status, ANIRA_OK) << rig.m_handler.m_err.message;
     constexpr size_t k_length = size_t{48} * 7;
     Aligned<float> in(k_length);
@@ -1174,13 +1139,13 @@ TEST(AbiJobWindows, AnOutputFollowsTheAnchorByItsTimeRatio) {
     const Context context;
     Decimator engine;
     ModelConfig model = custom_model(2);
-    model.input(stream("in", 1, 64, 64, 0));
-    TensorSpec half = stream("out", 1, 32, 32, 0);
+    model.input(window_stream("in", 1, 64, 64, 0));
+    TensorSpec half = window_stream("out", 1, 32, 32, 0);
     half.time_ratio(1, 2);
     model.output(half);
     const std::vector<anira_backend_id> candidates = custom_candidates();
     Handler handler(context, model, candidates, {}, engine.engine());
-    ASSERT_EQ(handler.prepare(async_contract()), ANIRA_OK) << handler.m_err.message;
+    ASSERT_EQ(handler.prepare(realtime_async_contract()), ANIRA_OK) << handler.m_err.message;
     constexpr size_t k_length = 300;
     Aligned<float> in(k_length);
     Aligned<float> out(k_length / 2);
@@ -1239,12 +1204,12 @@ TEST(AbiJobWindows, AStatefulModelsWindowsCarryTheStateInOrder) {
     const Context context(3);
     Counting engine;
     ModelConfig model = custom_model(1);
-    model.input(stream("in", 1, 16, 16, 0));
+    model.input(window_stream("in", 1, 16, 16, 0));
     TensorSpec state_in("state_in", ANIRA_DTYPE_F32, ANIRA_ROLE_STATE);
     state_in.axis(0, ANIRA_AXIS_ANY, 1);
     ASSERT_EQ(anira_tensor_spec_set_state_source(state_in.native(), "state_out"), ANIRA_OK);
     model.input(state_in);
-    TensorSpec out = stream("out", 1, 16, 16, 0);
+    TensorSpec out = window_stream("out", 1, 16, 16, 0);
     out.time_ratio(1, 1);
     model.output(out);
     TensorSpec state_out("state_out", ANIRA_DTYPE_F32, ANIRA_ROLE_STATE);
@@ -1255,7 +1220,7 @@ TEST(AbiJobWindows, AStatefulModelsWindowsCarryTheStateInOrder) {
     desc.reset = &count_reset;
     const std::vector<anira_backend_id> candidates = custom_candidates();
     Handler handler(context, model, candidates, std::span(&desc, 1), engine.engine());
-    ASSERT_EQ(handler.prepare(async_contract()), ANIRA_OK) << handler.m_err.message;
+    ASSERT_EQ(handler.prepare(realtime_async_contract()), ANIRA_OK) << handler.m_err.message;
     // Three windows: a continued job of a stateful model's stream fits its ring (2 * parallel + 1
     // = 3 of its hops).
     constexpr size_t k_length = size_t{16} * 3;
@@ -1330,7 +1295,7 @@ TEST(AbiJobWindows, APrepareBesideARunningWindowEndsTheJob) {
     // Ahead of the handler: a job's on_end may run after a wait saw its end, until the handler's
     // destroy returns.
     Ended ended;
-    Rig rig(context, filter_model(64, 0), async_contract(1));
+    Rig rig(context, filter_model(64, 0), realtime_async_contract(1));
     ASSERT_EQ(rig.m_status, ANIRA_OK) << rig.m_handler.m_err.message;
     rig.m_engine.m_open.store(false);
     Aligned<float> in(size_t{64} * 8);
@@ -1348,7 +1313,8 @@ TEST(AbiJobWindows, APrepareBesideARunningWindowEndsTheJob) {
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
         rig.m_engine.m_open.store(true);
     });
-    EXPECT_EQ(rig.m_handler.prepare(async_contract(1)), ANIRA_OK) << rig.m_handler.m_err.message;
+    EXPECT_EQ(rig.m_handler.prepare(realtime_async_contract(1)), ANIRA_OK)
+        << rig.m_handler.m_err.message;
     opener.join();
     EXPECT_EQ(ended.m_calls.load(), 1);
     EXPECT_EQ(ended.m_status.load(), ANIRA_TICKET_CANCELLED);
@@ -1369,8 +1335,8 @@ TEST(AbiJobWindows, APrepareBesideARunningWindowEndsTheJob) {
 TEST(AbiJobWindows, APrepareBetweenTwoWindowsEndsTheJobWithoutItsOnEnd) {
     const Context context(1);
     Ended ended;  // ahead of the handlers, as every on_end's user_data
-    Rig first(context, filter_model(64, 0), async_contract(1));
-    Rig second(context, filter_model(64, 0), async_contract(1));
+    Rig first(context, filter_model(64, 0), realtime_async_contract(1));
+    Rig second(context, filter_model(64, 0), realtime_async_contract(1));
     ASSERT_EQ(first.m_status, ANIRA_OK) << first.m_handler.m_err.message;
     ASSERT_EQ(second.m_status, ANIRA_OK) << second.m_handler.m_err.message;
     first.m_engine.m_open.store(false);
@@ -1396,7 +1362,7 @@ TEST(AbiJobWindows, APrepareBetweenTwoWindowsEndsTheJobWithoutItsOnEnd) {
     wait_inside(second.m_engine, 1);
     ASSERT_EQ(info_of(first.get(), job).chunks_done, 1U) << "window 0 ran, window 1 waits";
 
-    ASSERT_EQ(first.m_handler.prepare(async_contract(1)), ANIRA_OK)
+    ASSERT_EQ(first.m_handler.prepare(realtime_async_contract(1)), ANIRA_OK)
         << first.m_handler.m_err.message;
     EXPECT_EQ(ended.m_calls.load(), 0) << "no window in flight: no on_end";
     EXPECT_EQ(anira_handler_ticket_status(first.get(), job), ANIRA_TICKET_FAILED)
@@ -1428,13 +1394,13 @@ TEST(AbiJobWindows, WithoutAFlushTheTailPastTheStreamIsZeros) {
     const Context context;
     PlusOne engine;
     ModelConfig model = custom_model(2);
-    model.input(stream("in", 1, 64, 64, 0));
-    TensorSpec out = stream("out", 1, 64, 64, 0);
+    model.input(window_stream("in", 1, 64, 64, 0));
+    TensorSpec out = window_stream("out", 1, 64, 64, 0);
     out.time_ratio(1, 1);
     model.output(out);
     const std::vector<anira_backend_id> candidates = custom_candidates();
     Handler handler(context, model, candidates, {}, engine.engine());
-    ASSERT_EQ(handler.prepare(async_contract()), ANIRA_OK) << handler.m_err.message;
+    ASSERT_EQ(handler.prepare(realtime_async_contract()), ANIRA_OK) << handler.m_err.message;
     constexpr size_t k_length = 100;
     constexpr size_t k_trim = 10;
     Aligned<float> in(k_length);
@@ -1520,7 +1486,7 @@ TEST(AbiJobWindows, AViewIsAnAsyncWindowsAndARingAHardChunks) {
     FilterEngine engine;
     const std::vector<anira_backend_id> candidates = custom_candidates();
     Handler handler(context, model, candidates, std::span(&desc, 1), engine.engine());
-    ASSERT_EQ(handler.prepare(async_contract()), ANIRA_OK) << handler.m_err.message;
+    ASSERT_EQ(handler.prepare(realtime_async_contract()), ANIRA_OK) << handler.m_err.message;
     Aligned<float> in(64);
     Aligned<float> gain(1);
     Aligned<float> out(64);
@@ -1582,13 +1548,13 @@ TEST(AbiJobWindows, ThePadOptionDecidesOnTheJobsExtentNotItsFlush) {
     Delay engine(k_delay);
     ModelConfig model = custom_model(2);
     // Windows of 32 to 4096 on 16's grid with an overlap of 16: the legal hops are 16's multiples.
-    model.input(stream("in", 1, 32, 4096, 16, false, 16));
-    TensorSpec delayed = stream("out", 1, 16, 4080, 0);
+    model.input(window_stream("in", 1, 32, 4096, 16, false, 16));
+    TensorSpec delayed = window_stream("out", 1, 16, 4080, 0);
     delayed.time_ratio(1, 1).latency(k_delay);
     model.output(delayed);
     const std::vector<anira_backend_id> candidates = custom_candidates();
     Handler handler(context, model, candidates, {}, engine.engine());
-    ASSERT_EQ(handler.prepare(async_contract(0, 4096)), ANIRA_OK) << handler.m_err.message;
+    ASSERT_EQ(handler.prepare(realtime_async_contract(0, 4096)), ANIRA_OK) << handler.m_err.message;
     Aligned<float> in(256);
     Aligned<float> out(256);
     for (size_t i = 0; i < 256; ++i) { in[i] = sample(i); }
@@ -1629,7 +1595,7 @@ TEST(AbiJobWindows, ThePadOptionDecidesOnTheJobsExtentNotItsFlush) {
 // the job makes): refused at submit, leaving no ticket.
 TEST(AbiJobWindows, SubmitRefusesAHeadTrimPastTheStream) {
     const Context context;
-    const Rig rig(context, filter_model(64, 0), async_contract());
+    const Rig rig(context, filter_model(64, 0), realtime_async_contract());
     ASSERT_EQ(rig.m_status, ANIRA_OK) << rig.m_handler.m_err.message;
     Aligned<float> in(256);
     Aligned<float> out(256);
@@ -1697,13 +1663,13 @@ TEST(AbiJobWindows, AnAnalysersOutputHoldsOneElementPerHopTheJobStarts) {
     const Context context;
     PerHop engine;
     ModelConfig model = custom_model(2);
-    model.input(stream("in", 1, 32, 32, 0));
-    TensorSpec per_hop = stream("out", 1, 1, 1, 0);
+    model.input(window_stream("in", 1, 32, 32, 0));
+    TensorSpec per_hop = window_stream("out", 1, 1, 1, 0);
     per_hop.time_ratio(1, 32);
     model.output(per_hop);
     const std::vector<anira_backend_id> candidates = custom_candidates();
     Handler handler(context, model, candidates, {}, engine.engine());
-    ASSERT_EQ(handler.prepare(async_contract()), ANIRA_OK) << handler.m_err.message;
+    ASSERT_EQ(handler.prepare(realtime_async_contract()), ANIRA_OK) << handler.m_err.message;
     constexpr size_t k_length = 100;
     Aligned<float> in(k_length);
     for (size_t i = 0; i < k_length; ++i) { in[i] = 1.0F + static_cast<float>(i); }
@@ -1770,9 +1736,9 @@ TensorSpec fixed_buffer(const char* name, int64_t n) {
 /// a Buffer output [1, 2].
 ModelConfig biased_model() {
     ModelConfig model = custom_model(2);
-    model.input(stream("in", 1, 32, 32, 0));
+    model.input(window_stream("in", 1, 32, 32, 0));
     model.input(fixed_buffer("bias", 4));
-    TensorSpec out = stream("out", 1, 32, 32, 0);
+    TensorSpec out = window_stream("out", 1, 32, 32, 0);
     out.time_ratio(1, 1);
     model.output(out);
     model.output(fixed_buffer("last", 2));
@@ -1788,7 +1754,7 @@ TEST(AbiJobWindows, ABufferBesideAStreamedAnchorIsFedToEveryWindow) {
     Biased engine;
     const std::vector<anira_backend_id> candidates = custom_candidates();
     Handler handler(context, biased_model(), candidates, {}, engine.engine());
-    ASSERT_EQ(handler.prepare(async_contract()), ANIRA_OK) << handler.m_err.message;
+    ASSERT_EQ(handler.prepare(realtime_async_contract()), ANIRA_OK) << handler.m_err.message;
     constexpr size_t k_length = 128;
     Aligned<float> in(k_length);
     for (size_t i = 0; i < k_length; ++i) { in[i] = sample(i); }
@@ -1817,7 +1783,7 @@ TEST(AbiJobWindows, ABufferBesideAStreamedAnchorIsFedToEveryWindow) {
     EXPECT_EQ(last[1], in[k_length - 1]) << "the last window's value";
     anira_handler_ticket_close(handler.m_handler, ticket);
 
-    ASSERT_EQ(handler.prepare(async_contract(0, {}, ANIRA_EDGE_ZERO_COPY)), ANIRA_OK)
+    ASSERT_EQ(handler.prepare(realtime_async_contract(0, {}, ANIRA_EDGE_ZERO_COPY)), ANIRA_OK)
         << handler.m_err.message;
     anira_status status = ANIRA_ERROR_UNKNOWN;
     status = anira_handler_submit(handler.m_handler,
@@ -1854,7 +1820,7 @@ TEST(AbiJobWindows, ABufferBesideAStreamedAnchorIsFedToEveryWindow) {
 // host asks, which conform: every window of a job over them binds in place.
 TEST(AbiJobWindows, AllocatedTensorsOfAStreamedSlotBindInPlace) {
     const Context context;
-    const Rig rig(context, filter_model(64, 0), async_contract());
+    const Rig rig(context, filter_model(64, 0), realtime_async_contract());
     ASSERT_EQ(rig.m_status, ANIRA_OK) << rig.m_handler.m_err.message;
     const std::array<int64_t, 2> shape{1, 640};
     anira_tensor in{};
@@ -1901,8 +1867,8 @@ TEST(AbiJobWindows, AllocatedTensorsOfAStreamedSlotBindInPlace) {
 /// A model of an unbounded flexible window on 16's grid (`overlap`; an output `latency`).
 ModelConfig unbounded_model(int64_t overlap, int64_t latency) {
     ModelConfig model = custom_model(2);
-    model.input(stream("in", 1, 16 + overlap, ANIRA_UNBOUNDED, overlap, false, 16));
-    TensorSpec out = stream("out", 1, 16, ANIRA_UNBOUNDED, 0);
+    model.input(window_stream("in", 1, 16 + overlap, ANIRA_UNBOUNDED, overlap, false, 16));
+    TensorSpec out = window_stream("out", 1, 16, ANIRA_UNBOUNDED, 0);
     out.time_ratio(1, 1);
     if (latency > 0) { out.latency(latency); }
     model.output(out);
@@ -1917,7 +1883,7 @@ ModelConfig unbounded_model(int64_t overlap, int64_t latency) {
 TEST(AbiJobWindows, AnUnboundedWindowIsAPassThrough) {
     const Context context;
     {
-        const Rig rig(context, unbounded_model(0, 0), async_contract());
+        const Rig rig(context, unbounded_model(0, 0), realtime_async_contract());
         ASSERT_EQ(rig.m_status, ANIRA_OK) << rig.m_handler.m_err.message;
         Aligned<float> in(256);
         Aligned<float> out(256);
@@ -1973,7 +1939,7 @@ TEST(AbiJobWindows, AnUnboundedWindowIsAPassThrough) {
     const auto refused_at_prepare = [&](const ModelConfig& model,
                                         std::span<const anira_processor_desc> processors,
                                         const char* why) {
-        const Rig rig(context, model, async_contract(), 1, processors);
+        const Rig rig(context, model, realtime_async_contract(), 1, processors);
         EXPECT_EQ(rig.m_status, ANIRA_ERROR_CONFIG) << why;
         const std::string message = rig.m_handler.m_err.message;
         EXPECT_NE(message.find("window_max"), std::string::npos) << message;
@@ -2010,7 +1976,7 @@ anira_status submit_windows_and_read(anira_handler* handler,
 // nonblocking scope, round after round, while earlier jobs' windows run.
 TEST(AbiJobWindows, SubmitAndTheInfoOfAStreamedJobRunInsideANonblockingScope) {
     const Context context;
-    const Rig rig(context, filter_model(48, 16), async_contract(2));
+    const Rig rig(context, filter_model(48, 16), realtime_async_contract(2));
     ASSERT_EQ(rig.m_status, ANIRA_OK) << rig.m_handler.m_err.message;
     constexpr size_t k_length = 500;
     Aligned<float> in(k_length);
@@ -2036,7 +2002,7 @@ TEST(AbiJobWindows, SubmitAndTheInfoOfAStreamedJobRunInsideANonblockingScope) {
 // leaving no ticket.
 TEST(AbiJobWindows, SubmitRefusesAStretchOfAnotherLength) {
     const Context context;
-    const Rig rig(context, filter_model(64, 0), async_contract());
+    const Rig rig(context, filter_model(64, 0), realtime_async_contract());
     ASSERT_EQ(rig.m_status, ANIRA_OK) << rig.m_handler.m_err.message;
     Aligned<float> in(256);
     Aligned<float> out(256);
@@ -2066,7 +2032,7 @@ TEST(AbiJobWindows, SubmitRefusesAStretchOfAnotherLength) {
 TEST(AbiJobWindows, PrepareRefusesWhatAJobOfSeveralWindowsDoesNotCarry) {
     const Context context;
     const auto refused = [&](const ModelConfig& model, anira_status want, const char* name) {
-        const Rig rig(context, model, async_contract(0, 1024));
+        const Rig rig(context, model, realtime_async_contract(0, 1024));
         EXPECT_EQ(rig.m_status, want) << name << ": " << rig.m_handler.m_err.message;
         EXPECT_NE(std::string(rig.m_handler.m_err.message).find(name), std::string::npos)
             << rig.m_handler.m_err.message;
@@ -2088,7 +2054,7 @@ TEST(AbiJobWindows, PrepareRefusesWhatAJobOfSeveralWindowsDoesNotCarry) {
     }
     {
         ModelConfig model = filter_model(16, 0, 1, false, 256, 16);
-        model.output(stream("fixed", 1, 32, 32, 0));
+        model.output(window_stream("fixed", 1, 32, 32, 0));
         refused(model, ANIRA_ERROR_CONFIG, "'fixed'");
     }
 }
@@ -2099,7 +2065,9 @@ TEST(AbiJobWindows, PrepareRefusesWhatAJobOfSeveralWindowsDoesNotCarry) {
 TEST(AbiJobWindows, ZeroCopyRefusesAtPrepareWhatEveryJobWouldStage) {
     const Context context;
     {
-        const Rig rig(context, filter_model(64, 16), async_contract(0, {}, ANIRA_EDGE_ZERO_COPY));
+        const Rig rig(context,
+                      filter_model(64, 16),
+                      realtime_async_contract(0, {}, ANIRA_EDGE_ZERO_COPY));
         EXPECT_EQ(rig.m_status, ANIRA_ERROR_CONFIG);
         const std::string message = rig.m_handler.m_err.message;
         EXPECT_NE(message.find("overlap"), std::string::npos) << message;
@@ -2110,7 +2078,7 @@ TEST(AbiJobWindows, ZeroCopyRefusesAtPrepareWhatEveryJobWouldStage) {
         desc.pre_process = &super_pre;
         const Rig rig(context,
                       filter_model(64, 0),
-                      async_contract(0, {}, ANIRA_EDGE_ZERO_COPY),
+                      realtime_async_contract(0, {}, ANIRA_EDGE_ZERO_COPY),
                       1,
                       std::span(&desc, 1));
         EXPECT_EQ(rig.m_status, ANIRA_ERROR_CONFIG);
@@ -2129,10 +2097,10 @@ TEST(AbiJobWindows, SubmitRefusesAnEmptyGeneratorAndPlanesAlongTime) {
         Generator engine;
         ModelConfig model = custom_model(1);
         model.input(anira_test::static_tensor("value", {1}));
-        model.output(stream("out", 1, 32, 32, 0));
+        model.output(window_stream("out", 1, 32, 32, 0));
         const std::vector<anira_backend_id> candidates = custom_candidates();
         Handler handler(context, model, candidates, {}, engine.engine());
-        ASSERT_EQ(handler.prepare(async_contract()), ANIRA_OK) << handler.m_err.message;
+        ASSERT_EQ(handler.prepare(realtime_async_contract()), ANIRA_OK) << handler.m_err.message;
         Aligned<float> value(1);
         const anira_tensor in = host(value.data(), {1});
         const anira_tensor sink = empty_tensor();
@@ -2149,7 +2117,7 @@ TEST(AbiJobWindows, SubmitRefusesAnEmptyGeneratorAndPlanesAlongTime) {
                   ANIRA_ERROR_INVALID_ARGUMENT);
     }
     {
-        const Rig rig(context, filter_model(64, 0, 2, true), async_contract(), 0);
+        const Rig rig(context, filter_model(64, 0, 2, true), realtime_async_contract(), 0);
         ASSERT_EQ(rig.m_status, ANIRA_OK) << rig.m_handler.m_err.message;
         constexpr size_t k_length = 64;
         std::vector<std::array<float, 2>> frames(k_length);
@@ -2179,7 +2147,7 @@ TEST(AbiJobWindows, TheDefaultBodiesRefuseAViewOfAnotherDtype) {
     anira_processor_desc desc = ANIRA_PROCESSOR_DESC_INIT;
     desc.pre_process = &super_pre;
     desc.post_process = &super_post;
-    const Rig rig(context, filter_model(64, 0), async_contract(), 1, std::span(&desc, 1));
+    const Rig rig(context, filter_model(64, 0), realtime_async_contract(), 1, std::span(&desc, 1));
     ASSERT_EQ(rig.m_status, ANIRA_OK) << rig.m_handler.m_err.message;
     Aligned<int16_t> words(128);
     Aligned<float> floats(128);
@@ -2419,7 +2387,7 @@ TEST(AbiJobStream, ContinuedJobsOfAnySizesMakeWhatOneNewJobMakes) {
                                            shape.m_interleaved,
                                            shape.m_window_max,
                                            shape.m_quantum),
-                              async_contract(2),
+                              realtime_async_contract(2),
                               shape.m_interleaved ? 0 : 1);
                 ASSERT_EQ(rig.m_status, ANIRA_OK) << rig.m_handler.m_err.message;
                 const Channels x = signal_of(2, total);
@@ -2483,12 +2451,12 @@ public:
 /// out, the state pair.
 ModelConfig stateful_filter_model() {
     ModelConfig model = custom_model(1);
-    model.input(stream("in", 1, 16, 16, 4));
+    model.input(window_stream("in", 1, 16, 16, 4));
     TensorSpec state_in("state_in", ANIRA_DTYPE_F32, ANIRA_ROLE_STATE);
     state_in.axis(0, ANIRA_AXIS_ANY, 1);
     EXPECT_EQ(anira_tensor_spec_set_state_source(state_in.native(), "state_out"), ANIRA_OK);
     model.input(state_in);
-    TensorSpec out = stream("out", 1, 12, 12, 0);
+    TensorSpec out = window_stream("out", 1, 12, 12, 0);
     out.time_ratio(1, 1);
     model.output(out);
     TensorSpec state_out("state_out", ANIRA_DTYPE_F32, ANIRA_ROLE_STATE);
@@ -2588,11 +2556,11 @@ TEST(AbiJobStream, AStatefulModelsContinuedJobsMakeWhatOneNewJobMakes) {
         }
         return stream;
     };
-    ASSERT_EQ(handler.prepare(async_contract()), ANIRA_OK) << handler.m_err.message;
+    ASSERT_EQ(handler.prepare(realtime_async_contract()), ANIRA_OK) << handler.m_err.message;
     const std::vector<float> oracle = whole();
     for (const bool wait_each : {true, false}) {
         SCOPED_TRACE(wait_each ? "one by one" : "back to back");
-        ASSERT_EQ(handler.prepare(async_contract()), ANIRA_OK) << handler.m_err.message;
+        ASSERT_EQ(handler.prepare(realtime_async_contract()), ANIRA_OK) << handler.m_err.message;
         const std::vector<float> stream = continued(wait_each);
         ASSERT_EQ(stream.size(), total);
         for (size_t t = 0; t < total; ++t) { ASSERT_EQ(stream[t], oracle[t]) << "frame " << t; }
@@ -2627,11 +2595,11 @@ public:
 
 ModelConfig follower_model() {
     ModelConfig model = custom_model(2);
-    model.input(stream("in", 1, 16, 16, 4));
-    TensorSpec coarse = stream("coarse", 1, 8, 8, 2);
+    model.input(window_stream("in", 1, 16, 16, 4));
+    TensorSpec coarse = window_stream("coarse", 1, 8, 8, 2);
     coarse.time_ratio(1, 2);
     model.input(coarse);
-    TensorSpec out = stream("out", 1, 12, 12, 0);
+    TensorSpec out = window_stream("out", 1, 12, 12, 0);
     out.time_ratio(1, 1);
     model.output(out);
     return model;
@@ -2647,7 +2615,7 @@ TEST(AbiJobStream, AFollowerAtItsOwnRateCarriesItsHistory) {
     FollowerEngine engine;
     const std::vector<anira_backend_id> candidates = custom_candidates();
     Handler handler(context, follower_model(), candidates, {}, engine.engine());
-    ASSERT_EQ(handler.prepare(async_contract(2)), ANIRA_OK) << handler.m_err.message;
+    ASSERT_EQ(handler.prepare(realtime_async_contract(2)), ANIRA_OK) << handler.m_err.message;
     const std::vector<size_t> sizes{6, 14, 0, 30, 2, 20, 8};
     size_t total = 0;
     for (const size_t size : sizes) { total += size; }
@@ -2739,7 +2707,7 @@ TEST(AbiJobStream, SubmitRefusesAContinuedInputOfAnotherDtypeOrRank) {
     const Context context;
     anira_processor_desc desc = ANIRA_PROCESSOR_DESC_INIT;
     desc.pre_process = &super_pre;
-    const Rig rig(context, filter_model(16, 4), async_contract(1), 1, std::span(&desc, 1));
+    const Rig rig(context, filter_model(16, 4), realtime_async_contract(1), 1, std::span(&desc, 1));
     ASSERT_EQ(rig.m_status, ANIRA_OK) << rig.m_handler.m_err.message;
     Aligned<int16_t> words(24);
     Aligned<float> floats(24);
@@ -2768,7 +2736,7 @@ TEST(AbiJobStream, SubmitRefusesAContinuedInputOfAnotherDtypeOrRank) {
 // ahead ended the same submit goes through and the stream goes on where it was.
 TEST(AbiJobStream, SubmitIsCapacityWhileTheRingHoldsWhatTheJobsAheadRead) {
     const Context context;
-    Rig rig(context, filter_model(16, 4), async_contract(1));
+    Rig rig(context, filter_model(16, 4), realtime_async_contract(1));
     ASSERT_EQ(rig.m_status, ANIRA_OK) << rig.m_handler.m_err.message;
     const Channels x = signal_of(1, 60);
     const std::vector<float> want = filtered(x.front(), 4);
@@ -2825,7 +2793,7 @@ TEST(AbiJobStream, SubmitIsCapacityWhileTheRingHoldsWhatTheJobsAheadRead) {
 // the buffer before the inference ran.
 TEST(AbiJobStream, TheHostsBufferIsReusableWhenSubmitReturns) {
     const Context context;
-    Rig rig(context, filter_model(16, 4), async_contract(1));
+    Rig rig(context, filter_model(16, 4), realtime_async_contract(1));
     ASSERT_EQ(rig.m_status, ANIRA_OK) << rig.m_handler.m_err.message;
     const Channels x = signal_of(1, 36);
     const std::vector<float> want = filtered(x.front(), 4);
@@ -2856,7 +2824,7 @@ TEST(AbiJobStream, TheHostsBufferIsReusableWhenSubmitReturns) {
 // starts one with zero history, its head trim applied again.
 TEST(AbiJobStream, AFlushOrANewJobEndsTheStream) {
     const Context context;
-    const Rig rig(context, filter_model(16, 4), async_contract(1));
+    const Rig rig(context, filter_model(16, 4), realtime_async_contract(1));
     ASSERT_EQ(rig.m_status, ANIRA_OK) << rig.m_handler.m_err.message;
     const Channels x = signal_of(1, 30);
     // The flush runs the stream 3 elements past its data, on zeros.
@@ -2903,7 +2871,7 @@ TEST(AbiJobStream, AFlushOrANewJobEndsTheStream) {
 // written, the needed extent in its error; the stream goes on behind it.
 TEST(AbiJobStream, AContinuedJobPastItsDestinationsCapacityFails) {
     const Context context;
-    const Rig rig(context, filter_model(16, 4), async_contract(1));
+    const Rig rig(context, filter_model(16, 4), realtime_async_contract(1));
     ASSERT_EQ(rig.m_status, ANIRA_OK) << rig.m_handler.m_err.message;
     const Channels x = signal_of(1, 48);
     Aligned<float> in(24);
@@ -2950,7 +2918,7 @@ TEST(AbiJobStream, AContinuedJobPastItsDestinationsCapacityFails) {
 // the stream's first.
 TEST(AbiJobStream, ACancelledJobsSuccessorContinuesTheStreamAndSaysSo) {
     const Context context;
-    Rig rig(context, filter_model(16, 4), async_contract(1));
+    Rig rig(context, filter_model(16, 4), realtime_async_contract(1));
     ASSERT_EQ(rig.m_status, ANIRA_OK) << rig.m_handler.m_err.message;
     const Channels x = signal_of(1, 96);
     Aligned<float> in(24);
@@ -3000,7 +2968,7 @@ TEST(AbiJobStream, ACancelledJobsSuccessorContinuesTheStreamAndSaysSo) {
 // behind it reports nothing more.
 TEST(AbiJobStream, AJobInFlightBehindALostOneReportsTheBreakAtItsRun) {
     const Context context;
-    Rig rig(context, filter_model(16, 4), async_contract(1));
+    Rig rig(context, filter_model(16, 4), realtime_async_contract(1));
     ASSERT_EQ(rig.m_status, ANIRA_OK) << rig.m_handler.m_err.message;
     const Channels x = signal_of(1, 96);
     const std::vector<float> want = filtered(x.front(), 4);
@@ -3058,7 +3026,7 @@ TEST(AbiJobStream, AJobInFlightBehindALostOneReportsTheBreakAtItsRun) {
 // behind the flush starts clean; a lost job that flushed ended its stream, so nothing reports it.
 TEST(AbiJobStream, ALossWaitsForTheNextWindowOfItsStream) {
     const Context context;
-    Rig rig(context, filter_model(16, 4), async_contract(1));
+    Rig rig(context, filter_model(16, 4), realtime_async_contract(1));
     ASSERT_EQ(rig.m_status, ANIRA_OK) << rig.m_handler.m_err.message;
     Aligned<float> in(24);
     Aligned<float> out(48);
@@ -3159,7 +3127,7 @@ TEST(AbiJobStream, AStatefulStreamGoesOnPastALostJobAsIfItsWindowsWereSkipped) {
     StatefulFilter engine;
     const std::vector<anira_backend_id> candidates = custom_candidates();
     Handler handler(context, stateful_filter_model(), candidates, {}, engine.engine());
-    ASSERT_EQ(handler.prepare(async_contract()), ANIRA_OK) << handler.m_err.message;
+    ASSERT_EQ(handler.prepare(realtime_async_contract()), ANIRA_OK) << handler.m_err.message;
     const Channels x = signal_of(1, 108);
     const std::vector<float> f = filtered(x.front(), 4);
     const anira_tensor none = empty_tensor();
@@ -3268,7 +3236,7 @@ TEST(AbiJobStream, AProcessorSeesTheChunksContinuity) {
     const Context context;
     anira_processor_desc desc = ANIRA_PROCESSOR_DESC_INIT;
     desc.pre_process = &record_continuity;
-    const Rig rig(context, filter_model(16, 4), async_contract(1), 1, std::span(&desc, 1));
+    const Rig rig(context, filter_model(16, 4), realtime_async_contract(1), 1, std::span(&desc, 1));
     ASSERT_EQ(rig.m_status, ANIRA_OK) << rig.m_handler.m_err.message;
     {
         const std::scoped_lock lock(g_seen_mutex);
@@ -3314,18 +3282,20 @@ TEST(AbiJobStream, SubmitRefusesWhatAContinuedJobCannotBe) {
         EXPECT_EQ(status, want) << what;
     };
     {
-        const Rig rig(context, unbounded_model(0, 0), async_contract());
+        const Rig rig(context, unbounded_model(0, 0), realtime_async_contract());
         ASSERT_EQ(rig.m_status, ANIRA_OK) << rig.m_handler.m_err.message;
         refused(rig, 32, ANIRA_ERROR_CONFIG, "an unbounded window");
     }
     {
-        const Rig rig(context, filter_model(16, 0), async_contract(1, {}, ANIRA_EDGE_ZERO_COPY));
+        const Rig rig(context,
+                      filter_model(16, 0),
+                      realtime_async_contract(1, {}, ANIRA_EDGE_ZERO_COPY));
         ASSERT_EQ(rig.m_status, ANIRA_OK) << rig.m_handler.m_err.message;
         refused(rig, 32, ANIRA_ERROR_CONFIG, "the edge cost ANIRA_EDGE_ZERO_COPY");
     }
     {
         // Parallel 1, a hop of 12: a continued job holds up to 3 * 12 = 36 elements.
-        const Rig rig(context, filter_model(16, 4), async_contract(1));
+        const Rig rig(context, filter_model(16, 4), realtime_async_contract(1));
         ASSERT_EQ(rig.m_status, ANIRA_OK) << rig.m_handler.m_err.message;
         refused(rig, 37, ANIRA_ERROR_CONFIG, "longer than the ring takes");
         anira_status status = ANIRA_OK;
@@ -3345,7 +3315,7 @@ TEST(AbiJobStream, SubmitRefusesWhatAContinuedJobCannotBe) {
 // past int64 are ANIRA_ERROR_CONFIG, no ticket, the stream unchanged.
 TEST(AbiJobStream, SubmitRefusesATrimOrAFlushPastWhatAStreamHolds) {
     const Context context;
-    const Rig rig(context, filter_model(16, 4), async_contract(1));
+    const Rig rig(context, filter_model(16, 4), realtime_async_contract(1));
     ASSERT_EQ(rig.m_status, ANIRA_OK) << rig.m_handler.m_err.message;
     const Channels x = signal_of(1, 24);
     const std::vector<float> want = filtered(x.front(), 4);
@@ -3380,11 +3350,11 @@ TEST(AbiJobStream, SubmitRefusesATrimOrAFlushPastWhatAStreamHolds) {
     // An output at half the anchor's rate: a trim of its elements whose anchor elements (twice
     // as many) pass int64 is refused when the job flushes.
     ModelConfig half = custom_model(2);
-    half.input(stream("in", 1, 16, 16, 4));
-    TensorSpec slow = stream("out", 1, 6, 6, 0);
+    half.input(window_stream("in", 1, 16, 16, 4));
+    TensorSpec slow = window_stream("out", 1, 6, 6, 0);
     slow.time_ratio(1, 2);
     half.output(slow);
-    const Rig halved(context, half, async_contract(1));
+    const Rig halved(context, half, realtime_async_contract(1));
     ASSERT_EQ(halved.m_status, ANIRA_OK) << halved.m_handler.m_err.message;
     anira_status status = ANIRA_OK;
     EXPECT_EQ(submit(halved.get(),
@@ -3402,7 +3372,7 @@ TEST(AbiJobStream, SubmitRefusesATrimOrAFlushPastWhatAStreamHolds) {
 // be), and makes a fresh stream's output.
 TEST(AbiJobStream, AStreamBehindAFlushBeginsAtItsDataNotItsFlush) {
     const Context context;
-    Rig rig(context, filter_model(16, 4), async_contract(1));
+    Rig rig(context, filter_model(16, 4), realtime_async_contract(1));
     ASSERT_EQ(rig.m_status, ANIRA_OK) << rig.m_handler.m_err.message;
     // Parallel 1, a hop of 12: the ring holds 4 * 12 elements and the overlap of 4.
     const Channels x = signal_of(1, 36);
@@ -3454,10 +3424,10 @@ TEST(AbiJobStream, AContinuedGeneratorFlushesWhereItAsks) {
     Generator engine;
     ModelConfig model = custom_model(1);
     model.input(anira_test::static_tensor("value", {1}));
-    model.output(stream("out", 1, 32, 32, 0));
+    model.output(window_stream("out", 1, 32, 32, 0));
     const std::vector<anira_backend_id> candidates = custom_candidates();
     Handler handler(context, model, candidates, {}, engine.engine());
-    ASSERT_EQ(handler.prepare(async_contract()), ANIRA_OK) << handler.m_err.message;
+    ASSERT_EQ(handler.prepare(realtime_async_contract()), ANIRA_OK) << handler.m_err.message;
     Aligned<float> value(1);
     value[0] = 0.25F;
     Aligned<float> out(100);
@@ -3493,12 +3463,12 @@ TEST(AbiJobStream, AContinuedGeneratorFlushesWhereItAsks) {
 TEST(AbiJobStream, AContinuedJobOfAnOutputAnchorWithAStreamedInputIsNotSupported) {
     const Context context;
     ModelConfig model = custom_model(1);
-    TensorSpec in = stream("in", 1, 16, 16, 0);
+    TensorSpec in = window_stream("in", 1, 16, 16, 0);
     in.time_ratio(1, 1);
     model.input(in);
-    model.output(stream("out", 1, 16, 16, 0));
+    model.output(window_stream("out", 1, 16, 16, 0));
     model.anchor("out");
-    const Rig rig(context, model, async_contract());
+    const Rig rig(context, model, realtime_async_contract());
     ASSERT_EQ(rig.m_status, ANIRA_OK) << rig.m_handler.m_err.message;
     Aligned<float> input(32);
     Aligned<float> output(32);
@@ -3601,7 +3571,7 @@ TEST(AbiJobStream, PrepareRefusesAHostBlockMaximumWithoutARingToSize) {
     refused(unbounded_model(0, 0), 1024, "an unbounded effective window");
     ModelConfig generator = custom_model(1);
     generator.input(anira_test::static_tensor("value", {1}));
-    generator.output(stream("out", 1, 32, 32, 0));
+    generator.output(window_stream("out", 1, 32, 32, 0));
     refused(generator, 1024, "a generator's output anchor");
     // 8192 channels and a block of 2^53 - 1 elements: the ring's bytes pass int64.
     refused(filter_model(16, 4, 8192), (int64_t{1} << 53) - 1, "a ring past the address space");
@@ -3685,7 +3655,7 @@ TEST(AbiJobStream, AFullListRefusesAJobWithWindowsAlone) {
 // ANIRA_ERROR_CAPACITY), no ticket; every accepted job ends DONE.
 TEST(AbiJobStream, ConcurrentContinuedSubmitsFeedTheStreamOneAtATime) {
     const Context context;
-    const Rig rig(context, filter_model(16, 4), async_contract(2));
+    const Rig rig(context, filter_model(16, 4), realtime_async_contract(2));
     ASSERT_EQ(rig.m_status, ANIRA_OK) << rig.m_handler.m_err.message;
     std::atomic<int> accepted{0};
     std::atomic<int> concurrent{0};
@@ -3748,7 +3718,7 @@ TEST(AbiJobStream, ConcurrentContinuedSubmitsFeedTheStreamOneAtATime) {
 // now and then starting the stream over.
 TEST(AbiJobStream, AContinuedSubmitRunsInsideANonblockingScope) {
     const Context context;
-    const Rig rig(context, filter_model(16, 4, 2, true, 64, 4), async_contract(2), 0);
+    const Rig rig(context, filter_model(16, 4, 2, true, 64, 4), realtime_async_contract(2), 0);
     ASSERT_EQ(rig.m_status, ANIRA_OK) << rig.m_handler.m_err.message;
     Aligned<float> in(size_t{2} * 70);
     Aligned<float> out(size_t{2} * 140);

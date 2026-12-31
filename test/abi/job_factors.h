@@ -191,6 +191,23 @@ inline anira::ModelConfig factor_model(const char* factor, const char* other = n
     return model;
 }
 
+/// A Streamed job's model ("in" to "out", mono [1, T] streams in windows of `hop` elements, no
+/// overlap, #346) over an entry of k_engine whose path spells its factor: a job of n hops is n
+/// windows, one inference each.
+inline anira::ModelConfig streamed_factor_model(const char* factor, int64_t hop) {
+    const auto stream = [hop](const char* name) {
+        anira::TensorSpec spec(name, ANIRA_DTYPE_F32, ANIRA_ROLE_STREAMED);
+        spec.axis(0, ANIRA_AXIS_CHANNEL, 1).axis(1, ANIRA_AXIS_TIME, hop).window(hop, hop, 0);
+        return spec;
+    };
+    anira::ModelConfig model;
+    model.add_model_path(k_engine, factor);
+    model.input(stream("in"));
+    model.output(stream("out"));
+    model.max_instances(2);
+    return model;
+}
+
 inline anira_backend_id candidate(const char* engine_id, const char* provider_id = nullptr) {
     return {.struct_size = sizeof(anira_backend_id),
             .engine = ANIRA_ENGINE_CUSTOM,

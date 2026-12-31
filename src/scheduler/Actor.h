@@ -83,7 +83,8 @@ struct WindowClaim {
  *
  * The session's driver thread (or, at quiescence, its control thread: a warm-up pass) pushes;
  * any inference thread pops, and so does the control thread of an Async session it set aside
- * off its run list (withdraw(): a removal of a variant takes the variant's queued jobs off). The
+ * off its run list (withdraw(): a removal of a variant takes the references of the variant's
+ * jobs off, a job of several windows that stays at the head while partly claimed included). The
  * ring's own indices are the session's runnable flag: a push publishes its entry with the tail
  * (release), and nothing is linked anywhere, so the push is a few stores and allocates nothing.
  *
@@ -154,7 +155,8 @@ public:
     /// fence ahead of the entry's stores: a read of a later lap's entry reads the head moved). For
     /// a reference that stays at the head while several picks take it (ChunkRef::several_windows),
     /// which only a ring of several producers (an Async session's) holds: push() has no such fence,
-    /// and peek() reads no sequence there.
+    /// and peek() reads no sequence there. withdraw() moves entries without a pop, but only while
+    /// no pick reads the ring (its session set aside), so no pick's look spans it.
     bool still_head(uint64_t head) const noexcept ANIRA_NONBLOCKING;
 
     /// Whether withdraw() takes an entry off the ring: `context` is withdraw()'s.

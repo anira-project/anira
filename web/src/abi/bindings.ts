@@ -7653,38 +7653,42 @@ export class AniraBindings {
    * inferences included, and nothing is in flight behind it. On a handler prepared under
    * an Async contract (anira/abi/ticket.h) the call first waits for the submits that
    * could still stamp a job with one of the plans (each holds its lease for its checks
-   * against the plan, its publication and its push, and waits for nothing), then ends
-   * every queued job of the variant ANIRA_TICKET_CANCELLED with ANIRA_ERROR_NOT_FOUND
-   * (anira_handler_ticket_error: the variant was removed) and takes it off the run list,
-   * its counts with it (anira_job_counts), and waits for the variant's running jobs
-   * alone, each to its end (a job of one window its inference, a Streamed job its windows
-   * left, which may be many), never for the queued ones: a backlog of the variant ends at
-   * once. A job whose end an earlier cause decided keeps that cause, as a job's first
-   * cause stands everywhere: one the host cancelled while it was queued ends
-   * ANIRA_TICKET_CANCELLED with ANIRA_OK ("cancelled"), one its submit found failed
-   * ANIRA_TICKET_FAILED with its own error (ANIRA_ERROR_EXTENSION_UNCONSUMED for an
-   * extension nothing consumes, ANIRA_ERROR_CAPACITY for a continued job whose windows
-   * write past a destination), as each would have ended at its start. A job it ends gets
+   * against the plan, its publication and its push, and waits for nothing), then takes
+   * every job of the variant off the run list and cuts the windows of it that no
+   * inference thread took, a queued job's every one and a Streamed job's rest (a job of
+   * several windows stays queued at the head of the run list until a thread takes its
+   * last one): the job ends ANIRA_TICKET_CANCELLED with ANIRA_ERROR_NOT_FOUND
+   * (anira_handler_ticket_error: the variant was removed), at once when no window of it
+   * is in flight, its counts with it (anira_job_counts), else behind the last window in
+   * flight; the call waits for the variant's windows in flight alone, one inference each,
+   * never for the windows queued: a backlog of the variant ends at once. A job whose end
+   * an earlier cause decided keeps that cause, as a job's first cause stands everywhere:
+   * one the host cancelled before ends ANIRA_TICKET_CANCELLED with ANIRA_OK
+   * ("cancelled"), one with a failure of its own, an extension nothing consumes
+   * (ANIRA_ERROR_EXTENSION_UNCONSUMED), a continued job's destination short of its
+   * windows (ANIRA_ERROR_CAPACITY) or a window's, ANIRA_TICKET_FAILED with its own error,
+   * as its own windows would have ended it. A job it ends with no window in flight gets
    * no on_end (the calling thread runs no function of the host's, as at a prepare or a
-   * destroy): its ticket stays open, ended, listed by anira_handler_ended in submit
-   * order, until the host closes it. The other variants' jobs stay queued in their order
-   * and run as before, also while the call waits; a job of the variant a later submit
-   * chooses (anira_ext_job_variant, anira_ext_job_backend) is refused at submit with
-   * ANIRA_ERROR_NOT_FOUND. Then, on the calling thread, the engines' prepared handles are
-   * given back (a registered engine's unprepare) and the loaded models are released: a
-   * model that no other plan of any handler runs is unloaded (the engine's unload), one
-   * that another handler, or another variant of this one, still runs stays loaded. The
-   * call returns when the memory is released. The variant's index is not given out again:
-   * anira_handler_add_variant continues behind the highest index the stage has had, and a
-   * later anira_handler_prepare keeps the indices of the variants that remain and numbers
-   * the plans anew, without the removed rows. The selection (unless it raced), the entry
-   * count and the processor's prepared pointer do not change, and neither does the
-   * latency: the handler keeps reporting what its last prepare computed, also when the
-   * removed variant had the largest internal latency, until a prepare computes it again.
-   * The callbacks of the call (an engine's unprepare and unload) run on the calling
-   * thread beside the playing stream: from inside one, every control entry of the handler
-   * is refused with ANIRA_ERROR_INVALID_STATE; the getters answer and the two Static
-   * entries work.
+   * destroy); one with a window in flight gets it behind the last of them, on its
+   * inference thread, before the call returns. Its ticket stays open, ended, listed by
+   * anira_handler_ended, until the host closes it. The other variants' jobs stay queued
+   * in their order and run as before, also while the call waits; a job of the variant a
+   * later submit chooses (anira_ext_job_variant, anira_ext_job_backend) is refused at
+   * submit with ANIRA_ERROR_NOT_FOUND. Then, on the calling thread, the engines' prepared
+   * handles are given back (a registered engine's unprepare) and the loaded models are
+   * released: a model that no other plan of any handler runs is unloaded (the engine's
+   * unload), one that another handler, or another variant of this one, still runs stays
+   * loaded. The call returns when the memory is released. The variant's index is not
+   * given out again: anira_handler_add_variant continues behind the highest index the
+   * stage has had, and a later anira_handler_prepare keeps the indices of the variants
+   * that remain and numbers the plans anew, without the removed rows. The selection
+   * (unless it raced), the entry count and the processor's prepared pointer do not
+   * change, and neither does the latency: the handler keeps reporting what its last
+   * prepare computed, also when the removed variant had the largest internal latency,
+   * until a prepare computes it again. The callbacks of the call (an engine's unprepare
+   * and unload) run on the calling thread beside the playing stream: from inside one,
+   * every control entry of the handler is refused with ANIRA_ERROR_INVALID_STATE; the
+   * getters answer and the two Static entries work.
    *
    * @param handler The handler; prepared or not.
    * @param variant The variant to remove: its index in the inference stage
@@ -8504,12 +8508,14 @@ export class AniraBindings {
    * (queued, or a Streamed job between two of its windows) gets no wake, and its ticket
    * answers ANIRA_ERROR_TICKET_STALE behind that call: a host that waits for a wake per
    * job it submitted stops waiting, once that call returns, for the jobs it has seen no
-   * wake of. Nor does a job that anira_handler_remove_variant cancels while it is queued,
-   * a job of the removed variant: its ticket stays open, ended ANIRA_TICKET_CANCELLED, so
-   * such a host reaps the variant's jobs with anira_handler_ended behind the removal's
-   * return. Natively only: on WebAssembly no thread of the page may run it (a parked
-   * Worker's realm is not the host's), and a host there looks with anira_handler_ended or
-   * waits on its own schedule.
+   * wake of. Nor does a job that anira_handler_remove_variant cancels with no window of
+   * it in flight, a job of the removed variant: its ticket stays open, ended
+   * ANIRA_TICKET_CANCELLED, so such a host reaps the variant's jobs with
+   * anira_handler_ended behind the removal's return; a job of it with a window in flight
+   * gets its wake behind the last of them, before the removal returns. Natively only: on
+   * WebAssembly no thread of the page may run it (a parked Worker's realm is not the
+   * host's), and a host there looks with anira_handler_ended or waits on its own
+   * schedule.
    *
    * @param options The options.
    * @param fn The wake, or NULL for none (default).
@@ -8750,17 +8756,18 @@ export class AniraBindings {
   /**
    * Why a ticket's job ended CANCELLED or FAILED. CANCELLED: ANIRA_OK with "cancelled"
    * for the host's anira_handler_ticket_cancel; ANIRA_ERROR_NOT_FOUND for a job whose
-   * variant anira_handler_remove_variant removed while the job was queued (the message
-   * names the job's plan; a job the host cancelled before keeps ANIRA_OK, "cancelled"); a
-   * job a prepare or a destroy of the handler cancelled goes with the handler's ticket
-   * table in this pre-release: its ticket answers ANIRA_ERROR_TICKET_STALE. FAILED: the
-   * status of what failed with a message naming it: an engine's status
-   * (ANIRA_ERROR_ENGINE and the like, naming the plan), a processor's inference hook's,
-   * ANIRA_ERROR_CAPACITY for a data-dependent output the model made past its
-   * destination's capacity (the message names the slot, the axis, the capacity and the
-   * extent it needs), ANIRA_ERROR_EXTENSION_UNCONSUMED for an extension of the job's
-   * options that nothing consumes. The message is composed on the call, into the caller's
-   * record: no allocation, no lock.
+   * variant anira_handler_remove_variant removed before all its windows ran (the message
+   * names the job's plan; only its done prefix, anira_ticket_info.chunks_in_order, is
+   * final: a window taken but not begun at the cut is skipped too; a job the host
+   * cancelled before keeps ANIRA_OK, "cancelled"); a job a prepare or a destroy of the
+   * handler cancelled goes with the handler's ticket table in this pre-release: its
+   * ticket answers ANIRA_ERROR_TICKET_STALE. FAILED: the status of what failed with a
+   * message naming it: an engine's status (ANIRA_ERROR_ENGINE and the like, naming the
+   * plan), a processor's inference hook's, ANIRA_ERROR_CAPACITY for a data-dependent
+   * output the model made past its destination's capacity (the message names the slot,
+   * the axis, the capacity and the extent it needs), ANIRA_ERROR_EXTENSION_UNCONSUMED for
+   * an extension of the job's options that nothing consumes. The message is composed on
+   * the call, into the caller's record: no allocation, no lock.
    *
    * @param handler A handler prepared under an Async contract.
    * @param ticket A ticket anira_handler_submit handed out.

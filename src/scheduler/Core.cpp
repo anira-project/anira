@@ -2543,22 +2543,24 @@ void Core::post_job(const SessionElement& session) noexcept ANIRA_NONBLOCKING {
 
 namespace {
 
-/// What withdraw_jobs() asks of each queued job (Actor::withdraw): its table and the plans whose
-/// jobs leave.
+/// What withdraw_jobs() asks of each job on the ring (Actor::withdraw): its table and the plans
+/// whose jobs leave.
 struct RemovedPlans {
     scheduler::JobTable* m_table = nullptr;
     std::span<const std::shared_ptr<SessionElement::PlanSlot>> m_plans;
 };
 
-/// Whether the job `ref` names, no window of which began, counts on one of the removed plans: then
-/// its windows end skipped, the job here (CANCELLED, the removal's error, its count given back, no
-/// wake) or behind a window a pick claimed before (JobTable::end_unclaimed), and it leaves the
-/// ring.
+/// Whether the job `ref` names counts on one of the removed plans: then every window of it that
+/// no pick claimed is cut, and its reference leaves the ring (a job of several windows partly
+/// claimed included: its reference stays at the head until a pick claims its last window, which
+/// now none does). A job with no window in flight ends here (CANCELLED, the removal's error unless
+/// a cause of its own came first, its count given back, no wake); one with a window in flight ends
+/// behind the last of them, on its inference thread, its wake there (JobTable::end_unclaimed).
 bool withdraw_removed(void* context, const scheduler::ChunkRef& ref) noexcept {
     const RemovedPlans& removed = *static_cast<const RemovedPlans*>(context);
     if (!ref.job()) { return false; }
     const SessionElement::PlanSlot* const plan =
-        removed.m_table->queued_plan(ref.m_entry, ref.generation());
+        removed.m_table->pending_plan(ref.m_entry, ref.generation());
     if (plan == nullptr ||
         std::ranges::none_of(removed.m_plans,
                              [plan](const std::shared_ptr<SessionElement::PlanSlot>& slot) {

@@ -6115,7 +6115,7 @@ struct MovedSelection {
 struct Removal {
     /// The selection step 2 moved, if it moved one.
     std::optional<MovedSelection> m_moved;
-    /// An Async handler's queued jobs of the variant that step 4 ended.
+    /// The references of an Async handler's jobs of the variant that step 4 took off the ring.
     uint32_t m_withdrawn = 0;
 };
 
@@ -6135,13 +6135,16 @@ struct Removal {
 //    an Async handler's submits (synchronize_plans): no entry that could still stamp one of the
 //    plans is running, and every job a submit stamped with one is on the session's ring (a
 //    submit pushes inside its lease) or taken by a thread.
-// 4. An Async handler's queued jobs of the plans end CANCELLED with ANIRA_ERROR_NOT_FOUND, off
-//    the ring, their counts on the plans' slots given back, without their on_end: the control
-//    thread runs no function of the host's, as at a prepare or a destroy, and the call that
-//    cancels them is the host's own; their tickets stay open, ended, for the host to reap. The
-//    other jobs keep their order (Core::withdraw_jobs). So the wait below is for the jobs a
-//    thread took before, each to its end (one inference, or a Streamed job's windows left),
-//    never for the backlog.
+// 4. An Async handler's jobs of the plans leave the ring, their windows that no thread took cut
+//    (a queued job's every one, a Streamed job's rest: a job of several windows stays at the
+//    ring's head until a thread takes its last one). A job with no window in flight ends
+//    CANCELLED with ANIRA_ERROR_NOT_FOUND here, its count on its plan's slot given back,
+//    without its on_end: the control thread runs no function of the host's, as at a prepare or
+//    a destroy, and the call that cancels it is the host's own; one with a window in flight
+//    ends behind the last of them, on its inference thread, its on_end there. Their tickets stay
+//    open, ended, for the host to reap. The other jobs keep their order (Core::withdraw_jobs).
+//    So the wait below is for the windows a thread took before, one inference each, never for
+//    the backlog.
 // 5. The wait for the chunks stamped with one of the plans to leave the inference threads
 //    (Core::wait_until_unused, then the run list's grace period, behind which no pick reads a
 //    ring entry that named one of the plans' models). Such chunks are
@@ -6258,9 +6261,9 @@ void remove_variant_live(anira_handler& handler, size_t variant) {
     if (handler.m_jobs != nullptr) {
         ANIRA_LOG_INFO(anira::log_group::k_capi,
                        "anira_handler_remove_variant: variants[%zu] removed with its %zu plan%s "
-                       "and %u queued job%s, ended ANIRA_TICKET_CANCELLED with "
-                       "ANIRA_ERROR_NOT_FOUND (one an earlier cancel or failure decided keeps "
-                       "it); the handler has %zu variant%s",
+                       "and %u job%s cut, ended ANIRA_TICKET_CANCELLED with ANIRA_ERROR_NOT_FOUND "
+                       "(one an earlier cancel or failure decided keeps it; one with a window "
+                       "in flight behind it); the handler has %zu variant%s",
                        variant,
                        plans.size(),
                        plans.size() == 1 ? "" : "s",
