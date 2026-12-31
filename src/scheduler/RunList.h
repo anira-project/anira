@@ -75,7 +75,15 @@
  *   released or re-prepared with a smaller share, a thread that serves REALTIME work counted in),
  *   and on the new route of NORMAL units for each thread that may sleep there when a thread
  *   object's count in (a host's at its making, a group's at its start) or out (at its
- *   destruction) moves it.
+ *   destruction) moves it;
+ * - by the control thread, one, behind an Async session it set aside (Aside) to take the queued
+ *   jobs of a removed variant off its ring (RunLists::withdraw_jobs, #359): while the session was
+ *   away a pick may have taken the unit of one of its jobs and not seen it, and a job's taker may
+ *   have given back a chunk of its pool, a place or an instance and looked at a list without it.
+ *   A withdrawn job never left the ring, so it holds nothing a pick takes and gives nothing
+ *   back, as a job a quiesce ends (Core::quiesce_session). One unit restarts the chain (below):
+ *   its taker owes a unit behind its pop for a next job that may start, and each job's taker
+ *   looks behind its release.
  * A look posts one unit even when it finds two chunks (the one its release made startable and
  * the one whose unit its pick consumed): the thread that takes it looks behind its own chunk in
  * turn, so the chain reaches every chunk. A thread inside its loop takes the unit itself at its

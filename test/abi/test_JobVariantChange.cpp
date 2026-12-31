@@ -525,7 +525,7 @@ TEST(AbiJobVariantChange, AVariantAddedBesideJobsInFlightRunsTheJobsThatChooseIt
 // An add that is refused (a model of another form) leaves the handler as it was: the plans, the
 // report and the jobs in flight, which run on.
 TEST(AbiJobVariantChange, ARefusedAddLeavesTheHandlerAndItsJobsAsTheyWere) {
-    Rig rig(/*parallel=*/1, /*max_tickets=*/8);
+    const Rig rig(/*parallel=*/1, /*max_tickets=*/8);
     ASSERT_EQ(rig.m_status, ANIRA_OK) << rig.m_message;
     const anira_plan_report* before = anira_handler_plan_report(rig.h());
     const Options selected;

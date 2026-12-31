@@ -655,9 +655,9 @@ struct JobPlan {
     anira::SessionElement::PlanSlot* m_slot = nullptr;
 };
 
-// The plan selected now, or the first the table has when that one is gone (no ticket of an Async
-// handler outlives its plans in this pre-release: a variant changes while the handler is
-// unprepared alone).
+// The plan selected now, or the first the table has when that one is gone (a selection that
+// raced a removal of its variant, which moves it to the first ready plan behind its table:
+// finish_removal in control.cpp).
 std::optional<JobPlan> selected_plan(const anira_handler& handler,
                                      const anira::SessionElement::PlanTable& table) noexcept
     ANIRA_NONBLOCKING {
