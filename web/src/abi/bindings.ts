@@ -6111,19 +6111,20 @@ export class AniraBindings {
    * view shorter than its model end, at offset above 0, and a window past the job's end
    * (a tail flush) a view of a Time extent 0; a continued job's
    * (ANIRA_JOB_STREAM_CONTINUE) is the window's span of its stream's ring (anira's
-   * memory, time-major), clipped to the stream likewise. A Buffer input's view, in a
-   * model without a Streamed tensor (one inference per job), is the job's whole tensor at
-   * offset 0 (shorter than its model end where ANIRA_PAD_ZEROS padded the job). The model
-   * end (anira_processor_input_tensor) is zeros outside the part the view fills when
-   * pre_process starts; the processor writes that part, in the spec's dtype, converting
-   * from the view's (anira_handler_submit takes a tensor of another dtype than the spec's
-   * for a slot with a view when the processor fills pre_process; anira never converts),
-   * and anira_processor_default_pre_process copies a view of the spec's dtype. A filled
-   * pre_process owns every slot with a view: none is bound in place, every one staged
-   * (anira_ticket_info.input_copies). A Static input, a State input and a Buffer input
-   * beside a Streamed tensor have no view: anira materialises them into every window
-   * ahead of pre_process. The descriptor is built by this call over the job's memory and
-   * is the processor's to read until the callback returns, never to write.
+   * memory, time-major), clipped to the stream likewise, which the windows of other jobs
+   * read too: the processor reads an input's view and never writes it. A Buffer input's
+   * view, in a model without a Streamed tensor (one inference per job), is the job's
+   * whole tensor at offset 0 (shorter than its model end where ANIRA_PAD_ZEROS padded the
+   * job). The model end (anira_processor_input_tensor) is zeros outside the part the view
+   * fills when pre_process starts; the processor writes that part, in the spec's dtype,
+   * converting from the view's (anira_handler_submit takes a tensor of another dtype than
+   * the spec's for a slot with a view when the processor fills pre_process; anira never
+   * converts), and anira_processor_default_pre_process copies a view of the spec's dtype.
+   * A filled pre_process owns every slot with a view: none is bound in place, every one
+   * staged (anira_ticket_info.input_copies). A Static input, a State input and a Buffer
+   * input beside a Streamed tensor have no view: anira materialises them into every
+   * window ahead of pre_process. The descriptor is built by this call over the job's
+   * memory and is the processor's to read until the callback returns, never to write.
    *
    * @param ctx The context the phase callback received.
    * @param slot The tensor's position in the model config's input list, below num_inputs.
@@ -8403,11 +8404,16 @@ export class AniraBindings {
    * than one holds is no refusal, it ends ANIRA_TICKET_FAILED (ANIRA_ERROR_CAPACITY, the
    * needed extent in anira_handler_ticket_error) at its start, without an inference,
    * nothing written, its stream going on behind it. One continued submit of a handler
-   * runs at a time. A tensor that conforms binds in place where the plan binds the slot
-   * in place, every other one is staged (see the header); under an unbounded effective
-   * maximum anira stages nothing of the job's size, and a tensor that would be staged, or
-   * a job off the grid, is refused. A job whose options carry an extension nothing
-   * consumes is no refusal: the submit hands out its ticket, and the job ends
+   * runs at a time, and a stream has one order: its continued jobs, and the NEW jobs that
+   * end it, come from one thread or from threads the host orders (a NEW job submitted at
+   * the same time as a continued one may end the stream before it or behind it). A
+   * generator's continued job (a Streamed output anchor) is a stretch of its own that
+   * carries the declared state; one of a model with a Streamed output anchor and a
+   * Streamed input is refused. A tensor that conforms binds in place where the plan binds
+   * the slot in place, every other one is staged (see the header); under an unbounded
+   * effective maximum anira stages nothing of the job's size, and a tensor that would be
+   * staged, or a job off the grid, is refused. A job whose options carry an extension
+   * nothing consumes is no refusal: the submit hands out its ticket, and the job ends
    * ANIRA_TICKET_FAILED at its start, without an inference, on the inference thread that
    * would have run it (ANIRA_ERROR_EXTENSION_UNCONSUMED, anira_handler_ticket_error), its
    * wake there too. A refusal returns at once and leaves no ticket; every one but

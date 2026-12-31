@@ -199,7 +199,8 @@ memory, handed out by ``anira_processor_input_view`` in ``pre_process`` and
   Streamed tensor. ``offset`` is the index along the model end's Time axis that the view's first
   element answers: above 0 for a job's first window, whose history lies ahead of the job. A
   continued job's (``ANIRA_JOB_STREAM_CONTINUE``, :ref:`usage-async-continued`) is the window's span
-  of its stream's ring instead, anira's memory, clipped to the stream. The model end is zeros
+  of its stream's ring instead, anira's memory, clipped to the stream: the windows of other jobs
+  read it too, so ``pre_process`` reads an input's view and never writes it. The model end is zeros
   outside the view's part when ``pre_process`` starts.
 - An output's view is the part of the job's destination the window writes: the newest hop of a
   Streamed slot's model end at the window's stream position, past the job's head trim and inside the

@@ -330,7 +330,12 @@ ANIRA_API anira_status ANIRA_CALL anira_job_options_set_on_end(anira_job_options
  * destinations are capacities: a job whose windows write more than one holds is no
  * refusal, it ends ANIRA_TICKET_FAILED (ANIRA_ERROR_CAPACITY, the needed extent in
  * anira_handler_ticket_error) at its start, without an inference, nothing written, its
- * stream going on behind it. One continued submit of a handler runs at a time. A tensor
+ * stream going on behind it. One continued submit of a handler runs at a time, and a
+ * stream has one order: its continued jobs, and the NEW jobs that end it, come from one
+ * thread or from threads the host orders (a NEW job submitted at the same time as a
+ * continued one may end the stream before it or behind it). A generator's continued job
+ * (a Streamed output anchor) is a stretch of its own that carries the declared state;
+ * one of a model with a Streamed output anchor and a Streamed input is refused. A tensor
  * that conforms binds in place where the plan binds the slot in place, every other one
  * is staged (see the header); under an unbounded effective maximum anira stages nothing
  * of the job's size, and a tensor that would be staged, or a job off the grid, is
@@ -393,7 +398,8 @@ ANIRA_API anira_status ANIRA_CALL anira_job_options_set_on_end(anira_job_options
  *         or ANIRA_TENSOR_READ_ONLY on an output; ANIRA_ERROR_NOT_PREPARED before a successful
  *         prepare; ANIRA_ERROR_WRONG_CONTRACT on a handler prepared under a Hard contract;
  *         ANIRA_ERROR_NOT_SUPPORTED for a domain other than host memory, an acquire token of
- *         any kind but ANIRA_SYNC_NONE, or a flag bit this library does not know;
+ *         any kind but ANIRA_SYNC_NONE, a flag bit this library does not know, or a continued
+ *         job of a model whose Streamed anchor is an output and which has a Streamed input;
  *         ANIRA_ERROR_CONFIG for a dtype or a rank other than the spec's (a slot whose view the
  *         processor moves may carry any dtype this library knows), an extent other than the
  *         spec's or its window's (the message names the slot, the extent and the window), a
@@ -409,9 +415,10 @@ ANIRA_API anira_status ANIRA_CALL anira_job_options_set_on_end(anira_job_options
  *         data-dependent output with a Time axis the job sets, a continued job under an
  *         unbounded effective window (no ring), under the edge cost ANIRA_EDGE_ZERO_COPY (its
  *         inputs are copied), longer than 2 * parallel + 1 of the anchor's largest hops, off a
- *         Streamed input's time ratio grid, or with a Streamed input of another dtype than its
- *         spec's; ANIRA_ERROR_CONCURRENT_CALL for a continued job while another continued
- *         submit of the handler runs; ANIRA_ERROR_CAPACITY when every ticket is open
+ *         Streamed input's time ratio grid, with a Streamed input of another dtype than its
+ *         spec's, or with a head trim or a tail flush that runs its stream past int64 (or past
+ *         2^32 - 1 windows); ANIRA_ERROR_CONCURRENT_CALL for a continued job while another
+ *         continued submit of the handler runs; ANIRA_ERROR_CAPACITY when every ticket is open
  *         (back-pressure, counted as refused), when a continued job's Streamed inputs do not
  *         fit its stream's ring behind what the jobs ahead still read (back-pressure, counted
  *         as refused: submit again once one ended), when the reader slots of the plan table are

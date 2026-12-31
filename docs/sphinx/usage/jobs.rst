@@ -286,12 +286,21 @@ audio thread submits each callback's block so, and reads its results as the wind
 - **Refused at submit,** no ticket: ``ANIRA_ERROR_CAPACITY`` while the ring holds what the jobs
   ahead still read (back-pressure: submit again once a job ended); ``ANIRA_ERROR_CONFIG`` under an
   unbounded effective window (there is no ring), under the edge cost ``ANIRA_EDGE_ZERO_COPY``, for
-  a job longer than ``2 * parallel + 1`` of the anchor's largest hops, and for an extent off a
-  Streamed input's time ratio; ``ANIRA_ERROR_CONCURRENT_CALL`` for a continued submit while
-  another of the handler's runs (a stream is fed from one thread at a time).
+  a job longer than ``2 * parallel + 1`` of the anchor's largest hops, for an extent off a
+  Streamed input's time ratio, for a Streamed input of another dtype than its spec's (the ring's),
+  and for a head trim or a tail flush that runs the stream past int64 (or past 2^32 - 1 windows);
+  ``ANIRA_ERROR_CONCURRENT_CALL`` for a continued submit while another of the handler's runs.
+- **One thread feeds a stream.** A stream has one order: submit its continued jobs, and the
+  ``NEW`` jobs that end it, from one thread, or order the threads yourself. A ``NEW`` job submitted
+  at the same time as a continued one may end the stream before it or behind it.
+- **A generator** (a model whose Streamed anchor is an output) has nothing to carry: its continued
+  job is a stretch of its own that carries the declared state, its tail flush unset by default as
+  every continued job's. A continued job of a model whose Streamed anchor is an output and which
+  has a Streamed input is ``ANIRA_ERROR_NOT_SUPPORTED`` in this pre-release (submit it ``NEW``).
 
 In this pre-release ``anira_ticket_info.sequence`` and ``discontinuity`` stay 0, and a cancelled
-or failed continued job leaves the stream as it is: its elements stay its successors' history.
+or failed continued job does not break the stream yet: the windows behind it read its elements as
+their history.
 
 Four hosts
 ----------
