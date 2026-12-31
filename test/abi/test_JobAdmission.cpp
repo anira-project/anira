@@ -15,6 +15,7 @@
 #include <anira/abi/core.h>
 #include <anira/abi/engine.h>
 #include <anira/abi/enums.h>
+#include <anira/abi/export.h>
 #include <anira/abi/handler.h>
 #include <anira/abi/status.h>
 #include <anira/abi/tensor.h>
@@ -168,6 +169,62 @@ public:
         state_out[0] = state_in[0] + 1.0F;
         return ANIRA_OK;
     }
+};
+
+/// An engine with a state of its own: element j of the output is the input's plus the count of
+/// its inferences since its last reset. anira resets it at the first inference of a new stream of
+/// a stateful handler (anira_engine_desc.reset), which runs its inferences one at a time.
+class ResettingEngine {
+public:
+    ResettingEngine() = default;
+    ~ResettingEngine() { anira_custom_engine_destroy(m_engine); }
+    ResettingEngine(const ResettingEngine&) = delete;
+    ResettingEngine& operator=(const ResettingEngine&) = delete;
+    ResettingEngine(ResettingEngine&&) = delete;
+    ResettingEngine& operator=(ResettingEngine&&) = delete;
+
+    /// The engine object, created on the first call.
+    anira_custom_engine* engine() {
+        if (m_engine == nullptr) {
+            anira_engine_desc desc = ANIRA_ENGINE_DESC_INIT;
+            desc.user_data = this;
+            desc.process = &process_slot;
+            desc.reset = &reset_slot;
+            anira_error err = ANIRA_ERROR_INIT;
+            EXPECT_EQ(anira_custom_engine_create(anira_test::k_custom, &desc, &m_engine, &err),
+                      ANIRA_OK)
+                << err.message;
+        }
+        return m_engine;
+    }
+
+    std::atomic<int> m_calls{0};
+    std::chrono::microseconds m_cost{0};  ///< read by RigOf; this engine has no cost
+
+private:
+    static anira_status ANIRA_CALL process_slot(const anira_engine_ctx* ctx,
+                                                void* /*prepared*/,
+                                                void* user_data) noexcept {
+        auto& self = *static_cast<ResettingEngine*>(user_data);
+        const float* x = anira_tensor_data_f32(&ctx->inputs[0]);
+        float* y = anira_tensor_data_f32(&ctx->outputs[0]);
+        if (x == nullptr || y == nullptr) { return ANIRA_ERROR_INVALID_ARGUMENT; }
+        for (size_t j = 0; j < anira_test::elements_of(ctx->outputs[0]); ++j) {
+            y[j] = x[j] + self.m_count;
+        }
+        self.m_count += 1.0F;
+        self.m_calls.fetch_add(1);
+        return ANIRA_OK;
+    }
+    static void ANIRA_CALL reset_slot(const anira_engine_ctx* /*ctx*/,
+                                      void* /*prepared*/,
+                                      void* user_data) noexcept {
+        static_cast<ResettingEngine*>(user_data)->m_count = 0.0F;
+    }
+
+    /// The engine's own state: the handler runs one inference at a time.
+    float m_count = 0.0F;
+    anira_custom_engine* m_engine = nullptr;
 };
 
 /// The engine (declared first, so the handler goes first) and a handler of `model` over it,
@@ -460,6 +517,32 @@ TEST(AbiJobAdmission, TheFirstJobBehindThePassStartsItsStreamOver) {
                                    nullptr,
                                    &ticket),
               ANIRA_OK);
+    ASSERT_EQ(wait_ended(rig.get(), ticket), ANIRA_TICKET_DONE);
+    for (size_t n = 0; n < out.size(); ++n) {
+        const size_t index = n / static_cast<size_t>(k_hop);  // the window of sample n
+        ASSERT_FLOAT_EQ(out[n], in[n] + static_cast<float>(index)) << "sample " << n;
+    }
+    anira_handler_ticket_close(rig.get(), ticket);
+}
+
+// The pass runs a stateful engine's own state on (an engine that counts its inferences); the
+// first job behind it is the first inference of a new stream, so the engine is reset ahead of it:
+// window k of the job adds k. The pass's inferences carry a stream stamp no job has.
+TEST(AbiJobAdmission, TheFirstJobBehindThePassResetsAStatefulEngine) {
+    const Context context(k_one_each);
+    ModelConfig model = stream_model();
+    model.state(ANIRA_MODEL_STATEFUL);
+    const RigOf<ResettingEngine> rig(context,
+                                     model,
+                                     contract_of(ANIRA_LATE_DROP, std::chrono::seconds(60)));
+    ASSERT_EQ(rig.m_status, ANIRA_OK) << rig.m_handler.m_err.message;
+    ASSERT_GE(rig.m_warm_up_calls, 1) << "the pass counted the engine's state up";
+    constexpr size_t k_windows = 3;
+    AlignedFloats in(k_windows * k_hop);
+    fill_input(in);
+    AlignedFloats out(k_windows * k_hop, -1.0F);
+    const Options options(/*streamed=*/true);
+    const anira_ticket ticket = submit(rig.get(), in.row(), out.row(), -1.0, options.get());
     ASSERT_EQ(wait_ended(rig.get(), ticket), ANIRA_TICKET_DONE);
     for (size_t n = 0; n < out.size(); ++n) {
         const size_t index = n / static_cast<size_t>(k_hop);  // the window of sample n
