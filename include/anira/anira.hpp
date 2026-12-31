@@ -5559,7 +5559,8 @@ public:
         detail::check(anira_inference_thread_start(m_thread, &err), err);
     }
     /// anira_inference_thread_stop: asks the loop to return and joins the thread start() started
-    /// (WebAssembly: waits for its Worker to leave the loop); a run_loop() on a thread of the
+    /// (WebAssembly: waits up to 5 s for its Worker to leave the loop, then terminates it, inside
+    /// the loop if it has not left; has_exited() is true then); a run_loop() on a thread of the
     /// host's is asked to return only (poll has_exited()).
     void stop() noexcept { anira_inference_thread_stop(m_thread); }
     /// anira_inference_thread_execute: one pick from the run list on the caller's thread; whether

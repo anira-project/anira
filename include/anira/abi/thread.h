@@ -166,8 +166,8 @@ ANIRA_API void ANIRA_CALL anira_inference_thread_stop(anira_inference_thread* th
  * atomic, readable from every WebAssembly instance); required before
  * anira_inference_thread_destroy on WebAssembly.
  * @param thread The object.
- * @return Nonzero after the loop returned or its Worker was terminated; 0 before it ran and
- *         while it runs.
+ * @return Nonzero after the loop returned, or after anira_inference_thread_stop terminated its
+ *         Worker inside the loop; 0 before it ran and while it runs.
  * @par Thread contract
  * [thread-safe] ANIRA_NONBLOCKING
  * @since ABI 0.2

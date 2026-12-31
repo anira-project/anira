@@ -5617,8 +5617,8 @@ export class AniraBindings {
    * anira_inference_thread_destroy on WebAssembly.
    *
    * @param thread The object.
-   * @returns Nonzero after the loop returned or its Worker was terminated; 0 before it
-   *   ran and while it runs.
+   * @returns Nonzero after the loop returned, or after anira_inference_thread_stop
+   *   terminated its Worker inside the loop; 0 before it ran and while it runs.
    * Thread: [thread-safe] ANIRA_NONBLOCKING
    */
   anira_inference_thread_has_exited(thread: number): boolean {

@@ -3655,7 +3655,7 @@ headers:
         status: promised
         since: "0.2"
         doc: "Nonzero once a run of the loop returned, or (WebAssembly) once anira_inference_thread_stop terminated its Worker inside the loop (a shared-memory atomic, readable from every WebAssembly instance); required before anira_inference_thread_destroy on WebAssembly."
-        return_doc: "Nonzero after the loop returned or its Worker was terminated; 0 before it ran and while it runs."
+        return_doc: "Nonzero after the loop returned, or after anira_inference_thread_stop terminated its Worker inside the loop; 0 before it ran and while it runs."
       - kind: function
         name: anira_inference_thread_should_exit
         returns: anira_bool

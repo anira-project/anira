@@ -126,7 +126,8 @@ inference that did not complete within 10 s. An Async contract with a deadline w
 threads that take its class of work (:ref:`usage-job-warm-up`): a NORMAL handler's on a thread
 of ``ANIRA_THREAD_NORMAL`` in its loop (or, where none serves NORMAL work alone, on the realtime
 threads); its pass has no time limit and fails only when no thread in its loop would take its
-next inference by its class's route (the threads left their loops, or the route moved). On the
+next inference by the semaphore rule (the threads left their loops, or a thread of
+``ANIRA_THREAD_NORMAL`` alone was made or destroyed meanwhile). On the
 web it also refuses a prepare after an inference Worker failed its boot: the message names the
 worker module, the JavaScript engine whose ``init`` failed and the error, and
 :js:meth:`Context.ready` rejected with it already. Fix the cause (often a model download the
