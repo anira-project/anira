@@ -1576,7 +1576,8 @@ anira_status ANIRA_CALL anira_handler_submit(anira_handler* handler,
         record.m_status.store(ANIRA_TICKET_PENDING, std::memory_order::relaxed);
         record.m_plan_index.store(plan_index, std::memory_order::relaxed);
         record.m_windows_done.store(0, std::memory_order::relaxed);
-        if (!continued) { record.m_input_copies.store(0, std::memory_order::relaxed); }
+        // A continued job's ring copies count as its input copies; its windows add theirs.
+        record.m_input_copies.store(continued ? ring_copies : 0U, std::memory_order::relaxed);
         record.m_output_copies.store(0, std::memory_order::relaxed);
         record.m_submit_ms.store(now, std::memory_order::relaxed);
         record.m_start_ms.store(-1.0, std::memory_order::relaxed);
@@ -1605,7 +1606,6 @@ anira_status ANIRA_CALL anira_handler_submit(anira_handler* handler,
             record.m_error_needed.store(short_destination.m_needed, std::memory_order::relaxed);
         }
         record.m_error.store(static_cast<uint32_t>(failed), std::memory_order::relaxed);
-        if (continued) { record.m_input_copies.store(ring_copies, std::memory_order::relaxed); }
 
         ticket = table.ticket_of_claimed(*claimed);
         table.publish(*claimed);

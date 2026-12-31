@@ -663,8 +663,9 @@ public:
 
     /// The plan slot a queued job counts on (its submit's stamp), read by the control thread that
     /// holds the session's ring (a withdrawal of the jobs of removed plans: the session is off its
-    /// run list, so no thread picks the job meanwhile); null when `slot` holds no queued job of
-    /// `generation` (one a window of which began runs on).
+    /// run list, so no thread picks the job meanwhile, but a window a pick claimed before may
+    /// still begin behind the look); null when `slot` holds no queued job of `generation` (one a
+    /// window of which began runs on).
     SessionElement::PlanSlot* queued_plan(uint32_t slot,
                                           uint32_t generation) const noexcept ANIRA_NONBLOCKING;
 

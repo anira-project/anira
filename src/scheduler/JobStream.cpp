@@ -189,8 +189,9 @@ void JobStream::note_loss(uint32_t epoch, uint32_t end) noexcept ANIRA_NONBLOCKI
 
 bool JobStream::take_loss(uint32_t epoch, uint32_t sequence) noexcept ANIRA_NONBLOCKING {
     // Relaxed throughout: the word publishes itself alone. A stateful session's job reads it
-    // behind the lost job's end (the run list's hold orders the two); in a stateless one the first
-    // window behind the lost job's that runs after the end takes it.
+    // behind the lost job's end (the run list's hold orders the two, and a removal's end its
+    // session's return to its run list); in a stateless one the first window behind the lost
+    // job's that runs after the end takes it.
     uint64_t waiting = m_loss.load(std::memory_order::relaxed);
     while (waiting != 0 && static_cast<uint32_t>(waiting >> 32U) == epoch &&
            at_or_behind(sequence, static_cast<uint32_t>(waiting))) {

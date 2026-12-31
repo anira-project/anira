@@ -121,7 +121,8 @@ public:
     /// windows, up to the stream's window `end` (the index behind its last), is missing, and the
     /// stream goes on (D9). The ender's (JobTable::end_job). One loss waits for its report at a
     /// time: an unreported one of the same stream at or past `end` covers this one, and this one
-    /// replaces any other (an unreported loss of another stream is then not reported).
+    /// replaces any other (an unreported loss of another stream is then not reported, and a job
+    /// between two losses of one stream reports neither).
     void note_loss(uint32_t epoch, uint32_t end) noexcept ANIRA_NONBLOCKING;
     /// Whether the first window of a job of stream `epoch` that starts at the stream's window
     /// `sequence` reports the loss waiting (one taker per loss): a job at or behind the lost one's

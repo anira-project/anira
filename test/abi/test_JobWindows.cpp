@@ -3054,7 +3054,8 @@ TEST(AbiJobStream, AJobInFlightBehindALostOneReportsTheBreakAtItsRun) {
 // Where a loss is reported (D9): a job that completes no window reports nothing and leaves the
 // loss to the stream's next window, whose job reports it; a NEW job between a loss and the next
 // continued job ends the lost stream, and the next one reports nothing; a submit refused behind a
-// loss leaves it to the next job.
+// loss leaves it to the next job; a job that flushes behind a loss reports it, and the stream
+// behind the flush starts clean; a lost job that flushed ended its stream, so nothing reports it.
 TEST(AbiJobStream, ALossWaitsForTheNextWindowOfItsStream) {
     const Context context;
     Rig rig(context, filter_model(16, 4), async_contract(1));
@@ -3075,17 +3076,19 @@ TEST(AbiJobStream, ALossWaitsForTheNextWindowOfItsStream) {
         anira_handler_ticket_close(rig.get(), ticket);
         return info;
     };
-    const auto lose = [&]() {
+    const auto lose = [&](const Continued& options) {
         rig.m_engine.m_open.store(false);
-        const anira_ticket lost =
-            submit(rig.get(), host(in.data(), {1, 24}), host(out.data(), {1, 48}), along.m_options);
+        const anira_ticket lost = submit(rig.get(),
+                                         host(in.data(), {1, 24}),
+                                         host(out.data(), {1, 48}),
+                                         options.m_options);
         EXPECT_EQ(anira_handler_ticket_cancel(rig.get(), lost), ANIRA_OK);
         rig.m_engine.m_open.store(true);
         EXPECT_EQ(wait_ended(rig.get(), lost), ANIRA_TICKET_CANCELLED);
         anira_handler_ticket_close(rig.get(), lost);
     };
     run(24, along);
-    lose();
+    lose(along);
     rig.m_engine.forget_continuity();
     const anira_ticket_info windowless = run(5, along);
     EXPECT_EQ(windowless.discontinuity, 0U);
@@ -3099,7 +3102,7 @@ TEST(AbiJobStream, ALossWaitsForTheNextWindowOfItsStream) {
     EXPECT_EQ(calls.front(), std::make_pair(uint32_t{4}, true)) << "the loss waited for a window";
 
     // A loss, then a NEW job: the next continued job starts a stream behind a clean end.
-    lose();
+    lose(along);
     const Options raw(0, false);
     anira_status status = ANIRA_OK;
     const anira_ticket fresh = submit(rig.get(),
@@ -3116,7 +3119,7 @@ TEST(AbiJobStream, ALossWaitsForTheNextWindowOfItsStream) {
 
     // A loss, then a continued submit refused (longer than the ring takes: 3 hops of 12 at
     // parallel 1): the next job reports it.
-    lose();
+    lose(along);
     Aligned<float> longer(48);
     EXPECT_EQ(submit(rig.get(),
                      host(longer.data(), {1, 48}),
@@ -3126,6 +3129,22 @@ TEST(AbiJobStream, ALossWaitsForTheNextWindowOfItsStream) {
               ANIRA_TICKET_INVALID);
     EXPECT_EQ(status, ANIRA_ERROR_CONFIG);
     EXPECT_EQ(run(24, along).discontinuity, 1U) << "the refused submit left the loss";
+
+    // A loss, then a job that flushes the stream: it is behind the loss and reports it; the next
+    // continued job starts a stream of its own.
+    const Continued flushed(true);
+    lose(along);
+    EXPECT_EQ(run(24, flushed).discontinuity, 1U) << "the flushing job behind the loss";
+    const anira_ticket_info behind_flush = run(24, along);
+    EXPECT_EQ(behind_flush.discontinuity, 0U);
+    EXPECT_EQ(behind_flush.sequence, 0U);
+
+    // A lost job that flushed: its stream ended with it, so the next continued job, which starts
+    // a stream, reports nothing.
+    lose(flushed);
+    const anira_ticket_info behind_lost_flush = run(24, along);
+    EXPECT_EQ(behind_lost_flush.discontinuity, 0U);
+    EXPECT_EQ(behind_lost_flush.sequence, 0U);
 }
 
 // A loss never restarts a stream (D9): a continued job that ends cancelled loses its windows'

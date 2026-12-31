@@ -6140,8 +6140,8 @@ struct Removal {
 //    thread runs no function of the host's, as at a prepare or a destroy, and the call that
 //    cancels them is the host's own; their tickets stay open, ended, for the host to reap. The
 //    other jobs keep their order (Core::withdraw_jobs). So the wait below is for the jobs a
-//    thread took before, one inference each (a Streamed job's windows left to its last), never
-//    for the backlog.
+//    thread took before, each to its end (one inference, or a Streamed job's windows left),
+//    never for the backlog.
 // 5. The wait for the chunks stamped with one of the plans to leave the inference threads
 //    (Core::wait_until_unused, then the run list's grace period, behind which no pick reads a
 //    ring entry that named one of the plans' models). Such chunks are
