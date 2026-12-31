@@ -1206,6 +1206,47 @@ TEST(AbiJobWindows, APrepareBesideARunningWindowEndsTheJob) {
 }
 
 // ============================================================================================
+// The real-time contract
+// ============================================================================================
+
+/// Submits a Streamed job of several windows and reads its info (the done prefix's scan of the
+/// pool), inside a nonblocking scope: under RealtimeSanitizer (the desktop-tests-rtsan leg) an
+/// allocation, a lock or a system call in the window plan, the stretch's checks or the scan aborts
+/// the test (the wake of a sleeping inference thread is exempted for that call alone).
+anira_status submit_windows_and_read(anira_handler* handler,
+                                     const anira_tensor* in,
+                                     const anira_tensor* out,
+                                     const anira_job_options* options,
+                                     anira_ticket* ticket) ANIRA_NONBLOCKING {
+    const anira_status submitted =
+        anira_handler_submit(handler, in, 1, out, 1, options, -1.0, nullptr, ticket);
+    if (submitted != ANIRA_OK) { return submitted; }
+    anira_ticket_info info = ANIRA_TICKET_INFO_INIT;
+    return anira_handler_ticket_info(handler, *ticket, &info);
+}
+
+// A Streamed job's submit (its windows planned, a trim flushed) and its info run inside a
+// nonblocking scope, round after round, while earlier jobs' windows run.
+TEST(AbiJobWindows, SubmitAndTheInfoOfAStreamedJobRunInsideANonblockingScope) {
+    const Context context;
+    const Rig rig(context, filter_model(48, 16), async_contract(2));
+    ASSERT_EQ(rig.m_status, ANIRA_OK) << rig.m_handler.m_err.message;
+    constexpr size_t k_length = 500;
+    Aligned<float> in(k_length);
+    Aligned<float> out(k_length);
+    const anira_tensor input = host(in.data(), {1, k_length});
+    const anira_tensor output = host(out.data(), {1, k_length});
+    const Options flushed(-1, true);
+    for (int round = 0; round < 20; ++round) {
+        anira_ticket ticket = ANIRA_TICKET_INVALID;
+        ASSERT_EQ(submit_windows_and_read(rig.get(), &input, &output, flushed.m_options, &ticket),
+                  ANIRA_OK);
+        ASSERT_EQ(wait_ended(rig.get(), ticket), ANIRA_TICKET_DONE);
+        anira_handler_ticket_close(rig.get(), ticket);
+    }
+}
+
+// ============================================================================================
 // Refusals
 // ============================================================================================
 
