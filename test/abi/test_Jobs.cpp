@@ -46,7 +46,8 @@
 #include <vector>
 
 #if defined(__linux__)
-#include <pthread.h>
+#include <linux/prctl.h>  // PR_GET_NAME
+#include <sys/prctl.h>
 #include <sys/resource.h>
 #include <unistd.h>
 #endif
@@ -4483,7 +4484,8 @@ TEST(AbiAsyncBesideHard, GroupsOutOfOrderLogTheWarningOncePerPair) {
 #endif
 
 /// The pass-through that counts where it ran: on a thread named "anira-normal" or elsewhere (on
-/// Linux, by the thread's name; elsewhere it counts every call elsewhere).
+/// Linux and Android, by the thread's name, read with prctl(PR_GET_NAME): Bionic declares
+/// pthread_getname_np from API 26 only; elsewhere it counts every call elsewhere).
 class WhereEngine : public GateEngine {
 public:
     WhereEngine() { m_flags = ANIRA_ENGINE_FLAG_DYNAMIC_TIME; }
@@ -4491,9 +4493,9 @@ public:
     anira_status run(const anira_engine_ctx& ctx) noexcept override {
         bool on_normal = false;
 #if defined(__linux__)
-        std::array<char, 16> name{};
-        on_normal = pthread_getname_np(pthread_self(), name.data(), name.size()) == 0 &&
-                    std::string_view(name.data()) == "anira-normal";
+        std::array<char, 16> name{};  // PR_GET_NAME writes at most 16 bytes, the NUL included
+        on_normal =
+            prctl(PR_GET_NAME, name.data()) == 0 && std::string_view(name.data()) == "anira-normal";
 #endif
         (on_normal ? m_on_normal : m_elsewhere).fetch_add(1);
         return anira_test::passthrough(ctx);
