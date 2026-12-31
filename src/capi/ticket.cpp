@@ -1316,11 +1316,10 @@ anira_status allocate_tensor(anira_handler* handler,
                           err,
                           ANIRA_ERROR_OUT_OF_MEMORY,
                           "the tensor's bytes do not fit in this address space");
-    // The largest boundary any plan's engine binds a buffer on.
-    size_t alignment = anira::engine::Loaded::k_default_buffer_alignment;
-    for (const std::shared_ptr<anira::SessionElement::PlanSlot>& plan : jobs.m_session->m_plans) {
-        if (plan != nullptr) { alignment = std::max(alignment, plan->m_buffer_alignment); }
-    }
+    // The largest boundary any plan's engine binds a buffer on: the chunks' (fixed at prepare; an
+    // added plan that needs a coarser one is refused), read without the plan list, which a live
+    // add or removal of a variant changes on its control thread.
+    const size_t alignment = jobs.m_session->m_chunk_alignment;
     auto block =
         std::make_unique<anira::ChunkBlock>(anira::host_chunk_storage(), *bytes, alignment);
     *out = anira_tensor{};

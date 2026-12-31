@@ -11,6 +11,7 @@
 #include <anira/abi/enums.h>
 #include <anira/abi/export.h>
 #include <anira/abi/handler.h>
+#include <anira/abi/lifecycle.h>
 #include <anira/abi/status.h>
 #include <anira/abi/tensor.h>
 #include <gtest/gtest.h>
@@ -60,6 +61,10 @@ struct FactorEngine {
     std::atomic<int> m_at_gate{0};
     /// The calls per factor, for the factors below the array's size.
     std::array<std::atomic<int>, 128> m_calls_of{};
+    /// The prepares of a plan's handle, and those of a live build (ANIRA_PREPARE_LIVE: an
+    /// anira_handler_add_variant beside the playing handler).
+    std::atomic<int> m_prepares{0};
+    std::atomic<int> m_live_prepares{0};
 
     /// The calls of `factor`'s plans so far.
     int calls_of(int factor) const { return m_calls_of.at(static_cast<size_t>(factor)).load(); }
@@ -109,6 +114,18 @@ inline anira_status ANIRA_CALL factor_process(const anira_engine_ctx* ctx,
     return ANIRA_OK;
 }
 
+/// The engine's prepare: counts itself; nothing to prepare.
+inline anira_status ANIRA_CALL factor_prepare(const anira_prepare_info* info,
+                                              void* /*loaded*/,
+                                              void* user_data,
+                                              void** out_prepared) {
+    FactorEngine& engine = *static_cast<FactorEngine*>(user_data);
+    engine.m_prepares.fetch_add(1);
+    if ((info->flags & ANIRA_PREPARE_LIVE) != 0U) { engine.m_live_prepares.fetch_add(1); }
+    *out_prepared = nullptr;
+    return ANIRA_OK;
+}
+
 /// The engine's edge statement: the provider rule's on the CPU path (zero-copy), a device of its
 /// own memory on k_npu (where no probe established which), so that every plan has a known edge
 /// and an edge cost can keep them all.
@@ -132,6 +149,7 @@ inline anira_custom_engine* make_factor_engine(FactorEngine& engine,
     desc.load = factor_load;
     desc.unload = factor_unload;
     desc.process = factor_process;
+    desc.prepare = factor_prepare;
     desc.edge = factor_edge;
     desc.providers = providers.empty() ? nullptr : providers.data();
     desc.num_providers = static_cast<uint32_t>(providers.size());

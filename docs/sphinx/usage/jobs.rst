@@ -249,11 +249,21 @@ of its own, so its submitters reach the C entry one at a time.)
 
 .. _usage-job-variants:
 
-Removing a variant with jobs in flight
---------------------------------------
+Adding and removing variants with jobs in flight
+------------------------------------------------
 
-``remove_variant`` (:ref:`usage-variant-set`) takes a variant out of a prepared Async handler
-while its jobs run, and never waits for a backlog of them:
+``add_variant`` and ``remove_variant`` (:ref:`usage-variant-set`) change the variants of a
+prepared Async handler while its jobs run.
+
+**Adding** builds the new plans as the prepare built the handler's: the models load as the
+handler's own loads, each plan's binding of the jobs' slots is decided and checked, the registered
+engines' prepares see ``ANIRA_PREPARE_LIVE``, and the plans join the table behind the others. The
+jobs in flight run on and are not waited for. No warm-up pass runs in this pre-release (an Async
+prepare runs none either): the new rows say ``ANIRA_RT_UNMEASURED``. From the call's return a job
+whose options choose the new variant (:ref:`usage-job-plan`) runs on it; a job without a choice
+keeps running the selected plan.
+
+**Removing** takes a variant out and never waits for a backlog of its jobs:
 
 - Every **queued** job of the variant ends ``ANIRA_TICKET_CANCELLED`` with
   ``ANIRA_ERROR_NOT_FOUND`` (``ticket.error()``: the variant was removed) and leaves the run list

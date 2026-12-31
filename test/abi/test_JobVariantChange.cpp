@@ -425,3 +425,128 @@ TEST(AbiJobVariantChange, SubmittersBesideARemovalLeaveNoJobBehind) {
     RecordProperty("ran_removed", ran_removed.load());
     RecordProperty("cancelled_removed", cancelled_removed.load());
 }
+
+// ============================================================================================
+// Adding
+// ============================================================================================
+
+// A variant added beside a running job and a backlog: the call returns while the job still runs
+// (nothing of the playing session is waited for), the new plan's row is READY on worker execution
+// with the handler's parallel and no measurement, a registered engine's prepare sees
+// ANIRA_PREPARE_LIVE, and a job that chooses the new variant runs on it behind the backlog, which
+// runs as before. The selection does not move. The added variant is removed again with a job of it
+// queued, which ends CANCELLED with ANIRA_ERROR_NOT_FOUND.
+TEST(AbiJobVariantChange, AVariantAddedBesideJobsInFlightRunsTheJobsThatChooseIt) {
+    constexpr int k_backlog = 5;
+    Rig rig(/*parallel=*/1, /*max_tickets=*/16);
+    ASSERT_EQ(rig.m_status, ANIRA_OK) << rig.m_message;
+    const int prepares = rig.m_engine.m_prepares.load();
+    EXPECT_EQ(rig.m_engine.m_live_prepares.load(), 0);
+    const Options selected;
+    rig.m_engine.m_gate_open.store(false);
+    rig.m_engine.m_gated_factor.store(2);
+    Job running;
+    ASSERT_EQ(submit(rig.h(), running, selected), ANIRA_OK);
+    ASSERT_TRUE(eventually([&] { return rig.m_engine.m_at_gate.load() == 1; }));
+    std::vector<std::unique_ptr<Job>> backlog;
+    for (int i = 0; i < k_backlog; ++i) {
+        backlog.push_back(std::make_unique<Job>());
+        ASSERT_EQ(submit(rig.h(), *backlog.back(), selected), ANIRA_OK);
+    }
+
+    const anira::ModelConfig added = factor_model("5");
+    uint32_t variant = 0;
+    anira_error err = ANIRA_ERROR_INIT;
+    ASSERT_EQ(anira_handler_add_variant(rig.h(), added.native(), &variant, &err), ANIRA_OK)
+        << err.message;
+    EXPECT_EQ(variant, 2U);
+    EXPECT_EQ(anira_handler_ticket_status(rig.h(), running.m_ticket), ANIRA_TICKET_PENDING)
+        << "the add waited for nothing of the playing session";
+    EXPECT_EQ(rig.m_engine.m_prepares.load(), prepares + 1);
+    EXPECT_EQ(rig.m_engine.m_live_prepares.load(), 1);
+    EXPECT_EQ(anira_handler_get_plan(rig.h()), 0U) << "the selection does not move";
+    const anira_plan_report* report = anira_handler_plan_report(rig.h());
+    uint32_t count = anira_plan_report_num_plans(report);
+    ASSERT_EQ(count, 3U);
+    std::vector<anira_plan_info> rows(count);
+    ASSERT_EQ(anira_plan_report_plans(report, sizeof(anira_plan_info), &count, rows.data()),
+              ANIRA_OK);
+    const anira_plan_info& row = rows[2];
+    EXPECT_EQ(row.variant, 2U);
+    EXPECT_EQ(row.state, static_cast<uint32_t>(ANIRA_PLAN_READY));
+    EXPECT_EQ(row.execution, static_cast<uint32_t>(ANIRA_EXECUTION_WORKER));
+    EXPECT_EQ(row.rt_parallel, 1U);
+    EXPECT_EQ(row.rt_verdict, static_cast<uint32_t>(ANIRA_RT_UNMEASURED));
+    EXPECT_EQ(row.pickup_margin_ms, rows[0].pickup_margin_ms);
+
+    const Options chosen(2U);
+    Job on_added;
+    ASSERT_EQ(submit(rig.h(), on_added, chosen), ANIRA_OK);
+    Job removed_later;
+    ASSERT_EQ(submit(rig.h(), removed_later, chosen), ANIRA_OK);
+    rig.m_engine.m_gate_open.store(true);
+    EXPECT_EQ(wait_ended(rig.h(), running.m_ticket), ANIRA_TICKET_DONE);
+    for (const std::unique_ptr<Job>& job : backlog) {
+        EXPECT_EQ(wait_ended(rig.h(), job->m_ticket), ANIRA_TICKET_DONE);
+        EXPECT_EQ(job->factor(), 2.0F);
+    }
+    EXPECT_EQ(wait_ended(rig.h(), on_added.m_ticket), ANIRA_TICKET_DONE);
+    EXPECT_EQ(on_added.factor(), 5.0F) << "the job ran on the added variant";
+    anira_ticket_info info = ANIRA_TICKET_INFO_INIT;
+    ASSERT_EQ(anira_handler_ticket_info(rig.h(), on_added.m_ticket, &info), ANIRA_OK);
+    EXPECT_EQ(info.plan, 2U);
+    EXPECT_EQ(wait_ended(rig.h(), removed_later.m_ticket), ANIRA_TICKET_DONE);
+
+    // Removed again with a job of it held at the gate and one queued behind it.
+    rig.m_engine.m_gate_open.store(false);
+    rig.m_engine.m_at_gate.store(0);
+    rig.m_engine.m_gated_factor.store(5);
+    Job held;
+    ASSERT_EQ(submit(rig.h(), held, chosen), ANIRA_OK);
+    ASSERT_TRUE(eventually([&] { return rig.m_engine.m_at_gate.load() == 1; }));
+    Job queued;
+    ASSERT_EQ(submit(rig.h(), queued, chosen), ANIRA_OK);
+    std::thread remover([&] {
+        anira_error removal = ANIRA_ERROR_INIT;
+        EXPECT_EQ(anira_handler_remove_variant(rig.h(), variant, &removal), ANIRA_OK)
+            << removal.message;
+    });
+    EXPECT_TRUE(eventually([&] {
+        return anira_handler_ticket_status(rig.h(), queued.m_ticket) == ANIRA_TICKET_CANCELLED;
+    }));
+    rig.m_engine.m_gate_open.store(true);
+    remover.join();
+    EXPECT_EQ(wait_ended(rig.h(), held.m_ticket), ANIRA_TICKET_DONE);
+    EXPECT_EQ(error_of(rig.h(), queued.m_ticket).status, ANIRA_ERROR_NOT_FOUND);
+    Job refused;
+    EXPECT_EQ(submit(rig.h(), refused, chosen), ANIRA_ERROR_NOT_FOUND);
+}
+
+// An add that is refused (a model of another form) leaves the handler as it was: the plans, the
+// report and the jobs in flight, which run on.
+TEST(AbiJobVariantChange, ARefusedAddLeavesTheHandlerAndItsJobsAsTheyWere) {
+    Rig rig(/*parallel=*/1, /*max_tickets=*/8);
+    ASSERT_EQ(rig.m_status, ANIRA_OK) << rig.m_message;
+    const anira_plan_report* before = anira_handler_plan_report(rig.h());
+    const Options selected;
+    Job job;
+    ASSERT_EQ(submit(rig.h(), job, selected), ANIRA_OK);
+    anira::ModelConfig other;
+    other.add_model_path(k_engine, "7");
+    other.input(anira_test::job_factors::buffer_tensor("in", true));
+    other.output(anira_test::job_factors::buffer_tensor("out", false));
+    other.output(anira_test::job_factors::buffer_tensor("extra", false));
+    uint32_t variant = 99;
+    anira_error err = ANIRA_ERROR_INIT;
+    EXPECT_EQ(anira_handler_add_variant(rig.h(), other.native(), &variant, &err),
+              ANIRA_ERROR_CONFIG);
+    EXPECT_EQ(variant, 99U) << "not written on a failure";
+    EXPECT_EQ(anira_handler_plan_report(rig.h()), before);
+    EXPECT_EQ(anira_plan_report_num_plans(before), 2U);
+    EXPECT_EQ(wait_ended(rig.h(), job.m_ticket), ANIRA_TICKET_DONE);
+    EXPECT_EQ(job.factor(), 2.0F);
+    const anira::ModelConfig next = factor_model("5");
+    EXPECT_EQ(anira_handler_add_variant(rig.h(), next.native(), &variant, &err), ANIRA_OK)
+        << err.message;
+    EXPECT_EQ(variant, 2U) << "the refused variant took no index";
+}

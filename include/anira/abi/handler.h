@@ -1526,18 +1526,31 @@ ANIRA_API anira_status ANIRA_CALL anira_handler_set_backend(anira_handler* handl
  * per chunk memory); no built-in engine promises real-time safety, so that runs outside
  * RealtimeSanitizer's scope. A plan whose engine binds a chunk's buffers on a coarser
  * boundary than the chunks of the playing stream start on is refused (ANIRA_ERROR_CONFIG
- * naming both figures): only a prepare builds the chunks. On a failure nothing is
- * published and everything the call built is released: the report, the plan count, the
- * latency, the entry count and anira_handler_rt_error are as before the call. So it is
- * when the call runs out of memory (ANIRA_ERROR_OUT_OF_MEMORY): everything it allocates,
- * the tables it publishes included, exists before the first new plan is visible, and
- * nothing behind that can fail. The callbacks of the call (an engine's init, load,
- * prepare, unprepare and unload) run on the calling thread beside the playing stream:
- * from inside one, every control entry of the handler is refused with
- * ANIRA_ERROR_INVALID_STATE; the getters answer and the two Static entries work. Beside
- * a worker stream the load and the warm-up share the inference threads and the core with
- * the playing stream, so misses during the call are possible. A model of another form is
- * another handler.
+ * naming both figures): only a prepare builds the chunks. On a handler prepared under an
+ * Async contract (anira/abi/ticket.h) the call builds the new plans as that prepare
+ * builds the handler's, beside the jobs in flight, which it does not wait for and which
+ * run on: the models load as the handler's own loads (an Async handler's, sized for its
+ * instances), a plan above the contract's edge cost is dropped, each plan's binding of
+ * the jobs' slots is decided and checked as at prepare (under an unbounded effective
+ * window a slot the plan would stage, ANIRA_ERROR_CONFIG; a flexible Buffer window on an
+ * engine without per-call lengths, ANIRA_ERROR_NOT_SUPPORTED), a plan whose engine binds
+ * on a coarser boundary than the handler's chunks is refused as above, and the
+ * registered engines' prepares receive ANIRA_PREPARE_LIVE. No warm-up pass runs in this
+ * pre-release, as at an Async prepare: each new row says ANIRA_RT_UNMEASURED, with the
+ * handler's parallel (rt_parallel) on ANIRA_EXECUTION_WORKER. A job whose options choose
+ * the new variant (anira_ext_job_variant, anira_ext_job_backend) may be submitted from
+ * the call's return; a job without a choice keeps running the selected plan. On a
+ * failure nothing is published and everything the call built is released: the report,
+ * the plan count, the latency, the entry count and anira_handler_rt_error are as before
+ * the call. So it is when the call runs out of memory (ANIRA_ERROR_OUT_OF_MEMORY):
+ * everything it allocates, the tables it publishes included, exists before the first new
+ * plan is visible, and nothing behind that can fail. The callbacks of the call (an
+ * engine's init, load, prepare, unprepare and unload) run on the calling thread beside
+ * the playing stream: from inside one, every control entry of the handler is refused
+ * with ANIRA_ERROR_INVALID_STATE; the getters answer and the two Static entries work.
+ * Beside a worker stream the load and the warm-up share the inference threads and the
+ * core with the playing stream, so misses during the call are possible. A model of
+ * another form is another handler.
  * @param handler The handler; prepared or not.
  * @param model The variant: a model of the form the handler's variants have
  *        (anira_pipeline_add_inference). Copied; the handle may be destroyed when the
