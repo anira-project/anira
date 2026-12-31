@@ -121,6 +121,40 @@ struct RunLists {
     void post_for_job(const SessionElement& session) noexcept ANIRA_NONBLOCKING;
 
     /**
+     * @brief Takes the queued jobs `withdrawn` names off an Async session's ring, the others kept
+     * in submit order, and posts the unit of the session's return (a removal of a variant with
+     * jobs in flight: Core::withdraw_jobs, #359); how many it took off
+     *
+     * The session is set aside (RunList::Aside: off its list behind the grace period), its ring
+     * withdrawn (Actor::withdraw, where `withdrawn` ends each job it takes off), the session put
+     * back in its entry, then one unit on its route with the wake of one thread asleep there
+     * (post_for_job). Nothing a pick takes is in a withdrawn job's hand (no chunk of the pool, no
+     * hold, no place of the reserve, no instance: it never left the ring), so nothing goes back;
+     * the unit stands for what the looks missed while the session was aside: a job a pick's unit
+     * was posted for, which its scan did not see, and the chunk of the pool, the place or the
+     * instance that a job's taker gave back while its look read the session away. One unit
+     * restarts the chain (RunList.h): its taker owes one behind its pop for a next job that may
+     * start, and a job's taker looks behind its release. A spurious unit at worst. Control thread,
+     * never inside a pick; blocks for one pick at most (the grace period) and for a producer
+     * between its claim and its publication. No allocation. The caller wakes a parked Worker
+     * (InferenceThread::notify_work).
+     */
+    uint32_t withdraw_jobs(SessionElement& session,
+                           Actor::Withdrawn withdrawn,
+                           void* context) noexcept;
+
+    /**
+     * @brief A test seam of withdraw_jobs(): `seam(context, session)` is called while the session
+     * is set aside, ahead of the ring's withdrawal; nullptr removes it
+     *
+     * The search of the units (test/scheduler/test_UnitProtocol.cpp) runs other threads' steps
+     * there: a job's end whose look reads the session away, a submit, a pick. Only a build with
+     * tests (ANIRA_TEST_SEAMS) calls it. Set and removed while no thread withdraws.
+     */
+    static void set_withdraw_seam(void (*seam)(void* context, const SessionElement& session),
+                                  void* context) noexcept;
+
+    /**
      * @brief The look behind a Hard chunk's push or a hybrid offer's (Core::push_chunk,
      * Core::push_offers), and its unit: one on the REALTIME semaphore, added without a wake, when
      * the chunk may start now; whether it added one

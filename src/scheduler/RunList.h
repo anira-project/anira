@@ -83,7 +83,15 @@
  *   released or re-prepared with a smaller share, a thread that serves REALTIME work counted in),
  *   and on the new route of NORMAL units for each thread that may sleep there when a thread
  *   object's count in (a host's at its making, a group's at its start) or out (at its
- *   destruction) moves it.
+ *   destruction) moves it;
+ * - by the control thread, one, behind an Async session it set aside (Aside) to take the queued
+ *   jobs of a removed variant off its ring (RunLists::withdraw_jobs, #359): while the session was
+ *   away a pick may have taken the unit of one of its jobs and not seen it, and a job's taker may
+ *   have given back a chunk of its pool, a place or an instance and looked at a list without it.
+ *   A withdrawn job never left the ring, so it holds nothing a pick takes and gives nothing
+ *   back, as a job a quiesce ends (Core::quiesce_session). One unit restarts the chain (below):
+ *   its taker owes a unit behind its pop for a next job that may start, and each job's taker
+ *   looks behind its release.
  * A look posts one unit even when it finds two chunks (the one its release made startable and
  * the one whose unit its pick consumed): the thread that takes it looks behind its own chunk in
  * turn, so the chain reaches every chunk. A thread inside its loop takes the unit itself at its
@@ -270,6 +278,35 @@ public:
     /// pick; allocates nothing): what a ring entry referred to (a plan slot's model) is no longer
     /// read behind it.
     void synchronize() noexcept;
+
+    /**
+     * @brief A session set aside: off the list for a control step on its ring, and back in the
+     * same entry when the object goes
+     *
+     * The constructor clears the session's entry and waits for the grace period, as remove()
+     * does, but keeps the entry for the session: from there on no pick reads the session's ring,
+     * until the destructor names the session in its entry again (sequentially consistent), which
+     * allocates nothing and cannot fail. Control thread, under the list's own mutex for each of
+     * the two steps, never inside a pick; blocks for as long as one pick takes. A session not on
+     * the list is set aside as nothing. What the threads' looks miss meanwhile (a pick that took a
+     * unit and did not see the session, a look behind a chunk that read the session away) is the
+     * caller's to post for behind it (RunLists::withdraw_jobs).
+     */
+    class Aside {
+    public:
+        Aside(RunList& list, SessionElement& session) noexcept;
+        ~Aside();
+        Aside(const Aside&) = delete;
+        Aside& operator=(const Aside&) = delete;
+        Aside(Aside&&) = delete;
+        Aside& operator=(Aside&&) = delete;
+
+    private:
+        RunList& m_list;
+        SessionElement& m_session;
+        /// The session's entry, cleared; null for a session not on the list.
+        std::atomic<SessionElement*>* m_entry = nullptr;
+    };
 
     /**
      * @brief A reader slot of the table, for one reader (an inference thread object) at a time

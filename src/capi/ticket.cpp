@@ -2,9 +2,12 @@
 // accessors, cancel, close, the job counts and anira's own tensors.
 #include "ticket.h"
 
+#include <anira/abi/config.h>
+#include <anira/abi/context.h>
 #include <anira/abi/core.h>
 #include <anira/abi/enums.h>
 #include <anira/abi/export.h>
+#include <anira/abi/handler.h>
 #include <anira/abi/status.h>
 #include <anira/abi/tensor.h>
 #include <anira/abi/ticket.h>
@@ -34,7 +37,10 @@
 #include "../utils/Logger.h"
 #include "capi_internal.h"
 #include "entry.h"
+#include "ext_registry.h"
 #include "handler.h"
+#include "handles.h"
+#include "selection.h"
 #include "validate.h"
 #include "wait_timeout.h"
 
@@ -916,23 +922,112 @@ anira_status bind_side(anira_handler& handler,
     return ANIRA_OK;
 }
 
-// The plan a submit stamps its job with, out of the table its lease holds: the selected one, or
-// the first the table has when that one is gone (no ticket of an Async handler outlives its
-// plans in this pre-release: a variant changes while the handler is unprepared alone).
-anira::SessionElement::PlanSlot* job_plan(const anira_handler& handler,
-                                          const anira::SessionElement::PlanTable& table,
-                                          uint32_t& plan) noexcept ANIRA_NONBLOCKING {
-    plan = handler.m_selected_plan.load(std::memory_order_relaxed);
+// ==== the job's plan ==========================================================================
+
+// What a job's options choose of its plan (D13): its variant (the extension "job_variant") and
+// its backend ("job_backend"), each read from the record the options borrow or from the payload
+// their JSON twin parsed, the same reader for both; whether they carry an extension that nothing
+// consumes (any other kind, or another version of these two); and ANIRA_ERROR_INVALID_ARGUMENT
+// with what is wrong for a record of the two that cannot be read.
+struct JobChoice {
+    std::optional<uint32_t> m_variant;
+    std::optional<anira_backend_id> m_backend;
+    bool m_unconsumed = false;
+    anira_status m_status = ANIRA_OK;
+    const char* m_why = nullptr;
+
+    bool chooses() const noexcept { return m_variant.has_value() || m_backend.has_value(); }
+};
+
+// One extension record of a job's options, into the choice.
+void read_choice(JobChoice& choice, const anira_ext_header& header) noexcept ANIRA_NONBLOCKING {
+    if (anira::capi::is_job_kind(header, anira::capi::k_job_variant)) {
+        choice.m_variant = anira::capi::job_variant_of(header);
+        if (!choice.m_variant.has_value()) {
+            choice.m_status = ANIRA_ERROR_INVALID_ARGUMENT;
+            choice.m_why = "the job's job_variant record ends before its variant";
+        }
+    } else if (anira::capi::is_job_kind(header, anira::capi::k_job_backend)) {
+        choice.m_backend = anira::capi::job_backend_of(header);
+        if (!choice.m_backend.has_value()) {
+            choice.m_status = ANIRA_ERROR_INVALID_ARGUMENT;
+            choice.m_why =
+                "the job's job_backend record ends before the backend's engine and provider, or "
+                "the backend breaks the pair rule";
+        }
+    } else {
+        choice.m_unconsumed = true;
+    }
+}
+
+JobChoice job_choice(const anira_job_options* options) noexcept ANIRA_NONBLOCKING {
+    JobChoice choice;
+    if (options == nullptr) { return choice; }
+    for (const anira::capi::BorrowedExt& borrowed : options->m_borrowed_ext) {
+        read_choice(choice, *borrowed.m_header);
+    }
+    for (const anira::capi::ExtSlot& slot : options->m_json_ext.slots()) {
+        // A known kind's payload starts with its record's header; an unknown kind has none.
+        if (!slot.known()) {
+            choice.m_unconsumed = true;
+            continue;
+        }
+        read_choice(choice, *static_cast<const anira_ext_header*>(slot.payload()));
+    }
+    return choice;
+}
+
+// A refusal of submit that names no slot: recorded and logged as refuse() does.
+anira_status refuse_job(anira_handler& handler,
+                        anira_status status,
+                        const char* why) noexcept ANIRA_NONBLOCKING {
+    if (!handler.m_rt.record(status)) { return status; }
+    ANIRA_LOG_RT_VIOLATION(anira::log_group::k_capi, "anira_handler_submit: %s; no ticket", why);
+    return status;
+}
+
+// A plan of the table a submit's lease holds: its dense index and its slot.
+struct JobPlan {
+    uint32_t m_index = 0;
+    anira::SessionElement::PlanSlot* m_slot = nullptr;
+};
+
+// The plan selected now, or the first the table has when that one is gone (a selection that
+// raced a removal of its variant, which moves it to the first ready plan behind its table:
+// finish_removal in control.cpp).
+std::optional<JobPlan> selected_plan(const anira_handler& handler,
+                                     const anira::SessionElement::PlanTable& table) noexcept
+    ANIRA_NONBLOCKING {
+    const uint32_t plan = handler.m_selected_plan.load(std::memory_order_relaxed);
     if (plan < table.m_slots.size() && table.m_slots[plan] != nullptr) {
-        return table.m_slots[plan];
+        return JobPlan{.m_index = plan, .m_slot = table.m_slots[plan]};
     }
     for (uint32_t first = 0; first < table.m_slots.size(); ++first) {
         if (table.m_slots[first] != nullptr) {
-            plan = first;
-            return table.m_slots[first];
+            return JobPlan{.m_index = first, .m_slot = table.m_slots[first]};
         }
     }
-    return nullptr;
+    return std::nullopt;
+}
+
+// The plan a submit stamps its job with: the selected one (selected_plan()), or, for a job whose
+// options choose a variant or a backend, the plan the choice resolves to from the selected one,
+// moving the axes it names and keeping the others, by the resolver of anira_handler_set_variant
+// and anira_handler_set_backend (selection.h), over the table the lease holds. The selection does
+// not move. Nothing when no plan has the pair, ANIRA_VARIANT_ANY included (it names no variant).
+std::optional<JobPlan> job_plan(const anira_handler& handler,
+                                const anira::SessionElement::PlanTable& table,
+                                const JobChoice& choice) noexcept ANIRA_NONBLOCKING {
+    const std::optional<JobPlan> selected = selected_plan(handler, table);
+    if (!selected.has_value() || !choice.chooses()) { return selected; }
+    if (choice.m_variant == ANIRA_VARIANT_ANY) { return std::nullopt; }
+    const anira_plan_query query =
+        anira::capi::moved_query(anira::capi::plan_row(selected->m_slot),
+                                 choice.m_variant.has_value() ? &*choice.m_variant : nullptr,
+                                 choice.m_backend.has_value() ? &*choice.m_backend : nullptr);
+    uint32_t plan = 0;
+    if (!anira::capi::resolve_plan(table.m_slots, query, plan)) { return std::nullopt; }
+    return JobPlan{.m_index = plan, .m_slot = table.m_slots[plan]};
 }
 
 // ==== the accessors ===========================================================================
@@ -1078,20 +1173,28 @@ anira_status ANIRA_CALL anira_handler_submit(anira_handler* handler,
             return refuse(*handler, status, form.m_anchor_is_input, anchor_slot, why);
         }
     }
-    const bool unconsumed =
-        options != nullptr && (!options->m_borrowed_ext.empty() || !options->m_json_ext.empty());
+    // What the options choose of the job's plan (D13), and whether they carry an extension that
+    // nothing consumes: the two kinds the plan is resolved from are consumed here.
+    const JobChoice choice = job_choice(options);
+    if (choice.m_status != ANIRA_OK) { return refuse_job(*handler, choice.m_status, choice.m_why); }
 
-    // Under a read lease on the plan table: the plan, a ticket and the record. The publication
-    // and the push come behind the lease: the job's count on its plan slot keeps the slot.
+    // Under a read lease on the plan table: the plan, a ticket, the record, its publication and
+    // its push. A removal of a variant waits for the leases (SessionElement::synchronize_plans)
+    // and then finds every job stamped with one of its plans on the ring. The unit comes behind
+    // the lease.
     anira_status result = ANIRA_OK;
     std::optional<uint32_t> claimed;
+    anira_ticket ticket = ANIRA_TICKET_INVALID;
     const bool leased = table.with_plans([&](const anira::SessionElement::PlanTable& plans) {
-        uint32_t plan_index = 0;
-        anira::SessionElement::PlanSlot* plan = job_plan(*handler, plans, plan_index);
-        if (plan == nullptr) {
-            result = ANIRA_ERROR_INTERNAL;
+        const std::optional<JobPlan> job = job_plan(*handler, plans, choice);
+        if (!job.has_value()) {
+            // No plan has the pair the job chose (a table without a plan never reaches a
+            // submit: a prepared session has one at least).
+            result = choice.chooses() ? ANIRA_ERROR_NOT_FOUND : ANIRA_ERROR_INTERNAL;
             return;
         }
+        const uint32_t plan_index = job->m_index;
+        anira::SessionElement::PlanSlot* plan = job->m_slot;
         claimed = table.claim();
         if (!claimed.has_value()) {
             table.refuse();
@@ -1151,41 +1254,52 @@ anira_status ANIRA_CALL anira_handler_submit(anira_handler* handler,
         record.m_deadline_ms.store(deadline, std::memory_order::relaxed);
         // The plan's figure, what admission projects the job's end by (D17; none without one).
         record.m_figure_ms.store(plan->m_figure_ms, std::memory_order::relaxed);
-        // Consumed-or-fail: nothing consumes a job's extension in this pre-release, and the check
-        // fails the job, never the handler. It ends FAILED at its start (JobTable::run), on the
-        // thread that ends jobs, never inside this call.
+        // Consumed-or-fail: an extension of the job's that nothing consumes (the submit consumes
+        // job_variant and job_backend alone) fails the job, never the handler. It ends FAILED at
+        // its start (JobTable::run), on the thread that ends jobs, never inside this call.
+        const bool unconsumed = choice.m_unconsumed;
         record.m_error_status.store(unconsumed ? ANIRA_ERROR_EXTENSION_UNCONSUMED : ANIRA_OK,
                                     std::memory_order::relaxed);
         record.m_error.store(
             static_cast<uint32_t>(unconsumed ? JobError::ExtensionUnconsumed : JobError::None),
             std::memory_order::relaxed);
+
+        ticket = table.ticket_of_claimed(*claimed);
+        table.publish(*claimed);
+        // A job of several windows stays at its ring's head until a pick claims its last one.
+        const uint32_t several = form.m_streamed && windows.m_windows > 1
+                                     ? anira::scheduler::ChunkRef::k_several_windows
+                                     : 0U;
+        const anira::scheduler::ChunkRef ref{.m_entry = *claimed,
+                                             .m_offer = anira::scheduler::ChunkRef::k_job |
+                                                        several | JobTable::generation_of(ticket),
+                                             .m_model = record.m_model,
+                                             .m_deadline_ns = order_ns};
+        if (!anira::Core::push_job(session, ref)) {
+            // The ring's position is held back by a pop preempted between its two steps (its
+            // size is twice the table's, so this is rare): back-pressure, as a full table is.
+            table.unpublish(*claimed);
+            claimed.reset();
+            result = ANIRA_ERROR_CAPACITY;
+        }
     });
     if (!leased) {
         // Every reader slot of the plan table is held by a submit at once: call again.
         table.refuse();
         return ANIRA_ERROR_CAPACITY;
     }
+    if (result == ANIRA_ERROR_NOT_FOUND) {
+        // The one refusal of a job's extension at submit: the pair it names has no plan, so no
+        // job could run it (a job whose extension nothing consumes fails at its start instead).
+        return refuse_job(*handler,
+                          result,
+                          "the variant or backend the job's options choose (job_variant, "
+                          "job_backend) has no plan");
+    }
     if (result != ANIRA_OK) { return result; }
     if (!claimed.has_value()) { return ANIRA_ERROR_INTERNAL; }  // a lease that claimed nothing
-
-    const uint32_t slot = *claimed;
-    const anira_ticket ticket = table.ticket_of_claimed(slot);
-    table.publish(slot);
-    // A job of several windows stays at its ring's head until a pick claims its last one.
-    const uint32_t several = form.m_streamed && windows.m_windows > 1
-                                 ? anira::scheduler::ChunkRef::k_several_windows
-                                 : 0U;
-    const anira::scheduler::ChunkRef ref{
-        .m_entry = slot,
-        .m_offer = anira::scheduler::ChunkRef::k_job | several | JobTable::generation_of(ticket),
-        .m_model = table.record(slot).m_model,
-        .m_deadline_ns = order_ns};
-    if (!anira::Core::push_job(session, ref)) {
-        // The ring's position is held back by a pop preempted between its two steps (its size is
-        // twice the table's, so this is rare): back-pressure, as a full table is.
-        table.unpublish(slot);
-        return ANIRA_ERROR_CAPACITY;
-    }
+    // The job's unit, behind its push (RunLists::post_for_job).
+    anira::Core::post_job(session);
     *out = ticket;
     return ANIRA_OK;
 }
@@ -1312,6 +1426,15 @@ anira_status ANIRA_CALL anira_handler_ticket_error(const anira_handler* handler,
                               "cancelled: the handler was prepared again or destroyed before "
                               "all the job's windows ran");
                 break;
+            case JobError::Removed:
+                std::snprintf(message.data(),
+                              message.size(),
+                              "cancelled: the variant of the job's plan %u was removed "
+                              "(anira_handler_remove_variant) before all the job's windows ran; "
+                              "only the job's done prefix (anira_ticket_info.chunks_in_order) "
+                              "is final",
+                              plan);
+                break;
             case JobError::Deadline: {
                 // How far past the deadline the boundary came (rounded up: never "0.000 ms past")
                 // and the deadline, in whole microseconds printed as milliseconds by integer
@@ -1366,8 +1489,8 @@ anira_status ANIRA_CALL anira_handler_ticket_error(const anira_handler* handler,
             case JobError::Phase:
                 std::snprintf(message.data(),
                               message.size(),
-                              "%s of plan %u returned %d (%s); the job's outputs are not "
-                              "written past its done prefix (anira_ticket_info.chunks_in_order)",
+                              "%s of plan %u returned %d (%s); only the job's done prefix "
+                              "(anira_ticket_info.chunks_in_order) is final",
                               failed_phase(phase),
                               plan,
                               static_cast<int>(status),
@@ -1388,8 +1511,9 @@ anira_status ANIRA_CALL anira_handler_ticket_error(const anira_handler* handler,
             case JobError::ExtensionUnconsumed:
                 std::snprintf(message.data(),
                               message.size(),
-                              "the job's options carry an extension that nothing consumes (no "
-                              "job extension is consumed in this pre-release)");
+                              "the job's options carry an extension that nothing consumes (a "
+                              "job takes job_variant and job_backend, version 1, alone in this "
+                              "pre-release)");
                 break;
             case JobError::NoPlan:
                 std::snprintf(message.data(),
@@ -1401,8 +1525,8 @@ anira_status ANIRA_CALL anira_handler_ticket_error(const anira_handler* handler,
                 std::snprintf(message.data(),
                               message.size(),
                               "a window of the job did not fit its chunk's storage, so plan %u "
-                              "ran none of its phases (anira's own bug); the job's outputs are not "
-                              "written past its done prefix",
+                              "ran none of its phases (anira's own bug); only the job's done "
+                              "prefix is final",
                               plan);
                 break;
         }
@@ -1563,7 +1687,7 @@ namespace {
 // anira_handler_allocate_input and _output: a tensor of anira's for one slot (see the
 // registry's doc). The shape is the spec's, or the caller's where a Time axis the job sets (any
 // extent up to its effective maximum) or a data-dependent axis (its capacity) is free; zeroed
-// aligned host memory, packed, on the handler's largest buffer alignment.
+// aligned host memory, packed, on the boundary the session's chunks start on.
 anira_status allocate_tensor(anira_handler* handler,
                              bool input,
                              uint32_t slot,
@@ -1675,11 +1799,10 @@ anira_status allocate_tensor(anira_handler* handler,
                           err,
                           ANIRA_ERROR_OUT_OF_MEMORY,
                           "the tensor's bytes do not fit in this address space");
-    // The largest boundary any plan's engine binds a buffer on.
-    size_t alignment = anira::engine::Loaded::k_default_buffer_alignment;
-    for (const std::shared_ptr<anira::SessionElement::PlanSlot>& plan : jobs.m_session->m_plans) {
-        if (plan != nullptr) { alignment = std::max(alignment, plan->m_buffer_alignment); }
-    }
+    // The largest boundary any plan's engine binds a buffer on: the chunks' (fixed at prepare; an
+    // added plan that needs a coarser one is refused), read without the plan list, which a live
+    // add or removal of a variant changes on its control thread.
+    const size_t alignment = jobs.m_session->m_chunk_alignment;
     auto block =
         std::make_unique<anira::ChunkBlock>(anira::host_chunk_storage(), *bytes, alignment);
     *out = anira_tensor{};

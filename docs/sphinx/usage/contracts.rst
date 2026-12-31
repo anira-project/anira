@@ -5,8 +5,8 @@ Contracts
 
 A **contract** names the run. A **Hard** contract is the real-time stream: the host blocks, the
 inference budget, the warm-up, what a missed block delivers, the driver ratio. An **Async** contract
-is for jobs: an inference over Buffer and Static tensors, or a stretch of a stream cut into
-windows (:ref:`usage-async`). Its file form is the contract file (:ref:`usage-json`).
+is for jobs: one inference over Buffer, Static and State tensors, or a whole stretch of a
+stream cut into windows (:ref:`usage-async`). Its file form is the contract file (:ref:`usage-json`).
 
 .. code-block:: cpp
 
@@ -757,11 +757,11 @@ Async
 
 An **Async** contract is for jobs without a real-time deadline, the offline posture: a host hands
 anira a whole job and collects it by its ticket. A job of a model without a Streamed tensor is one
-inference: its Buffer tensors are the whole tensors of the inference (a token sequence, an image, a
-clip) beside its Static and State ones. A job of a model with a Streamed tensor is a whole stretch of
-the stream, an audio file through a streaming effect, cut into windows (:ref:`usage-async-windows`).
-What a job is, what its tensors are, and how a host learns that one ended and closes its ticket is
-the jobs guide's (:doc:`jobs`); this section is the contract.
+inference: its tensors are Buffer tensors (the whole tensor of the inference, a token sequence, an
+image, a clip), Static and State ones. A job of a model with a Streamed tensor is a whole stretch
+of the stream, an audio file through a streaming effect, cut into windows
+(:ref:`usage-async-windows`). What a job is, what its tensors are, and how a host learns that one
+ended and closes its ticket is the jobs guide's (:doc:`jobs`); this section is the contract.
 
 .. code-block:: cpp
 
@@ -769,10 +769,57 @@ the jobs guide's (:doc:`jobs`); this section is the contract.
 
 A handler prepared under an Async contract loads its models apart from a Hard handler of the same
 model (an offline job never holds an instance a Hard latency was sized for); Async handlers of one
-model share their load. A prepare or a destroy of the handler ends every job outstanding, one with no
-window in flight (queued, or a Streamed job between two of its windows) ``ANIRA_TICKET_CANCELLED``
-without a wake, and drops the ticket table: the tickets do not outlive the session
-(:ref:`usage-jobs`).
+model share their load. A prepare or a destroy of the handler ends every job outstanding, one with
+no window in flight (queued, or a Streamed job between two of its windows)
+``ANIRA_TICKET_CANCELLED`` without a wake, waits for the ones with a window in flight (``CANCELLED``
+too, their wakes before the call returns), and drops the ticket table: the tickets do not outlive
+the session (:ref:`usage-jobs`).
+
+.. _usage-async-windows:
+
+Streamed jobs: windows
+~~~~~~~~~~~~~~~~~~~~~~
+
+A job of a model with a Streamed tensor is a complete stretch of its stream: zero history before
+its first element, zeros past its last. Every Streamed input is the stretch (never empty), every
+Streamed output its destination or the empty tensor, each the anchor's extent by its time ratio,
+rounded up (an analyser's output of one element per hop holds one per hop the job starts, the last
+over the stream's tail and the zeros past it); a generator's anchor is its Streamed output, whose
+destination sets the job's extent, and an analyser's Static output holds its last window's value. A
+Buffer tensor beside a Streamed anchor is anira's, as a Static one: fed whole to every window, an
+output taken from the last. anira cuts the stretch into windows:
+
+- Every window but the last advances the anchor by the **largest legal hop** whose window (the hop
+  plus the anchor's overlap) fits the effective maximum: the spec's window on its quantum's grid,
+  capped by the contract's ``window_max``. The last window takes the next legal hop at or above what
+  is left, the stream's zeros behind it. A fixed window cuts every job at its hop.
+- A job whose stream fits one such window runs **in one shot**, at the next legal hop at or above
+  it. The job option ``pad`` decides on the job's extent: one that is no legal hop is refused under
+  ``ANIRA_PAD_REJECT`` (the default) and padded with zeros under ``ANIRA_PAD_ZEROS``. The tail
+  flush's zeros never make a job of a legal extent illegal.
+- **Head trim** (``anira_job_options_set_head_trim``): a Streamed output's destination holds its
+  stream from the trim on; -1 drops the output's own latency (its spec's), so the output is aligned
+  with the input. **Tail flush** (``anira_job_options_set_tail_flush``, on by default) runs the
+  stream past the job's end until every trimmed destination is complete; without it a trimmed
+  destination's tail is zeros, and a trim past the job's stream is refused. No trim and no flush
+  give the raw stream, which a Hard handler of the same model delivers after its buffering latency.
+- The windows of a job run in order: up to ``parallel`` at once for a stateless model, one at a time
+  for a stateful one. ``anira_ticket_info`` counts them (``chunks``), those that ran
+  (``chunks_done``) and the done prefix (``chunks_in_order``: the destination is final up to it). A
+  cancel stops a job at its next window, and so does a window's start past the job's deadline under
+  ``ANIRA_LATE_DROP`` (:ref:`usage-job-deadlines`); the windows before it are written.
+
+Each window is a **view** of the job's memory: in place where the plan binds the slot in place, the
+tensor is packed, the window lies inside the job (an output's hop inside its destination, past the
+trim, without an output overlap) and starts on the plan's boundary, and the window is one run of the
+memory (``[1, T]``, an interleaved ``[T, C]``); otherwise staged, and counted per window. The first
+window of an input with an overlap is staged (its history is zeros), and so is every window of a
+planar or a channel-major ``[C, T]`` tensor. Under an unbounded ``window_max`` every job is one window
+bound in place (pass-through: no overlap, no latency, no flush, no padding, no trim), and under the
+edge cost ``ANIRA_EDGE_ZERO_COPY`` a job with a window that would be staged is refused at submit (and
+a model whose every job would stage one at prepare: an input with an overlap). A processor's
+``pre_process`` and ``post_process`` run under an Async contract too, on the inference thread, and
+read the views (:ref:`usage-processing-async`).
 
 .. code-block:: cpp
 

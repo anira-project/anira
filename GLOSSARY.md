@@ -102,8 +102,8 @@ _Avoid_: queue, producer
 **Job**:
 One piece of work a host hands an Async handler with `anira_handler_submit`: its input tensors and
 the destinations of its outputs, which travel with it. A job without a Streamed tensor is one
-inference (one chunk) over its Buffer, Static and State tensors; a job with one is a whole stretch of
-the stream, cut into windows. anira binds a tensor (a window of it) in place or stages it.
+inference over its Buffer, Static and State tensors; a job with one is a whole stretch of the stream, cut
+into windows. anira binds a tensor (a window of it) in place or stages it.
 _Avoid_: request, task, offline chunk
 
 **Chunk**:
@@ -126,6 +126,12 @@ The part of a job's tensor that one window moves, a descriptor of the host's mem
 reads of an input, what it writes of an output's destination. The engine binds it in place where it
 conforms; a processor reads it in `pre_process` and `post_process` (`anira_processor_input_view`).
 _Avoid_: slice, region
+
+**Chunk**:
+The work of one inference, the unit an inference thread takes off the run list and runs: a Hard
+stream's window of samples, or a job's window (a job without a Streamed tensor has one), on one of
+the session's pool of chunk structs (its storage, its descriptors and its completion word).
+_Avoid_: block (the host's unit of a stream), job (a host's unit of Async work), task
 
 **Ticket**:
 The handle of a submitted job: its slot in the handler's ticket table and the slot's generation.

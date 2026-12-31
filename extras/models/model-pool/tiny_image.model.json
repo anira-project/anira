@@ -1,0 +1,24 @@
+{
+  "models": [
+    {
+      "engine": "onnxruntime",
+      "path": "example-models/TinyImageNetwork/models/tiny_image_network.onnx"
+    }
+  ],
+  "inputs": [
+    {
+      "name": "image",
+      "dtype": "float32",
+      "role": "buffer",
+      "axes": [["batch", 1], ["channel", 3], ["height", 32], ["width", 32]]
+    }
+  ],
+  "outputs": [
+    {
+      "name": "luma",
+      "dtype": "float32",
+      "role": "buffer",
+      "axes": [["batch", 1], ["channel", 1], ["height", 16], ["width", 16]]
+    }
+  ]
+}

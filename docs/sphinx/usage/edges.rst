@@ -146,3 +146,58 @@ answered. That move cannot be avoided while a chunk lives in host memory: a cont
 bus traffic says ``edge_cost(ANIRA_EDGE_UNIFIED_TRANSFER)`` (the host plans and those on
 unified-memory devices), one that admits no crossing ``edge_cost(ANIRA_EDGE_COPY)`` (the host plans
 alone). Device chunks, which the runtime binds where it computes, come with a later pre-release.
+
+.. _usage-edges-jobs:
+
+A job's tensors
+---------------
+
+Under an Async contract a job brings its own tensors (:doc:`jobs`), and the chunk's descriptor
+points at the host's memory instead of anira's wherever it can. The slot's row says what the plan
+can do; whether one job's tensor is **bound in place** depends on the tensor too, by the jobs
+guide's rule (a ``ZERO_COPY`` row and a conforming tensor: host memory, packed, on the plan's
+buffer alignment; a Streamed window as :ref:`usage-async-windows` says). Every other tensor, every
+tensor of a slot whose row is not ``ZERO_COPY`` among them, is **staged** and counted, per
+inference and slot, in the ticket's info (``anira_ticket_info.input_copies``, ``output_copies``).
+The counts are anira's staging alone: a copy the plan's engine makes itself (a ``COPY`` row,
+LibTorch's outputs) comes on top of it and is the row's to say. Under the edge cost
+``ANIRA_EDGE_ZERO_COPY`` a tensor that would be staged is refused at submit instead of counted.
+
+``allocate_input`` and ``allocate_output`` hand out tensors of anira's that conform by construction,
+in the spec's shape. The image job example (``examples/minimal-inference/async-image/``) runs one
+image through TinyImageNetwork on ONNX Runtime, whose rows are ``ZERO_COPY`` on both sides, over two
+of them, and reads the plan's rows and the ticket's counts:
+
+.. code-block:: cpp
+
+    const anira::PlanReport report = handler.prepare(contract);   // an Async contract
+    for (const anira_plan_slot& slot : report.slots(0, /*inputs=*/true)) { /* ZERO_COPY */ }
+
+    anira::Tensor image = handler.allocate_input(0);    // [1, 3, 32, 32]
+    anira::Tensor luma = handler.allocate_output(0);    // [1, 1, 16, 16]: the output's shape
+    // ... fill image.data_f32(), then submit {image} and {luma}, and wait for the ticket
+    anira_ticket_info info{};
+    ticket.info(info);   // info.chunks == 1, info.input_copies == 0, info.output_copies == 0
+
+.. code-block:: text
+
+    input 0: zero copy
+    output 0: zero copy
+    image [1, 3, 32, 32] -> luma [1, 1, 16, 16]
+    done: 1 inference, 0 input copies, 0 output copies
+
+The offline render (``examples/minimal-inference/async-offline/``) shows the other side: two
+``std::vector`` buffers of the host's, on a plan that copies. RAVE runs on LibTorch, whose output
+row is a ``COPY``, so every window that writes the destination is staged: 47 of the job's 48, the
+first lying ahead of the head trim. An input window is bound in place where it lies inside the
+input and the vector's data starts on the 64-byte boundary, which a ``std::vector`` does not
+promise: the input count is 2 (the two windows that reach past the input's end) where the
+allocator happened to align it, 48 where it did not.
+
+.. code-block:: text
+
+    the model's latency: 2048 samples
+    done: 48 windows in 483 ms; staged 2 input and 47 output windows
+
+A host's own memory conforms where it starts on that boundary (``alignas(64)``, an aligned
+allocation), or comes from ``allocate_input``.

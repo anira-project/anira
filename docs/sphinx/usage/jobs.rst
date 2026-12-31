@@ -71,6 +71,12 @@ rank, every extent the spec's but a Time axis the job sets.
    * - Follower
      - A Buffer tensor that follows the anchor by a time ratio has the anchor's extent by that
        ratio, exactly; the extent its inference runs at must be a legal window of its own spec.
+   * - Streamed
+     - The whole stretch of the stream: an input never empty, an output its destination or the
+       empty tensor, each the anchor's extent by its time ratio, rounded up. anira cuts the job
+       into windows at the effective maximum, each a view of the job's memory, bound in place or
+       staged; the job options ``head_trim``, ``tail_flush`` and ``pad`` decide its ends
+       (:ref:`usage-async-windows`).
    * - Static input
      - The job's value, or the empty tensor, which takes the value the handler stores
        (``set_static_input``).
@@ -115,52 +121,6 @@ prepare or the destroy.
     // ... fill in.data_f32(), submit as above, read the output once the job ended
     handler.free_tensor(in);
 
-.. _usage-async-windows:
-
-Streamed jobs: windows
-----------------------
-
-A job of a model with a Streamed tensor is a complete stretch of its stream: zero history before
-its first element, zeros past its last. Every Streamed input is the stretch (never empty), every
-Streamed output its destination or the empty tensor, each the anchor's extent by its time ratio,
-rounded up (an analyser's output of one element per hop holds one per hop the job starts, the last
-over the stream's tail and the zeros past it); a generator's anchor is its Streamed output, whose
-destination sets the job's extent, and an analyser's Static output holds its last window's value. A
-Buffer tensor beside a Streamed anchor is anira's, as a Static one: fed whole to every window, an
-output taken from the last. anira cuts the stretch into windows:
-
-- Every window but the last advances the anchor by the **largest legal hop** whose window (the hop
-  plus the anchor's overlap) fits the effective maximum: the spec's window on its quantum's grid,
-  capped by the contract's ``window_max``. The last window takes the next legal hop at or above what
-  is left, the stream's zeros behind it. A fixed window cuts every job at its hop.
-- A job whose stream fits one such window runs **in one shot**, at the next legal hop at or above
-  it. The job option ``pad`` decides on the job's extent: one that is no legal hop is refused under
-  ``ANIRA_PAD_REJECT`` (the default) and padded with zeros under ``ANIRA_PAD_ZEROS``. The tail
-  flush's zeros never make a job of a legal extent illegal.
-- **Head trim** (``anira_job_options_set_head_trim``): a Streamed output's destination holds its
-  stream from the trim on; -1 drops the output's own latency (its spec's), so the output is aligned
-  with the input. **Tail flush** (``anira_job_options_set_tail_flush``, on by default) runs the
-  stream past the job's end until every trimmed destination is complete; without it a trimmed
-  destination's tail is zeros, and a trim past the job's stream is refused. No trim and no flush
-  give the raw stream, which a Hard handler of the same model delivers after its buffering latency.
-- The windows of a job run in order: up to ``parallel`` at once for a stateless model, one at a time
-  for a stateful one. ``anira_ticket_info`` counts them (``chunks``), those that ran
-  (``chunks_done``) and the done prefix (``chunks_in_order``: the destination is final up to it). A
-  cancel stops a job at its next window, and so does a window's start past the job's deadline under
-  ``ANIRA_LATE_DROP`` (:ref:`usage-job-deadlines`); the windows before it are written.
-
-Each window is a **view** of the job's memory: in place where the plan binds the slot in place, the
-tensor is packed, the window lies inside the job (an output's hop inside its destination, past the
-trim, without an output overlap) and starts on the plan's boundary, and the window is one run of the
-memory (``[1, T]``, an interleaved ``[T, C]``); otherwise staged, and counted per window. The first
-window of an input with an overlap is staged (its history is zeros), and so is every window of a
-planar or a channel-major ``[C, T]`` tensor. Under an unbounded ``window_max`` every job is one window
-bound in place (pass-through: no overlap, no latency, no flush, no padding, no trim), and under the
-edge cost ``ANIRA_EDGE_ZERO_COPY`` a job with a window that would be staged is refused at submit (and
-a model whose every job would stage one at prepare: an input with an overlap). A processor's
-``pre_process`` and ``post_process`` run under an Async contract too, on the inference thread, and
-read the views (:ref:`usage-processing-async`).
-
 End and close
 -------------
 
@@ -187,9 +147,10 @@ The host learns of an end in one of three ways:
   inference thread that ended it. It is real-time code (declare it ``ANIRA_NONBLOCKING``): it may
   look and close, but a control entry of the handler and the waits are refused from inside it. What
   it is for is to wake a thread of the host's. ``on_end`` and its user data stay valid until the
-  handler's next prepare or its destroy returns. A job a prepare or a destroy cancels with no
-  window of it in flight gets no wake (below). On WebAssembly there is none
-  (``ANIRA_ERROR_NOT_SUPPORTED``).
+  handler's next prepare or its destroy returns. On WebAssembly there is none
+  (``ANIRA_ERROR_NOT_SUPPORTED``). A job that a prepare, a destroy or a removal of its variant
+  cancels with no window in flight (queued, or a Streamed job between two of its windows) gets none
+  (:ref:`usage-job-variants`).
 
 A ``Ticket`` closes in its destructor, and never cancels or waits there. Closing a ticket whose
 job is still pending **detaches** the job: it runs on, and the handler closes its ticket once it
@@ -208,9 +169,9 @@ carries a serial of the submit), so an old Ticket never closes a later job that 
 with no window in flight (queued, or a Streamed job between two of its windows)
 ``ANIRA_TICKET_CANCELLED`` (``ANIRA_ERROR_INVALID_STATE``) **without a wake**, one with a window
 in flight waited for (``CANCELLED`` too, its wake before the call returns). The ticket table goes
-with them: every ``Ticket`` of it answers stale from then on, and the handler calls the releases of
-the jobs' tensors. Reap what you want before you prepare again, and stop waiting, once the call
-returns, for the wakes of the jobs you have seen no wake of: they get none.
+with them: every ``Ticket`` of it answers stale from then on, and the handler calls the releases
+of the jobs' tensors. Reap what you want before you prepare again, and stop waiting for the wakes
+of the jobs you have seen none of: the others get none.
 
 **Counting the jobs.** ``job_counts()`` (``anira_handler_job_counts``) answers what the
 handler's jobs did since its prepare: ``submitted``, the submits that handed out a ticket;
@@ -218,14 +179,16 @@ handler's jobs did since its prepare: ``submitted``, the submits that handed out
 is the call's error, and ``rt_error`` records it); ``open``, the tickets not closed yet, a
 detached one until its job ends; ``pending``, the jobs not ended yet; and the ends by status,
 ``done``, ``late``, ``cancelled`` and ``failed``. Every job ends once, by the status its ticket
-and its wake report, so while no job is ending ``submitted`` is ``pending`` plus the four ends.
-Each field is one relaxed load: read while jobs end, two fields may disagree by those jobs. A
-prepare starts every count over: the jobs it ends go with the ticket table it drops.
+reports (and its wake, where it has one), so while no job is ending ``submitted`` is ``pending``
+plus the four ends. Each field is one relaxed load: read while jobs end, two fields may disagree
+by those jobs. A prepare starts every count over: the jobs it ends go with the ticket table it
+drops.
 
-**An extension nothing consumes** on a job's options (``JobOptionsHandle::ext``) fails the job,
-never the submit: ``submit`` answers ``ANIRA_OK`` with the ticket, and the job ends
-``ANIRA_TICKET_FAILED`` at its start, without an inference, on the inference thread that would have
-run it (``ticket.error()``: ``ANIRA_ERROR_EXTENSION_UNCONSUMED``), its wake there too.
+**An extension nothing consumes** on a job's options (``JobOptionsHandle::ext``; every kind but the
+job's own variant and backend, :ref:`usage-job-plan`) fails the job, never the submit: ``submit``
+answers ``ANIRA_OK`` with the ticket, and the job ends ``ANIRA_TICKET_FAILED`` at its start, without
+an inference, on the inference thread that would have run it (``ticket.error()``:
+``ANIRA_ERROR_EXTENSION_UNCONSUMED``), its wake there too.
 
 **In C** the same calls are ``anira_handler_ticket_status``, ``anira_handler_ended(handler, out,
 &count)`` (the count protocol of the list getters: ``out`` NULL asks for the count, a short ``out``
@@ -337,8 +300,9 @@ one's declared state starts: ``ANIRA_JOB_STREAM_NEW``, the default, from zeros (
 state and the processor's ``reset`` start over too); ``ANIRA_JOB_STREAM_CONTINUE`` with the state
 the handler's stream's previous job left. The choice is taken when a job starts, so a job cancelled
 before it ran leaves the stream as it was, and the first job of a prepare continues nothing.
-Without declared state the option changes nothing. In this pre-release a stream carries the
-declared state alone: a job's windows span its own stretch, so no window spans two jobs.
+Without declared state the option changes nothing. In this pre-release the stream carries the
+declared state alone: a Streamed job's windows span its own stretch (zero history before its first
+element), so no window spans two jobs.
 
 .. code-block:: cpp
 
@@ -347,10 +311,119 @@ declared state alone: a job's windows span its own stretch, so no window spans t
     handler.submit(part_one_in, part_one_out, one, &first);
     handler.submit(part_two_in, part_two_out, two, &next);   // reads what part one left
 
+.. _usage-job-plan:
+
+A job's own variant or backend
+------------------------------
+
+A job runs on the plan selected at its submit (``set_plan``, ``set_variant``, ``set_backend``,
+:ref:`usage-variant-switch`), unless its options choose their own. Two extension kinds do, and the
+submit consumes them itself: ``anira::ext::JobVariant`` (``"job_variant"``,
+``anira_ext_job_variant``) and ``anira::ext::JobBackend`` (``"job_backend"``,
+``anira_ext_job_backend``; its ``backend`` is the ``PlanQuery::Backend`` that ``set_backend``
+takes). They resolve as the selection entries do, by the same resolver: a variant on the selected
+plan's backend, a backend (an engine and a provider, each exact or left open) for the selected
+plan's variant, or the pair both name. The selection does not move, and ``ticket.info()`` names the
+job's plan (``anira_ticket_info.plan``).
+
+.. code-block:: cpp
+
+    anira::JobOptionsHandle on_npu;
+    on_npu.ext(anira::ext::JobVariant{.variant = 1})                    // this job on variant 1,
+          .ext(anira::ext::JobBackend{.backend = {.provider = ANIRA_PROVIDER_COREML}});  // on Core ML
+    anira::Ticket ticket;
+    const anira_status status = handler.submit(inputs, outputs, ticket, &on_npu);
+    if (status == ANIRA_ERROR_NOT_FOUND) { /* variant 1 has no plan on Core ML: no ticket */ }
+
+A pair without a plan refuses the submit with ``ANIRA_ERROR_NOT_FOUND`` and makes no ticket
+(recorded in ``rt_error()``, logged once): the one refusal at submit an extension of a job causes,
+since no job could run on a plan that does not exist. ``JobOptionsHandle::ext`` keeps a copy of the
+value and the C record over it, the backend's ids included.
+
+**In C** the records are borrowed and read at every submit, so one record whose value the host
+changes between two submits serves both; a record of the two kinds that cannot be read (one that
+ends before its field, a backend against the pair rule) is ``ANIRA_ERROR_INVALID_ARGUMENT``. The JSON
+forms (``anira_job_options_set_ext_json``) are ``{"variant": 1}`` and ``{"engine": "onnxruntime",
+"provider": "cpu"}`` (each key of a backend optional), and a kind set in one form replaces the
+other.
+
+.. code-block:: c
+
+    anira_ext_job_variant variant = ANIRA_EXT_JOB_VARIANT_INIT;
+    variant.variant = 1;                                  /* this job on variant 1 */
+    anira_job_options_set_ext(options, &variant.header);  /* borrowed: keep it while submitting */
+    status = anira_handler_submit(handler, &in, 1, &out, 1, options, -1.0, NULL, &ticket);
+    /* ANIRA_ERROR_NOT_FOUND: variant 1 has no plan on the selected backend; no ticket */
+
+Concurrent submitters of one handler through ``anira_handler_submit`` read its plan table
+through eight reader slots of their own, each claimed by one compare-and-swap for the call: no
+lock, no allocation, on any thread. A submit that finds all eight held answers
+``ANIRA_ERROR_CAPACITY`` (counted as refused, not recorded), as rare as eight submits on one handler
+at one instant; it submits again. (``InferenceHandler::submit`` keeps its job records under a lock
+of its own, so its submitters reach the C entry one at a time.)
+
+.. _usage-job-variants:
+
+Adding and removing variants with jobs in flight
+------------------------------------------------
+
+``add_variant`` and ``remove_variant`` (:ref:`usage-variant-set`) change the variants of a
+prepared Async handler while its jobs run.
+
+**Adding** builds the new plans as the prepare built the handler's: the models load as the
+handler's own loads, each plan's binding of the jobs' slots is decided and checked, the registered
+engines' prepares see ``ANIRA_PREPARE_LIVE``, and the plans join the table behind the others. The
+jobs in flight run on and are not waited for. No warm-up pass runs in this pre-release (an Async
+prepare runs none either): the new rows say ``ANIRA_RT_UNMEASURED``. From the call's return a job
+whose options choose the new variant (:ref:`usage-job-plan`) runs on it; a job without a choice
+keeps running the selected plan.
+
+**Removing** takes a variant out and never waits for a backlog of its jobs:
+
+- Every job of the variant leaves the run list at once, and its windows that no inference thread
+  took are **cut**: a queued job's every window, a Streamed job's rest (:ref:`usage-async-windows`;
+  only its done prefix, ``anira_ticket_info.chunks_in_order``, is final: a window a thread took
+  but had not begun at the cut is skipped too). The job ends ``ANIRA_TICKET_CANCELLED`` with
+  ``ANIRA_ERROR_NOT_FOUND`` (``ticket.error()``: the variant was removed). A job's first cause
+  stands: one the host had cancelled keeps its ``ANIRA_OK`` "cancelled", and one with a failure of
+  its own (an extension nothing consumes, a window that failed) ends ``ANIRA_TICKET_FAILED`` with
+  its own error.
+- A job with **no window in flight** (queued, or a Streamed job between two windows) ends at once,
+  **without a wake**: ``on_end`` runs on an inference thread, and such a job ends on the thread
+  that removes, inside the host's own call, as at a prepare or a destroy. A job with **a window in
+  flight** ends behind the last of them, on its inference thread, its wake there; the call waits
+  for those windows alone, one inference each, then gives the variant's models back. So every wake
+  the removal causes comes before it returns. The tickets stay open, listed by ``handler.ended()``,
+  until the host closes them: a host that waits for a wake per job reaps the variant's jobs behind
+  the removal's return.
+- The **other** variants' jobs stay queued in their order and run, while the call waits too.
+- From the removal on, a job whose options choose the variant (``ext::JobVariant``,
+  ``ext::JobBackend``, :ref:`usage-job-plan`) is refused at submit with ``ANIRA_ERROR_NOT_FOUND``
+  and no ticket. The variant of the selected plan is not removed (``ANIRA_ERROR_INVALID_STATE``:
+  select another first), so a job without a choice always has a plan.
+
+.. code-block:: cpp
+
+    handler.set_variant(0);                 // the selection leaves variant 1
+    handler.remove_variant(1);              // its jobs end CANCELLED / NOT_FOUND by its return
+    handler.for_each_ended([](anira::Ticket& ticket) {   // reap them: a queued one had no wake
+        anira_error error = ANIRA_ERROR_INIT;
+        if (ticket.error(error) == ANIRA_OK && error.status == ANIRA_ERROR_NOT_FOUND) {
+            // the variant was removed before all the job's windows ran
+        }
+    });
+
+In C: ``anira_handler_remove_variant(handler, 1, &err)``, then ``anira_handler_ended`` and
+``anira_handler_ticket_close``. A submit stamps its job inside its lease on the handler's plan
+table, so the removal, which waits for the leases first (a few stores each), finds every job of the
+variant on the run list.
+
 Four hosts
 ----------
 
 An **offline render**: submit, wait, read. The destructor closes.
+``examples/minimal-inference/async-offline/`` is this host in full, its progress read from the
+ticket while it waits; ``async-image/`` is the same host over one image (:ref:`usage-processing-jobs`).
 
 .. code-block:: cpp
 
@@ -435,7 +508,7 @@ waits for, one wake each.
 
     // deactivate() or destroy(), on the main thread, with process() stopped: the jobs with no
     // window in flight end CANCELLED and get no wake, the others are waited for (their wakes come
-    // before the call returns), and every ticket is stale behind it. Stop waiting for the wakes.
+    // before the call returns), and every ticket is stale behind it. Stop waiting for wakes first.
     jobs_in_flight.store(0);
     handler.prepare(anira::Async{.max_tickets = 16});  // or the handler's destructor
 
