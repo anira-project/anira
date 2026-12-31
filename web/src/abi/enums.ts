@@ -388,6 +388,13 @@ export const anira_pad_policy = {
 /** @internal */
 export type anira_pad_policy = (typeof anira_pad_policy)[keyof typeof anira_pad_policy]
 
+export const anira_job_stream = {
+  ANIRA_JOB_STREAM_NEW: 0,
+  ANIRA_JOB_STREAM_CONTINUE: 1,
+} as const
+/** @internal */
+export type anira_job_stream = (typeof anira_job_stream)[keyof typeof anira_job_stream]
+
 export const anira_engine = {
   ANIRA_ENGINE_NONE: 0,
   ANIRA_ENGINE_ONNXRUNTIME: 1,

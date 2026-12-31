@@ -2163,8 +2163,14 @@ ANIRA_API void ANIRA_CALL anira_model_config_destroy(anira_model_config* config)
 
 /**
  * @brief Creates job options with the defaults: no head trim, tail flush on, ANIRA_PAD_REJECT
- * for a job whose extent is no legal window. Build once, reuse across submits; never
- * mutate concurrently with a submit that reads it.
+ * for a job whose extent is no legal window, ANIRA_JOB_STREAM_NEW, no wake
+ * (anira_job_options_set_on_end). Build once, reuse across submits; never mutate
+ * concurrently with a submit that reads it. An extension set on them
+ * (anira_job_options_set_ext, _set_ext_json) that nothing consumes is no refusal of the
+ * submit: the submit hands out the ticket, and the job ends ANIRA_TICKET_FAILED at its
+ * start, without an inference, on the inference thread that would have run it
+ * (anira_handler_ticket_error: ANIRA_ERROR_EXTENSION_UNCONSUMED); until then its ticket
+ * is pending, as every job's is.
  * @param out Receives the handle on success.
  * @param err Nullable.
  * @return ANIRA_OK, or ANIRA_ERROR_INVALID_ARGUMENT for a NULL out.
@@ -2223,9 +2229,37 @@ ANIRA_API anira_status ANIRA_CALL anira_job_options_set_pad(anira_job_options* o
                                                             anira_pad_policy policy) ANIRA_NOEXCEPT;
 
 /**
+ * @brief Whether a job starts its handler's stream or continues it. A NEW job's declared state
+ * starts from zeros (a stateful model's State pairs, its engine's own state, the
+ * processor's reset before its inference); a CONTINUE job runs with the state the
+ * stream's previous job left, the stream being the handler's jobs from its latest NEW
+ * one on, in the order they start. A stateful model's jobs start one at a time in submit
+ * order (the order of the handler's queue, which concurrent submits enter one at a
+ * time), so a stream's state passes from job to job in that order; the choice is taken
+ * when the job starts, so a job cancelled before it ran, or one that failed before its
+ * inference (an extension nothing consumes), leaves the stream as it was. Without
+ * declared state (a stateless model) the choice changes nothing. A prepare starts the
+ * stream over. A CONTINUE job whose plan differs from its stream's previous job's (a
+ * selection changed between their submits) carries the declared state; the new plan's
+ * engine starts its own state over. In this pre-release a stream carries the declared
+ * state alone: a job has no Streamed slot, so no window spans two jobs
+ * (anira_ticket_info.sequence and discontinuity stay 0).
+ * @param options The options.
+ * @param stream ANIRA_JOB_STREAM_NEW (default) or ANIRA_JOB_STREAM_CONTINUE.
+ * @return ANIRA_OK, or ANIRA_ERROR_INVALID_ARGUMENT for a NULL options or an unknown value.
+ * @par Thread contract
+ * [main-thread]
+ * @since ABI 0.5
+ */
+ANIRA_API anira_status ANIRA_CALL anira_job_options_set_stream(anira_job_options* options,
+                                                               anira_job_stream stream) ANIRA_NOEXCEPT;
+
+/**
  * @brief Sets a per-job extension (host "job"): borrowed, not copied, because submit is
  * ANIRA_NONBLOCKING and copies what it needs into the job record; the consumed-or-fail
- * check runs at submit and fails the ticket, not the handler.
+ * check runs at submit and fails the job, not the handler: the submit succeeds, and the
+ * job ends FAILED at its start, without an inference, on the thread that ends it
+ * (anira_handler_ticket_error: ANIRA_ERROR_EXTENSION_UNCONSUMED).
  * @param options The options.
  * @param ext The payload; BORROWED until every submit that reads the options has returned.
  * @return ANIRA_OK, or ANIRA_ERROR_INVALID_ARGUMENT for a NULL or short header.

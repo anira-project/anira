@@ -16,6 +16,7 @@
  *   QUEUED --an inference thread starts it--> RUNNING --it ends--> ENDED
  *   QUEUED --an inference thread finds it cancelled--> ENDED (CANCELLED, no inference)
  *   ENDED --close--> FREE, generation + 1 (pushed on the free stack)
+ *   RUNNING --it ends, the host closed it while pending--> FREE, generation + 1
  *   QUEUED / RUNNING --close of a job that borrows nothing--> the same state, CLOSED set; its end
  *   frees the slot (a detached ticket)
  *   QUEUED / RUNNING --cancel--> the same state, CANCEL set (read when a thread starts the job)
@@ -35,23 +36,48 @@
  * reads atomics alone, and loads the word again: a slot that a close and a later submit reused
  * meanwhile answers stale, never a torn record. The descriptors and the plan are read by the
  * runner alone, after its acquire.
+ *
+ * End and close (D8). An end stamps the record with the table's next end order (ended(): the
+ * earliest end first), moves the word to ENDED and counts the ticket ended and open (the level
+ * that wait_ended() reads; a close of an ended ticket uncounts it), then signals the end: a count
+ * of ends that every end bumps, and the waiters' places, each a semaphore of its own
+ * (wait_for_end(): a waiter marks its place asleep, reads the count again and sleeps only while it
+ * is unchanged; an end bumps the count, then posts the semaphore of every place marked asleep: one
+ * of the two sees the other, all sequentially consistent, and no waiter takes another's post).
+ * Behind the signal the job's on_end runs on the ending thread, an inference thread, with the
+ * handler, the ticket and the status, from the pair its submit copied; a job a prepare or a destroy
+ * cancels while queued is not woken (end_unstarted()).
+ *
+ * The stream. A job takes its stream stamp when it starts (run(), stream_for()): a NEW job a new
+ * stamp, which becomes the table's current one; a CONTINUE job the current one (a new one when
+ * none started before). A stateful session's jobs start one at a time in the order of its ring,
+ * the submit order, so the stamps follow the run order. The stamp is the job's dispatch
+ * generation: a stateful model's engine, its declared state and the processor start over at a
+ * stamp that differs from the previous inference's (Core::call_engine, ProcessorRunner).
  */
 #include <anira/abi/enums.h>
 #include <anira/abi/export.h>
 #include <anira/abi/status.h>
 #include <anira/abi/tensor.h>
+#include <anira/abi/ticket.h>
 #include <tanh/core/threading/RCU.h>
 
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <optional>
 #include <vector>
 
+#include "../utils/Backoff.h"
 #include "../utils/RcuReaderSlot.h"
 #include "SessionElement.h"
+
+#if !defined(__EMSCRIPTEN__)
+#include "../utils/NativeSemaphore.h"
+#endif
 
 namespace anira {
 
@@ -224,9 +250,12 @@ struct JobRecord {
     uint32_t m_plan = 0;
     SessionElement::PlanSlot* m_plan_slot = nullptr;
     engine::Loaded* m_model = nullptr;
-    /// The stream stamp the job's inference runs under (its dispatch generation): a new one per
-    /// job, so a stateful model starts from zeros (every job is a stream of its own).
-    uint64_t m_stream = 0;
+    /// Whether the job continues the handler's stream (ANIRA_JOB_STREAM_CONTINUE) or starts one:
+    /// its stream stamp is taken when it starts (JobTable::stream_for).
+    bool m_continue_stream = false;
+    /// The wake of the job's end (anira_job_options_set_on_end) and its user data: null for none.
+    anira_job_end_fn m_on_end = nullptr;
+    void* m_on_end_user_data = nullptr;
     /// Whether any tensor of the job is the host's (a non-empty one): such a pending ticket is
     /// not closed (D29). Written by the submitter before its publication, read by a close, which
     /// may race a later submit's claim of the slot: an atomic (relaxed). A close that reads it
@@ -246,6 +275,9 @@ struct JobRecord {
     std::atomic<double> m_start_ms{-1.0};
     std::atomic<double> m_end_ms{-1.0};
     std::atomic<double> m_deadline_ms{-1.0};
+    /// The job's place among the table's ends (JobTable::ended: earliest first): written ahead of
+    /// the end's transition, read behind a look that saw the job ENDED.
+    std::atomic<uint64_t> m_end_order{0};
     std::atomic<int32_t> m_error_status{ANIRA_OK};
     std::atomic<uint32_t> m_error{static_cast<uint32_t>(JobError::None)};
     std::atomic<uint32_t> m_error_phase{0};    ///< Phase: the anira_phase that failed
@@ -283,8 +315,13 @@ public:
      * @param first_generation The generation every slot starts at (1 to 0xffff; 0 reads 1): the
      * handler's earlier table's first_generation_after(), so that no ticket of that table names
      * a job of this one until the 16 bits wrap
+     * @param handler The handler a job's on_end is handed (null in a white-box test)
      */
-    JobTable(JobForm form, uint32_t parallel, uint32_t max_tickets, uint16_t first_generation);
+    JobTable(JobForm form,
+             uint32_t parallel,
+             uint32_t max_tickets,
+             uint16_t first_generation,
+             anira_handler* handler = nullptr);
     ~JobTable() = default;
     JobTable(const JobTable&) = delete;
     JobTable& operator=(const JobTable&) = delete;
@@ -350,9 +387,9 @@ public:
     /// is the caller's to read); start_ms is stamped.
     Start start(uint32_t slot, uint32_t generation) noexcept ANIRA_NONBLOCKING;
     /// Ends the running (or cancelled queued) job of `slot` with `status` (DONE, LATE, CANCELLED,
-    /// FAILED): end_ms, the status and the counts, then ENDED, or FREE for a ticket the host
-    /// closed while it was pending (the slot goes back on the free stack). The caller wrote the
-    /// error fields before.
+    /// FAILED) on an inference thread: end_record(), then the job's on_end on the calling thread.
+    /// The caller wrote the error fields before. Wait-free but for the wake of a sleeping waiter
+    /// (one system call per waiter asleep) and the host's on_end.
     void end(uint32_t slot, anira_ticket_status status) noexcept ANIRA_NONBLOCKING;
 
     /**
@@ -360,10 +397,11 @@ public:
      * thread's whole part of a job
      *
      * Moves the job QUEUED to RUNNING (start(); a job the host cancelled before ends CANCELLED
-     * here, without an inference). Then the chunk takes the job's plan (the stamp of its submit,
-     * whose count on the plan slot the chunk carries from here), its ticket and its stream stamp
-     * (a new one per job: a stateful model's engine and declared state start over, and a session
-     * whose jobs run one at a time resets its processor: ProcessorRunner::begin_job); every
+     * here, without an inference, as does one whose submit found it failed). Then the chunk takes
+     * the job's plan (the stamp of its submit, whose count on the plan slot the chunk carries from
+     * here), its ticket and its stream stamp (stream_for(): a NEW job's starts a stateful model's
+     * engine and declared state over, and a session whose jobs run one at a time resets its
+     * processor, ProcessorRunner::begin_job; a CONTINUE job's carries them); every
      * slot's descriptor is the job's memory (in place), the chunk's storage (a staged tensor,
      * copied in for an input; a discarded output; a Static input from the handler's store) or the
      * job's destination (a data-dependent output). The inference runs (Core::run_inference) on
@@ -385,15 +423,10 @@ public:
 
     /// Ends a queued job nobody started (its reference popped off the session's ring by a
     /// quiesce: a prepare or a destroy of the handler): CANCELLED with ANIRA_ERROR_INVALID_STATE,
-    /// its count on its plan slot given back. Nothing for a job of another generation.
+    /// its count on its plan slot given back, without its on_end (its ticket goes stale with the
+    /// call that cancelled it, on whose thread no wake of the host's runs). Nothing for a job of
+    /// another generation.
     void end_unstarted(uint32_t slot, uint32_t generation) noexcept ANIRA_NONBLOCKING;
-
-    /// Ends a job its submit published and failed at once (an extension of its options that
-    /// nothing consumes, `error`): FAILED without an inference, its count on its plan slot given
-    /// back. The submitter's, before it returns the ticket.
-    void fail_published(uint32_t slot,
-                        JobError error,
-                        anira_status status) noexcept ANIRA_NONBLOCKING;
 
     // ---- the host's entries -------------------------------------------------------------------
 
@@ -411,6 +444,79 @@ public:
     /// memory) or ANIRA_ERROR_TICKET_STALE (invalid, stale, closed before).
     anira_status close(anira_ticket ticket) noexcept ANIRA_NONBLOCKING;
 
+    /// What ended() found: how many tickets it wrote, and whether another ended open ticket
+    /// followed the last one written.
+    struct Ended {
+        uint32_t m_written = 0;
+        bool m_more = false;
+    };
+
+    /**
+     * @brief The open tickets whose jobs have ended, earliest end first (anira_handler_ended)
+     *
+     * Writes at most `capacity` of them into `out`: one pass over the slots per ticket, each
+     * finding the slot of the smallest end order past the last one written, its order read
+     * between two looks at its word (a slot closed and reused between them is skipped). A pass
+     * that finds one more with the capacity full says so (Ended::m_more) and writes nothing. A
+     * ticket that ends or is closed during the call may or may not be listed. No allocation, no
+     * lock.
+     */
+    Ended ended(anira_ticket* out, uint32_t capacity) const noexcept ANIRA_NONBLOCKING;
+    /// How many open tickets have ended: one pass over the slots, each one acquire load.
+    uint32_t count_ended() const noexcept ANIRA_NONBLOCKING;
+    /// Whether an open ticket's job has ended (anira_handler_wait_ended's level): one load. Never
+    /// false while an ended ticket is open (an end counts ahead of its transition, a close
+    /// uncounts behind its own); true for a moment around an end that frees a closed ticket's
+    /// slot and behind a close's transition (a caller then finds the list empty and waits
+    /// again).
+    bool any_ended() const noexcept ANIRA_NONBLOCKING {
+        return m_ended_open.load(std::memory_order::seq_cst) > 0;
+    }
+
+    /**
+     * @brief Waits until `done()` holds or `until` passes (anira_handler_wait_ended,
+     * anira_handler_ticket_wait); whether it holds
+     *
+     * Natively the wait of ANIRA_WAIT_BLOCKING (detail::spin_then_block): the schedule's spin,
+     * then sleeps on the semaphore of a waiter's place the caller owns for the call
+     * (claim_wait_place()). A sleep reads the count of ends, looks at done(), marks its place
+     * asleep and reads the count again, and sleeps only while it is unchanged: an end bumps the
+     * count before it reads the places asleep, so either the sleeper sees the end or the end posts
+     * the sleeper's own semaphore (all sequentially consistent). No waiter takes another's post,
+     * whatever each waits for. A post is a hint: done() decides. Up to k_wait_places threads sleep
+     * at once; a waiter beyond them, one whose semaphore the kernel refused, and every waiter on
+     * WebAssembly polls, with the backoff's pauses and sleeps, none past `until`.
+     */
+    template <class Done>
+    bool wait_for_end(Done&& done, std::chrono::steady_clock::time_point until) noexcept {
+#if !defined(__EMSCRIPTEN__)
+        if (const std::optional<uint32_t> place = claim_wait_place()) {
+            const bool held = sleep_for_end(done, until, *place);
+            give_back_wait_place(*place);
+            return held;
+        }
+#endif
+        return poll_for_end(done, until);
+    }
+
+    /**
+     * @brief A test seam of wait_for_end(): `seam(context)` is called on the waiting thread behind
+     * a sleep's look that found nothing, ahead of its registration; nullptr removes it
+     *
+     * A white-box test ends a job there, as an inference thread that ends one between the two
+     * would: no waiter is registered for its post, and the sleep must see the end at its second
+     * look at the count of ends. Only a build with tests (ANIRA_TEST_SEAMS) calls it; any other
+     * build stores nothing. Set and removed while no thread waits.
+     */
+    static void set_wait_seam(void (*seam)(void* context), void* context) noexcept;
+
+    /// The stream stamp of a job that starts now (run()): a NEW job's, a new stamp that becomes
+    /// the table's current one; a CONTINUE job's, the current one (a new one when no job of the
+    /// table started before). A stateful session's jobs start one at a time (its actor's hold),
+    /// so the stamps follow their run order; the stamps of a session whose jobs run at once order
+    /// nothing (it has no state to carry).
+    uint64_t stream_for(bool continue_stream) noexcept ANIRA_NONBLOCKING;
+
     /// anira_job_counts' fields, each one relaxed load.
     struct Counts {
         uint32_t m_submitted = 0;
@@ -424,8 +530,8 @@ public:
     };
     Counts counts() const noexcept ANIRA_NONBLOCKING;
 
-    /// A new stream stamp for a job (JobRecord::m_stream): never the same twice in the table's
-    /// life, never SessionElement::k_no_generation.
+    /// A new stream stamp (stream_for()): never the same twice in the table's life, never
+    /// SessionElement::k_no_generation.
     uint64_t next_stream() noexcept ANIRA_NONBLOCKING {
         return m_next_stream.fetch_add(1, std::memory_order::relaxed);
     }
@@ -488,7 +594,105 @@ private:
     /// to the next generation): the slot goes on the free stack, the open count drops.
     void free_slot(uint32_t slot) noexcept ANIRA_NONBLOCKING;
 
+    /// Calls the wait seam, when one is set (set_wait_seam()).
+    static void at_wait_seam() noexcept;
+
+    /// What end_record() hands end(): the job's wake, its user data and its ticket.
+    struct EndWake {
+        anira_job_end_fn m_fn = nullptr;
+        void* m_user_data = nullptr;
+        anira_ticket m_ticket = ANIRA_TICKET_INVALID;
+    };
+    /// The end of a job but its wake: end_ms, the status, the counts and the end order, then
+    /// ENDED (counted ended and open), or FREE for a ticket the host closed while it was pending
+    /// (the slot goes back on the free stack); then the end's signal (signal_end()). The wake
+    /// pair is read before the transition, behind which a close and a new submit may reuse the
+    /// record.
+    EndWake end_record(uint32_t slot, anira_ticket_status status) noexcept ANIRA_NONBLOCKING;
+    /// Bumps the count of ends and posts the semaphore of every waiter's place marked asleep,
+    /// outside RealtimeSanitizer's scope for those posts (a system call per waiter asleep).
+    void signal_end() noexcept ANIRA_NONBLOCKING;
+
+    /// The most threads that sleep on the end signal at once (wait_for_end()); a waiter beyond
+    /// them polls.
+    static constexpr uint32_t k_wait_places = 64;
+    /// How long before its deadline a wait's sleep keeps the deadline exactly (Tight); before
+    /// that it sleeps by the kernel's own timeout (Loose), which ends within a system timer's tick
+    /// (15.6 ms on Windows) or a coalescing window (Apple platforms) of its time.
+    static constexpr std::chrono::milliseconds k_tight_margin{20};
+    /// Claims a free waiter's place, its semaphore made by its first owner (the claimer's thread,
+    /// which may allocate): nothing when every place is owned, or the semaphore cannot be made.
+    std::optional<uint32_t> claim_wait_place() noexcept;
+    void give_back_wait_place(uint32_t place) noexcept;
+
+#if !defined(__EMSCRIPTEN__)
+    /// wait_for_end() on the semaphore of the caller's `place`.
+    template <class Done>
+    bool sleep_for_end(Done& done,
+                       std::chrono::steady_clock::time_point until,
+                       uint32_t place) noexcept {
+        anira::detail::NativeSemaphore& signal =
+            *m_wait_signals.at(place).load(std::memory_order::acquire);
+        const uint64_t bit = uint64_t{1} << place;
+        const auto sleep = [&](std::chrono::steady_clock::time_point slice_end) {
+            const uint64_t ends = m_end_count.load(std::memory_order::seq_cst);
+            if (done()) { return true; }
+#ifdef ANIRA_TEST_SEAMS
+            at_wait_seam();
+#endif
+            m_wait_asleep.fetch_or(bit, std::memory_order::seq_cst);
+            if (m_end_count.load(std::memory_order::seq_cst) == ends) {
+                // Far from the deadline a sleep takes the kernel's own timeout (Loose: one sleep,
+                // no timer to arm; on Windows it ends on the system timer's tick, on Apple
+                // platforms coalesced), up to k_tight_margin before it; the last stretch keeps
+                // the deadline (Tight, the kernel's timer). A slice that ends before the deadline
+                // only bounds the arithmetic.
+                const auto now = std::chrono::steady_clock::now();
+                const bool loose = slice_end < until || until - now > k_tight_margin;
+                const auto sleep_end =
+                    loose && slice_end >= until ? until - k_tight_margin : slice_end;
+                static_cast<void>(
+                    signal.try_acquire_until(sleep_end,
+                                             loose ? anira::detail::DeadlineAccuracy::Loose
+                                                   : anira::detail::DeadlineAccuracy::Tight));
+            }
+            m_wait_asleep.fetch_and(~bit, std::memory_order::seq_cst);
+            // The posts of ends behind this one (each end posts every place marked asleep): taken
+            // now, so that they do not wake the next sleep for nothing. done() reads every end
+            // they stand for.
+            while (signal.try_acquire()) {}
+            return done();
+        };
+        // Nothing stops this wait but its deadline (no `stopped`): an end's post wakes a sleep, so
+        // a slice only keeps the arithmetic of a wait without a deadline finite. A lost wake would
+        // sleep to the deadline, which the tests see (AbiJobs.NoEndIsLostToAWaiter,
+        // JobTable.AnEndWakesEveryWaiterAndNoneTakesAnothersPost).
+        constexpr std::chrono::hours k_slice{1};
+        return anira::detail::spin_then_block(
+                   done,
+                   sleep,
+                   [] { return false; },
+                   until,
+                   k_slice) == anira::detail::WaitEnd::Done ||
+               done();
+    }
+#endif
+
+    /// wait_for_end() by polling: the backoff's pauses and sleeps, none past `until`.
+    template <class Done>
+    static bool poll_for_end(Done& done, std::chrono::steady_clock::time_point until) noexcept {
+        anira::detail::Backoff backoff;
+        while (!done()) {
+            const auto now = std::chrono::steady_clock::now();
+            if (now >= until) { return done(); }
+            backoff.pause(until - now);
+        }
+        return true;
+    }
+
     JobForm m_form;
+    /// The handler a job's on_end is handed.
+    anira_handler* m_handler;
     uint32_t m_parallel;
     uint32_t m_max_tickets;
     /// The generation every slot started at (first_generation_after()).
@@ -497,6 +701,23 @@ private:
     /// The free stack's head: the count of changes << 32 | the top slot (k_none: empty).
     std::atomic<uint64_t> m_free_head{0};
     std::atomic<uint64_t> m_next_stream{1};
+    /// The stream a CONTINUE job joins (stream_for()): 0 before the table's first job.
+    std::atomic<uint64_t> m_current_stream{0};
+    /// The next end order (JobRecord::m_end_order), from 1.
+    std::atomic<uint64_t> m_next_end{1};
+    /// The open tickets whose jobs have ended (any_ended()): counted ahead of an end's
+    /// transition, uncounted behind a close's (end_record()), never below 0.
+    std::atomic<uint32_t> m_ended_open{0};
+    /// The end signal (wait_for_end()): the count of ends; the waiters' places, owned by one
+    /// waiter each for its call, and those whose owner is marked asleep; each place's semaphore,
+    /// made by its first owner and kept with the table.
+    std::atomic<uint64_t> m_end_count{0};
+    std::atomic<uint64_t> m_wait_owned{0};
+    std::atomic<uint64_t> m_wait_asleep{0};
+#if !defined(__EMSCRIPTEN__)
+    std::array<std::atomic<anira::detail::NativeSemaphore*>, k_wait_places> m_wait_signals{};
+    std::array<std::unique_ptr<anira::detail::NativeSemaphore>, k_wait_places> m_wait_storage;
+#endif
     std::unique_ptr<std::atomic<bool>[]> m_store_claims;  // NOLINT(modernize-avoid-c-arrays)
     /// The reader slots of the session's plan table for submits (with_plans()).
     std::vector<std::unique_ptr<RcuReaderSlot<SessionElement::PlanTable>>> m_plan_readers;

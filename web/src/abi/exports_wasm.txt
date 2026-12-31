@@ -97,6 +97,7 @@ _anira_handler_allocate_input
 _anira_handler_allocate_output
 _anira_handler_create
 _anira_handler_destroy
+_anira_handler_ended
 _anira_handler_free_tensor
 _anira_handler_get_available_samples
 _anira_handler_get_driver_ratio
@@ -137,6 +138,8 @@ _anira_handler_ticket_output_extent
 _anira_handler_ticket_output_ready
 _anira_handler_ticket_status
 _anira_handler_ticket_user_data
+_anira_handler_ticket_wait
+_anira_handler_wait_ended
 _anira_has_core
 _anira_inference_thread_create
 _anira_inference_thread_destroy
@@ -152,7 +155,9 @@ _anira_job_options_destroy
 _anira_job_options_set_ext
 _anira_job_options_set_ext_json
 _anira_job_options_set_head_trim
+_anira_job_options_set_on_end
 _anira_job_options_set_pad
+_anira_job_options_set_stream
 _anira_job_options_set_tail_flush
 _anira_log
 _anira_log_rt

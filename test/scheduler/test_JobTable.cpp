@@ -2,7 +2,8 @@
 // a job (job_tensor: empty, strides, conforming, the first element, the copy of a box), the states
 // of a slot and the ticket that names it, the free stack, cancel and close against the run, the
 // generations within a table and across the handler's next one, the counts, the claim of a
-// Static store, and the table under several submitting, running and closing threads at once.
+// Static store, the table under several submitting, running and closing threads at once, the
+// list of ended tickets, the end signal of the waits, and the job stream's stamps.
 // The C entries over it: test/abi/test_Jobs.cpp.
 
 #include <anira/abi/enums.h>
@@ -12,6 +13,7 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -238,6 +240,179 @@ TEST(JobTable, ATicketNamesItsJobFromSubmitToClose) {
     EXPECT_EQ(JobTable::slot_of(next), slot.value());
     EXPECT_EQ(JobTable::generation_of(next), 2U);
     EXPECT_FALSE(table.open_word(ticket).has_value()) << "the old ticket names nothing";
+}
+
+// ---- end and close (#343) ----------------------------------------------------------------------
+
+// The list of ended tickets: earliest end first, until the close; a ticket closed while pending is
+// never listed; a full capacity says whether more followed.
+TEST(JobTable, TheEndedListOrdersByEndAndDropsAClosedTicket) {
+    JobTable table = table_of(6);
+    const anira_ticket first = submit(table);
+    const anira_ticket second = submit(table);
+    const anira_ticket third = submit(table);
+    const anira_ticket detached = submit(table);
+    EXPECT_EQ(table.close(detached), ANIRA_OK) << "no host memory: detached";
+    run(table, third);
+    run(table, first);
+    run(table, detached);
+    run(table, second);
+    EXPECT_EQ(table.count_ended(), 3U);
+    std::array<anira_ticket, 4> listed{};
+    JobTable::Ended found = table.ended(listed.data(), 4);
+    EXPECT_EQ(found.m_written, 3U);
+    EXPECT_FALSE(found.m_more);
+    EXPECT_EQ(listed[0], third);
+    EXPECT_EQ(listed[1], first);
+    EXPECT_EQ(listed[2], second);
+    found = table.ended(listed.data(), 2);
+    EXPECT_EQ(found.m_written, 2U);
+    EXPECT_TRUE(found.m_more);
+    EXPECT_TRUE(table.any_ended());
+    EXPECT_EQ(table.close(first), ANIRA_OK);
+    found = table.ended(listed.data(), 4);
+    EXPECT_EQ(found.m_written, 2U);
+    EXPECT_EQ(listed[0], third);
+    EXPECT_EQ(listed[1], second);
+    EXPECT_EQ(table.close(third), ANIRA_OK);
+    EXPECT_EQ(table.close(second), ANIRA_OK);
+    EXPECT_FALSE(table.any_ended());
+    EXPECT_EQ(table.ended(listed.data(), 4).m_written, 0U);
+}
+
+// A sleep reads the count of ends again behind its registration: a job that ends between a
+// waiter's last look and its registration (the seam) posts nothing, since no waiter is registered
+// yet, and the waiter sees the end at its second look instead of sleeping to its deadline.
+TEST(JobTable, AnEndBetweenAWaitersLookAndItsRegistrationIsSeen) {
+    JobTable table = table_of(2);
+    const anira_ticket ticket = submit(table);
+    ASSERT_EQ(table.start(JobTable::slot_of(ticket), JobTable::generation_of(ticket)),
+              JobTable::Start::Run);
+    struct Seam {
+        JobTable* m_table;
+        anira_ticket m_ticket;
+        std::atomic<int> m_calls{0};
+    };
+    Seam seam{.m_table = &table, .m_ticket = ticket};
+    JobTable::set_wait_seam(
+        [](void* context) {
+            auto& at = *static_cast<Seam*>(context);
+            if (at.m_calls.fetch_add(1) == 0) {
+                at.m_table->end(JobTable::slot_of(at.m_ticket), ANIRA_TICKET_DONE);
+            }
+        },
+        &seam);
+    const auto before = std::chrono::steady_clock::now();
+    const bool ended = table.wait_for_end([&table] { return table.any_ended(); },
+                                          before + std::chrono::seconds(10));
+    const auto waited = std::chrono::steady_clock::now() - before;
+    JobTable::set_wait_seam(nullptr, nullptr);
+    EXPECT_TRUE(ended);
+    EXPECT_EQ(seam.m_calls.load(), 1);
+    EXPECT_LT(waited, std::chrono::seconds(5)) << "the sleep missed the end";
+}
+
+// Every waiter sleeps on a semaphore of its own: an end posts each one asleep, and no waiter takes
+// another's post. Three waiters whose condition the end does not meet sleep beside one that waits
+// for any end; the end wakes that one at once (a shared semaphore let a woken waiter take another's
+// post, which then slept to its deadline). Repeated, so that the waiters wake in many orders.
+TEST(JobTable, AnEndWakesEveryWaiterAndNoneTakesAnothersPost) {
+    using std::chrono::steady_clock;
+    JobTable table = table_of(4);
+    for (int round = 0; round < 50; ++round) {
+        const anira_ticket ticket = submit(table);
+        ASSERT_EQ(table.start(JobTable::slot_of(ticket), JobTable::generation_of(ticket)),
+                  JobTable::Start::Run);
+        std::atomic<bool> stop{false};
+        std::vector<std::thread> others;
+        others.reserve(3);
+        for (int i = 0; i < 3; ++i) {
+            others.emplace_back([&] {
+                static_cast<void>(
+                    table.wait_for_end([&stop] { return stop.load(); },
+                                       steady_clock::now() + std::chrono::seconds(10)));
+            });
+        }
+        std::thread reaper([&] {
+            EXPECT_TRUE(table.wait_for_end([&table] { return table.any_ended(); },
+                                           steady_clock::now() + std::chrono::seconds(10)));
+        });
+        // Every waiter past its spin and asleep, most of the time.
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        const auto ended = steady_clock::now();
+        table.end(JobTable::slot_of(ticket), ANIRA_TICKET_DONE);
+        reaper.join();
+        EXPECT_LT(steady_clock::now() - ended, std::chrono::seconds(1)) << "round " << round;
+        // The others: their condition met, and an end to wake them.
+        stop.store(true);
+        const anira_ticket wake = submit(table);
+        run(table, wake);
+        for (std::thread& other : others) { other.join(); }
+        EXPECT_EQ(table.close(ticket), ANIRA_OK);
+        EXPECT_EQ(table.close(wake), ANIRA_OK);
+    }
+}
+
+// The list holds while jobs end and close on other threads (a smoke test of its two looks under
+// ThreadSanitizer): every listing ends, and none names a ticket twice.
+TEST(JobTable, TheEndedListHoldsWhileJobsEndAndClose) {
+    JobTable table = table_of(16);
+    std::atomic<bool> stop{false};
+    std::thread runner([&] {
+        while (!stop.load()) {
+            const std::optional<uint32_t> slot = table.claim();
+            if (!slot.has_value()) {
+                std::this_thread::yield();
+                continue;
+            }
+            const anira_ticket ticket = table.ticket_of_claimed(*slot);
+            table.publish(*slot);
+            run(table, ticket);
+        }
+    });
+    std::thread closer([&] {
+        std::array<anira_ticket, 16> listed{};
+        while (!stop.load()) {
+            const JobTable::Ended found = table.ended(listed.data(), 16);
+            for (uint32_t i = 0; i < found.m_written; ++i) {
+                const anira_status closed = table.close(listed.at(i));
+                EXPECT_TRUE(closed == ANIRA_OK || closed == ANIRA_ERROR_TICKET_STALE) << closed;
+            }
+        }
+    });
+    std::atomic<int> duplicates{0};
+    const auto look = [&] {
+        std::array<anira_ticket, 16> listed{};
+        for (int i = 0; i < 5000; ++i) {
+            const JobTable::Ended found = table.ended(listed.data(), 16);
+            std::set<anira_ticket> seen;
+            for (uint32_t k = 0; k < found.m_written; ++k) {
+                if (!seen.insert(listed.at(k)).second) { duplicates.fetch_add(1); }
+            }
+        }
+    };
+    std::thread first(look);
+    std::thread second(look);
+    first.join();
+    second.join();
+    stop.store(true);
+    runner.join();
+    closer.join();
+    EXPECT_EQ(duplicates.load(), 0);
+}
+
+// A NEW job takes a new stream stamp and makes it the table's; a CONTINUE job takes the table's,
+// a new one for the table's first job.
+TEST(JobTable, AContinueJobTakesTheStreamOfTheLatestNewOne) {
+    JobTable table = table_of(2);
+    const uint64_t first = table.stream_for(true);
+    EXPECT_NE(first, 0U);
+    EXPECT_EQ(table.stream_for(true), first) << "the first job's stream, continued";
+    const uint64_t renewed = table.stream_for(false);
+    EXPECT_NE(renewed, first);
+    EXPECT_EQ(table.stream_for(true), renewed);
+    EXPECT_EQ(table.stream_for(true), renewed);
+    EXPECT_NE(table.stream_for(false), renewed);
 }
 
 // A full table answers nothing; a slot that frees serves the next claim.

@@ -46,7 +46,6 @@
 #include <algorithm>
 #include <atomic>
 #include <cassert>
-#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -54,7 +53,6 @@
 #include <cstring>
 #include <memory>
 #include <optional>
-#include <ratio>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -71,18 +69,17 @@
 #include "handler.h"
 #include "handles.h"
 #include "port.h"
+#include "wait_timeout.h"
 #include "words.h"
 
+using anira::capi::accepted_timeout;
 using anira::capi::has_arguments;
 using anira::capi::is_hard;
 using anira::capi::is_prepared;
 using anira::capi::rt_refuse;
+using anira::capi::wait_budget;
 
 namespace {
-
-// A timeout at or above this many milliseconds (about 31 years) waits without limit: the
-// double -> int64 nanosecond conversion and now() + budget would overflow.
-constexpr double k_max_wait_ms = 1e12;
 
 // ==== the driver thread's hold on the handler =================================================
 
@@ -565,27 +562,6 @@ anira_status block_status(const anira_handler& handler) noexcept ANIRA_NONBLOCKI
     return handler.m_manager->last_block_missed() ? ANIRA_MISSED : ANIRA_OK;
 }
 
-// ==== the wait budget =========================================================================
-
-// A _wait twin's timeout_ms is 0 or more milliseconds, or ANIRA_WAIT_FOREVER; any other
-// negative value and NaN are refused as an argument. The alpha's ANIRA_WAIT_CONTRACT (-2.0),
-// which a binary built against it may still pass, is one of them: it would otherwise wait
-// without limit on the caller's thread.
-bool accepted_timeout(double timeout_ms) noexcept ANIRA_NONBLOCKING {
-    return timeout_ms >= 0.0 || timeout_ms == ANIRA_WAIT_FOREVER;
-}
-
-// timeout_ms -> the budget a _wait twin hands the manager: 0 or more milliseconds below
-// k_max_wait_ms is that budget; ANIRA_WAIT_FOREVER and anything at or above k_max_wait_ms wait
-// without limit. Only a timeout accepted_timeout() accepted reaches it.
-std::chrono::steady_clock::duration twin_budget(double timeout_ms) noexcept {
-    if (timeout_ms >= 0.0 && timeout_ms < k_max_wait_ms) {
-        return std::chrono::duration_cast<std::chrono::steady_clock::duration>(
-            std::chrono::duration<double, std::milli>(timeout_ms));
-    }
-    return std::chrono::steady_clock::duration::max();
-}
-
 // ==== the bodies of the _wait twins ===========================================================
 // Over the arrays the stems take: the caller's, or the staged arrays of a single-tensor form.
 //
@@ -632,7 +608,7 @@ anira_status process_tensors_wait_body(anira_handler& handler,
     anira::Core::WaitOutcome outcome = anira::Core::WaitOutcome::Done;
     counts = handler.m_manager->process_wait(inputs,
                                              outputs,
-                                             twin_budget(timeout_ms),
+                                             wait_budget(timeout_ms),
                                              outcome,
                                              &plans,
                                              anira::Core::Waiter::Explicit,
@@ -669,7 +645,7 @@ anira_status pop_tensors_wait_body(anira_handler& handler,
     }
     anira::Core::WaitOutcome outcome = anira::Core::WaitOutcome::Done;
     counts = handler.m_manager->pop_data_wait(outputs,
-                                              twin_budget(timeout_ms),
+                                              wait_budget(timeout_ms),
                                               outcome,
                                               &plans,
                                               anira::Core::Waiter::Explicit,

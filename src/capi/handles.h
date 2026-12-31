@@ -12,6 +12,7 @@
 #include <anira/abi/config.h>
 #include <anira/abi/enums.h>
 #include <anira/abi/log.h>
+#include <anira/abi/ticket.h>
 
 #include <array>
 #include <cassert>
@@ -506,6 +507,10 @@ struct anira_job_options {
     std::vector<int64_t> m_head_trim;
     bool m_tail_flush = true;
     anira_pad_policy m_pad = ANIRA_PAD_REJECT;
+    anira_job_stream m_stream = ANIRA_JOB_STREAM_NEW;
+    /// The wake of the end of every job submitted with these options (set_on_end).
+    anira_job_end_fn m_on_end = nullptr;
+    void* m_on_end_user_data = nullptr;
     std::vector<const anira_ext_header*> m_borrowed_ext;  ///< set_ext: borrowed until submit
                                                           ///< returns
     anira::capi::ExtBag m_json_ext;                       ///< set_ext_json: owned

@@ -4295,7 +4295,8 @@ void prepare_async_handler(anira_handler& handler, const anira_contract& contrac
         std::make_unique<anira::scheduler::JobTable>(std::move(form),
                                                      parallel,
                                                      max_tickets,
-                                                     handler.m_next_ticket_generation));
+                                                     handler.m_next_ticket_generation,
+                                                     &handler));
     const anira::scheduler::JobForm& jobs = session.jobs().form();
 
     // The session's prepare: the pool of parallel chunks with storage at the effective maxima,
