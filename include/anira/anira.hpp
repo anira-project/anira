@@ -5386,8 +5386,9 @@ public:
      * ANIRA_PREPARE_LIVE, and the jobs in flight run on, none waited for. Under a contract
      * deadline a fixed-shape form's new plans are warmed up as that prepare warms the handler's
      * up, by a pass on a session of the call's own (its inferences ahead of the playing jobs
-     * queued, one at a time, no processor's inference hook: the figure takes on the hooks'
-     * times at the prepare), and admission reads their figure; without one, or for a dynamic
+     * queued that are not due yet, one at a time, no processor's inference hook: the figure
+     * takes on the hooks' times at the prepare unless a prepare measured the model with the
+     * same processor's hooks), and admission reads their figure; without one, or for a dynamic
      * form, the new rows say ANIRA_RT_UNMEASURED. A job whose options choose the new variant
      * (ext::JobVariant, ext::JobBackend) may be submitted from the call's return.
      * @throws Error with the status and the reason, and the handler as it was (nothing is

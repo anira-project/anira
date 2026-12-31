@@ -7484,31 +7484,32 @@ export class AniraBindings {
    * handler's class, under ANIRA_WARMUP_UNTIL_STABLE, through a session of the call's own
    * (its State pairs its own, so the playing stream's declared state does not move)
    * without the processor's inference hooks, whose times at the prepare the figure takes
-   * on (the row's hook times ANIRA_HOOK_SOURCE_ESTIMATED, as a Hard add's), or the
-   * model's figure the core already has (ANIRA_WARMUP_OUTCOME_REUSED); each new row
-   * reports the figure, rt_factor and rt_verdict as a prepared row does, and admission
-   * reads the figure for the jobs that choose the variant. The pass's inferences, one at
-   * a time, go ahead of the playing jobs queued for the class's threads (due at once
-   * under REALTIME, never charged to the fair share under NORMAL) and behind the
-   * inferences those threads run, with no time limit; it fails the call, the handler as
-   * it was, with ANIRA_ERROR_INVALID_STATE when no thread that takes the handler's class
-   * of work is inside its loop and with ANIRA_ERROR_ENGINE when a warm-up inference
-   * fails. Without a contract deadline, and for a dynamic form, each new row says
-   * ANIRA_RT_UNMEASURED, with the handler's parallel (rt_parallel) on
-   * ANIRA_EXECUTION_WORKER. A job whose options choose the new variant
-   * (anira_ext_job_variant, anira_ext_job_backend) may be submitted from the call's
-   * return; a job without a choice keeps running the selected plan. On a failure nothing
-   * is published and everything the call built is released: the report, the plan count,
-   * the latency, the entry count and anira_handler_rt_error are as before the call. So it
-   * is when the call runs out of memory (ANIRA_ERROR_OUT_OF_MEMORY): everything it
-   * allocates, the tables it publishes included, exists before the first new plan is
-   * visible, and nothing behind that can fail. The callbacks of the call (an engine's
-   * init, load, prepare, unprepare and unload) run on the calling thread beside the
-   * playing stream: from inside one, every control entry of the handler is refused with
-   * ANIRA_ERROR_INVALID_STATE; the getters answer and the two Static entries work. Beside
-   * a worker stream the load and the warm-up share the inference threads and the core
-   * with the playing stream, so misses during the call are possible. A model of another
-   * form is another handler.
+   * on (the row's hook times ANIRA_HOOK_SOURCE_ESTIMATED, as a Hard add's; a figure a
+   * prepare measured with the same processor's hooks is taken first,
+   * ANIRA_HOOK_SOURCE_REUSED), or the model's figure the core already has
+   * (ANIRA_WARMUP_OUTCOME_REUSED); each new row reports the figure, rt_factor and
+   * rt_verdict as a prepared row does, and admission reads the figure for the jobs that
+   * choose the variant. The pass's inferences, one at a time, go ahead of the playing
+   * jobs queued for the class's threads that are not due yet (each due at once under
+   * REALTIME, never charged to the fair share under NORMAL) and behind the inferences
+   * those threads run, with no time limit; it fails the call, the handler as it was, with
+   * ANIRA_ERROR_INVALID_STATE when no thread that takes the handler's class of work is
+   * inside its loop and with ANIRA_ERROR_ENGINE when a warm-up inference fails. Without a
+   * contract deadline, and for a dynamic form, each new row says ANIRA_RT_UNMEASURED,
+   * with the handler's parallel (rt_parallel) on ANIRA_EXECUTION_WORKER. A job whose
+   * options choose the new variant (anira_ext_job_variant, anira_ext_job_backend) may be
+   * submitted from the call's return; a job without a choice keeps running the selected
+   * plan. On a failure nothing is published and everything the call built is released:
+   * the report, the plan count, the latency, the entry count and anira_handler_rt_error
+   * are as before the call. So it is when the call runs out of memory
+   * (ANIRA_ERROR_OUT_OF_MEMORY): everything it allocates, the tables it publishes
+   * included, exists before the first new plan is visible, and nothing behind that can
+   * fail. The callbacks of the call (an engine's init, load, prepare, unprepare and
+   * unload) run on the calling thread beside the playing stream: from inside one, every
+   * control entry of the handler is refused with ANIRA_ERROR_INVALID_STATE; the getters
+   * answer and the two Static entries work. Beside a worker stream the load and the
+   * warm-up share the inference threads and the core with the playing stream, so misses
+   * during the call are possible. A model of another form is another handler.
    *
    * @param handler The handler; prepared or not.
    * @param model The variant: a model of the form the handler's variants have

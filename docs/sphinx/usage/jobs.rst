@@ -287,10 +287,11 @@ way, by a pass of its own before it returns (:ref:`usage-job-variants`): their r
 figure and the verdict, and admission reads the figure for the jobs that choose the new variant.
 Its session is the call's own, so the playing stream's declared state does not move. It runs no
 processor's inference hook: the figure takes on what the hooks took at the prepare (the row's
-``hook_source`` ``ANIRA_HOOK_SOURCE_ESTIMATED``, as a Hard add's), unless the handler's own
-prepare measured that model with the hooks. Its inferences, one at a time, go ahead of the
-playing jobs queued for the class's threads (due at once under ``REALTIME``, never charged to
-the fair share under ``NORMAL``), behind the inference each of those threads runs.
+``hook_source`` ``ANIRA_HOOK_SOURCE_ESTIMATED``, as a Hard add's), unless a prepare measured that
+model with the same processor's hooks (``ANIRA_HOOK_SOURCE_REUSED``). Its inferences, one at a
+time, go ahead of the playing jobs queued for the class's threads that are not due yet (each is
+due at once under ``REALTIME``; the fair share never charges them under ``NORMAL``), behind the
+inference each of those threads runs.
 
 .. code-block:: cpp
 
