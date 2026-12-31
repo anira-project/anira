@@ -319,9 +319,10 @@ public:
     /// Its peak is the figure a record names. The contract keeps what the user set. Control thread
     /// only, while no chunk of the session exists.
     TimeEstimate m_budget;
-    /// The wait strategy of the pool when the session was created, the one m_pickup_margin_ms was
-    /// taken for (Core::create_session, scheduler::InferenceThread::worst_pickup): the core's, or
-    /// the creating context's for the core's first user. Recorded for every Hard stream, an inline
+    /// The idle wait of the thread group that runs the session's work when the session was
+    /// created, the one m_pickup_margin_ms was taken for (Core::create_session,
+    /// scheduler::InferenceThread::worst_pickup): the core's, or the creating context's for the
+    /// core's first user. Recorded for every Hard stream, an inline
     /// one too, whose margin is 0 whatever the strategy; the margins of the two strategies are
     /// equal on most platforms, so this is what tells them apart. Control thread only, as
     /// m_budget.
