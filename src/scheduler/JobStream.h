@@ -19,10 +19,11 @@
  *
  * Positions are the anchor's elements since the session's prepare (a slot's are at_anchor() of
  * them: every legal hop, and every continued job's extent, is a multiple of each Streamed input's
- * ratio denominator). A ring holds its slot's elements time-major (a frame per Time position: the
- * slot's other extents, packed), m_frames frames, and a mirror of its first m_mirror frames behind
- * them, which a write of one of those frames writes too, so that any window of the slot (at most
- * m_mirror frames) is one run of the ring's memory wherever it starts.
+ * ratio denominator; a stream that starts begins on the smallest hop's grid, which every Streamed
+ * slot's denominator divides). A ring holds its slot's elements time-major (a frame per Time
+ * position: the slot's other extents, packed), m_frames frames, and a mirror of its first m_mirror
+ * frames behind them, which a write of one of those frames writes too, so that any window of the
+ * slot (at most m_mirror frames) is one run of the ring's memory wherever it starts.
  *
  * Who writes what. One continued submit at a time (claim_submit(): a second at once is refused):
  * it lets go of what no job reads any more (release()), plans the job's windows behind what is
@@ -76,6 +77,7 @@ public:
      * anchor's largest legal hops, and the slot's overlap
      * @param max_tickets The handler's open tickets: the list of jobs that may read a ring holds
      * twice as many
+     * @throws StatusError ANIRA_ERROR_CONFIG when a ring's size passes the address space
      */
     JobStream(const JobForm& form, uint32_t parallel, uint32_t max_tickets);
     ~JobStream() = default;
@@ -209,6 +211,9 @@ private:
     uint64_t m_tail = 0;
     std::vector<int64_t> m_trims;
     int64_t m_max_extent = 0;
+    /// The largest Streamed slot's ratio, rounded up (1 at least): positions stay below int64
+    /// divided by it, so that every slot's at_anchor() of them does too.
+    int64_t m_ratio_bound = 1;
     // The cursors, in the anchor's stream positions: where the open stream began, the end of its
     // elements, the next window's start; whether a stream is open.
     int64_t m_origin = 0;

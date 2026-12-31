@@ -1092,7 +1092,7 @@ bool JobTable::run_window(SessionElement& session,
         const anira_tensor& host = record.m_inputs[i];
         const std::span<std::byte> storage = chunk.input_storage(i);
         const size_t element_size = tensor_run::dtype_size(form.m_dtype);
-        if (form.streamed() && record.m_ring_inputs && m_stream != nullptr) {
+        if (form.streamed() && record.m_feeds_stream && m_stream != nullptr) {
             // A continued job's window reads its slot's ring (#350): the stream's elements from the
             // window's overlap ahead of its hop on, zeros ahead of the stream's first element and
             // past its last (a flush). Staged: the ring is anira's, its view a run of it.
@@ -1450,7 +1450,7 @@ void JobTable::end_job(uint32_t slot, bool wake) noexcept {
                     extent = host.shape[time];
                     const int64_t written = written_extent(form, record, o, extent);
                     // A continued job's destination holds what its windows completed (#350).
-                    if (record.m_ring_inputs) { extent = std::max<int64_t>(written, 0); }
+                    if (record.m_feeds_stream) { extent = std::max<int64_t>(written, 0); }
                     if (written < extent) {
                         const size_t element_size = tensor_run::dtype_size(host.dtype);
                         const anira_tensor tail =

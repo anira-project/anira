@@ -367,7 +367,7 @@ struct JobRecord {
     int64_t m_stream_end = 0;
     int64_t m_full_hop = 0;
     int64_t m_last_hop = 0;
-    /// A continued job's place in its stream (m_ring_inputs; JobStream, #350): its windows start
+    /// A continued job's place in its stream (m_feeds_stream; JobStream, #350): its windows start
     /// at the stream's position m_stream_start (0 for any other job: the job's own stretch), the
     /// stream began at m_stream_origin and its elements end at m_data_end (zeros ahead of the
     /// one and from the other on).
@@ -384,10 +384,12 @@ struct JobRecord {
     /// Whether the job continues the handler's stream (ANIRA_JOB_STREAM_CONTINUE) or starts one:
     /// its stream stamp is taken when it starts (JobTable::stream_for).
     bool m_continue_stream = false;
-    /// A continued job of the stream of a Streamed input anchor (#350): its Streamed inputs read
-    /// the stream's rings, not m_inputs (copied at submit, released at once). One that completes no
-    /// window (m_no_window, read by ticket_info too) runs no inference: one window that ends DONE.
-    bool m_ring_inputs = false;
+    /// A continued job that feeds the handler's stream of a Streamed input anchor (#350): its
+    /// Streamed inputs read the stream's rings, not m_inputs (copied at submit, released at once),
+    /// and its Streamed destinations are capacities its windows write the front of. One that
+    /// completes no window (m_no_window, read by ticket_info too) runs no inference: one window
+    /// that ends DONE.
+    bool m_feeds_stream = false;
     std::atomic<bool> m_no_window{false};
     /// The wake of the job's end (anira_job_options_set_on_end) and its user data: null for none.
     anira_job_end_fn m_on_end = nullptr;

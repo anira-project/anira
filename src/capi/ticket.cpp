@@ -423,6 +423,13 @@ int64_t trim_of(const anira_job_options* options,
     return trim < 0 ? slot.m_latency : trim;
 }
 
+// Whether a job flushes its stream's tail (anira_job_options_set_tail_flush): where its options
+// say so, else as its stream decides: a NEW job flushes, a CONTINUE job does not.
+bool flushes_tail(const anira_job_options* options) noexcept ANIRA_NONBLOCKING {
+    if (options == nullptr) { return true; }
+    return options->m_tail_flush.value_or(options->m_stream != ANIRA_JOB_STREAM_CONTINUE);
+}
+
 // The windows of a job of a Streamed anchor (JobRecord: the anchor's extent, the stream's (the
 // extent and its tail flush), the count, the full and the last hop).
 struct WindowPlan {
@@ -465,10 +472,7 @@ anira_status window_plan(const JobForm& form,
         }
         trimmed = std::max(trimmed, needed);
     }
-    // Unset, the job's stream decides: a NEW job flushes, a CONTINUE job does not.
-    const bool flushes = options == nullptr || options->m_tail_flush.value_or(
-                                                   options->m_stream != ANIRA_JOB_STREAM_CONTINUE);
-    const int64_t flush = flushes ? trimmed : 0;
+    const int64_t flush = flushes_tail(options) ? trimmed : 0;
     if (extent > INT64_MAX - flush) {
         why = "the job's stream with its tail flush passes int64";
         return ANIRA_ERROR_CONFIG;
@@ -823,7 +827,7 @@ anira_status bind_side(anira_handler& handler,
             record.m_destination_start[i] = trim_of(options, slot, i);
         }
         if (slot.streamed() && input && continued) {
-            // Copied into the stream's ring at submit (continue_stream): the windows read the
+            // Copied into the stream's ring at submit (place_in_stream): the windows read the
             // ring, the host's memory is borrowed by no one.
             bindings[i] = JobBinding::Staged;
             record.m_input_released[i].store(1, std::memory_order::relaxed);
@@ -1008,10 +1012,6 @@ anira_status continued_status(const JobForm& form,
             "the contract's edge cost is ANIRA_EDGE_ZERO_COPY";
         return ANIRA_ERROR_CONFIG;
     }
-    if (extent < 0) {
-        why = "the anchor's rank is not the spec's";
-        return ANIRA_ERROR_CONFIG;
-    }
     if (extent > stream->max_extent()) {
         why =
             "a continued job is longer than the stream's ring takes ((2 * parallel + 1) of the "
@@ -1046,7 +1046,7 @@ int64_t stream_trim(const JobSlot& slot,
 }
 
 // Whether the head trims a continued job starts its stream with hold in int64 where its
-// destinations start (destination_origin: the stream's origin by each output's ratio plus its
+// destinations start (destination_start: the stream's origin by each output's ratio plus its
 // trim); `slot` names the first that does not.
 bool stream_trims_fit(const JobForm& form,
                       int64_t origin,
@@ -1085,9 +1085,9 @@ int64_t stream_flush(const JobForm& form,
 // Where a continued job's destination of Streamed output `o` starts, in that slot's stream
 // positions: the first window's (it writes its hop there), or the stream's head trim past its
 // origin (the stream's first jobs).
-int64_t destination_origin(const JobSlot& slot,
-                           int64_t trim,
-                           const JobStream::Plan& plan) noexcept ANIRA_NONBLOCKING {
+int64_t destination_start(const JobSlot& slot,
+                          int64_t trim,
+                          const JobStream::Plan& plan) noexcept ANIRA_NONBLOCKING {
     return std::max(slot.at_anchor(plan.m_first), slot.at_anchor(plan.m_origin) + trim);
 }
 
@@ -1098,7 +1098,7 @@ int64_t produced_extent(const JobSlot& slot,
                         int64_t trim,
                         const JobStream::Plan& plan) noexcept ANIRA_NONBLOCKING {
     return std::max<int64_t>(
-        slot.at_anchor_rounded_up(plan.m_stream_end) - destination_origin(slot, trim, plan),
+        slot.at_anchor_rounded_up(plan.m_stream_end) - destination_start(slot, trim, plan),
         0);
 }
 
@@ -1134,48 +1134,44 @@ ShortOutput short_output(const JobForm& form,
     return ShortOutput{};
 }
 
-// A continued job's record beside a NEW one's (the claimed submit's, inside its lease): its
-// windows' place in the stream, its copies into the rings (copy_into_rings, behind the lease),
-// and each Streamed output's destination origin in that slot's stream positions.
-void continue_stream(const JobForm& form,
+// A continued job's place in its stream, on its record beside a NEW one's fields (the claimed
+// submit's, inside its lease): where its windows start, the stream's origin and ends, and where
+// each Streamed output's destination starts in that slot's stream positions.
+void place_in_stream(const JobForm& form,
                      const JobStream& stream,
                      const JobStream::Plan& plan,
-                     const anira_tensor* inputs,
                      const anira_job_options* options,
                      JobRecord& record) noexcept ANIRA_NONBLOCKING {
     record.m_stream_start = plan.m_first;
     record.m_stream_origin = plan.m_origin;
     record.m_data_end = plan.m_data_end;
     record.m_stream_end = plan.m_stream_end;
-    // The copies into the rings count as the job's input copies (the windows' add theirs).
-    uint32_t copies = 0;
-    for (size_t i = 0; i < form.m_inputs.size(); ++i) {
-        if (form.m_inputs[i].streamed() && !anira::scheduler::job_tensor::is_empty(inputs[i])) {
-            ++copies;
-        }
-    }
-    record.m_input_copies.store(copies, std::memory_order::relaxed);
     for (size_t o = 0; o < form.m_outputs.size(); ++o) {
         const JobSlot& slot = form.m_outputs[o];
         if (!slot.streamed()) { continue; }
         record.m_destination_start[o] =
-            destination_origin(slot, stream_trim(slot, o, stream, options, plan.m_first_job), plan);
+            destination_start(slot, stream_trim(slot, o, stream, options, plan.m_first_job), plan);
     }
 }
 
 // A continued job's Streamed inputs into their rings, from the stream position its data begin
 // at (the claimed submit's, behind its lease and ahead of the job's publication): anira reads the
-// host's memory no more (D30), its windows read the rings.
+// host's memory no more (D30), its windows read the rings. The copies count as the job's input
+// copies (its windows' add theirs).
 void copy_into_rings(const JobForm& form,
                      JobStream& stream,
                      const JobStream::Plan& plan,
                      int64_t extent,
-                     const anira_tensor* inputs) noexcept ANIRA_NONBLOCKING {
+                     const anira_tensor* inputs,
+                     JobRecord& record) noexcept ANIRA_NONBLOCKING {
+    uint32_t copies = 0;
     for (size_t i = 0; i < form.m_inputs.size(); ++i) {
         if (form.m_inputs[i].streamed() && !anira::scheduler::job_tensor::is_empty(inputs[i])) {
             stream.write(i, inputs[i], plan.m_data_end - extent);
+            ++copies;
         }
     }
+    record.m_input_copies.store(copies, std::memory_order::relaxed);
 }
 
 // ==== the accessors ===========================================================================
@@ -1359,7 +1355,7 @@ anira_status ANIRA_CALL anira_handler_submit(anira_handler* handler,
                           "the head trim starts the continued stream's destination past int64");
         }
         // A continued job flushes the stream's tail where it asks for it (its default: none).
-        const bool flush = options->m_tail_flush.value_or(false);
+        const bool flush = flushes_tail(options);
         const int64_t flush_extent =
             flush ? stream_flush(form, *stream, outputs, options, stream->starts()) : 0;
         const JobStream::Fit fit =
@@ -1446,13 +1442,13 @@ anira_status ANIRA_CALL anira_handler_submit(anira_handler* handler,
         record.m_stream_end = windows.m_stream;
         record.m_full_hop = windows.m_full_hop;
         record.m_last_hop = windows.m_last_hop;
-        record.m_ring_inputs = continued;
+        record.m_feeds_stream = continued;
         record.m_no_window.store(continued && stream_plan.m_windows == 0,
                                  std::memory_order::relaxed);
         record.m_stream_start = 0;
         record.m_stream_origin = 0;
         record.m_data_end = 0;
-        if (continued) { continue_stream(form, *stream, stream_plan, inputs, options, record); }
+        if (continued) { place_in_stream(form, *stream, stream_plan, options, record); }
         table.open_windows(*claimed, form.m_streamed ? windows.m_windows : 1U);
         record.m_model =
             session.inference_threads_run_own_executor() ? nullptr : plan->shared_model();
@@ -1506,7 +1502,9 @@ anira_status ANIRA_CALL anira_handler_submit(anira_handler* handler,
     const anira_ticket ticket = table.ticket_of_claimed(slot);
     // The copy into the rings, outside the plan table's read lease (it is the submit's one
     // stretch of work the size of the job), ahead of the publication that hands the job out.
-    if (continued) { copy_into_rings(form, *stream, stream_plan, windows.m_extent, inputs); }
+    if (continued) {
+        copy_into_rings(form, *stream, stream_plan, windows.m_extent, inputs, table.record(slot));
+    }
     table.publish(slot);
     // A job of several windows stays at its ring's head until a pick claims its last one.
     const uint32_t several = form.m_streamed && windows.m_windows > 1

@@ -36,6 +36,14 @@ JobStream::JobStream(const JobForm& form, uint32_t parallel, uint32_t max_ticket
         capi::checked_product(hop, (2 * static_cast<int64_t>(std::max<uint32_t>(parallel, 1))) + 2);
     if (!kept.has_value()) { throw StatusError(ANIRA_ERROR_CONFIG, k_too_large); }
     m_max_extent = *kept - hop;
+    // Every slot's positions stay within int64: the anchor's are bounded by the largest ratio.
+    for (const std::vector<JobSlot>* side : {&form.m_inputs, &form.m_outputs}) {
+        for (const JobSlot& slot : *side) {
+            if (!slot.streamed()) { continue; }
+            m_ratio_bound =
+                std::max(m_ratio_bound, capi::ceil_div(slot.m_ratio_num, slot.m_ratio_den));
+        }
+    }
     for (size_t i = 0; i < form.m_inputs.size(); ++i) {
         const JobSlot& slot = form.m_inputs[i];
         if (!slot.streamed() || !slot.m_time_axis.has_value()) { continue; }
@@ -46,9 +54,18 @@ JobStream::JobStream(const JobForm& form, uint32_t parallel, uint32_t max_ticket
         for (size_t axis = 0; axis < slot.m_dims.size(); ++axis) {
             if (axis != *slot.m_time_axis) { ring.m_frame_elements *= slot.m_dims[axis]; }
         }
-        ring.m_frames = at(ring, *kept) + slot.m_overlap;
-        // A window of the slot: its largest hop and its overlap.
-        ring.m_mirror = at(ring, hop) + slot.m_overlap;
+        // The kept hops and one window of the slot (its largest hop and its overlap), in its
+        // elements, checked for every ratio (a follower's numerator may pass its denominator).
+        const std::optional<int64_t> kept_frames =
+            capi::checked_product(*kept / slot.m_ratio_den, slot.m_ratio_num);
+        const std::optional<int64_t> hop_frames =
+            capi::checked_product(hop / slot.m_ratio_den, slot.m_ratio_num);
+        if (!kept_frames.has_value() || !hop_frames.has_value() ||
+            *kept_frames > INT64_MAX / 4 - slot.m_overlap) {
+            throw StatusError(ANIRA_ERROR_CONFIG, k_too_large);
+        }
+        ring.m_frames = *kept_frames + slot.m_overlap;
+        ring.m_mirror = *hop_frames + slot.m_overlap;
         const std::optional<int64_t> elements =
             capi::checked_product(ring.m_frames + ring.m_mirror, ring.m_frame_elements);
         const std::optional<int64_t> ring_bytes =
@@ -81,9 +98,9 @@ JobStream::Fit JobStream::plan(int64_t extent,
     out.m_origin = m_open ? m_origin : first;
     out.m_first = first;
     const int64_t begin = m_open ? m_end : first;
-    // Positions stay within int64 with a window's margin: a flush past that (a head trim near
-    // int64) is never plannable.
-    const int64_t room = INT64_MAX - (2 * hops.m_last) - begin;
+    // Positions stay within int64 with a window's margin, by every slot's ratio: a flush past
+    // that (a head trim near int64) is never plannable.
+    const int64_t room = (INT64_MAX / m_ratio_bound) - (2 * hops.m_last) - begin;
     if (extent > room || flush_extent > room - extent) { return Fit::Never; }
     out.m_data_end = begin + extent;
     // The windows the stream completes: the largest hop while it holds one, then the largest
