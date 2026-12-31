@@ -249,6 +249,9 @@ struct RigOptions {
     /// An Async contract instead (REALTIME 50, parallel 1, max_tickets 16), over job models
     /// (gain_job_model).
     bool m_async = false;
+    /// The Async contract's deadline in milliseconds (an add's warm-up pass runs under one);
+    /// negative for none.
+    double m_deadline_ms = -1.0;
 };
 
 /// A context, a pipeline with the engine (under k_engine and k_unpromised_engine) and an
@@ -304,6 +307,10 @@ public:
             async.parallel = 1;
             async.max_tickets = 16;
             async.scheduling = anira::Scheduling{.policy = ANIRA_SCHEDULING_REALTIME, .value = 50};
+            if (options.m_deadline_ms >= 0.0) {
+                async.deadline =
+                    std::chrono::milliseconds(static_cast<int64_t>(options.m_deadline_ms));
+            }
             const anira::ContractHandle contract(async);
             EXPECT_EQ(anira_handler_prepare(m_handler, contract.native(), &err), ANIRA_OK)
                 << err.message;
@@ -980,11 +987,15 @@ float job_factor(const Rig& rig, std::optional<uint32_t> variant = std::nullopt)
 
 // anira_handler_add_variant on a prepared Async handler (#359), likewise: a job of the handler
 // runs before the call and after a failed one, the failed call changed nothing, the same call
-// then goes through, and a job that chooses the new variant runs on it.
-Run async_add_with_failing_request(uint64_t fail_in) {
+// then goes through, and a job that chooses the new variant runs on it. With `deadline_ms` (a
+// contract deadline, #356) the add's warm-up pass runs on the build's own session.
+Run async_add_with_failing_request(uint64_t fail_in, double deadline_ms = -1.0) {
     const anira::ModelConfig two = gain_job_model("2");
     const anira::ModelConfig three = gain_job_model("3");
-    Rig rig({&two}, ANIRA_LOG_ERROR, nullptr, RigOptions{.m_async = true});
+    Rig rig({&two},
+            ANIRA_LOG_ERROR,
+            nullptr,
+            RigOptions{.m_async = true, .m_deadline_ms = deadline_ms});
     EXPECT_EQ(job_factor(rig), 2.0F);
     const Snapshot before(rig);
 
@@ -1009,6 +1020,19 @@ Run async_add_with_failing_request(uint64_t fail_in) {
     EXPECT_EQ(t_commit.m_requests, 0U) << "the commit of an Async add asked for memory";
     EXPECT_EQ(states_of(anira_handler_plan_report(rig.h())),
               (std::vector<uint32_t>{k_ready, k_ready}));
+    if (deadline_ms >= 0.0) {
+        const anira_plan_info added = rows_of(anira_handler_plan_report(rig.h())).at(1);
+        EXPECT_NE(added.rt_verdict, static_cast<uint32_t>(ANIRA_RT_UNMEASURED))
+            << "the new plan has a figure";
+        // A call that went through at once ran its own pass (the sweep's core is fresh); a
+        // call behind a failed one may reuse the figure that one's pass published.
+        if (!run.m_failed) {
+            EXPECT_TRUE(added.warmup_outcome ==
+                            static_cast<uint32_t>(ANIRA_WARMUP_OUTCOME_STABLE) ||
+                        added.warmup_outcome == static_cast<uint32_t>(ANIRA_WARMUP_OUTCOME_CAPPED))
+                << "the add's own pass ran: " << added.warmup_outcome;
+        }
+    }
     EXPECT_EQ(job_factor(rig, 1U), 3.0F);
     EXPECT_EQ(job_factor(rig), 2.0F);
     return run;
@@ -1173,7 +1197,21 @@ TEST(VariantSetAllocation, ARemovalThatCannotAllocateChangesNothing) {
 // the rows, the report and what its commit publishes; the model's JSON record excepted.
 TEST(VariantSetAllocation, AnAsyncAddThatCannotAllocateChangesNothing) {
     ASSERT_TRUE(anira_test::fresh_core());
-    const Sweep sweep = fail_each_request(async_add_with_failing_request);
+    const Sweep sweep =
+        fail_each_request([](uint64_t nth) { return async_add_with_failing_request(nth); });
+    ASSERT_FALSE(HasFailure());
+    EXPECT_GE(sweep.m_failed, 8U) << "the operators of this file do not see the call";
+    EXPECT_EQ(sweep.m_failed + sweep.m_last.m_exempted, sweep.m_last.m_requests)
+        << "a request of the call was not failed";
+    RecordProperty("requests", std::to_string(sweep.m_last.m_requests));
+}
+
+// The add beside an Async handler's jobs under a contract deadline (#356), likewise: its
+// allocations include the build session's ticket table, its pool and its warm-up pass.
+TEST(VariantSetAllocation, AnAsyncAddUnderADeadlineThatCannotAllocateChangesNothing) {
+    ASSERT_TRUE(anira_test::fresh_core());
+    const Sweep sweep = fail_each_request(
+        [](uint64_t nth) { return async_add_with_failing_request(nth, /*deadline_ms=*/60000.0); });
     ASSERT_FALSE(HasFailure());
     EXPECT_GE(sweep.m_failed, 8U) << "the operators of this file do not see the call";
     EXPECT_EQ(sweep.m_failed + sweep.m_last.m_exempted, sweep.m_last.m_requests)

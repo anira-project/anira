@@ -50,7 +50,8 @@ inline constexpr int64_t k_window_max = 4096;
 /// plan of the table writes a factor of its own. Per-call lengths (a Buffer job's extent). A call
 /// of the gated factor counts itself at the gate and waits while the gate is closed (a test that
 /// closes it knows when a job of that factor's plans is running), or until it takes one of the
-/// passes a test hands out (one call through per pass); every call counts its factor.
+/// passes a test hands out (one call through per pass); a call of the failing factor fails;
+/// every call that runs counts its factor.
 struct FactorEngine {
     struct Loaded {
         float m_factor = 1.0F;
@@ -58,6 +59,8 @@ struct FactorEngine {
     std::atomic<int> m_calls{0};
     /// The factor whose calls wait at the gate; 0 for none.
     std::atomic<int> m_gated_factor{0};
+    /// The factor whose calls fail (ANIRA_ERROR_ENGINE, counted, nothing written); 0 for none.
+    std::atomic<int> m_failing_factor{0};
     std::atomic<bool> m_gate_open{true};
     std::atomic<int> m_gate_passes{0};
     std::atomic<int> m_at_gate{0};
@@ -109,6 +112,10 @@ inline anira_status ANIRA_CALL factor_process(const anira_engine_ctx* ctx,
             }
             std::this_thread::sleep_for(std::chrono::microseconds(100));
         }
+    }
+    if (factor != 0 && factor == engine.m_failing_factor.load()) {
+        engine.m_calls.fetch_add(1);
+        return ANIRA_ERROR_ENGINE;
     }
     const size_t count =
         std::min(anira_test::elements_of(ctx->inputs[0]), anira_test::elements_of(ctx->outputs[0]));

@@ -654,8 +654,9 @@ the call, in order:
     engine and the remedy, the handler as it was): such an engine runs on the inference Workers
     alone, so the plan could not run on the driver thread at all (:ref:`web-inline`).
 - **Beside an Async handler's jobs** (:ref:`usage-job-variants`) the call builds the plans as an
-  Async prepare builds the handler's, the jobs in flight running on and none waited for, and runs
-  no warm-up pass in this pre-release: the new rows are unmeasured.
+  Async prepare builds the handler's, the jobs in flight running on and none waited for; under a
+  contract deadline it measures the new plans as that prepare measures the handler's
+  (:ref:`usage-job-warm-up`), and without one the new rows are unmeasured.
 
 **Removing.** ``remove_variant`` refuses an index that names no variant, or one removed before
 (``ANIRA_ERROR_NOT_FOUND``), the last variant the handler has (``ANIRA_ERROR_INVALID_STATE``: a
