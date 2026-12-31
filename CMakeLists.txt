@@ -394,6 +394,7 @@ target_sources(anira_objects
         src/scheduler/Actor.cpp
         src/scheduler/InferenceManager.cpp
         src/scheduler/InferenceThread.cpp
+        src/scheduler/JobTable.cpp
         src/scheduler/ChunkDeadline.cpp
         src/scheduler/ChunkMark.cpp
         src/scheduler/CompletionWord.cpp
@@ -402,6 +403,7 @@ target_sources(anira_objects
         src/scheduler/HardStream.cpp
         src/scheduler/LatencyCalculator.cpp
         src/scheduler/RunList.cpp
+        src/scheduler/RunLists.cpp
         src/scheduler/TimeEstimate.cpp
         src/scheduler/Warmup.cpp
 

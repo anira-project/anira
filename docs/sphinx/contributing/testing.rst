@@ -48,15 +48,39 @@ directory decides the binary (``test/CMakeLists.txt``).
   objects with ``src/`` on the include path and ``ANIRA_STATIC``; every other binary links
   ``anira::anira`` and sees only what a consumer sees.
 - ``test_allocation`` (``test/abi/test_VariantSetAllocation.cpp``,
-  ``test/abi/test_HardEntryAllocation.cpp``, ``test/scheduler/test_RunListAllocation.cpp``) is a
-  binary of its own because it replaces the global
-  ``operator new`` and ``operator delete`` (``test/support/allocation_probe.h``): it counts what a
-  thread allocates and makes the n-th request fail, so that a suite fails each allocation of a
-  control entry in turn, and checks that the Hard entries of an inline handler, of a
-  worker handler under a driver ratio above 0 and of a hybrid handler, ask for nothing on the
-  driver thread, and that the run list's removal of a session allocates nothing. It is built
-  on Linux and macOS, and not under ThreadSanitizer or LeakSanitizer, whose runtimes define these
-  operators themselves (``test/CMakeLists.txt`` has the reasons).
+  ``test/abi/test_HardEntryAllocation.cpp``, ``test/abi/test_ReserveAllocation.cpp``,
+  ``test/scheduler/test_RunListAllocation.cpp``, ``test/utils/test_LogSinkAllocation.cpp``) is a
+  binary of its own because it replaces the global ``operator new`` and ``operator delete``
+  (``test/support/allocation_probe.h``): it counts what a thread allocates and makes the n-th
+  request fail, so that a suite fails each allocation of a control entry in turn, and checks that
+  the Hard entries of an inline handler, of a worker handler under a driver ratio above 0 and of a
+  hybrid handler, ask for nothing on the driver thread, that the run list's removal of a session
+  allocates nothing, that a re-prepare whose hold of the Hard reserve's places cannot allocate fails
+  whole, that a host thread's destroy that raises the reserve's Warning completes whatever request
+  fails, and that a log record whose dispatch cannot allocate leaves no sink counted in flight. It
+  is built on Linux and macOS, and not under ThreadSanitizer or LeakSanitizer, whose runtimes define
+  these operators themselves (``test/CMakeLists.txt`` has the reasons).
+- The exhaustive searches of ``test_scheduler`` (``test/scheduler/test_UnitProtocol.cpp``,
+  ``test/scheduler/test_HardShares.cpp``, #342) reach every small state of the units' protocol of
+  the two run lists (thread objects of each kind made and destroyed, Async jobs of both classes, a
+  session whose jobs run one at a time, and in two more worlds a Hard session's chunks beside them,
+  pushed by its driver, on an instance or one at a time; picks, races of two and three picks
+  through the pick seam, and inside a pick at each seam point a thread object made or destroyed, a
+  Hard place, a job submitted or a chunk pushed, or another thread's pick and the end of what it
+  took; a pick between a submit's or a driver's push and its look, a driver's look inside a pick
+  where its scan chose a session, took a hold or claimed an instance, and work pushed behind a
+  scan's read of its ring with another thread's pick there (a scan is no snapshot); ends, the Hard
+  places)
+  and of the Hard places across prepares (two handlers' prepares, builds of each kind, failures,
+  destroys, beside threads and Async places), on the production objects without a thread, each
+  state by replaying the events that reached it.
+  After every event they assert that a semaphore with an idle thread and work its threads may start
+  holds a unit, that every pending job and chunk some thread serves runs, that a prepare keeps its
+  handler's places until a session takes them over, and that no place leaks, and they assert that
+  something ran inside a pick at every seam point the world reaches and that a pick took a Hard
+  chunk between its push and its look; a path that breaks one prints its events. The units' three
+  searches take about a minute and a half together in a Debug build; they are skipped under
+  ThreadSanitizer, since they run no second thread.
 - ``test_clock`` (``test/abi/test_DriverClock.cpp``) is a binary of its own because it defines
   ``clock_gettime`` and ``gettimeofday`` (``test/support/clock_probe.h``): ELF symbol interposition
   binds every clock read of the process to them, the C++ runtime's included, and they count the

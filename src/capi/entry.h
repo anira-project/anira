@@ -41,6 +41,21 @@ inline bool is_prepared(anira_handler& handler, const char* entry) noexcept ANIR
     return false;
 }
 
+// The contract check of every Hard entry, behind its prepared check: a handler prepared under an
+// Async contract takes jobs (anira/abi/ticket.h), never a host block. One relaxed load: the
+// prepare stored the flag before the release of m_runnable that is_prepared() acquired.
+inline bool is_hard(anira_handler& handler, const char* entry) noexcept ANIRA_NONBLOCKING {
+    if (!handler.m_async.load(std::memory_order_relaxed)) { return true; }
+    rt_refuse(handler, ANIRA_ERROR_WRONG_CONTRACT, entry);
+    return false;
+}
+
+// The session a prepared handler runs: its Hard stream's (m_manager) or its jobs'
+// (m_jobs). The caller asked is_prepared() first, whose acquire orders the prepare's pointers.
+inline anira::SessionElement& prepared_session(anira_handler& handler) noexcept ANIRA_NONBLOCKING {
+    return handler.m_manager != nullptr ? handler.m_manager->session() : handler.m_jobs->session();
+}
+
 // The argument check of a Hard or selection entry: a NULL buffer, an index or a channel out of
 // range, a backend record too short.
 inline bool has_arguments(anira_handler& handler,

@@ -54,6 +54,14 @@ struct UnloadHook;
 /// The real-time latch a session records its failures into (include/anira/utils/RtLatch.h).
 struct RtLatch;
 
+/// What one inference of a chunk came to (Core::run_inference): ANIRA_OK, or the status of what
+/// failed and the phase it failed in (ANIRA_PHASE_BEFORE_INFERENCE or ANIRA_PHASE_AFTER_INFERENCE
+/// for a processor's hook, ANIRA_PHASE_INFERENCE for the engine or a throw).
+struct InferenceOutcome {
+    anira_status m_status = ANIRA_OK;
+    anira_phase m_phase = ANIRA_PHASE_INFERENCE;
+};
+
 /**
  * @brief Process-wide inference core: session registry, inference thread pool, the pool of
  * loaded models and the run list
@@ -174,6 +182,10 @@ public:
      * @param selection The atomic that holds the session's selected plan: a 3.x handler's own
      * (so anira_handler_get_plan reads one word of the handler); nullptr gives the session its
      * own. Reaches the SessionElement constructor, which sets it to 0
+     * @param work_class The session's class of work (SessionElement::m_work_class):
+     * ANIRA_THREAD_REALTIME (every Hard session, an Async REALTIME handler's) or
+     * ANIRA_THREAD_NORMAL (an Async NORMAL handler's): the group whose threads run it grows, and
+     * the session joins that class's run list at its prepare
      * @return Shared pointer to the newly created session
      * @throws std::invalid_argument for an empty request list
      *
@@ -189,7 +201,8 @@ public:
         std::vector<engine::PlanRequest> requests,
         const anira_context_config& context_config,
         RtLatch* rt_latch = nullptr,
-        std::atomic<uint32_t>* selection = nullptr);
+        std::atomic<uint32_t>* selection = nullptr,
+        uint32_t work_class = ANIRA_THREAD_REALTIME);
 
     /**
      * @brief Releases an inference session and its resources
@@ -365,10 +378,11 @@ public:
     /**
      * @brief Frees the core if nothing uses it
      *
-     * Deletes the core when no session is registered, no pool thread exists and no
-     * user-managed inference thread is active (see make_inference_thread()). The next call
-     * into the core creates a fresh core. Called from the library-unload hook after
-     * shutdown(), so that a plugin's load/unload cycle leaves no memory behind.
+     * Deletes the core when no session, context or handler is registered, no pool thread
+     * exists, no user-managed inference thread object exists (make_inference_thread(): from its
+     * making to its destruction, started or not, RunLists::m_objects) and no thread is inside
+     * its loop. The next call into the core creates a fresh core. Called from the library-unload
+     * hook after shutdown(), so that a plugin's load/unload cycle leaves no memory behind.
      *
      * @warning Only safe when no other thread can call into anira concurrently (which is
      *          the case at library unload). Never blocks: if the lifecycle lock is held by
@@ -411,6 +425,23 @@ public:
      * @return The wakes, a relaxed snapshot, wrapping
      */
     static uint32_t num_realtime_wake_calls();
+
+    /**
+     * @brief How many units the realtime run list's semaphore counts now: posted, not taken yet
+     *
+     * A thread a post woke stays registered among the sleepers (num_realtime_sleepers) until it
+     * runs and takes its unit: a test that waits for its threads to be idle waits for this to be
+     * 0 too. 0 without a core and on WebAssembly. Diagnostic; used by the tests.
+     *
+     * @return The units, a snapshot
+     */
+    static uint32_t num_realtime_units();
+
+    /**
+     * @brief The core's Hard reserve (scheduler::Reserve: its limit, its Async chunks running and
+     * their high-water mark); nullptr without a core. Diagnostic; used by the tests.
+     */
+    static scheduler::Reserve* hard_reserve();
 
     /**
      * @brief The core's engine object of a built-in engine of this build, one per engine
@@ -506,16 +537,20 @@ public:
      *
      * What the init record of a registration names for a session that does not exist yet
      * (the processor's init runs before the session's models load): the group that runs the
-     * session's work (REALTIME work: the realtime threads, or the normal threads under a
-     * realtime SHARED) grown to the largest count among the live contexts and this one's, the
+     * session's class of work (REALTIME work on the realtime threads, or the normal threads under
+     * a realtime SHARED; NORMAL work on the normal threads, or the realtime threads under a
+     * normal SHARED) grown to the largest count among the live contexts and this one's, the
      * other as it is; 0 for a group whose threads are the host's or SHARED. Takes the lifecycle
      * lock.
      *
      * @param context_config The context's configuration, the C struct itself
+     * @param work_class The session's class of work (ANIRA_THREAD_REALTIME, every Hard
+     *        handler's, or ANIRA_THREAD_NORMAL): the group that runs it is the one that grows
      * @return The groups' prospective sizes
      */
     static scheduler::GroupSizes prospective_group_sizes(
-        const anira_context_config& context_config);
+        const anira_context_config& context_config,
+        uint32_t work_class = ANIRA_THREAD_REALTIME);
 
     /**
      * @brief The threads of the group that will run a session's REALTIME work once a session
@@ -525,6 +560,18 @@ public:
      * lifecycle lock.
      */
     static size_t prospective_realtime_work_threads(const anira_context_config& context_config);
+
+    /**
+     * @brief How the threads that run a class of work wait for it: the idle wait of the group
+     * that serves the class (the one named after it, or the other under ANIRA_THREADS_SHARED),
+     * under the core's groups' shape once a user exists, else under this configuration's. What a
+     * prepare sizes a pickup margin by. Takes the lifecycle lock.
+     *
+     * @param context_config The context's configuration, the C struct itself
+     * @param work_class ANIRA_THREAD_REALTIME or ANIRA_THREAD_NORMAL
+     */
+    static anira_wait_strategy idle_wait_of_class(const anira_context_config& context_config,
+                                                  uint32_t work_class);
 
     /**
      * @brief The thread count ANIRA_THREADS_AUTO stands for: half the hardware threads, at
@@ -571,6 +618,10 @@ public:
      * empty keeps every computed latency)
      * @param ring_dtypes The element type of every send and receive ring, per slot (see
      * RingDtypes; float32 for every slot not named)
+     *
+     * @throws What SessionElement::prepare throws (StatusError ANIRA_ERROR_CONFIG for a chunk past
+     * the address space, std::invalid_argument, std::bad_alloc): the session is then off the run
+     * list, not initialised and only fit to be released (release_session), which every caller does
      *
      * @note Thread-safe with respect to other sessions' lifecycle calls. Not
      *       safe against concurrent processing calls on the *same* session —
@@ -677,7 +728,8 @@ public:
      *
      * The engine call builds the anira_engine_ctx of the chunk on this stack (instance 0 until
      * the adapter claims one, the chunk's entry, the two descriptor arrays of the struct in slot
-     * order, ANIRA_TICKET_INVALID under the Hard contract, no flags) and runs exactly one plan's
+     * order, the chunk's ticket: an Async job's, ANIRA_TICKET_INVALID under the Hard contract, no
+     * flags) and runs exactly one plan's
      * prepared handle on it, the one of @p slot, the slot the chunk was stamped with in
      * pre_process(); neither the session's selection nor its plan table is read. The caller
      * names where the call runs, never the prepared handle: a claimed shared instance through
@@ -707,12 +759,30 @@ public:
      * session's own executor; k_unclaimed for a call through the claim loop on the shared slots
      * @param stop Whether the calling thread was told to stop: what the claim loop of a
      * k_unclaimed call gives up on, and what the record of a call given up that way says
+     * @return ANIRA_OK, or the failure with the phase it failed in (a hook's status, the engine's;
+     * ANIRA_ERROR_ENGINE for a throw): what an Async job's ticket reports (scheduler::JobTable)
      */
-    static void run_inference(SessionElement& session,
-                              SessionElement::ThreadSafeStruct& chunk,
-                              SessionElement::PlanSlot* slot,
-                              uint32_t instance,
-                              engine::StopSignal stop) noexcept;
+    static InferenceOutcome run_inference(SessionElement& session,
+                                          SessionElement::ThreadSafeStruct& chunk,
+                                          SessionElement::PlanSlot* slot,
+                                          uint32_t instance,
+                                          engine::StopSignal stop) noexcept;
+
+    /**
+     * @brief Puts an Async job on its session's ring of the run list and posts its unit
+     *
+     * A submit's step behind its publication (scheduler::JobTable::publish), on any thread: the
+     * push (scheduler::Actor::push_shared), then one unit on the semaphore of the threads that take
+     * the session's class and the wake of one thread asleep there, whether the job may start now or
+     * not (scheduler::RunLists::post_for_job: one system call while one sleeps, outside
+     * RealtimeSanitizer's scope for that call alone). No allocation, no lock.
+     *
+     * @return Whether the ring took the job: a refusal means a position a pop preempted between
+     * its two steps holds back (the ring is twice the ticket table, so this is rare), and the
+     * submit takes the job back and answers ANIRA_ERROR_CAPACITY (scheduler::JobTable::unpublish)
+     */
+    static bool push_job(SessionElement& session,
+                         const scheduler::ChunkRef& ref) noexcept ANIRA_NONBLOCKING;
 
     /**
      * @brief The figure the index holds for a key, when it answers a warm-up
@@ -1067,12 +1137,13 @@ public:
     static void reset_session(const std::shared_ptr<SessionElement>& session);
 
     /**
-     * @brief Factory for a user-owned InferenceThread bound to the core's run list.
+     * @brief Factory for a user-owned InferenceThread bound to the core's run lists.
      *
      * Returns a new InferenceThread whose lifecycle is fully managed by the caller.
      * The thread is not started automatically — call start() on the returned object
-     * to begin processing. The caller must also call stop() (or simply destroy the
-     * object) before program exit — and, for a plugin, before its library is unloaded:
+     * to begin processing. The caller must also call stop() (or destroy the object through
+     * destroy_inference_thread(), which counts it out of the lists under the lifecycle lock)
+     * before program exit — and, for a plugin, before its library is unloaded:
      * the unload hook joins only the core's own pool (it waits for an inference in flight
      * on such a thread too, and aborts with a message when one is still running).
      *
@@ -1091,14 +1162,54 @@ public:
      * the idle wait of the group that runs its group's work: its own group's, or the other's
      * when its own is SHARED.
      *
-     * The returned thread references the core's run list, which lives in the immortal core —
-     * so the thread remains valid even after all sessions have been released.
+     * The returned thread references the core's run lists, and counts among their users until
+     * its destruction (RunLists::m_objects): the core is not released under it, even after
+     * every session and context is gone.
      *
      * @param classes ANIRA_THREAD_REALTIME, ANIRA_THREAD_NORMAL or both, nothing else (the C
      *        entry checks)
      * @return Unique pointer to a new user-owned InferenceThread.
      */
     static std::unique_ptr<scheduler::InferenceThread> make_inference_thread(uint32_t classes);
+
+    /**
+     * @brief Destroys a host's inference thread (make_inference_thread()): stops it, then counts
+     * it out of the run lists under the lifecycle lock, as every change of the lists' counts, and
+     * re-reads the Hard reserve's Warning (a thread that served REALTIME work may leave the Hard
+     * sessions covering every thread)
+     *
+     * @param thread The thread, reset here; nullptr does nothing. Natively stop() joins it, and a
+     *        join that throws leaves it with the caller, whole (nothing behind the join throws);
+     *        on WebAssembly the caller waited for its Worker to leave the loop.
+     */
+    static void destroy_inference_thread(std::unique_ptr<scheduler::InferenceThread>& thread);
+
+    /**
+     * @brief A re-prepare's hold on the Hard reserve's places of the handler's previous session
+     *
+     * A re-prepare releases the previous session before it builds the next (a model load, a
+     * warm-up): released with it, the places would let Async jobs the reserve held back start
+     * on the threads the next session needs, and hold them to their ends (no job is
+     * interrupted). Made ahead of the release (anira_handler_prepare), the hold keeps the places
+     * counted until the prepare of the next Hard session on the inference threads takes them
+     * over (scheduler::HardShares::prepare(); an inline build does not, since under
+     * ANIRA_EXECUTION_AUTO a worker build may follow it, and an Async build gives them back at
+     * its own prepare), or gives them back at its destruction when none did (the prepare built
+     * an inline session, or failed first). Only a handler with places makes an entry. A
+     * reserve's Warning meanwhile names the handler among the Hard ones. Control thread.
+     */
+    class ReserveHold {
+    public:
+        explicit ReserveHold(const anira_handler* handler);
+        ~ReserveHold();
+        ReserveHold(const ReserveHold&) = delete;
+        ReserveHold& operator=(const ReserveHold&) = delete;
+        ReserveHold(ReserveHold&&) = delete;
+        ReserveHold& operator=(ReserveHold&&) = delete;
+
+    private:
+        const anira_handler* m_handler;
+    };
 
     /**
      * @brief Number of inference threads currently active in the process.
@@ -1227,17 +1338,56 @@ private:
      * wins), which thread group is SHARED and the groups' idle waits (first win), drain mode,
      * queue capacity and interval (first win) — and every mismatch is reported. Then the log
      * queue and the drain thread are made to exist, and for a session the thread group that
-     * runs its work grows to group_target_locked() (threads are created but not started; none
-     * is ever stopped here).
+     * runs its class of work grows to group_target_locked() (threads are created but not
+     * started; none is ever stopped here).
      *
      * @param state The core's state
      * @param context_config Sanitized configuration of the session or context
-     * @param grows_group True for a session (a group exists while sessions on it do), false
-     *        for a context
+     * @param grows_class A session's class of work (ANIRA_THREAD_REALTIME or
+     *        ANIRA_THREAD_NORMAL): the group that runs it grows (a group exists while sessions on
+     *        it do); 0 for a context, which grows none
      */
     static void apply_or_compare_config_locked(State& state,
                                                const anira_context_config& context_config,
-                                               bool grows_group);
+                                               uint32_t grows_class);
+
+    /**
+     * @brief Applies a change of the Hard sessions' places (scheduler::HardShares: a session's
+     * prepare or release, a re-prepare's hold's end) to the Hard reserve (D15)
+     *
+     * RunLists::add_hard posts a unit on the REALTIME list's semaphore per place the reserve's
+     * limit gained (an Async chunk the reserve held back may start). Called with the lifecycle
+     * lock held.
+     */
+    static void apply_hard_change_locked(State& state, int32_t change) noexcept;
+
+    /**
+     * @brief Updates State::m_reserve_covers_threads to the counts as they are, and says
+     * whether this update made it true: the reserve now covers every thread that serves REALTIME
+     * work while Async work runs on them, and did not before. The change that made it so warns
+     * (warn_reserve_covers_threads_locked): a prepare, a group's start, a host thread made or
+     * destroyed. Called with the lifecycle lock held.
+     */
+    static bool update_reserve_covers_threads_locked(State& state) noexcept;
+
+    /// Whether a registered session is an Async one, prepared
+    /// (SessionElement::m_prepared_on_threads), whose work runs on the threads that serve REALTIME
+    /// work: REALTIME work, or NORMAL work while it rides there
+    /// (scheduler::RunLists::normal_on_realtime). Called with the lifecycle lock held.
+    static bool async_on_realtime_threads_locked(const State& state,
+                                                 const SessionElement& session) noexcept;
+
+    /// The re-read of the reserve's Warning at a change of the counts:
+    /// update_reserve_covers_threads_locked() and, when the change made the reserve cover every
+    /// thread, its Warning. Called with the lifecycle lock held.
+    static void reread_reserve_warning_locked(State& state) noexcept;
+
+    /// The Warning of D15 for update_reserve_covers_threads_locked(): the Hard and Async handlers
+    /// with their sessions (a handler whose re-prepare holds its places, ReserveHold, among the
+    /// Hard ones), the threads, the remedy. It cannot fail: the names are written into fixed
+    /// buffers, and tanh-lib's logger writes a record it cannot make to stderr instead. Called
+    /// with the lifecycle lock held.
+    static void warn_reserve_covers_threads_locked(const State& state) noexcept;
 
     /// The configuration whose groups' shape (which one is SHARED) and idle waits are in
     /// effect: the core's while it has a user, else `context_config`, the first user's to be.
@@ -1271,10 +1421,13 @@ private:
      * Called with the lifecycle lock held.
      *
      * @param context_config Sanitized configuration of the session being created
+     * @param work_class The session's class of work (ANIRA_THREAD_REALTIME or
+     *        ANIRA_THREAD_NORMAL): the group that runs it is the one that grows
      */
     static scheduler::GroupSizes prospective_group_sizes_locked(
         const State& state,
-        const anira_context_config& context_config);
+        const anira_context_config& context_config,
+        uint32_t work_class);
 
     /**
      * @brief Grows a thread group to `count` threads, never shrinks it

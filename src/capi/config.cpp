@@ -3,6 +3,7 @@
 #include <anira/abi/export.h>
 #include <anira/abi/log.h>
 #include <anira/abi/status.h>
+#include <anira/abi/ticket.h>
 #include <anira/abi/version.h>
 
 #include <algorithm>
@@ -1443,6 +1444,30 @@ anira_status ANIRA_CALL anira_job_options_set_pad(anira_job_options* options,
                                                   anira_pad_policy policy) ANIRA_NOEXCEPT try {
     if (options == nullptr || !valid_pad_policy(policy)) { return ANIRA_ERROR_INVALID_ARGUMENT; }
     options->m_pad = policy;
+    return ANIRA_OK;
+} catch (...) { return translate_exception(nullptr, __func__); }
+
+anira_status ANIRA_CALL anira_job_options_set_stream(anira_job_options* options,
+                                                     anira_job_stream stream) ANIRA_NOEXCEPT try {
+    if (options == nullptr ||
+        (stream != ANIRA_JOB_STREAM_NEW && stream != ANIRA_JOB_STREAM_CONTINUE)) {
+        return ANIRA_ERROR_INVALID_ARGUMENT;
+    }
+    options->m_stream = stream;
+    return ANIRA_OK;
+} catch (...) { return translate_exception(nullptr, __func__); }
+
+anira_status ANIRA_CALL anira_job_options_set_on_end(anira_job_options* options,
+                                                     anira_job_end_fn fn,
+                                                     void* user_data) ANIRA_NOEXCEPT try {
+    if (options == nullptr) { return ANIRA_ERROR_INVALID_ARGUMENT; }
+#ifdef __EMSCRIPTEN__
+    // No thread of the page may run a host's function at a job's end (a Worker's realm is not the
+    // host's): a host there looks with anira_handler_ended.
+    if (fn != nullptr) { return ANIRA_ERROR_NOT_SUPPORTED; }
+#endif
+    options->m_on_end = fn;
+    options->m_on_end_user_data = fn != nullptr ? user_data : nullptr;
     return ANIRA_OK;
 } catch (...) { return translate_exception(nullptr, __func__); }
 

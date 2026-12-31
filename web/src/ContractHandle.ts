@@ -18,7 +18,8 @@ import type { Fetcher, WithAbi } from './ModelConfig'
  * inference Workers take the chunks of the handlers of a page, never an OS priority.
  * `ANIRA_SCHEDULING_REALTIME` with a priority from 1 to 99 (the higher first; within one priority
  * the chunk whose deadline comes first), `ANIRA_SCHEDULING_NORMAL` with a nice value from -20 to
- * 19 (an Async contract's only: a Hard contract refuses it with `ANIRA_ERROR_CONFIG`), or
+ * 19 (an Async contract's only: a Hard contract refuses it with `ANIRA_ERROR_CONFIG`; a weighted
+ * fair share of the threads' time by nice as the kernel weighs it), or
  * `ANIRA_SCHEDULING_AUTO` with 0, which prepare resolves (a Hard handler: `REALTIME` 80;
  * `InferenceHandler.getScheduling` answers the pair).
  */
@@ -166,7 +167,8 @@ export type HardContractOptions = {
  * The fields of an Async contract, the web's `anira::Async`: what `ContractHandle.async` sets and
  * what a handle's `async()` reads back, the same fields (camelCase) and the same defaults, with
  * the deadline in milliseconds (`std::chrono` on the C++ side). Jobs without a real-time
- * deadline, the offline posture; an Async contract is refused at prepare in this pre-release.
+ * deadline, the offline posture; a handler prepares under one, whose jobs the TypeScript layer
+ * does not submit yet in this pre-release (the C entries do).
  */
 export type AsyncContractOptions = {
   /**
@@ -187,7 +189,9 @@ export type AsyncContractOptions = {
    * The most inferences of the handler that run at once (`anira::Async::parallel`,
    * `anira_contract_async_set_policy`, the contract file's `"parallel"`): 0 (the default, also
    * when left out) is auto, the instance count of the load the handler runs on; a stateful
-   * handler runs one at a time.
+   * handler runs one at a time. On the threads that serve REALTIME work the Hard reserve bounds
+   * every Async handler's inferences together as well: those threads minus the parallel
+   * inferences of the prepared Hard handlers that use them, at least one.
    */
   parallel?: number
   /**

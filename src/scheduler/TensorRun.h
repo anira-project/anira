@@ -29,6 +29,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <optional>
+#include <span>
 
 namespace anira::tensor_run {
 
@@ -44,6 +46,43 @@ inline size_t dtype_size(anira_dtype dtype) noexcept {
     const size_t bits = static_cast<size_t>(ANIRA_DTYPE_BITS(dtype)) *
                         static_cast<size_t>(ANIRA_DTYPE_LANES(dtype));
     return bits % 8 == 0 ? bits / 8 : 0;
+}
+
+/// The bytes of a packed tensor of these extents (a negative one counts 0) and dtype; nothing when
+/// the count does not fit in size_t (a [1024, T] float32 tensor at a window_max of 2^52 on 64
+/// bits; an extent of 2^32 or more on 32 bits, never truncated by a cast). The one sizing of a
+/// chunk's buffers, of the warm-up's scratch and of anira's own tensors.
+inline std::optional<size_t> bytes_of(std::span<const int64_t> extents,
+                                      anira_dtype dtype) noexcept {
+    size_t bytes = dtype_size(dtype);
+    for (const int64_t extent : extents) {
+        if (extent <= 0) {
+            bytes = 0;
+            continue;
+        }
+        if (static_cast<uint64_t>(extent) > SIZE_MAX) { return std::nullopt; }
+        const auto count = static_cast<size_t>(extent);
+        if (bytes > SIZE_MAX / count) { return std::nullopt; }
+        bytes *= count;
+    }
+    return bytes;
+}
+
+/// `bytes` rounded up to `alignment` (a power of two, 1 or more): where the next buffer of a chunk
+/// starts; nothing when the round-up passes size_t. The one rounding of every chunk sum.
+inline std::optional<size_t> padded(size_t bytes, size_t alignment) noexcept {
+    if (bytes > SIZE_MAX - (alignment - 1)) { return std::nullopt; }
+    return (bytes + alignment - 1) / alignment * alignment;
+}
+
+/// The smallest multiple of `quantum` (1 or more) at or above `value` (0 below 0): a window
+/// rounded up to a window quantum's grid; nothing where that multiple passes int64. The one
+/// round-up of a window, without an addition past int64.
+inline std::optional<int64_t> next_multiple(int64_t value, int64_t quantum) noexcept {
+    if (value <= 0) { return 0; }
+    const int64_t first = (value / quantum) + (value % quantum != 0 ? 1 : 0);
+    if (first > INT64_MAX / quantum) { return std::nullopt; }
+    return first * quantum;
 }
 
 /// Whether the tensor names one pointer per channel (ANIRA_TENSOR_PLANAR).

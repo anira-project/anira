@@ -24,8 +24,10 @@
 #include <mutex>
 #include <new>
 #include <optional>
+#include <ranges>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -39,8 +41,11 @@
 #include "ChunkDeadline.h"
 #include "CompletionWord.h"
 #include "FigureKey.h"
+#include "HardShares.h"
 #include "InferenceThread.h"
+#include "JobTable.h"
 #include "RunList.h"
+#include "RunLists.h"
 #include "SessionElement.h"
 #include "ThreadGroup.h"
 #include "Warmup.h"
@@ -210,15 +215,27 @@ struct Core::State {
     std::atomic<int> m_next_id{-1};  ///< Counter for generating unique session IDs
 
     /**
-     * @brief The REALTIME run list: every prepared session that uses the inference threads
-     * (every Hard handler's is REALTIME), which the threads that take REALTIME work pick from
+     * @brief The run lists: every prepared session that uses the inference threads, on the list
+     * of its class (SessionElement::m_work_class: every Hard session and the Async REALTIME ones
+     * on the REALTIME list, the Async NORMAL ones on the NORMAL list), the Hard reserve and the
+     * routes of NORMAL work's units (scheduler::RunLists)
      *
-     * A session joins it at its prepare (prepare_session) and leaves it at its release or its
-     * next prepare; its chunks are on its own ring (SessionElement::m_actor), which its driver
-     * thread pushes and the threads pop. See scheduler::RunList for the order, the units of its
-     * semaphore and the wait strategy per platform (anira_wait_strategy).
+     * A session joins its list at its prepare (prepare_session) and leaves it at its release or
+     * its next prepare; its chunks are on its own ring (SessionElement::m_actor), which its
+     * producers push and the threads pop. See scheduler::RunList for the orders, the units of
+     * the semaphores and the wait strategy per platform (anira_wait_strategy).
      */
-    scheduler::RunList m_realtime;
+    scheduler::RunLists m_lists;
+
+    /// The Hard sessions' places in the Hard reserve, per session and across a re-prepare
+    /// (Core::ReserveHold): its total is the reserve's count of Hard inferences. Under the
+    /// lifecycle lock.
+    scheduler::HardShares m_hard_shares;
+
+    /// Whether the Hard reserve covers every thread that serves REALTIME work while Async work
+    /// runs on them (update_reserve_covers_threads_locked): the change that makes it so (a prepare,
+    /// a group's start, a host thread made or destroyed) warns. Under the lifecycle lock.
+    bool m_reserve_covers_threads = false;
 
     /**
      * @brief One loaded model of the pool: the record it was loaded from, the carrier of a
@@ -245,6 +262,9 @@ struct Core::State {
     struct PoolEntry {
         engine::Model m_model;
         const void* m_carrier = nullptr;
+        /// The contract kind of the handlers the load serves (engine::PlanRequest::m_async, D26):
+        /// part of the key, so an Async handler of a model a Hard handler loaded loads its own.
+        bool m_async = false;
         std::shared_ptr<engine::Loaded> m_loaded;
     };
     std::vector<PoolEntry> m_loaded_models;  ///< The pool of loaded models
@@ -609,6 +629,20 @@ constexpr uint32_t class_of(scheduler::ThreadGroup group) noexcept {
     return group == scheduler::ThreadGroup::Realtime ? ANIRA_THREAD_REALTIME : ANIRA_THREAD_NORMAL;
 }
 
+/// The group named after a class of work (ANIRA_THREAD_NORMAL: the normal threads; REALTIME:
+/// the realtime threads).
+constexpr scheduler::ThreadGroup group_of(uint32_t work_class) noexcept {
+    return work_class == ANIRA_THREAD_NORMAL ? scheduler::ThreadGroup::Normal
+                                             : scheduler::ThreadGroup::Realtime;
+}
+
+/// The group whose threads run a class of work under the groups' shape: the group named after
+/// it, or the other one when that is ANIRA_THREADS_SHARED (realtime_work_group() for REALTIME).
+scheduler::ThreadGroup work_group_of(const anira_context_config& shape,
+                                     uint32_t work_class) noexcept {
+    return serving_group(shape, group_of(work_class));
+}
+
 /// The work a thread that serves `classes` takes under the groups' shape: its classes, and a
 /// SHARED group's class beside the other group's (the SHARED group's work runs on the other's
 /// threads). A group's own threads serve its class (class_of); a host thread, what it declares.
@@ -717,6 +751,27 @@ void log_threads_granted(scheduler::ThreadGroup group,
 }
 #endif
 
+#ifndef __EMSCRIPTEN__
+/// The Warning of #334: the realtime threads not scheduled above the normal ones, by what the
+/// system granted (D16's level rule checks what a context asks for; this, what it got: a nice
+/// the user may not lower, an rtprio limit). Once per pair of groups: the start that first
+/// leaves both with threads.
+void warn_if_groups_out_of_order(const scheduler::InferenceThread& realtime,
+                                 const scheduler::InferenceThread& normal) {
+    const thl::core::ThreadState& high = realtime.granted();
+    const thl::core::ThreadState& low = normal.granted();
+    if (capi::scheduled_above(high, low)) { return; }
+    ANIRA_LOG_WARNING(log_group::k_scheduler,
+                      "the realtime threads (%s) are not scheduled above the normal threads (%s): "
+                      "NORMAL work competes with REALTIME work for the cores, and a Hard latency "
+                      "may miss under an Async flood. Give the realtime threads a higher OS "
+                      "policy (the user's rtprio and nice rights: the troubleshooting page) or the "
+                      "normal threads a lower one (anira_context_config_set_normal_thread_policy)",
+                      thl::core::to_string(high).c_str(),
+                      thl::core::to_string(low).c_str());
+}
+#endif
+
 /// The threads a config's two counts start, resolved (State::m_context_counts).
 scheduler::GroupSizes counts_of(const anira_context_config& config) noexcept {
     return {.m_realtime = Core::threads_started(config, scheduler::ThreadGroup::Realtime),
@@ -757,7 +812,18 @@ uint32_t Core::num_realtime_sleepers() {
     return 0;
 #else
     const void* existing = s_state.load(std::memory_order_acquire);
-    return existing != nullptr ? static_cast<const State*>(existing)->m_realtime.sleepers() : 0;
+    return existing != nullptr ? static_cast<const State*>(existing)->m_lists.m_realtime.sleepers()
+                               : 0;
+#endif
+}
+
+uint32_t Core::num_realtime_units() {
+#ifdef __EMSCRIPTEN__
+    return 0;
+#else
+    const void* existing = s_state.load(std::memory_order_acquire);
+    return existing != nullptr ? static_cast<const State*>(existing)->m_lists.m_realtime.units()
+                               : 0;
 #endif
 }
 
@@ -766,7 +832,9 @@ uint32_t Core::num_realtime_wake_calls() {
     return 0;
 #else
     const void* existing = s_state.load(std::memory_order_acquire);
-    return existing != nullptr ? static_cast<const State*>(existing)->m_realtime.wake_calls() : 0;
+    return existing != nullptr
+               ? static_cast<const State*>(existing)->m_lists.m_realtime.wake_calls()
+               : 0;
 #endif
 }
 
@@ -779,7 +847,7 @@ scheduler::GroupSizes Core::register_context(const anira_context_config& context
     state.m_context_counts.reserve(state.m_context_counts.size() + 1);
     // Apply the log level before anything (including this function) logs.
     apply_log_level_locked(state, config);
-    apply_or_compare_config_locked(state, config, /*grows_group=*/false);
+    apply_or_compare_config_locked(state, config, /*grows_class=*/0);
     // The context's counts, which every later prepare grows the groups to while it lives; the
     // context hands these very values back at its unregistration.
     const scheduler::GroupSizes counts = counts_of(config);
@@ -886,17 +954,27 @@ size_t Core::get_group_size(scheduler::ThreadGroup group) {
     return state.m_groups.at(index_of(group)).size();
 }
 
-scheduler::GroupSizes Core::prospective_group_sizes(const anira_context_config& context_config) {
+scheduler::GroupSizes Core::prospective_group_sizes(const anira_context_config& context_config,
+                                                    uint32_t work_class) {
     State& state = get_state();
     const std::scoped_lock<detail::LifecycleMutex> lifecycle_lock(state.m_lifecycle_mutex);
-    return prospective_group_sizes_locked(state, sanitize_config(context_config));
+    return prospective_group_sizes_locked(state, sanitize_config(context_config), work_class);
+}
+
+anira_wait_strategy Core::idle_wait_of_class(const anira_context_config& context_config,
+                                             uint32_t work_class) {
+    State& state = get_state();
+    const std::scoped_lock<detail::LifecycleMutex> lifecycle_lock(state.m_lifecycle_mutex);
+    const anira_context_config config = sanitize_config(context_config);
+    const anira_context_config& shape = *shape_locked(state, &config);
+    return idle_wait_of(shape, work_group_of(shape, work_class));
 }
 
 size_t Core::prospective_realtime_work_threads(const anira_context_config& context_config) {
     State& state = get_state();
     const std::scoped_lock<detail::LifecycleMutex> lifecycle_lock(state.m_lifecycle_mutex);
     const anira_context_config config = sanitize_config(context_config);
-    return prospective_group_sizes_locked(state, config)
+    return prospective_group_sizes_locked(state, config, ANIRA_THREAD_REALTIME)
         .of(realtime_work_group(*shape_locked(state, &config)));
 }
 
@@ -1051,7 +1129,7 @@ std::unique_ptr<LogDrainLoop> Core::take_log_drain_locked(State& state) {
 
 void Core::apply_or_compare_config_locked(State& state,
                                           const anira_context_config& context_config,
-                                          bool grows_group) {
+                                          uint32_t grows_class) {
     if (!has_users_locked(state)) {
         // First user of a generation (a session or a context): its configuration is the
         // one in effect. No user implies no thread of a group (release_session stops them in
@@ -1156,15 +1234,15 @@ void Core::apply_or_compare_config_locked(State& state,
         }
     }
     // The queue and the drain thread exist while any user does; a thread group while a session
-    // that runs on it does: a prepare grows the group that runs its work to the largest count
-    // among the live contexts and its own (threads made, started by prepare_session), and no
-    // running group shrinks (#211: a shrink stopped threads that held instances other sessions'
-    // jobs waited for).
+    // that runs on it does: a prepare grows the group that runs its class of work to the largest
+    // count among the live contexts and its own (threads made, started by prepare_session; the
+    // normal threads first at a NORMAL handler's), and no running group shrinks (#211: a shrink
+    // stopped threads that held instances other sessions' jobs waited for).
     ensure_log_queue_locked(state, context_config.m_queue_capacity);
     try {
         start_log_drain_locked(state);
-        if (grows_group) {
-            const scheduler::ThreadGroup group = realtime_work_group(state.m_core_config);
+        if (grows_class != 0) {
+            const scheduler::ThreadGroup group = work_group_of(state.m_core_config, grows_class);
             grow_group_locked(state, group, group_target_locked(state, context_config, group));
         }
     } catch (...) {
@@ -1201,15 +1279,17 @@ uint32_t Core::group_target_locked(const State& state,
 
 scheduler::GroupSizes Core::prospective_group_sizes_locked(
     const State& state,
-    const anira_context_config& context_config) {
-    // The groups as this session's prepare leaves them: the one that runs the session's work
-    // (every session's work is REALTIME so far) grown to its target, the other as it is.
+    const anira_context_config& context_config,
+    uint32_t work_class) {
+    // The groups as this session's prepare leaves them: the one that runs the session's class of
+    // work grown to its target, the other as it is.
     scheduler::GroupSizes sizes{
         .m_realtime = static_cast<uint32_t>(
             state.m_groups.at(index_of(scheduler::ThreadGroup::Realtime)).size()),
         .m_normal = static_cast<uint32_t>(
             state.m_groups.at(index_of(scheduler::ThreadGroup::Normal)).size())};
-    const scheduler::ThreadGroup group = realtime_work_group(*shape_locked(state, &context_config));
+    const scheduler::ThreadGroup group =
+        work_group_of(*shape_locked(state, &context_config), work_class);
     uint32_t& grown = sizes.of(group);
     grown = std::max(grown, group_target_locked(state, context_config, group));
     return sizes;
@@ -1219,7 +1299,7 @@ void Core::grow_group_locked(State& state, scheduler::ThreadGroup group, size_t 
     GroupThreads& threads = state.m_groups.at(index_of(group));
     while (threads.size() < count) {
         threads.emplace_back(std::make_unique<scheduler::InferenceThread>(
-            state.m_realtime,
+            state.m_lists,
             idle_wait_of(state.m_core_config, group),
             group,
             work_classes(state.m_core_config, class_of(group)),
@@ -1263,7 +1343,8 @@ std::shared_ptr<SessionElement> Core::create_session(const anira_handler* handle
                                                      std::vector<engine::PlanRequest> requests,
                                                      const anira_context_config& context_config,
                                                      RtLatch* rt_latch,
-                                                     std::atomic<uint32_t>* selection) {
+                                                     std::atomic<uint32_t>* selection,
+                                                     uint32_t work_class) {
     if (requests.empty()) {
         throw std::invalid_argument("Core::create_session: an empty plan table");
     }
@@ -1278,9 +1359,11 @@ std::shared_ptr<SessionElement> Core::create_session(const anira_handler* handle
 
     int const session_id = state.m_next_id.fetch_add(1) + 1;
 
-    // The thread group that runs the session's work, REALTIME work (every session's so far): the
-    // realtime threads, or the normal threads under a realtime SHARED (D7). It grows at
-    // registration (the last step), so clamp against the size it will have. An empty group means
+    // The thread group that runs the session's class of work: REALTIME work (every Hard
+    // session's, an Async REALTIME handler's) on the realtime threads, or the normal threads under
+    // a realtime SHARED (D7); NORMAL work (an Async NORMAL handler's) on the normal threads, or
+    // the realtime threads under a normal SHARED. It grows at registration (the last step), so
+    // clamp against the size it will have. An empty group means
     // the caller brings its own threads: no clamp. The instance count of every requested model
     // takes the same clamp: no loaded model runs more calls at once than the group has threads.
     // ANIRA_INSTANCES_AUTO (a model config that names no count, the default) is resolved first,
@@ -1289,8 +1372,10 @@ std::shared_ptr<SessionElement> Core::create_session(const anira_handler* handle
     // loaded-model pool's keys, so two handlers that leave the count to the group share one loaded
     // model. A group that grows later leaves the count pessimistic, never optimistic: no running
     // group shrinks.
-    const scheduler::ThreadGroup work_group = realtime_work_group(*shape_locked(state, &config));
-    const scheduler::GroupSizes group_sizes = prospective_group_sizes_locked(state, config);
+    const scheduler::ThreadGroup work_group =
+        work_group_of(*shape_locked(state, &config), work_class);
+    const scheduler::GroupSizes group_sizes =
+        prospective_group_sizes_locked(state, config, work_class);
     const size_t group_size = group_sizes.of(work_group);
     const auto resolved_auto = static_cast<uint32_t>(std::max<size_t>(group_size, 1));
     // A stateful session runs one inference at a time, and so does an inline session, which uses
@@ -1361,6 +1446,7 @@ std::shared_ptr<SessionElement> Core::create_session(const anira_handler* handle
                                          num_instances,
                                          rt_latch,
                                          selection);
+    session->m_work_class = work_class;
     if (session->has_hard_stream()) {
         HardStream& stream = session->hard_stream();
         stream.m_pickup_wait = pickup_wait;
@@ -1416,7 +1502,7 @@ std::shared_ptr<SessionElement> Core::create_session(const anira_handler* handle
         // session can be reached by anybody.
         session->publish_plans();
 
-        apply_or_compare_config_locked(state, config, /*grows_group=*/true);
+        apply_or_compare_config_locked(state, config, work_class);
         register_session_locked(state, session);
     } catch (...) {
         // The session is not registered, so the "another session shares this loaded model"
@@ -1431,7 +1517,7 @@ std::shared_ptr<SessionElement> Core::create_session(const anira_handler* handle
 
     if (on_inference_threads) {
         // Which threads run the session's work, said where the host can still change it.
-        if (work_group == scheduler::ThreadGroup::Normal) {
+        if (work_class == ANIRA_THREAD_REALTIME && work_group == scheduler::ThreadGroup::Normal) {
             ANIRA_LOG_WARNING(log_group::k_core,
                               "Session %d runs its REALTIME work on the normal threads (the "
                               "realtime threads are ANIRA_THREADS_SHARED): the kernel schedules "
@@ -1440,14 +1526,21 @@ std::shared_ptr<SessionElement> Core::create_session(const anira_handler* handle
                               "miss under load.",
                               session_id);
         }
-        if (group_size == 0 && scheduler::InferenceThread::num_realtime_takers() == 0) {
+        // The thread objects that take the class's work now (anira's and the host's).
+        const scheduler::RunLists& lists = state.m_lists;
+        const uint32_t takers =
+            work_class == ANIRA_THREAD_NORMAL ? lists.normal_takers() : lists.m_reserve.threads();
+        if (group_size == 0 && takers == 0) {
+            const char* const word = work_class == ANIRA_THREAD_NORMAL ? "NORMAL" : "REALTIME";
             ANIRA_LOG_WARNING(log_group::k_core,
-                              "Session %d: no thread serves REALTIME work yet. The context starts "
+                              "Session %d: no thread serves %s work yet. The context starts "
                               "no %s threads of its own (a count of 0) and no host thread serves "
                               "the class: its inferences run once one does "
-                              "(anira_inference_thread_create with ANIRA_THREAD_REALTIME).",
+                              "(anira_inference_thread_create with ANIRA_THREAD_%s).",
                               session_id,
-                              group_word(work_group));
+                              word,
+                              group_word(work_group),
+                              word);
         }
     }
     return session;
@@ -1503,7 +1596,9 @@ void Core::wait_until_unused(const SessionElement::PlanSlot& slot) {
     }
     // A ring's entry names the slot's model, which a pick reads before it pops the entry:
     // behind the picks that could have seen an entry of the slot, nothing reads it.
-    get_state().m_realtime.synchronize();
+    State& state = get_state();
+    state.m_lists.m_realtime.synchronize();
+    state.m_lists.m_normal.synchronize();
 }
 
 std::shared_ptr<engine::BuiltinEngine> Core::builtin_engine(anira_engine engine) {
@@ -1530,10 +1625,13 @@ void Core::acquire_loaded_locked(State& state,
                                  const engine::PlanRequest& request,
                                  const scheduler::GroupSizes& group_sizes,
                                  SessionElement::PlanSlot& slot) {
-    // Shared: the entry whose record equals the request's on the same carrier.
+    // Shared: the entry whose record equals the request's on the same carrier, for handlers of
+    // the request's contract kind (D26: an offline job never holds an instance a Hard latency
+    // was sized for).
     const void* const carrier = request.m_carrier.get();
     for (const State::PoolEntry& entry : state.m_loaded_models) {
-        if (entry.m_carrier == carrier && entry.m_model == request.m_model) {
+        if (entry.m_carrier == carrier && entry.m_async == request.m_async &&
+            entry.m_model == request.m_model) {
             slot.m_loaded = entry.m_loaded;
             return;
         }
@@ -1571,8 +1669,10 @@ void Core::acquire_loaded_locked(State& state,
     init.context = request.m_context;
     loaded->init(init);
     loaded->load(request.m_model);
-    state.m_loaded_models.push_back(
-        State::PoolEntry{.m_model = request.m_model, .m_carrier = carrier, .m_loaded = loaded});
+    state.m_loaded_models.push_back(State::PoolEntry{.m_model = request.m_model,
+                                                     .m_carrier = carrier,
+                                                     .m_async = request.m_async,
+                                                     .m_loaded = loaded});
     slot.m_loaded = std::move(loaded);
 }
 
@@ -1595,10 +1695,10 @@ void Core::release_session(const std::shared_ptr<SessionElement>& session) {
     // (InferenceThread::run_taken reads it, sequentially consistent).
     session->m_initialized.store(false, std::memory_order::seq_cst);
 
-    // Off the run list, whose picks the removal waits for: no thread pops the session's ring
+    // Off its run list, whose picks the removal waits for: no thread pops the session's ring
     // any more, and the chunks taken before count on the session, which the quiesce waits for.
     // A session never on the list (inline execution, a session never prepared) is not found.
-    get_state().m_realtime.remove(*session);
+    get_state().m_lists.list_of(session->m_work_class).remove(*session);
     quiesce_session(session);
 
     // The session's prepared handles go back now, on this thread, after its in-flight
@@ -1620,7 +1720,10 @@ void Core::release_session(const std::shared_ptr<SessionElement>& session) {
     bool was_last_user = false;
     {
         const std::scoped_lock<detail::LifecycleMutex> lifecycle_lock(state.m_lifecycle_mutex);
+        // Its places in the Hard reserve back (an Async chunk the reserve held may start).
+        apply_hard_change_locked(state, state.m_hard_shares.release(session.get()));
         unregister_session_locked(state, session);
+        reread_reserve_warning_locked(state);
         was_last_user = !has_users_locked(state);
         if (was_last_user) { log_drain_to_stop = take_log_drain_locked(state); }
     }
@@ -1752,15 +1855,15 @@ bool Core::release_core_if_idle() {
     std::unique_lock<detail::LifecycleMutex> lifecycle_lock(state.m_lifecycle_mutex,
                                                             std::try_to_lock);
     if (!lifecycle_lock.owns_lock()) { return false; }
-    // User-managed threads (make_inference_thread) reference the queue inside the core; a
-    // registered context or handler is a user; on WebAssembly a Worker may still be inside
-    // its loop after the main instance stopped it. A user-managed thread that takes none of the
-    // queue's work is not counted in its loop: it waits for its stop and never touches the
-    // core's state (InferenceThread::wait_for_stop).
+    // User-managed threads (make_inference_thread) reference the run lists inside the core from
+    // their making to their destruction (RunLists::m_objects), whatever work they take; a
+    // registered context or handler is a user; on WebAssembly a Worker may still be inside its
+    // loop after the main instance stopped it.
     if (!state.m_sessions.empty() || state.m_num_contexts > 0 || state.m_num_handlers > 0 ||
         any_group_threads(state.m_groups) ||
+        state.m_lists.m_objects.load(std::memory_order::seq_cst) > 0 ||
         scheduler::InferenceThread::get_num_active_threads() > 0 ||
-        scheduler::InferenceThread::get_num_loop_active() > 0) {
+        scheduler::InferenceThread::get_num_loops() > 0) {
         return false;
     }
     void* expected = existing;
@@ -1808,10 +1911,11 @@ void Core::prepare_session(const std::shared_ptr<SessionElement>& session,
     // (InferenceThread::run_taken reads it, sequentially consistent).
     session->m_initialized.store(false, std::memory_order::seq_cst);
 
-    // Off the run list for the rebuild (the session's ring and struct pool are rebuilt below,
+    // Off its run list for the rebuild (the session's ring and struct pool are rebuilt below,
     // which no pick may read): the removal waits for every pick that could see it.
     State& state = get_state();
-    state.m_realtime.remove(*session);
+    scheduler::RunList& list = state.m_lists.list_of(session->m_work_class);
+    list.remove(*session);
 
     // Bump the generation so a chunk an inference thread took before the removal and runs
     // behind this prepare takes the stale-skip path instead of running the model on an
@@ -1822,25 +1926,70 @@ void Core::prepare_session(const std::shared_ptr<SessionElement>& session,
 
     session->prepare(custom_latencies, ring_dtypes);
 
-    // An inline session never puts a chunk on the run list and needs no inference thread: it
+    // An inline session never puts a chunk on a run list and needs no inference thread: it
     // joins no list and no inference thread is started for it, so a process whose handlers all
-    // run inline starts none. A hybrid session puts its offers there (a call's chunks it shares
-    // with the inference threads) and runs on the realtime threads.
+    // run inline starts none. A hybrid session puts its offers on the REALTIME list (a call's
+    // chunks it shares with the inference threads) and runs on the realtime threads.
     if (session->uses_inference_threads()) {
         // The session's actor, now that its struct pool exists: a ring for every struct of the
         // pool (a worker chunk holds its struct until it is collected; a hybrid call offers at
-        // most its chunks, and pops what is left of them before it returns), its priority, and
-        // whether its chunks run one at a time. Then on the list: its ring is empty, and nothing
-        // of it is pushed before the session is initialised below.
-        session->m_actor.prepare(session->m_struct_pool.size(),
+        // most its chunks, and pops what is left of them before it returns), its priority (on
+        // the NORMAL list its weight, the kernel's of its nice), and whether its chunks run one at
+        // a time. Then on its list: its ring is empty, and nothing of it is pushed before the
+        // session is initialised below.
+        // An Async session's ring holds a job reference per open ticket, pushed by every thread
+        // that submits (scheduler::Actor::push_shared): twice the table, since a multi-producer
+        // ring's position is free again only once the pop that passed it stored its sequence,
+        // and a popper preempted between the two holds a position back meanwhile (a push that
+        // meets it all the same answers its submit ANIRA_ERROR_CAPACITY).
+        session->m_actor.prepare(session->has_jobs()
+                                     ? 2 * static_cast<size_t>(session->jobs().max_tickets())
+                                     : session->m_struct_pool.size(),
                                  session->m_priority,
-                                 session->one_chunk_at_a_time());
-        state.m_realtime.add(*session);
+                                 session->one_chunk_at_a_time(),
+                                 /*multi_producer=*/session->has_jobs());
+        if (session->m_work_class == ANIRA_THREAD_NORMAL) {
+            session->m_actor.set_weight(scheduler::Actor::weight_of_nice(session->m_nice));
+        }
+        list.add(*session);
 
-        // Only the groups' start touches the core's shared state under its lock; the quiesce
-        // and the session's own prepare above are session-local and stay unlocked.
+        // Only the reserve's Warning and the groups' start touch the core's shared state under
+        // its lock; the quiesce and the session's own prepare above are session-local and stay
+        // unlocked. A Hard session holds its parallel inferences in the Hard reserve (D15): its
+        // instances under worker execution, the shared slots under hybrid (the driver thread's
+        // own executor is not an inference thread's), one for a session whose chunks run one at
+        // a time.
         const std::scoped_lock<detail::LifecycleMutex> lifecycle_lock(state.m_lifecycle_mutex);
+        // The share replaces the places a re-prepare of the handler's previous session holds
+        // (ReserveHold) in one step, so no place opens between the two sessions; an Async session
+        // takes none, and they go back before its start re-reads the Warning (HardShares).
+        const bool driver_executor =
+            session->execution() == ANIRA_EXECUTION_HYBRID && !session->stateful();
+        const uint32_t share =
+            std::max<uint32_t>(session->m_num_instances - (driver_executor ? 1U : 0U), 1U);
+        apply_hard_change_locked(
+            state,
+            state.m_hard_shares.prepare(session.get(),
+                                        session->m_handler,
+                                        session->has_jobs()
+                                            ? scheduler::HardShares::Build::AsyncOnThreads
+                                            : scheduler::HardShares::Build::HardOnThreads,
+                                        share));
+        // From here on the reserve's facts read the session (async_on_realtime_threads_locked),
+        // and the groups' start re-reads the Warning, the share included (a start that throws
+        // leaves the re-read to the release that follows, which re-reads it as every change).
+        session->m_prepared_on_threads = true;
         start_groups_locked(state);
+    } else {
+        // An inline session holds no place: a re-prepare's held places wait for the worker build
+        // that may follow it (ANIRA_EXECUTION_AUTO), or go back at the hold's end (HardShares).
+        const std::scoped_lock<detail::LifecycleMutex> lifecycle_lock(state.m_lifecycle_mutex);
+        apply_hard_change_locked(state,
+                                 state.m_hard_shares.prepare(session.get(),
+                                                             session->m_handler,
+                                                             scheduler::HardShares::Build::Inline,
+                                                             0));
+        reread_reserve_warning_locked(state);
     }
 
     session->m_initialized.store(true, std::memory_order::release);
@@ -1957,7 +2106,7 @@ void Core::new_data_submitted(const std::shared_ptr<SessionElement>& session,
 
 void Core::wake_for(uint32_t units) noexcept ANIRA_NONBLOCKING {
     if (units == 0) { return; }
-    existing_state().m_realtime.wake(units);
+    existing_state().m_lists.m_realtime.wake(units);
     scheduler::InferenceThread::notify_work();
 }
 
@@ -2020,10 +2169,11 @@ void Core::push_offers(const std::shared_ptr<SessionElement>& session,
                        int64_t deadline_ns) noexcept {
     HardStream& stream = session->hard_stream();
     scheduler::Actor& actor = session->m_actor;
-    scheduler::RunList& run_list = existing_state().m_realtime;
+    scheduler::RunLists& lists = existing_state().m_lists;
     // A unit per offer that may start now (an instance of its model free, the look behind its
-    // own push), each added at once, and one wake for all of them behind the loop. An offer
-    // without one waits for a thread's release and its look; the driver thread runs whatever
+    // own push: scheduler::RunLists::post_for_chunk; a hybrid session's chunks never run one at a
+    // time), each added at once, and one wake for all of them behind the loop. An
+    // offer without one waits for a thread's release and its look; the driver thread runs whatever
     // nobody claimed in any case.
     uint32_t units = 0;
     for (size_t i = 1; i < count; ++i) {
@@ -2045,10 +2195,7 @@ void Core::push_offers(const std::shared_ptr<SessionElement>& session,
                 .m_deadline_ns = deadline_ns})) {
             break;
         }
-        if (model->free_instances() > 0) {
-            ++units;
-            run_list.add_units(1);
-        }
+        if (lists.post_for_chunk(actor, model)) { ++units; }
     }
     wake_for(units);
 }
@@ -2359,20 +2506,21 @@ bool Core::push_chunk(const std::shared_ptr<SessionElement>& session,
         return false;
     }
     // Behind the push (sequentially consistent, Actor::push), this push's own look whether the
-    // chunk may start now: a thread that lets the session go or gives an instance back after
-    // this look sees the chunk in its own look and posts for it (scheduler::RunList.h).
-    bool may_start = true;
-    if (actor.one_at_a_time()) {
-        // The head alone may start, while no thread holds the session: a chunk behind an
-        // earlier one waits for that one's holder, whose let-go looks at the ring.
-        may_start = !actor.held() && actor.holds_one_at_most();
-    } else if (model != nullptr) {
-        may_start = model->free_instances() > 0;
-    }
-    if (may_start) {
-        ++units;
-        existing_state().m_realtime.add_units(1);
-    }
+    // chunk may start now, and its unit (scheduler::RunLists::post_for_chunk): a thread that lets
+    // the session go or gives an instance back after this look sees the chunk in its own look and
+    // posts for it, and a pick that took the chunk ahead of the look owes for what else may start
+    // (scheduler::RunList.h).
+    if (existing_state().m_lists.post_for_chunk(actor, model)) { ++units; }
+    return true;
+}
+
+bool Core::push_job(SessionElement& session,
+                    const scheduler::ChunkRef& ref) noexcept ANIRA_NONBLOCKING {
+    if (!session.m_actor.push_shared(ref)) { return false; }
+    // Behind the push (sequentially consistent, Actor::push_shared), its unit, whether the job
+    // may start now or not (RunLists::post_for_job).
+    existing_state().m_lists.post_for_job(session);
+    scheduler::InferenceThread::notify_work();
     return true;
 }
 
@@ -2416,11 +2564,11 @@ void fail_on_throw(const SessionElement& session,
 
 }  // namespace
 
-void Core::run_inference(SessionElement& session,
-                         SessionElement::ThreadSafeStruct& chunk,
-                         SessionElement::PlanSlot* slot,
-                         uint32_t instance,
-                         engine::StopSignal stop) noexcept {
+InferenceOutcome Core::run_inference(SessionElement& session,
+                                     SessionElement::ThreadSafeStruct& chunk,
+                                     SessionElement::PlanSlot* slot,
+                                     uint32_t instance,
+                                     engine::StopSignal stop) noexcept {
     // The plan the chunk was submitted under (the index stamped in pre_process, and the slot
     // stamped with it), never the session's atomic or its table: the hooks and the engine call
     // below agree with each other and with the chunk's pre_process and post_process, whatever
@@ -2438,16 +2586,20 @@ void Core::run_inference(SessionElement& session,
     const bool timed = chunk.m_timed;
     const std::chrono::steady_clock::time_point started =
         timed ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    InferenceOutcome outcome;
     try {
         // The processor runner feeds the declared state inside before_inference, ahead of the
         // processor's own hook, and captures it inside after_inference, behind the processor's
         // hook (capi/processor.h): the session knows nothing of it. A failed hook (it recorded
         // itself) skips the rest, and the chunk delivers zeros.
         anira_status status = session.m_processor.before_inference(chunk);
+        outcome.m_phase = ANIRA_PHASE_BEFORE_INFERENCE;
         if (status == ANIRA_OK) {
             const anira_status engine = call_engine(session, slot, chunk, instance, stop);
+            outcome.m_phase = ANIRA_PHASE_INFERENCE;
             if (engine == ANIRA_OK) {
                 status = session.m_processor.after_inference(chunk);
+                outcome.m_phase = ANIRA_PHASE_AFTER_INFERENCE;
             } else {
                 // The engine failed the chunk: zeros at its stream position (below), no
                 // after_inference (the rule of a failed hook), ENGINE on the latch with the
@@ -2479,14 +2631,23 @@ void Core::run_inference(SessionElement& session,
         }
         // A failed hook or engine call: the chunk delivers zeros.
         if (status != ANIRA_OK) { fail_as_zeros(chunk); }
-    } catch (const std::exception& e) { fail_on_throw(session, chunk, e.what()); } catch (...) {
+        outcome.m_status = status;
+    } catch (const std::exception& e) {
+        fail_on_throw(session, chunk, e.what());
+        outcome =
+            InferenceOutcome{.m_status = ANIRA_ERROR_ENGINE, .m_phase = ANIRA_PHASE_INFERENCE};
+    } catch (...) {
         fail_on_throw(session, chunk, "non-std exception");
+        outcome =
+            InferenceOutcome{.m_status = ANIRA_ERROR_ENGINE, .m_phase = ANIRA_PHASE_INFERENCE};
     }
     if (timed) {
         chunk.m_inference_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
                                    std::chrono::steady_clock::now() - started)
                                    .count();
     }
+    if (outcome.m_status == ANIRA_OK) { outcome.m_phase = ANIRA_PHASE_INFERENCE; }
+    return outcome;
 }
 
 anira_status Core::call_engine(const SessionElement& session,
@@ -2504,14 +2665,15 @@ anira_status Core::call_engine(const SessionElement& session,
 
     // The engine context of the chunk, on this stack for the duration of the call: the
     // struct's descriptor arrays in slot order (State tensors included), the chunk's entry,
-    // no ticket under the Hard contract, no per-call flags; the prepared handle writes the
-    // loaded pointer, the claimed slot and the own-executor bit into its own copy.
+    // its ticket (an Async job's; none under the Hard contract), no per-call flags; the prepared
+    // handle writes the loaded pointer, the claimed slot and the own-executor bit into its own
+    // copy.
     anira_engine_ctx ctx{};
     ctx.instance = 0;
     ctx.entry = chunk.m_entry;
     ctx.num_inputs = static_cast<uint32_t>(chunk.m_input_tensors.size());
     ctx.num_outputs = static_cast<uint32_t>(chunk.m_output_tensors.size());
-    ctx.ticket = ANIRA_TICKET_INVALID;
+    ctx.ticket = chunk.m_ticket;
     ctx.flags = 0;
     ctx.inputs = chunk.m_input_tensors.data();
     ctx.outputs = chunk.m_output_tensors.data();
@@ -2865,8 +3027,16 @@ void Core::start_groups_locked(State& state) {
             while (!thread->is_running()) {
                 std::this_thread::sleep_for(std::chrono::microseconds(50));
             }
+            // Counted in the lists once it runs (InferenceThread::enter_lists, once): the
+            // reserve's limit and the route of NORMAL units count the threads that run, and what
+            // the count owes reaches the thread's semaphore. A start that failed above leaves it
+            // uncounted.
+            thread->enter_lists();
         }
     }
+    // The counts changed (a start counts its threads in, on WebAssembly a context's registration
+    // too): the reserve's Warning re-read, as at every change of them.
+    reread_reserve_warning_locked(state);
 #ifndef __EMSCRIPTEN__
     for (const scheduler::ThreadGroup group :
          {scheduler::ThreadGroup::Realtime, scheduler::ThreadGroup::Normal}) {
@@ -2876,9 +3046,186 @@ void Core::start_groups_locked(State& state) {
                                 ? state.m_core_config.m_realtime_thread_policy
                                 : state.m_core_config.m_normal_thread_policy);
     }
+    // Once NORMAL work exists beside REALTIME work on threads of their own (both groups have
+    // threads), what they got compared, once: at the start that first leaves both with threads.
+    const GroupThreads& realtime = state.m_groups.at(index_of(scheduler::ThreadGroup::Realtime));
+    const GroupThreads& normal = state.m_groups.at(index_of(scheduler::ThreadGroup::Normal));
+    const bool first_of_a_group =
+        starting.at(index_of(scheduler::ThreadGroup::Realtime)).size() == realtime.size() ||
+        starting.at(index_of(scheduler::ThreadGroup::Normal)).size() == normal.size();
+    if (!realtime.empty() && !normal.empty() && first_of_a_group) {
+        warn_if_groups_out_of_order(*realtime.front(), *normal.front());
+    }
 #else
     static_cast<void>(starting);  // a Wasm Worker has no OS priority: nothing to report
 #endif
+}
+
+Core::ReserveHold::ReserveHold(const anira_handler* handler) : m_handler(handler) {
+    if (handler == nullptr || !has_core()) { return; }
+    State& state = existing_state();
+    const std::scoped_lock<detail::LifecycleMutex> lifecycle_lock(state.m_lifecycle_mutex);
+    state.m_hard_shares.hold(handler);  // the reserve's count of Hard inferences keeps them
+}
+
+Core::ReserveHold::~ReserveHold() {
+    if (m_handler == nullptr || !has_core()) { return; }
+    State& state = existing_state();
+    const std::scoped_lock<detail::LifecycleMutex> lifecycle_lock(state.m_lifecycle_mutex);
+    // No session took the places over (the prepare built an inline session, or failed first):
+    // they go back, a job the reserve held back may start, and the Warning is re-read, as at
+    // every change of the counts. Nothing held (a session took them over, or there were none):
+    // no change, no re-read.
+    const int32_t change = state.m_hard_shares.end_hold(m_handler);
+    if (change == 0) { return; }
+    apply_hard_change_locked(state, change);
+    reread_reserve_warning_locked(state);
+}
+
+void Core::apply_hard_change_locked(State& state, int32_t change) noexcept {
+    // A place the reserve gained: an Async chunk it held back may start (RunLists::add_hard posts
+    // its unit on the REALTIME semaphore), and a parked Worker looks.
+    if (state.m_lists.add_hard(change) > 0) { scheduler::InferenceThread::notify_work(); }
+}
+
+namespace {
+
+/// The handlers a reserve's Warning names, written into a buffer of its own, which no request to
+/// the allocator can fail; a list too long for it ends in "...". 192 bytes a list keep the Warning,
+/// both lists at their longest, within the 1024 bytes tanh-lib formats a record in, so that a long
+/// list never cuts the remedy off.
+class HandlerNames {
+public:
+    /// Adds a handler with one of its sessions.
+    void add_session(const anira_handler* handler, int session) noexcept {
+        Entry entry{};
+        const int length = std::snprintf(entry.data(),
+                                         entry.size(),
+                                         "%s%p (session %d)",
+                                         separator(),
+                                         static_cast<const void*>(handler),
+                                         session);
+        append(entry, length);
+    }
+
+    /// Adds a handler whose re-prepare holds its places (Core::ReserveHold).
+    void add_held(const anira_handler* handler) noexcept {
+        Entry entry{};
+        const int length = std::snprintf(entry.data(),
+                                         entry.size(),
+                                         "%s%p (re-preparing)",
+                                         separator(),
+                                         static_cast<const void*>(handler));
+        append(entry, length);
+    }
+
+    /// The list, ", "-separated; empty for none.
+    [[nodiscard]] const char* c_str() const noexcept { return m_text.data(); }
+
+private:
+    /// One entry, a handle with its session or with its re-preparing mark: at most 42 characters,
+    /// the separator included.
+    using Entry = std::array<char, 64>;
+
+    const char* separator() const noexcept { return m_size == 0 ? "" : ", "; }
+
+    void append(const Entry& entry, int length) noexcept {
+        if (m_cut || length < 0) { return; }
+        const size_t size = std::min(static_cast<size_t>(length), entry.size() - 1);
+        // Room for the mark is always kept: an entry that would take it ends the list instead.
+        if (m_size + size + k_cut.size() >= m_text.size()) {
+            const std::string_view mark = m_size == 0 ? k_cut.substr(2) : k_cut;
+            std::ranges::copy(mark, m_text.begin() + static_cast<ptrdiff_t>(m_size));
+            m_size += mark.size();
+            m_cut = true;
+            return;
+        }
+        std::copy_n(entry.begin(), size, m_text.begin() + static_cast<ptrdiff_t>(m_size));
+        m_size += size;
+    }
+
+    static constexpr std::string_view k_cut = ", ...";
+    std::array<char, 192> m_text{};  ///< Zeros past m_size: the text ends there
+    size_t m_size = 0;
+    bool m_cut = false;
+};
+
+}  // namespace
+
+bool Core::async_on_realtime_threads_locked(const State& state,
+                                            const SessionElement& session) noexcept {
+    // An Async session is one without a Hard stream, a fact of its construction, read under the
+    // lock that published it (its job table comes later, unlocked: SessionElement::install_jobs).
+    // It counts from its prepare on (SessionElement::m_prepared_on_threads), whose re-read of the
+    // Warning then finds the reserve covering the threads it made so, and warns: the Warning is
+    // that prepare's, not an earlier change's that found the session registered.
+    return session.m_prepared_on_threads && !session.has_hard_stream() &&
+           (session.m_work_class == ANIRA_THREAD_REALTIME || state.m_lists.normal_on_realtime());
+}
+
+bool Core::update_reserve_covers_threads_locked(State& state) noexcept {
+    const scheduler::RunLists& lists = state.m_lists;
+    const bool async_on_realtime_threads =
+        std::ranges::any_of(state.m_sessions, [&state](const auto& session) {
+            return async_on_realtime_threads_locked(state, *session);
+        });
+    const uint32_t threads = lists.m_reserve.threads();
+    const bool covers =
+        async_on_realtime_threads && threads > 0 && lists.m_reserve.hard() >= threads;
+    // Made so now: the caller warns (once, until it is undone). Every change of the counts it
+    // reads happens under the lifecycle lock (a session's prepare and release, a thread's count
+    // in or out), and each re-reads it.
+    const bool made_now = covers && !state.m_reserve_covers_threads;
+    state.m_reserve_covers_threads = covers;
+    return made_now;
+}
+
+void Core::reread_reserve_warning_locked(State& state) noexcept {
+    if (update_reserve_covers_threads_locked(state)) { warn_reserve_covers_threads_locked(state); }
+}
+
+void Core::warn_reserve_covers_threads_locked(const State& state) noexcept {
+    // The handlers (the C handles the host holds) with their sessions: the Hard ones that hold
+    // the reserve, a handler whose re-prepare holds its places (ReserveHold) among them, and the
+    // Async ones whose work takes the one thread anyway. The newest sessions first: a list cut
+    // short keeps the session whose prepare raised the Warning, registered last unless another
+    // handler's prepare registered one in between.
+    HandlerNames hard;
+    HandlerNames async;
+    for (const std::shared_ptr<SessionElement>& session : std::views::reverse(state.m_sessions)) {
+        const bool is_hard = state.m_hard_shares.share_of(session.get()) > 0;
+        if (!is_hard && !async_on_realtime_threads_locked(state, *session)) { continue; }
+        (is_hard ? hard : async).add_session(session->m_handler, session->m_session_id);
+    }
+    for (const scheduler::HardShares::Held& held : state.m_hard_shares.held()) {
+        hard.add_held(static_cast<const anira_handler*>(held.first));
+    }
+    // The remedies: more threads that serve REALTIME work (the realtime count, the normal count
+    // when the realtime threads are SHARED, or a host thread), which holds for every shape of the
+    // groups; or the Async work on threads of its own (NORMAL on normal threads that serve it
+    // alone: a REALTIME handler made NORMAL, or NORMAL work that rode here given its threads),
+    // which no shape has under a realtime SHARED, where every thread that serves NORMAL work
+    // serves REALTIME work too. The record cannot fail: the names took no memory, and tanh-lib's
+    // logger writes a record it cannot make to stderr instead (thl::Logger::log_with_source).
+    ANIRA_LOG_WARNING(log_group::k_scheduler,
+                      "Hard sessions reserve all %u realtime threads (handlers %s, %u parallel "
+                      "inferences); Async work takes one anyway (handlers %s) and a Hard latency "
+                      "may miss while it runs: add threads that serve REALTIME work "
+                      "(anira_context_config_set_realtime_threads, the normal count when the "
+                      "realtime threads are ANIRA_THREADS_SHARED, or a host thread of "
+                      "ANIRA_THREAD_REALTIME), or run the Async work as NORMAL on threads of its "
+                      "own (anira_context_config_set_normal_threads, or a host thread of "
+                      "ANIRA_THREAD_NORMAL; not under a realtime ANIRA_THREADS_SHARED, where every "
+                      "thread that serves NORMAL work serves REALTIME work too)",
+                      state.m_lists.m_reserve.threads(),
+                      hard.c_str(),
+                      state.m_lists.m_reserve.hard(),
+                      async.c_str());
+}
+
+scheduler::Reserve* Core::hard_reserve() {
+    void* existing = s_state.load(std::memory_order_acquire);
+    return existing != nullptr ? &static_cast<State*>(existing)->m_lists.m_reserve : nullptr;
 }
 
 void Core::quiesce_session(const std::shared_ptr<SessionElement>& session) {
@@ -2891,6 +3238,12 @@ void Core::quiesce_session(const std::shared_ptr<SessionElement>& session) {
     scheduler::ChunkRef ref;
     while (actor.peek(head, ref)) {
         if (!actor.pop(head)) { continue; }
+        if (ref.job()) {
+            // An Async job nobody started: it ends CANCELLED (the handler is prepared again or
+            // destroyed), its plan slot's count given back.
+            session->jobs().end_unstarted(ref.m_entry, ref.generation());
+            continue;
+        }
         if (ref.offer()) { scheduler::RunList::note_offer_dropped(); }
         if (!ref.offer() && ref.m_entry < session->m_struct_pool.size()) {
             session->complete_with_zeros(session->m_struct_pool[ref.m_entry]);
@@ -3006,11 +3359,35 @@ std::unique_ptr<scheduler::InferenceThread> Core::make_inference_thread(uint32_t
 #endif
     }
     auto thread =
-        std::make_unique<scheduler::InferenceThread>(state.m_realtime, wait, group, work, policy);
+        std::make_unique<scheduler::InferenceThread>(state.m_lists, wait, group, work, policy);
+    {
+        // A host's thread serves from its making (it may pump execute() without a start). Under
+        // the lock, as every count's change: the reserve's Warning reads the counts there.
+        const std::scoped_lock<detail::LifecycleMutex> lifecycle_lock(state.m_lifecycle_mutex);
+        thread->enter_lists();
+        reread_reserve_warning_locked(state);
+    }
 #ifdef __EMSCRIPTEN__
     thread->set_worker_module(std::move(worker_module));
 #endif
     return thread;
+}
+
+void Core::destroy_inference_thread(std::unique_ptr<scheduler::InferenceThread>& thread) {
+    if (thread == nullptr) { return; }
+    // The join outside the lock (natively; on WebAssembly the caller waited for the Worker to
+    // leave its loop), while the caller still owns the object: a join that throws leaves it
+    // there, whole. Then the object's count out of the lists under the lock, as every count's
+    // change, and the reserve's Warning re-read: a thread that served REALTIME work may leave
+    // the Hard sessions covering every thread. Nothing behind the join throws (the re-read is
+    // noexcept: the Warning's names take no memory, and its record falls back to stderr): a
+    // destroy that fails fails there. The core lives meanwhile: the object is among the lists'
+    // users until its destructor's end.
+    thread->stop();
+    State& state = existing_state();
+    const std::scoped_lock<detail::LifecycleMutex> lifecycle_lock(state.m_lifecycle_mutex);
+    thread.reset();
+    reread_reserve_warning_locked(state);
 }
 
 unsigned int Core::get_num_inference_threads() {

@@ -5,6 +5,7 @@
 #include <anira/abi/export.h>
 #include <anira/abi/status.h>
 #include <anira/abi/tensor.h>
+#include <anira/abi/thread.h>
 #include <tanh/core/threading/RCU.h>
 
 #include <atomic>
@@ -33,6 +34,12 @@ namespace anira {
 /// through a smart pointer, which needs no complete type here (the destructor of the session is
 /// defined where it is complete).
 class HardStream;
+
+namespace scheduler {
+/// The Async contract's part of a session (src/scheduler/JobTable.h): the form of its jobs and
+/// the ticket table. Held like the Hard stream.
+class JobTable;
+}  // namespace scheduler
 
 namespace engine {
 /// The engine room's interface (src/engines/Adapter.h): the loaded model a plan of the session
@@ -201,6 +208,9 @@ public:
      * @throws std::invalid_argument if the contract's host blocks cannot size the session (see
      *         LatencyCalculator), or if a ring dtype is not one of the scalar dtypes the rings
      *         store
+     * @throws StatusError ANIRA_ERROR_CONFIG for a chunk whose storage does not fit the address
+     *         space (ThreadSafeStruct), and std::bad_alloc. A throw leaves the pool half built:
+     *         the session is fit only to be released (every caller releases it)
      */
     void prepare(const CustomLatencies& custom_latencies, const RingDtypes& ring_dtypes);
     /// prepare() with every computed latency and float32 rings.
@@ -218,6 +228,49 @@ public:
         assert(m_hard_stream != nullptr && "the Hard stream of a session built without one");
         return *m_hard_stream;
     }
+
+    /**
+     * @brief Makes the session an Async one: its job table (the form of its jobs, the ticket
+     * table), installed by the C handler's Async prepare before the session's prepare
+     *
+     * The session's prepare then builds the table's parallel chunks, each with storage for the
+     * slots the form gives storage, and its ring of the run list holds a job reference per ticket,
+     * pushed by any thread at once (scheduler::Actor::push_shared). The table gets the reader slots
+     * of the plan table a submit claims (scheduler::JobTable::with_plans). A session without a Hard
+     * stream alone; control thread, while the session is off the run list.
+     */
+    void install_jobs(std::unique_ptr<scheduler::JobTable> jobs);
+    /// Whether the session is an Async one (install_jobs()).
+    bool has_jobs() const noexcept { return m_jobs != nullptr; }
+    /// The session's job table: the caller knows the session has one (has_jobs()).
+    scheduler::JobTable& jobs() noexcept ANIRA_NONBLOCKING {
+        assert(m_jobs != nullptr && "the job table of a session without one");
+        return *m_jobs;
+    }
+    const scheduler::JobTable& jobs() const noexcept ANIRA_NONBLOCKING {
+        assert(m_jobs != nullptr && "the job table of a session without one");
+        return *m_jobs;
+    }
+
+    /**
+     * @name The chunk pool of an Async session (has_jobs())
+     *
+     * The pool holds the table's parallel chunks; a job runs on one, claimed by the run list's
+     * pick before it takes the job (scheduler::RunList::take), so that no job is taken without
+     * one, and given back by the thread that ran it, behind the job's end, before it looks at the
+     * list again. The count is what the pick reads first (sequentially consistent: a release's
+     * look and a pick pair as the run list's posts do).
+     * @{
+     */
+    /// Claims a free chunk: its entry, or false when every chunk runs a job.
+    bool claim_job_chunk(uint32_t& entry) noexcept ANIRA_NONBLOCKING;
+    /// Gives a chunk claim_job_chunk() handed out back.
+    void release_job_chunk(uint32_t entry) noexcept ANIRA_NONBLOCKING;
+    /// How many chunks are free now.
+    uint32_t free_job_chunks() const noexcept ANIRA_NONBLOCKING {
+        return m_free_job_chunks.load(std::memory_order::seq_cst);
+    }
+    /** @} */
 
     /**
      * @name The facts of the configuration the core reads
@@ -291,12 +344,13 @@ public:
     /// (Core::k_own) instead of the claim loop on the shared slots: a stateful session under
     /// worker execution, stateful() && !on_driver_thread(), whatever its contract. Its chunks run
     /// one at a time and in order: its actor on the run list is held by the thread that runs one
-    /// (one_chunk_at_a_time); a session without a Hard stream holds one chunk in its pool (one
+    /// (one_chunk_at_a_time); a session with neither part holds one chunk in its pool (one
     /// instance).
     bool inference_threads_run_own_executor() const noexcept;
     /// Whether the run list runs the session's chunks one at a time, in order: a session with a
-    /// Hard stream whose chunks the inference threads run on its own executor,
-    /// has_hard_stream() && inference_threads_run_own_executor() (scheduler::Actor::try_hold).
+    /// Hard stream or a job table whose chunks the inference threads run on its own executor
+    /// (scheduler::Actor::try_hold): a stateful Async session's jobs run one at a time in submit
+    /// order (D12).
     bool one_chunk_at_a_time() const noexcept;
     /// Whether the session runs on an executor of its own beside the shared slots of its plans'
     /// loaded models (engine::PrepareRequest::m_own_executor, ANIRA_PREPARE_OWN_EXECUTOR at the
@@ -347,6 +401,9 @@ public:
          * @param storage Where the block lives (host_chunk_storage() in this pre-release)
          * @param alignment The boundary every slot's buffer starts on, in bytes, a power of two
          * (the largest any of the session's plans' engines needs, buffer_alignment)
+         * @throws StatusError ANIRA_ERROR_CONFIG when the block (each buffer's bytes and their
+         * padded sum, every product and sum checked) does not fit the address space, naming the
+         * slot; std::bad_alloc when it fits and cannot be allocated
          */
         ThreadSafeStruct(const std::vector<capi::DerivedSpec>& inputs,
                          const std::vector<capi::DerivedSpec>& outputs,
@@ -369,6 +426,15 @@ public:
 
         /// The boundary every slot's buffer of this chunk starts on, in bytes.
         size_t alignment() const noexcept { return m_block.alignment(); }
+
+        /// A slot's buffer in the chunk's storage: empty for a State slot, and for a slot an
+        /// Async session gives no storage (scheduler::JobSlot::has_storage).
+        std::span<std::byte> input_storage(size_t slot) const noexcept {
+            return slot < m_input_bytes.size() ? m_input_bytes[slot] : std::span<std::byte>{};
+        }
+        std::span<std::byte> output_storage(size_t slot) const noexcept {
+            return slot < m_output_bytes.size() ? m_output_bytes[slot] : std::span<std::byte>{};
+        }
 
         /// Takes the chunk's plan slot off the chunk (m_slot is NULL afterwards): the caller
         /// holds the chunk, uses the slot for the rest of the chunk's worker side and gives the
@@ -512,6 +578,11 @@ public:
         // The struct's position in SessionElement::m_struct_pool: the chunk's entry
         // (anira_engine_ctx::entry, anira_processor_ctx::entry), set by prepare with the pool.
         uint32_t m_entry{0};
+        // The ticket of the job the chunk runs (anira_engine_ctx::ticket,
+        // anira_processor_ctx::ticket): an Async job's, set by its run (scheduler::JobTable);
+        // ANIRA_TICKET_INVALID for a Hard stream's chunk. Plain field of the thread that holds
+        // the chunk.
+        anira_ticket m_ticket{ANIRA_TICKET_INVALID};
         // The anchor hop the chunk runs (D22): the anchor elements its inference advances the
         // stream by, a legal anchor hop (capi::CallAnchorHops); every Streamed slot's hop and
         // window in the chunk follow from it (SessionElement::input_hop_at, shape_chunk). Set where
@@ -628,6 +699,15 @@ public:
         /// RealtimeSanitizer's scope (the exemption Core::call_engine opens). Set by
         /// Core::create_session.
         bool m_realtime_safe = false;
+        /// An Async session's plan (scheduler::JobTable), per slot of either side: whether the
+        /// plan's engine binds the slot's memory in place (its edge ANIRA_EDGE_ZERO_COPY, moved by
+        /// nobody), the plan's half of D10's rule under which a job's conforming tensor is bound
+        /// in place; and the boundary its engine needs a bound buffer on
+        /// (engine::Loaded::buffer_alignment). Set by the C handler's Async prepare before the
+        /// session is on the run list, read by a submit through the plan table.
+        std::vector<uint8_t> m_in_place_inputs;
+        std::vector<uint8_t> m_in_place_outputs;
+        size_t m_buffer_alignment = 0;
         /**
          * @brief The dispatch stamp this plan's engine last ran under: the plan's reset boundary
          *
@@ -716,6 +796,13 @@ public:
     struct PlanTable {
         std::vector<PlanSlot*> m_slots;
     };
+
+    /// The stamp of a chunk whose count on `slot` its caller already holds (an Async job's,
+    /// taken at its submit): the plan's index and what the slot reports, as stamp_slot() copies
+    /// them, no count. The caller holds the chunk.
+    static void stamp_counted_slot(ThreadSafeStruct& chunk,
+                                   uint32_t plan,
+                                   PlanSlot* slot) noexcept ANIRA_NONBLOCKING;
 
     /// A read lease on the published plan table: the version of the claim, for the lease's
     /// life (RcuReaderSlot::Lease).
@@ -976,6 +1063,24 @@ public:
     /// 2.x session, a test's). Read by Core::prepare_session alone, which hands it to the actor.
     int32_t m_priority;
 
+    /// The session's scheduling class (D15): ANIRA_THREAD_REALTIME (every Hard session, an Async
+    /// REALTIME handler's) on the REALTIME run list, ANIRA_THREAD_NORMAL (an Async NORMAL
+    /// handler's) on the NORMAL list. Set by Core::create_session before the lock that registers
+    /// the session publishes it, and never again: the plain reads of push_job (any thread, an
+    /// audio thread included), the inference threads, release_session and the reserve's Warning
+    /// rely on that.
+    uint32_t m_work_class = ANIRA_THREAD_REALTIME;
+    /// A NORMAL session's nice value, its fair-share weight's (Actor::weight_of_nice): set by the
+    /// handler before the session's prepare, read by Core::prepare_session.
+    int32_t m_nice = 0;
+
+    /// Whether the session's prepare ran its part on the inference threads (Core::prepare_session
+    /// sets it under the lifecycle lock, before the groups' start re-reads the reserve's Warning,
+    /// and nothing clears it: the release unregisters the session in the same critical section):
+    /// the reserve's facts read an Async session from then on
+    /// (Core::async_on_realtime_threads_locked). Under the lifecycle lock.
+    bool m_prepared_on_threads = false;
+
     /** @brief Complete a task without running inference: zero its output tensors and signal
      * completion. Used when a chunk is dropped (its ring had no room, its session is being
      * released, a reset made it stale) or passed over (ThreadSafeStruct::m_undeliverable: its
@@ -1082,6 +1187,8 @@ private:
     /// The entries of the table published last (its indices, the empty ones included): what
     /// select_plan checks an index against, from any thread. Stored by publish_plans().
     std::atomic<uint32_t> m_num_published_plans{0};
+    /// The free chunks of an Async session's pool (claim_job_chunk()).
+    std::atomic<uint32_t> m_free_job_chunks{0};
 
     /// The stamp itself: the index and, for a slot, the count and the copies of what the slot
     /// reports; no slot, variant 0 and no backend for NULL. The caller holds the chunk.
@@ -1093,6 +1200,9 @@ private:
     /// half, null for a session built without one. Owned here; the stream refers back to the
     /// session.
     std::unique_ptr<HardStream> m_hard_stream;
+    /// The session's job table (install_jobs()), null for a session that is no Async one.
+    /// Declared behind the plan table, whose reader slots for submits it holds.
+    std::unique_ptr<scheduler::JobTable> m_jobs;
 
 #if DOXYGEN
     // Since Doxygen does not find classes structures nested in std::shared_ptr

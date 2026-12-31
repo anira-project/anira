@@ -207,6 +207,12 @@ public:
     /// m_after_inference_ns), which the pass reads; a stream's chunk and a hook the processor
     /// does not fill read no clock.
     anira_status pre_process(Chunk& chunk) noexcept;
+    /// The processor's reset boundary of an Async job, on the inference thread that runs it,
+    /// for a session whose jobs run one at a time (every job is a stream of its own: the
+    /// processor's reset runs ahead of the job's inference, when filled). An Async job runs no
+    /// pre_process in this pre-release: anira binds or stages its tensors itself
+    /// (scheduler::JobTable).
+    void begin_job(const Chunk& chunk) noexcept ANIRA_NONBLOCKING { reset_if_new_stream(chunk); }
     anira_status before_inference(Chunk& chunk) noexcept;
     anira_status after_inference(Chunk& chunk) noexcept;
     anira_status post_process(Chunk& chunk) noexcept;

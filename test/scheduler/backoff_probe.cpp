@@ -107,6 +107,7 @@
 #include "scheduler/Core.h"
 #include "scheduler/InferenceThread.h"
 #include "scheduler/RunList.h"
+#include "scheduler/RunLists.h"
 #include "scheduler/SessionElement.h"
 #include "scheduler/ThreadGroup.h"
 #include "utils/Backoff.h"
@@ -131,6 +132,7 @@ using anira::Core;
 using anira::SessionElement;
 using anira::detail::BackoffSchedule;
 using anira::scheduler::RunList;
+using anira::scheduler::RunLists;
 using Clock = std::chrono::steady_clock;
 using std::chrono::nanoseconds;
 
@@ -588,7 +590,8 @@ void measure_pickup(Samples& samples,
                     unsigned int sessions,
                     const Budget& budget) {
     Jitter jitter;
-    RunList run_list;
+    RunLists lists;
+    RunList& run_list = lists.m_realtime;
     // The idle sessions first, then the measured one: a pick scans every entry of the table
     // whatever its order, for the highest priority and the earliest deadline.
     std::vector<std::unique_ptr<StandInSession>> idle;
@@ -596,7 +599,7 @@ void measure_pickup(Samples& samples,
         idle.push_back(std::make_unique<StandInSession>(run_list));
     }
     StandInSession session(run_list);
-    anira::scheduler::InferenceThread thread(run_list,
+    anira::scheduler::InferenceThread thread(lists,
                                              strategy_of(shape),
                                              anira::scheduler::ThreadGroup::Realtime,
                                              ANIRA_THREAD_REALTIME,
@@ -718,7 +721,7 @@ private:
 class DriverWait {
 public:
     explicit DriverWait(const Shape& shape)
-        : m_shape(shape), m_session(m_run_list), m_idle(m_idle_run_list, ANIRA_WAIT_BLOCKING) {
+        : m_shape(shape), m_session(m_lists.m_realtime), m_idle(m_idle_lists, ANIRA_WAIT_BLOCKING) {
         m_session.set_driver_wait(shape.m_blocking ? ANIRA_WAIT_BLOCKING : ANIRA_WAIT_SPIN_BACKOFF);
         m_started = m_idle.start();
         while (m_started && !anira::scheduler::InferenceThread::any_loop_active()) {
@@ -750,8 +753,8 @@ public:
 
 private:
     Shape m_shape;
-    RunList m_run_list;
-    RunList m_idle_run_list;
+    RunLists m_lists;
+    RunLists m_idle_lists;
     StandInSession m_session;
     anira::scheduler::InferenceThread m_idle;
     bool m_started = false;
@@ -873,11 +876,11 @@ void measure_idle(Samples& samples,
                   const std::vector<unsigned int>& counts,
                   double seconds) {
     for (const unsigned int count : counts) {
-        RunList run_list;
+        RunLists lists;
         std::vector<std::unique_ptr<anira::scheduler::InferenceThread>> threads;
         for (unsigned int i = 0; i < count; ++i) {
             threads.push_back(std::make_unique<anira::scheduler::InferenceThread>(
-                run_list,
+                lists,
                 strategy_of(shape),
                 anira::scheduler::ThreadGroup::Realtime,
                 ANIRA_THREAD_REALTIME,

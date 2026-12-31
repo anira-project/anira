@@ -7,6 +7,7 @@
 
 #include "capi/context.h"  // IWYU pragma: keep (the complete anira_context of m_config)
 #include "capi/handler.h"
+#include "capi/port.h"
 #include "capi/validate.h"
 #include "engines/Adapter.h"
 #include "engines/Adapters.h"
@@ -18,13 +19,17 @@
 #include "scheduler/Core.h"
 #include "scheduler/HardStream.h"
 #include "scheduler/InferenceThread.h"
+#include "scheduler/JobTable.h"
 #include "scheduler/RunList.h"
+#include "scheduler/RunLists.h"
 #include "scheduler/SessionElement.h"
+#include "utils/StatusError.h"
 
 #if defined(ANIRA_WITH_ASAN) || defined(ANIRA_WITH_LSAN)
 #include <sanitizer/lsan_interface.h>
 #endif
 
+#include <algorithm>
 #include <anira/anira.hpp>
 #include <array>
 #include <atomic>
@@ -41,6 +46,7 @@
 #include <vector>
 
 #include "../abi/handler_support.h"
+#include "../support/log_record_collector.h"
 #include "../support/session_cases.h"
 #include "gtest/gtest.h"
 
@@ -1042,6 +1048,137 @@ TEST(SessionWithoutHardStream, IsBuiltAndPreparedWithoutAHardContract) {
     EXPECT_EQ(Core::get_num_sessions(), 1);
 }
 
+// A chunk's block is sized with every product and sum checked (#341): two buffers that fit the
+// address space one by one but not together are refused (StatusError ANIRA_ERROR_CONFIG naming the
+// slot), never wrapped into a smaller block, for any session.
+TEST(SessionElementChunk, ABlockPastTheAddressSpaceIsRefused) {
+    capi::DerivedSpec half;
+    half.m_dtype = ANIRA_DTYPE_U8;
+    half.m_dims = {static_cast<int64_t>(SIZE_MAX / 2 > INT64_MAX ? INT64_MAX : SIZE_MAX / 2)};
+    const std::vector<capi::DerivedSpec> inputs{half};
+    const std::vector<capi::DerivedSpec> outputs{half, half};
+    try {
+        const SessionElement::ThreadSafeStruct chunk(inputs,
+                                                     outputs,
+                                                     std::vector<bool>{false},
+                                                     std::vector<bool>{false, false},
+                                                     host_chunk_storage(),
+                                                     64);
+        ADD_FAILURE() << "a block past the address space was built";
+    } catch (const StatusError& error) {
+        EXPECT_EQ(error.status(), ANIRA_ERROR_CONFIG);
+        EXPECT_NE(std::string(error.what()).find("address space"), std::string::npos)
+            << error.what();
+    }
+}
+
+// An Async session (#341): install_jobs gives it its job table and prepare() builds the table's
+// parallel chunks, every one free; a claim takes a free chunk within the count and a release gives
+// it back; a chunk stamped with a slot its job already counts on copies the plan's facts and takes
+// no count of its own.
+TEST(SessionWithJobs, ItsPoolIsTheTablesParallelChunks) {
+    capi::Ports inputs{0};
+    capi::Ports outputs{0};
+    capi::ProcessorRunner runner{nullptr, inputs, outputs};
+    const capi::Derived derived;
+    auto session = std::make_shared<SessionElement>(0,
+                                                    nullptr,
+                                                    runner,
+                                                    std::vector<size_t>{},
+                                                    derived,
+                                                    nullptr,
+                                                    1);
+    EXPECT_FALSE(session->has_jobs());
+    session->install_jobs(std::make_unique<scheduler::JobTable>(scheduler::JobForm{}, 3, 4, 1));
+    ASSERT_TRUE(session->has_jobs());
+    EXPECT_EQ(session->jobs().parallel(), 3U);
+    EXPECT_EQ(session->jobs().max_tickets(), 4U);
+    session->prepare();
+    EXPECT_EQ(session->m_num_structs, 3U);
+    ASSERT_EQ(session->m_struct_pool.size(), 3U);
+    EXPECT_EQ(session->free_job_chunks(), 3U);
+
+    std::vector<uint32_t> entries;
+    for (int i = 0; i < 3; ++i) {
+        uint32_t entry = 99;
+        ASSERT_TRUE(session->claim_job_chunk(entry));
+        EXPECT_FALSE(session->m_struct_pool[entry]->m_free.load());
+        entries.push_back(entry);
+    }
+    std::ranges::sort(entries);
+    EXPECT_EQ(entries, (std::vector<uint32_t>{0, 1, 2})) << "three chunks, each once";
+    uint32_t none = 99;
+    EXPECT_FALSE(session->claim_job_chunk(none)) << "every chunk runs a job";
+    EXPECT_EQ(none, 99U);
+    EXPECT_EQ(session->free_job_chunks(), 0U);
+    session->release_job_chunk(1);
+    EXPECT_EQ(session->free_job_chunks(), 1U);
+    uint32_t again = 99;
+    ASSERT_TRUE(session->claim_job_chunk(again));
+    EXPECT_EQ(again, 1U);
+    for (const uint32_t entry : entries) { session->release_job_chunk(entry); }
+    EXPECT_EQ(session->free_job_chunks(), 3U);
+
+    SessionElement::PlanSlot slot;
+    slot.m_variant = 2;
+    slot.m_engine = ANIRA_ENGINE_ONNXRUNTIME;
+    SessionElement::ThreadSafeStruct& chunk = *session->m_struct_pool.front();
+    SessionElement::stamp_counted_slot(chunk, 7, &slot);
+    EXPECT_EQ(chunk.m_plan, 7U);
+    EXPECT_EQ(chunk.m_slot, &slot);
+    EXPECT_EQ(chunk.m_variant, 2U);
+    EXPECT_EQ(chunk.m_engine, ANIRA_ENGINE_ONNXRUNTIME);
+    EXPECT_EQ(slot.active_chunks(), 0U) << "the job's submit holds the count";
+    SessionElement::stamp_counted_slot(chunk, 0, nullptr);
+    EXPECT_EQ(chunk.m_slot, nullptr);
+    EXPECT_EQ(chunk.m_engine, ANIRA_ENGINE_NONE);
+}
+
+namespace {
+
+/// A session without a Hard half, built through the core over a prepared C handler's form,
+/// processor runner and plan record and made for `owner` (nullptr for none): registered
+/// (Core::create_session), its registered plan's handle prepared with the session's own executor as
+/// the handler prepares a registered engine's, and not yet prepared itself (Core::prepare_session);
+/// nullptr when the handler has no session. Its request is not marked Async (PlanRequest::m_async),
+/// so the session shares the Hard handler's loaded model, as a C Async handler never does; the
+/// tests that use it run no call on a shared slot.
+std::shared_ptr<SessionElement> session_without_hard_stream(anira_handler& prepared,
+                                                            const anira_handler* owner) {
+    const std::shared_ptr<SessionElement> hard_session = anira_test::session_of(&prepared);
+    if (hard_session == nullptr) { return nullptr; }
+    const SessionElement::PlanSlot& hard_plan = *hard_session->m_plans.front();
+    engine::PlanRequest request;
+    request.m_source = engine::Source::Registered;
+    request.m_variant = hard_plan.m_variant;
+    request.m_model = hard_plan.m_loaded->model();
+    request.m_carrier = prepared.m_pipeline.m_engines.front();
+    request.m_context = prepared.m_context;
+    request.m_loaded = std::make_shared<engine::DescriptorLoaded>(
+        request.m_carrier,
+        0U,
+        std::make_shared<const anira_model_config>(
+            capi::clone_model_config(prepared.m_pipeline.m_variants.front())));
+    std::vector<engine::PlanRequest> requests;
+    requests.push_back(std::move(request));
+    const VariantBounds bounds{
+        .m_internal_latency = std::vector<size_t>(hard_session->num_outputs(), 0),
+        .m_max_instances = ANIRA_INSTANCES_AUTO};
+    std::shared_ptr<SessionElement> session = Core::create_session(owner,
+                                                                   *prepared.m_pp,
+                                                                   bounds,
+                                                                   prepared.m_derived,
+                                                                   nullptr,
+                                                                   std::move(requests),
+                                                                   prepared.m_context->m_config);
+    SessionElement::PlanSlot& plan = *session->m_plans.front();
+    plan.m_prepared = plan.m_loaded->prepare(
+        engine::PrepareRequest{.m_exclusive = true, .m_own_executor = true, .m_info = nullptr});
+    return session;
+}
+
+}  // namespace
+
 // The executors of a session without a Hard half (#315): the inference threads run a stateful
 // one's chunks on its own executor, as they run a held Hard session's, though the run list does
 // not hold it (one chunk in its pool keeps it at one). Built and prepared through the core over a
@@ -1059,32 +1196,7 @@ TEST(SessionWithoutHardStream, AStatefulOneRunsItsChunkOnItsOwnExecutor) {
     ASSERT_NE(hard_session, nullptr);
     ASSERT_TRUE(hard_session->one_chunk_at_a_time())
         << "a stateful worker Hard session's chunks run one at a time";
-    const SessionElement::PlanSlot& hard_plan = *hard_session->m_plans.front();
-
-    engine::PlanRequest request;
-    request.m_source = engine::Source::Registered;
-    request.m_variant = hard_plan.m_variant;
-    request.m_model = hard_plan.m_loaded->model();
-    request.m_carrier = prepared.m_pipeline.m_engines.front();
-    request.m_context = prepared.m_context;
-    request.m_loaded = std::make_shared<engine::DescriptorLoaded>(
-        request.m_carrier,
-        0U,
-        std::make_shared<const anira_model_config>(
-            capi::clone_model_config(prepared.m_pipeline.m_variants.front())));
-    std::vector<engine::PlanRequest> requests;
-    requests.push_back(std::move(request));
-    const VariantBounds bounds{
-        .m_internal_latency = std::vector<size_t>(hard_session->num_outputs(), 0),
-        .m_max_instances = ANIRA_INSTANCES_AUTO};
-    const std::shared_ptr<SessionElement> session =
-        Core::create_session(nullptr,
-                             *prepared.m_pp,
-                             bounds,
-                             prepared.m_derived,
-                             nullptr,
-                             std::move(requests),
-                             prepared.m_context->m_config);
+    const std::shared_ptr<SessionElement> session = session_without_hard_stream(prepared, nullptr);
     ASSERT_NE(session, nullptr);
     EXPECT_FALSE(session->has_hard_stream());
     EXPECT_TRUE(session->stateful());
@@ -1092,11 +1204,7 @@ TEST(SessionWithoutHardStream, AStatefulOneRunsItsChunkOnItsOwnExecutor) {
     EXPECT_TRUE(session->inference_threads_run_own_executor());
     EXPECT_FALSE(session->one_chunk_at_a_time()) << "the run list's hold is the Hard stream's";
     EXPECT_EQ(session->m_num_instances, 1U);
-
-    // The registered plan's handle, with the session's own executor (the C handler's step).
-    SessionElement::PlanSlot& plan = *session->m_plans.front();
-    plan.m_prepared = plan.m_loaded->prepare(
-        engine::PrepareRequest{.m_exclusive = true, .m_own_executor = true, .m_info = nullptr});
+    const SessionElement::PlanSlot& plan = *session->m_plans.front();
     Core::prepare_session(session);
     ASSERT_EQ(session->m_struct_pool.size(), 1U) << "one chunk: one inference at a time";
 
@@ -1120,11 +1228,12 @@ TEST(SessionWithoutHardStream, AStatefulOneRunsItsChunkOnItsOwnExecutor) {
     chunk.m_completed_as_zeros = false;
     ASSERT_EQ(chunk.m_slot, &plan);
     ASSERT_TRUE(session->m_actor.push(scheduler::ChunkRef{.m_entry = chunk.m_entry}));
-    scheduler::RunList list;
+    scheduler::RunLists lists;
+    scheduler::RunList& list = lists.m_realtime;
     list.add(*session);
     list.post(1);
     {
-        scheduler::InferenceThread thread(list, ANIRA_WAIT_SPIN_BACKOFF);
+        scheduler::InferenceThread thread(lists, ANIRA_WAIT_SPIN_BACKOFF);
         EXPECT_TRUE(thread.execute());
     }
     list.remove(*session);
@@ -1138,6 +1247,85 @@ TEST(SessionWithoutHardStream, AStatefulOneRunsItsChunkOnItsOwnExecutor) {
 
     Core::release_session(session);
     EXPECT_EQ(Core::get_num_sessions(), 1);
+}
+
+// An Async session counts in the Hard reserve's facts from its prepare on, not from its
+// registration (Core::create_session), so that the reserve's Warning is the prepare's that makes
+// the reserve cover the threads (#342: "that prepare logs a Warning"). Two realtime threads and
+// three Hard sessions of one inference each; an Async session built through the core over the first
+// Hard handler's form, processor runner and plan record (as above) is registered and not yet
+// prepared while the third Hard handler's destroy leaves the other two reserving both threads:
+// that destroy finds no Async work there and stays silent, and the Async session's prepare warns.
+// No engine or processor code runs between a C handler's registration and its prepare (a log sink
+// may, for the edge cost's Info record, but only where a plan is dropped), so a session built by
+// hand holds that window open.
+TEST(SessionWithoutHardStream, CountsInTheReserveFromItsPrepareOn) {
+    ASSERT_TRUE(anira_test::fresh_core());
+    anira_test::RecordCollector collector;
+    const anira_test::Context context(anira_test::Context::Groups{.m_realtime = 2, .m_normal = 1},
+                                      ANIRA_LOG_WARNING);
+    anira::ModelConfig stateful = anira_test::mono_stream_model();
+    stateful.state(ANIRA_MODEL_STATEFUL);
+    anira_test::Handler first(context, stateful);
+    ASSERT_EQ(first.prepare(anira_test::explicit_contract()), ANIRA_OK) << first.m_err.message;
+    anira_test::Handler second(context, anira_test::mono_stream_model(anira_test::k_block, 1));
+    ASSERT_EQ(second.prepare(anira_test::explicit_contract()), ANIRA_OK) << second.m_err.message;
+    std::optional<anira_test::Handler> third;
+    third.emplace(context, anira_test::mono_stream_model(anira_test::k_block, 1));
+    ASSERT_EQ(third->prepare(anira_test::explicit_contract()), ANIRA_OK) << third->m_err.message;
+    ASSERT_NE(Core::hard_reserve(), nullptr);
+    ASSERT_EQ(Core::hard_reserve()->hard(), 3U);
+
+    const std::shared_ptr<SessionElement> session =
+        session_without_hard_stream(*first.m_handler, nullptr);
+    ASSERT_NE(session, nullptr);
+    ASSERT_FALSE(session->has_hard_stream());
+
+    third.reset();
+    EXPECT_EQ(Core::hard_reserve()->hard(), 2U);
+    EXPECT_FALSE(collector.has("reserve all", "native"))
+        << "a change before the Async session's prepare warned for it";
+
+    session->install_jobs(std::make_unique<scheduler::JobTable>(scheduler::JobForm{}, 1, 2, 1));
+    Core::prepare_session(session);
+    EXPECT_EQ(anira_test::count_records(collector, "reserve all 2 realtime threads", "native"), 1U)
+        << "the Async session's prepare made the reserve cover the threads";
+    Core::release_session(session);
+}
+
+// A re-prepare to an Async session gives its handler's held places (Core::ReserveHold) back at the
+// Async session's prepare, before the groups' start re-reads the Warning: an Async session takes
+// none, so the count of Hard inferences falls there, inside the hold, and the held place does not
+// make the reserve cover the one realtime thread beside the new Async work. Built by hand as above
+// (no model passes both a Hard and an Async contract in this pre-release, so no C handler takes
+// this path yet): the hold of the Hard handler's one place, then an Async session made for that
+// handler and prepared.
+TEST(SessionWithoutHardStream, AnAsyncReprepareGivesTheHeldPlacesBackAtItsPrepare) {
+    ASSERT_TRUE(anira_test::fresh_core());
+    anira_test::RecordCollector collector;
+    const anira_test::Context context(anira_test::Context::Groups{.m_realtime = 1, .m_normal = 1},
+                                      ANIRA_LOG_WARNING);
+    anira::ModelConfig stateful = anira_test::mono_stream_model();
+    stateful.state(ANIRA_MODEL_STATEFUL);
+    anira_test::Handler hard(context, stateful);
+    ASSERT_EQ(hard.prepare(anira_test::explicit_contract()), ANIRA_OK) << hard.m_err.message;
+    ASSERT_NE(Core::hard_reserve(), nullptr);
+    ASSERT_EQ(Core::hard_reserve()->hard(), 1U);
+    {
+        const Core::ReserveHold hold(hard.m_handler);
+        EXPECT_EQ(Core::hard_reserve()->hard(), 1U) << "the hold keeps the place counted";
+        const std::shared_ptr<SessionElement> session =
+            session_without_hard_stream(*hard.m_handler, hard.m_handler);
+        ASSERT_NE(session, nullptr);
+        session->install_jobs(std::make_unique<scheduler::JobTable>(scheduler::JobForm{}, 1, 2, 1));
+        Core::prepare_session(session);
+        EXPECT_EQ(Core::hard_reserve()->hard(), 0U)
+            << "the Async session's prepare did not give the held place back";
+        EXPECT_FALSE(collector.has("reserve all", "native"))
+            << "the held place counted at the Async session's start";
+        Core::release_session(session);
+    }
+    EXPECT_EQ(Core::hard_reserve()->hard(), 0U);
 }
 
 // The mark of a thread that runs a chunk (#307, #319): a session names the C handler it was made

@@ -31,9 +31,31 @@ _Avoid_: scheduling class (the class of work is REALTIME or NORMAL)
 **Scheduling class**:
 A handler's class of work and its value, set on its contract: REALTIME with a priority from 1 to 99
 (every Hard handler; AUTO resolves to 80) or NORMAL with a nice value (an Async contract's). It picks
-the thread group and orders the run list, and never reaches the kernel: the threads' OS priority is
-their group's thread policy.
+the thread group and the run list, orders the handler there, and never reaches the kernel: the
+threads' OS priority is their group's thread policy.
 _Avoid_: thread priority, OS priority (the thread policy's)
+
+**Fair share**:
+The NORMAL run list's order: each NORMAL Async handler gets the normal threads' time in proportion to
+its weight, the kernel's weight of its nice value (nice 0 1024, nice 5 335, about a third). Its
+session's **virtual time** is the run time its jobs took over that weight; the session furthest
+behind in virtual time goes next. The list's **floor** is the least virtual time of the sessions
+with work, never lowered: a session back from idle starts there, level with the others.
+_Avoid_: round robin, CFS (the kernel's), quota
+
+**Semaphore rule**:
+Which semaphore a chunk's unit is posted on, so that a thread that holds a unit finds work it may
+run: REALTIME work's on the REALTIME list's, where every thread that serves REALTIME work sleeps;
+NORMAL work's on the NORMAL list's while a thread serves NORMAL work alone, else, beside a thread of
+both classes, on the REALTIME list's, whose every thread then takes NORMAL work behind REALTIME work,
+within the Hard reserve.
+_Avoid_: wake rule, routing table
+
+**Hard reserve**:
+The threads that serve REALTIME work which the prepared Hard handlers' parallel inferences keep from
+Async work: Async jobs there hold at most those threads minus the Hard handlers' parallel inferences,
+and one when that leaves none.
+_Avoid_: reservation, quota, Hard pool
 
 ## Execution
 
@@ -60,24 +82,64 @@ names one offered chunk, and the call takes back every offer nobody claimed befo
 _Avoid_: ticket (the Async contract's handle of a submitted job), shared chunk
 
 **Run list**:
-The core's list of the sessions whose inferences run on the inference threads, each with a ring of
-the chunks it handed them; an inference thread takes the chunk of the highest priority first, then
-the one due first, then the sessions in turn. A chunk whose block was already missed, of a stateless
-session under worker execution whose outputs all stream and whose processor fills no phase after
-pre_process, is passed over: zeros, unrun.
+The core's list of the sessions of one scheduling class whose inferences run on the inference
+threads, each with a ring of the chunks it handed them. On the REALTIME list (every Hard handler's,
+the REALTIME Async handlers') an inference thread takes the chunk of the highest priority first,
+then the one due first, then the sessions in turn; on the NORMAL list the session the fair share
+names. A chunk whose block was already missed, of a stateless session under worker execution whose
+outputs all stream and whose processor fills no phase after pre_process, is passed over: zeros,
+unrun.
 _Avoid_: job queue, inference queue, dispatch gate
 
 **Actor**:
 A session on the run list: its ring of the chunks it handed the inference threads, which its
-driver thread alone pushes, and its hold while its chunks run one at a time (`scheduler::Actor`).
+driver thread alone pushes (an Async session's: every thread that submits a job), and its hold
+while its chunks run one at a time (`scheduler::Actor`).
 _Avoid_: queue, producer
+
+## Jobs
+
+**Job**:
+One piece of work a host hands an Async handler with `anira_handler_submit`: its input tensors and
+the destinations of its outputs, which travel with it. In this pre-release a job is one inference
+over Buffer, Static and State tensors (one chunk); anira binds a tensor in place or stages it.
+_Avoid_: request, task, offline chunk
+
+**Chunk**:
+The work of one inference, the unit an inference thread takes off the run list and runs: a Hard
+stream's window of samples, or a job's inference, on one of the session's pool of chunk structs (its
+storage, its descriptors and its completion word).
+_Avoid_: block (the host's unit of a stream), job (a host's unit of Async work), task
+
+**Ticket**:
+The handle of a submitted job: its slot in the handler's ticket table and the slot's generation.
+The host reads the job's status and progress through it, cancels it, and closes it once the job has
+ended; a closed ticket is stale. In C++ a `Ticket` object, whose destructor closes it.
+_Avoid_: job id, handle, future
+
+**Ended**:
+A job's state once anira is done with it: its status is final (DONE, LATE, CANCELLED or FAILED), its
+outputs are written and anira no longer touches the host's memory. anira ends a job; the host learns
+of it by a look (`ticket_status`, `ended`), a wait (`ticket_wait`, `wait_ended`) or the native wake
+(`on_end`). An ended ticket stays listed by `ended` until it is closed.
+_Avoid_: completed, finished, delivered, done (a status, not the state)
+
+**Closed**:
+A ticket's state once the host is done with it: its slot is free for the next submit and its value
+is stale. The host closes a ticket; closing never cancels. A pending ticket whose job borrows host
+memory is not closed in C (cancel it, then close it once it ended); the C++ `Ticket` detaches such a
+job to its handler, which closes it once it ended. A prepare or a destroy of the handler ends every
+job and drops the ticket table: its tickets are stale without a close.
+_Avoid_: released (a tensor's release is another call), reaped, freed
 
 ## Latency
 
 **Deadline**:
 When a Hard chunk is due: the start of the first call that pops one of its samples, plus that call's
 wait share under its driver ratio, for the earliest any host of its contract's grid of blocks may
-need it. Within one priority the run list takes the chunk due first.
+need it. A job's deadline is the submit's, or the contract's counted from the submit. Within one
+priority the run list takes the chunk or the job due first (a NORMAL handler's jobs in submit
+order, the handlers by their fair share).
 _Avoid_: due time, expiry
 
 **Pickup margin**:

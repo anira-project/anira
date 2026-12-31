@@ -2,6 +2,7 @@
 
 #include <anira/abi/export.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstddef>
@@ -12,8 +13,10 @@
 #include <utility>
 
 #include "../engines/Adapter.h"
+#include "../utils/AtomicMax.h"
 #include "../utils/RealtimeSanitizer.h"
 #include "Actor.h"
+#include "Reserve.h"
 #include "SessionElement.h"
 
 namespace anira::scheduler {
@@ -30,6 +33,17 @@ bool goes_before(int32_t priority,
     return deadline_ns < chosen_deadline_ns;
 }
 
+/// Whether `session` has work, a chunk on its ring or one running, for the fair share's floor
+/// (RunList::take): its running count read on either side of the ring's, so that a session whose
+/// job ends as the next one is pushed, or whose next job is taken as the look reads its ring,
+/// still reads busy (two reads that agree on idle saw it idle in between).
+bool has_work(const SessionElement& session) noexcept {
+    const std::atomic<int>& running = *session.m_active_inferences;
+    if (running.load(std::memory_order::seq_cst) > 0) { return true; }
+    if (!session.m_actor.empty()) { return true; }
+    return running.load(std::memory_order::seq_cst) > 0;
+}
+
 /// Whether the offer `ref` still names an unclaimed chunk of `session` (the driver thread has not
 /// claimed it, the session runs): only then may the inference threads claim it.
 bool offer_is_open(const SessionElement& session, const ChunkRef& ref) noexcept {
@@ -37,14 +51,42 @@ bool offer_is_open(const SessionElement& session, const ChunkRef& ref) noexcept 
 }
 
 /// The ring head of `session` that a thread could start now, read into `head` and `ref`: none
-/// while a thread holds a session whose chunks run one at a time, none for an empty ring, and
-/// none while every instance of the head's model is busy (the thread that gives one back looks
-/// at the list behind its release). An offer's own check (offer_is_open) is the caller's.
-bool head_may_start(const SessionElement& session, uint64_t& head, ChunkRef& ref) noexcept {
+/// while a thread holds a session whose chunks run one at a time, none for an empty ring, none
+/// for an Async job while every chunk of its session's pool runs one (the thread that gives one
+/// back looks at the list behind its release), none for an Async job while the Hard reserve
+/// (`reserve`, when the job would run on a thread that serves REALTIME work) leaves no place
+/// (likewise), and none while every instance of the head's model is busy (likewise). An offer's
+/// own check (offer_is_open) is the caller's.
+bool head_may_start(const SessionElement& session,
+                    uint64_t& head,
+                    ChunkRef& ref,
+                    const Reserve* reserve) noexcept {
     const Actor& actor = session.m_actor;
     if (actor.one_at_a_time() && actor.held()) { return false; }
     if (!actor.peek(head, ref)) { return false; }
+    if (ref.job() && session.free_job_chunks() == 0) { return false; }
+    if (ref.job() && reserve != nullptr && !reserve->may_take()) { return false; }
     return ref.m_model == nullptr || ref.m_model->free_instances() > 0;
+}
+
+/// What a pick took for an Async job (ChunkRef::job): the ticket's slot and generation beside the
+/// chunk the pick claimed for it.
+Taken taken_job(SessionElement* session,
+                const ChunkRef& ref,
+                uint32_t chunk,
+                engine::Loaded* model,
+                uint32_t instance,
+                bool held,
+                Owed owed) noexcept {
+    return Taken{.m_session = session,
+                 .m_entry = chunk,
+                 .m_job = true,
+                 .m_ticket_slot = ref.m_entry,
+                 .m_job_generation = ref.generation(),
+                 .m_model = model,
+                 .m_instance = instance,
+                 .m_held = held,
+                 .m_owed = owed};
 }
 
 #ifdef ANIRA_TEST_SEAMS
@@ -56,6 +98,17 @@ void pick_seam(RunList::PickSeamPoint point) noexcept {
             s_pick_seam.load(std::memory_order::acquire);
         seam != nullptr) {
         seam(s_pick_context.load(std::memory_order::acquire), point);
+    }
+}
+
+std::atomic<void (*)(void*, const SessionElement&)> s_scan_seam{nullptr};
+std::atomic<void*> s_scan_context{nullptr};
+
+void scan_seam(const SessionElement& session) noexcept {
+    if (void (*const seam)(void*, const SessionElement&) =
+            s_scan_seam.load(std::memory_order::acquire);
+        seam != nullptr) {
+        seam(s_scan_context.load(std::memory_order::acquire), session);
     }
 }
 #endif
@@ -92,6 +145,17 @@ void RunList::set_pick_seam(void (*seam)(void* context, PickSeamPoint point),
 #ifdef ANIRA_TEST_SEAMS
     s_pick_context.store(context, std::memory_order::release);
     s_pick_seam.store(seam, std::memory_order::release);
+#else
+    static_cast<void>(seam);
+    static_cast<void>(context);
+#endif
+}
+
+void RunList::set_scan_seam(void (*seam)(void* context, const SessionElement& session),
+                            void* context) noexcept {
+#ifdef ANIRA_TEST_SEAMS
+    s_scan_context.store(context, std::memory_order::release);
+    s_scan_seam.store(seam, std::memory_order::release);
 #else
     static_cast<void>(seam);
     static_cast<void>(context);
@@ -146,7 +210,7 @@ private:
     const Table* m_table = nullptr;
 };
 
-RunList::RunList() = default;
+RunList::RunList(Order order) : m_order(order) {}
 
 RunList::~RunList() = default;
 
@@ -194,6 +258,11 @@ void RunList::add(SessionElement& session) {
         grace_period();
     }
     entry->m_in_use = true;
+    // A fair-share session starts at the floor: as far ahead as the sessions that ran meanwhile
+    // are behind, never ahead of them for the time it was away.
+    if (m_order == Order::FairShare) {
+        session.m_actor.lift_vtime(m_floor.load(std::memory_order::relaxed));
+    }
     entry->m_session.store(&session, std::memory_order::seq_cst);
     m_size.fetch_add(1, std::memory_order::relaxed);
 }
@@ -237,7 +306,7 @@ void RunList::release_reader(Reader reader) noexcept {
     m_spare_readers.push_back(reader);
 }
 
-bool RunList::take(Reader reader, Taken& out) noexcept {
+bool RunList::take(Reader reader, Taken& out, Reserve* reserve) noexcept {
     out = Taken{};
     // One read section per pick, on the caller's slot. A second user of the slot at once takes
     // nothing, and owes the unit it came with.
@@ -259,10 +328,32 @@ bool RunList::take(Reader reader, Taken& out) noexcept {
     // holds an instance of the same model, its release looks at the list). A held chunk claims
     // no model; a second lost race on another model owes for the first one's.
     const engine::Loaded* released = nullptr;
+    // Whether what this pick gave back may serve the other class's work (Taken::m_owed_across):
+    // an instance of an Async load, a place of the reserve on the NORMAL list.
+    bool owes_across = false;
+    bool released_async = false;
+    // Whether the instance given back inside this pick is owed for, the chunk the pick takes
+    // next running on `next_model`; an Async load's is owed to the other class too. Evaluated
+    // whatever the pick owes already (charge_released), so that the across mark is never skipped.
     const auto owed_for_released = [&released](const engine::Loaded* next_model) noexcept {
         return released != nullptr && released != next_model;
     };
+    const auto charge_released = [&](const engine::Loaded* next_model) noexcept {
+        if (!owed_for_released(next_model)) { return; }
+        owes = true;
+        owes_across = owes_across || released_async;
+    };
     const auto owed = [&owes]() noexcept { return owes ? Owed::Unit : Owed::Nothing; };
+    // Whatever it takes, a pick whose scan saw another session whose chunk may start owes the
+    // unit it came with: that unit may have stood for the other chunk (RunList.h: the posts),
+    // one pushed behind another pick's read of its ring (that pick then drops its own unit for
+    // the chunk this one took), or one whose push's look comes behind this pick's claim and posts
+    // nothing. Spurious when the other chunk has a unit of its own (a stale offer's session
+    // counts too); inference threads' posts are capped (InferenceThread::owe_unit).
+    const auto owe_for_others = [&owes](size_t startable) noexcept {
+        if (startable > 1) { owes = true; }
+    };
+    const auto owed_across = [&owes, &owes_across]() noexcept { return owes && owes_across; };
     // Every attempt below that does not take a chunk lost a race to another thread: the last
     // free instance of a model the scan read free, the chunk, or the hold of a session whose
     // chunk another holder took; or it dropped a stale offer. The bound only keeps a pick finite
@@ -272,13 +363,41 @@ bool RunList::take(Reader reader, Taken& out) noexcept {
         SessionElement* chosen = nullptr;
         ChunkRef chosen_ref;
         uint64_t chosen_head = 0;
+        // A fair-share list's floor at this scan, the chosen session's virtual time counted
+        // from it, and the least virtual time of the sessions with work (queued or running).
+        const uint64_t floor =
+            m_order == Order::FairShare ? m_floor.load(std::memory_order::relaxed) : 0;
+        uint64_t chosen_vtime = 0;
+        uint64_t active_min = UINT64_MAX;
+        // The sessions whose chunk may start at this scan, the chosen one among them.
+        size_t startable = 0;
         for (size_t i = 0; i < count; ++i) {
             SessionElement* const session =
                 Section::session_of(table.m_entries[(start + i) % count]);
             if (session == nullptr) { continue; }
+            if (m_order == Order::FairShare && has_work(*session)) {
+                active_min = std::min(active_min, session->m_actor.vtime());
+            }
             uint64_t head = 0;
             ChunkRef ref;
-            if (!head_may_start(*session, head, ref)) { continue; }
+            const bool may_start = head_may_start(*session, head, ref, reserve);
+#ifdef ANIRA_TEST_SEAMS
+            scan_seam(*session);
+#endif
+            if (!may_start) { continue; }
+            ++startable;
+            if (m_order == Order::FairShare) {
+                // The session furthest behind in virtual time, one below the floor counted at
+                // the floor; a tie keeps the first in turn.
+                const uint64_t vtime = std::max(session->m_actor.vtime(), floor);
+                if (chosen == nullptr || vtime < chosen_vtime) {
+                    chosen = session;
+                    chosen_ref = ref;
+                    chosen_head = head;
+                    chosen_vtime = vtime;
+                }
+                continue;
+            }
             if (chosen == nullptr || goes_before(session->m_actor.priority(),
                                                  ref.m_deadline_ns,
                                                  chosen->m_actor.priority(),
@@ -289,13 +408,29 @@ bool RunList::take(Reader reader, Taken& out) noexcept {
             }
         }
         if (chosen == nullptr) {
+            // An instance of an Async load given back inside this pick: the scan was its look on
+            // this list, but the other class's list, whose Async handlers may share the load
+            // (D26), was not looked at. Owed there.
+            if (released != nullptr && released_async) {
+                owes = true;
+                owes_across = true;
+            }
             out.m_owed = owed();
+            out.m_owed_across = owed_across();
             return false;
         }
 #ifdef ANIRA_TEST_SEAMS
         pick_seam(PickSeamPoint::Chosen);
 #endif
         Actor& actor = chosen->m_actor;
+        // The chosen session, counted at the floor when it was below (back from idle), is
+        // charged from there; the floor rises to the least virtual time of the sessions with
+        // work, never lowered (the kernel's minimum virtual time): a session's own running chunk
+        // keeps it from passing that session.
+        if (m_order == Order::FairShare) {
+            actor.lift_vtime(floor);
+            if (active_min != UINT64_MAX) { detail::raise_to(m_floor, active_min); }
+        }
         if (actor.one_at_a_time()) {
             // The hold first: from it on this thread alone pops the session's ring, so its head
             // is the chunk to run (in order), and nobody runs another chunk of it.
@@ -304,22 +439,50 @@ bool RunList::take(Reader reader, Taken& out) noexcept {
             pick_seam(PickSeamPoint::Held);
 #endif
             if (!actor.peek(chosen_head, chosen_ref)) {
-                // Another holder ran the chunk the scan saw. This let-go owes its look as a
-                // taker's does: a push that found the session held meanwhile posted nothing.
+                // Another holder ran the chunk the scan saw. A push that found the session held
+                // meanwhile posted nothing; the scan behind this let-go reads its chunk, and this
+                // pick takes it, or takes another and owes for it (the scan's count, as every take
+                // does), or runs out of attempts and owes; or another holder, whose peek follows
+                // the push, takes it; or it may not start, and whoever gives back what it waits
+                // for looks.
 #ifdef ANIRA_TEST_SEAMS
                 pick_seam(PickSeamPoint::FoundEmpty);
 #endif
                 actor.let_go();
-                owes = owes || !actor.empty();
+                continue;
+            }
+            // An Async job runs on a chunk of its session's pool: the holder before this one gave
+            // its chunk back ahead of its let-go, so one is free. A claim that fails all the same
+            // lets go as behind FoundEmpty: the rescan takes the job or owes for it, or the job may
+            // not start and the thread that gives a chunk of the pool back looks.
+            uint32_t job_chunk = 0;
+            if (chosen_ref.job() && !chosen->claim_job_chunk(job_chunk)) {
+                actor.let_go();
+                continue;
+            }
+            // A place of the Hard reserve behind the pool's chunk: lost to another thread since
+            // the scan, the chunk goes back and the pick owes for it, as for the hold.
+            if (chosen_ref.job() && reserve != nullptr && !reserve->try_claim()) {
+                chosen->release_job_chunk(job_chunk);
+                actor.let_go();
+                owes = true;
                 continue;
             }
             chosen->m_active_inferences->fetch_add(1, std::memory_order::seq_cst);
             static_cast<void>(actor.pop(chosen_head));
-            owes = owes || owed_for_released(nullptr);
+            charge_released(nullptr);
+            owe_for_others(startable);
+            if (chosen_ref.job()) {
+                out = taken_job(chosen, chosen_ref, job_chunk, nullptr, 0, true, owed());
+                out.m_reserved = reserve != nullptr;
+                out.m_owed_across = owed_across();
+                return true;
+            }
             out = Taken{.m_session = chosen,
                         .m_entry = chosen_ref.m_entry,
                         .m_held = true,
-                        .m_owed = owed()};
+                        .m_owed = owed(),
+                        .m_owed_across = owed_across()};
             return true;
         }
         // A stale offer (its chunk claimed by the driver thread, or its session not running) is
@@ -328,11 +491,45 @@ bool RunList::take(Reader reader, Taken& out) noexcept {
             if (actor.pop(chosen_head)) { note_offer_dropped(); }
             continue;
         }
-        // An instance of the chunk's model before the chunk: never a chunk in hand without one.
+        // An Async job's chunk of its session's pool first (within its parallel), then an
+        // instance of the chunk's model before the chunk: never a chunk in hand without one.
+        uint32_t job_chunk = 0;
+        if (chosen_ref.job() && !chosen->claim_job_chunk(job_chunk)) {
+            // Another thread claimed the last free one since the scan: the next scan reads the
+            // session's pool busy.
+            continue;
+        }
+        // The job's place of the Hard reserve, claimed behind the chunk of the pool, goes back
+        // with it. A chunk of the pool (and a place) given back inside this pick, after a race it
+        // lost: the pick owes a unit for it whatever it takes next (a spurious unit at worst),
+        // since a scan that read the pool busy (or the reserve full) meanwhile passed a job over.
+        bool reserved = false;
+        const auto give_back_job_chunk = [&]() noexcept {
+            if (!chosen_ref.job()) { return; }
+            if (reserved) {
+                reserve->release();
+                reserved = false;
+                // A place serves the work on the threads that serve REALTIME work: given back by
+                // a NORMAL pick riding there, it may let a REALTIME Async job start.
+                owes_across = owes_across || m_order == Order::FairShare;
+            }
+            chosen->release_job_chunk(job_chunk);
+            owes = true;
+        };
+        if (chosen_ref.job() && reserve != nullptr) {
+            if (!reserve->try_claim()) {
+                // The last place went to another thread since the scan: the next scan reads the
+                // reserve full.
+                give_back_job_chunk();
+                continue;
+            }
+            reserved = true;
+        }
         uint32_t instance = 0;
         if (chosen_ref.m_model != nullptr && !chosen_ref.m_model->try_claim(instance)) {
             // Another thread claimed the last free one since the scan: the next scan reads the
             // model busy.
+            give_back_job_chunk();
             continue;
         }
 #ifdef ANIRA_TEST_SEAMS
@@ -357,39 +554,62 @@ bool RunList::take(Reader reader, Taken& out) noexcept {
         }
         if (!taken) {
             chosen->m_active_inferences->fetch_sub(1, std::memory_order::release);
+            give_back_job_chunk();
             // An instance given back inside this pick: its look is the scan below.
             if (chosen_ref.m_model != nullptr) {
                 chosen_ref.m_model->release(instance);
-                owes = owes || owed_for_released(chosen_ref.m_model);
+                charge_released(chosen_ref.m_model);
                 released = chosen_ref.m_model;
+                released_async = chosen_ref.job();
             }
             continue;
         }
-        // The new head behind the pop, on another model with a free instance (a plan switched
-        // between the two pushes): its push's unit may have gone to a pick that found the old
-        // head blocked, so this pick owes one.
+        // The new head behind the pop, when it may start: on another model with a free instance
+        // (a plan switched between the two pushes), its push's unit may have gone to a pick that
+        // found the old head blocked; an Async job, whatever its model, since its ring has
+        // several producers and its push's unit may have gone to a pick that found this head
+        // claimed but not yet published (Actor::peek). Either way this pick owes one.
         uint64_t next_head = 0;
         ChunkRef next;
-        if (actor.peek(next_head, next) && next.m_model != chosen_ref.m_model &&
-            (next.m_model == nullptr || next.m_model->free_instances() > 0)) {
+        if (actor.peek(next_head, next) && (next.job() || next.m_model != chosen_ref.m_model) &&
+            (next.m_model == nullptr || next.m_model->free_instances() > 0) &&
+            (!next.job() || chosen->free_job_chunks() > 0) &&
+            (!next.job() || reserve == nullptr || reserve->may_take())) {
             owes = true;
         }
-        owes = owes || owed_for_released(chosen_ref.m_model);
+        charge_released(chosen_ref.m_model);
+        owe_for_others(startable);
+        if (chosen_ref.job()) {
+            out = taken_job(chosen,
+                            chosen_ref,
+                            job_chunk,
+                            chosen_ref.m_model,
+                            instance,
+                            false,
+                            owed());
+            out.m_reserved = reserved;
+            out.m_owed_across = owed_across();
+            return true;
+        }
         out = Taken{.m_session = chosen,
                     .m_entry = chosen_ref.m_entry,
                     .m_offer = chosen_ref.offer(),
                     .m_model = chosen_ref.m_model,
                     .m_instance = instance,
-                    .m_owed = owed()};
+                    .m_owed = owed(),
+                    .m_owed_across = owed_across()};
         return true;
     }
     // Out of attempts with a chunk perhaps startable: the pick owes the unit it came with, so
-    // that a chunk whose post it consumed is not left without one.
-    out.m_owed = Owed::Unit;
+    // that a chunk whose post it consumed is not left without one (and for what it gave back).
+    owes = true;
+    charge_released(nullptr);
+    out.m_owed = owed();
+    out.m_owed_across = owed_across();
     return false;
 }
 
-bool RunList::any_startable(Reader reader) const noexcept {
+bool RunList::any_startable(Reader reader, const Reserve* reserve) const noexcept {
     const Section section(*this, reader);
     // A second user of the slot at once cannot look: it answers as if a chunk may start (a
     // spurious unit at worst, never a lost one).
@@ -400,7 +620,7 @@ bool RunList::any_startable(Reader reader) const noexcept {
         if (session == nullptr) { continue; }
         uint64_t head = 0;
         ChunkRef ref;
-        if (!head_may_start(*session, head, ref)) { continue; }
+        if (!head_may_start(*session, head, ref, reserve)) { continue; }
         if (ref.offer() && !offer_is_open(*session, ref)) { continue; }
         return true;
     }

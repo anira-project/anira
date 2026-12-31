@@ -338,6 +338,6 @@ objects to :cpp:class:`anira::InferenceHandler`:
 What the bridge refused because the 2.x runtime could not run it runs on the 3.x handler: a spec
 dtype other than float32, a host ring dtype other than float32 (``Hard::ring_dtypes``), the
 ``UNTIL_STABLE`` warm-up, a measured budget, an ``on_miss`` other than ``BYPASS``, a provider pin and
-the provider options, a custom engine under any id. The Async contract and a layout that moves an
-axis of extent above 1 (a transpose) are still refused at prepare with ``ANIRA_ERROR_NOT_SUPPORTED``
-(:ref:`usage-pre-release`), as they were by the bridge.
+the provider options, a custom engine under any id. A layout that moves an axis of extent above 1
+(a transpose) is still refused at prepare with ``ANIRA_ERROR_NOT_SUPPORTED``
+(:ref:`usage-pre-release`), as it was by the bridge.

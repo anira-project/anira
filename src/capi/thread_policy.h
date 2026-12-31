@@ -77,6 +77,15 @@ const char* priority_word(anira_thread_priority priority) noexcept;
 /// The tanh-lib policy of a resolved policy (resolved_policy), what a thread of the group
 /// applies at its start.
 thl::core::ThreadPolicy to_thread_policy(const anira_thread_policy& resolved) noexcept;
+
+/// Whether a thread that runs under `realtime` is scheduled above one under `normal`, by what
+/// each read back once it applied its policy (#334's run-time check of what the system granted,
+/// beside thread_policies_order_refusal's check of what a context asks for): on Linux and
+/// Android the kernel's values (SCHED_DEADLINE above SCHED_FIFO and SCHED_RR, those above
+/// SCHED_OTHER and SCHED_BATCH, those above SCHED_IDLE; two real-time threads by their priority,
+/// two others by their nice, a lower one above), elsewhere the level in effect.
+bool scheduled_above(const thl::core::ThreadState& realtime,
+                     const thl::core::ThreadState& normal) noexcept;
 #endif
 
 }  // namespace anira::capi

@@ -996,8 +996,11 @@ ANIRA_API anira_status ANIRA_CALL anira_contract_async_set_deadline(anira_contra
  * @brief The scheduling policy of an Async contract: what a job past its deadline does, how
  * many of the handler's inferences run at once, and how many tickets it holds open (the
  * contract file's "on_late", "parallel" and "max_tickets" of the async object). Read at
- * anira_handler_prepare, which refuses an Async contract in this pre-release
- * (ANIRA_ERROR_NOT_SUPPORTED). A refusal leaves the policy as it was.
+ * anira_handler_prepare, which resolves the two autos and refuses a parallel above 1 for
+ * a stateful model (ANIRA_ERROR_NOT_SUPPORTED) and a max_tickets above 65536, the slots
+ * a ticket's 16 bits number (ANIRA_ERROR_CONFIG). In this pre-release a job past its
+ * deadline ends ANIRA_TICKET_DONE whatever on_late says. A refusal leaves the policy as
+ * it was.
  * @param contract An Async contract.
  * @param on_late FINISH (default) or DROP (cancels at chunk boundaries, enables admission
  *        control).
@@ -1006,7 +1009,20 @@ ANIRA_API anira_status ANIRA_CALL anira_contract_async_set_deadline(anira_contra
  *        the handler runs on (max_instances), so a stateless job's chunks fill every
  *        instance. A stateful handler runs one at a time on its own executor, and
  *        above 1 it is ANIRA_ERROR_NOT_SUPPORTED at prepare. A value below auto leaves
- *        threads to everything else (an offline render beside a stream).
+ *        threads to everything else (an offline render beside a stream). On the
+ *        threads that serve REALTIME work the Hard reserve bounds every Async
+ *        handler's jobs together as well: at most those threads minus the parallel
+ *        inferences of the prepared Hard handlers that use them (worker: their
+ *        instances; hybrid: their shared slots), and one when that leaves none, which
+ *        the change that makes it so (a prepare, a group's start, a host thread made
+ *        or destroyed) logs as a Warning naming the handlers. The reserve holds back
+ *        the jobs that would start; one already running when the limit falls (a Hard
+ *        prepare that adds places: a handler's first, a re-prepare to more parallel
+ *        inferences, anira_handler_add_variant's warm-up pass while it runs; a thread
+ *        that serves REALTIME work destroyed) runs to its end (no job is interrupted).
+ *        A re-prepare keeps its previous session's places counted until the new
+ *        session takes them over, or, for an inline or an Async session, gives them
+ *        back by its end.
  * @param max_tickets The most tickets the handler holds open: a ticket is open from its submit
  *        to its close (anira_handler_ticket_close), and one closed while its job is
  *        pending counts until the job ends; a submit with none free is
@@ -1037,8 +1053,13 @@ ANIRA_API anira_status ANIRA_CALL anira_contract_async_set_policy(anira_contract
  * effective maximum is cut into windows of at most that size; a Buffer job above it is
  * refused at submit. An unbounded effective maximum stages nothing of the job's size:
  * prepare refuses a slot that could need staging, naming this field. Read at
- * anira_handler_prepare, which refuses an Async contract in this pre-release
- * (ANIRA_ERROR_NOT_SUPPORTED). A refusal leaves the limit as it was.
+ * anira_handler_prepare, which refuses a window_max below the anchor's window_min, one
+ * that holds no legal window of it, one at which a tensor's extents at the largest
+ * window or the chunk's storage would not fit the address space, one that leaves a
+ * follower none of its own windows, one at which no count of the anchor's range is a
+ * multiple of a follower's time ratio's denominator, and one that a follower's time
+ * ratio carries past int64 where the follower has no window of its own
+ * (ANIRA_ERROR_CONFIG, naming the slot). A refusal leaves the limit as it was.
  * @param contract An Async contract.
  * @param window_max The largest window one inference of a job takes, in Time-axis elements of
  *        the model's anchor tensor (anira_model_config_set_anchor), from 1 to
@@ -2142,8 +2163,14 @@ ANIRA_API void ANIRA_CALL anira_model_config_destroy(anira_model_config* config)
 
 /**
  * @brief Creates job options with the defaults: no head trim, tail flush on, ANIRA_PAD_REJECT
- * for a job whose extent is no legal window. Build once, reuse across submits; never
- * mutate concurrently with a submit that reads it.
+ * for a job whose extent is no legal window, ANIRA_JOB_STREAM_NEW, no wake
+ * (anira_job_options_set_on_end). Build once, reuse across submits; never mutate
+ * concurrently with a submit that reads it. An extension set on them
+ * (anira_job_options_set_ext, _set_ext_json) that nothing consumes is no refusal of the
+ * submit: the submit hands out the ticket, and the job ends ANIRA_TICKET_FAILED at its
+ * start, without an inference, on the inference thread that would have run it
+ * (anira_handler_ticket_error: ANIRA_ERROR_EXTENSION_UNCONSUMED); until then its ticket
+ * is pending, as every job's is.
  * @param out Receives the handle on success.
  * @param err Nullable.
  * @return ANIRA_OK, or ANIRA_ERROR_INVALID_ARGUMENT for a NULL out.
@@ -2188,7 +2215,9 @@ ANIRA_API anira_status ANIRA_CALL anira_job_options_set_tail_flush(anira_job_opt
  * the window minimum or off the window quantum's grid
  * (anira_tensor_spec_set_window_quantum): ANIRA_PAD_REJECT (the default) refuses it at
  * submit, ANIRA_PAD_ZEROS pads it with zeros up to the next legal window (staged), its
- * outputs trimmed back by their ratios.
+ * outputs trimmed back by their ratios (anira_handler_submit refuses it,
+ * ANIRA_ERROR_CONFIG, over a data-dependent output with a Time axis the job sets, which
+ * the engine writes at the padded window).
  * @param options The options.
  * @param policy REJECT (default) or ZEROS.
  * @return ANIRA_OK, or ANIRA_ERROR_INVALID_ARGUMENT for an unknown policy.
@@ -2200,9 +2229,37 @@ ANIRA_API anira_status ANIRA_CALL anira_job_options_set_pad(anira_job_options* o
                                                             anira_pad_policy policy) ANIRA_NOEXCEPT;
 
 /**
+ * @brief Whether a job starts its handler's stream or continues it. A NEW job's declared state
+ * starts from zeros (a stateful model's State pairs, its engine's own state, the
+ * processor's reset before its inference); a CONTINUE job runs with the state the
+ * stream's previous job left, the stream being the handler's jobs from its latest NEW
+ * one on, in the order they start. A stateful model's jobs start one at a time in submit
+ * order (the order of the handler's queue, which concurrent submits enter one at a
+ * time), so a stream's state passes from job to job in that order; the choice is taken
+ * when the job starts, so a job cancelled before it ran, or one that failed before its
+ * inference (an extension nothing consumes), leaves the stream as it was. Without
+ * declared state (a stateless model) the choice changes nothing. A prepare starts the
+ * stream over. A CONTINUE job whose plan differs from its stream's previous job's (a
+ * selection changed between their submits) carries the declared state; the new plan's
+ * engine starts its own state over. In this pre-release a stream carries the declared
+ * state alone: a job has no Streamed slot, so no window spans two jobs
+ * (anira_ticket_info.sequence and discontinuity stay 0).
+ * @param options The options.
+ * @param stream ANIRA_JOB_STREAM_NEW (default) or ANIRA_JOB_STREAM_CONTINUE.
+ * @return ANIRA_OK, or ANIRA_ERROR_INVALID_ARGUMENT for a NULL options or an unknown value.
+ * @par Thread contract
+ * [main-thread]
+ * @since ABI 0.5
+ */
+ANIRA_API anira_status ANIRA_CALL anira_job_options_set_stream(anira_job_options* options,
+                                                               anira_job_stream stream) ANIRA_NOEXCEPT;
+
+/**
  * @brief Sets a per-job extension (host "job"): borrowed, not copied, because submit is
  * ANIRA_NONBLOCKING and copies what it needs into the job record; the consumed-or-fail
- * check runs at submit and fails the ticket, not the handler.
+ * check runs at submit and fails the job, not the handler: the submit succeeds, and the
+ * job ends FAILED at its start, without an inference, on the thread that ends it
+ * (anira_handler_ticket_error: ANIRA_ERROR_EXTENSION_UNCONSUMED).
  * @param options The options.
  * @param ext The payload; BORROWED until every submit that reads the options has returned.
  * @return ANIRA_OK, or ANIRA_ERROR_INVALID_ARGUMENT for a NULL or short header.

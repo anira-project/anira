@@ -385,6 +385,22 @@ public:
     /// one asleep sleeps on until the wake() the caller owes for its adds.
     void add(uint32_t count) noexcept { m_count.fetch_add(count, std::memory_order::seq_cst); }
 
+    /// add() of one unit unless the count holds `cap` already (a compare-and-swap loop,
+    /// sequentially consistent as add()): whether it added one. A refusal stores nothing: the
+    /// units counted are taken by sequentially consistent takes behind its load (take()).
+    [[nodiscard]] bool add_one_below(uint32_t cap) noexcept {
+        uint32_t count = m_count.load(std::memory_order::seq_cst);
+        while (count < cap) {
+            if (m_count.compare_exchange_weak(count,
+                                              count + 1,
+                                              std::memory_order::seq_cst,
+                                              std::memory_order::seq_cst)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     /// The wake owed for `count` units added (add()) since the caller's last wake: as many
     /// sleeping waiters as that, at most as many as are registered, in one call into the kernel
     /// (on Apple platforms one semaphore_signal per sleeper woken), and none without a
@@ -418,6 +434,10 @@ public:
         return wait_for_unit(&until, accuracy);
     }
 
+    /// How many units are counted now, posted and not taken (a test seam).
+    [[nodiscard]] uint32_t count() const noexcept {
+        return m_count.load(std::memory_order::seq_cst);
+    }
     /// How many waiters are registered (a test seam).
     [[nodiscard]] uint32_t waiters() const noexcept {
         return m_waiters.load(std::memory_order::seq_cst);
@@ -434,9 +454,16 @@ private:
     bool take(std::memory_order load_order) noexcept {
         uint32_t count = m_count.load(load_order);
         while (count != 0) {
+            // Sequentially consistent: a post refused at its cap (add_one_below()) stores
+            // nothing, so the taker does not synchronize with it. A take whose write comes
+            // behind the refuser's load of the count in the count's order (one of the units that
+            // load counted, or a later one) follows that load in the single total order, and so
+            // do the taker's loads behind it: they see what the refuser's look saw, as long as
+            // the release before the look and every load of the look and of the taker's scan are
+            // sequentially consistent too (the run list's units, RunList.h: the pairs).
             if (m_count.compare_exchange_weak(count,
                                               count - 1,
-                                              std::memory_order::acquire,
+                                              std::memory_order::seq_cst,
                                               std::memory_order::relaxed)) {
                 return true;
             }

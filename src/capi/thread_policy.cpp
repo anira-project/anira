@@ -13,6 +13,9 @@
 #ifndef __EMSCRIPTEN__
 #include <tanh/core/threading/Thread.h>
 #endif
+#if defined(__linux__)
+#include <sched.h>  // the policies a thread's read-back names (scheduled_above)
+#endif
 
 #include "../scheduler/ThreadGroup.h"
 #include "words.h"
@@ -274,6 +277,26 @@ thl::core::ThreadPolicy to_thread_policy(const anira_thread_policy& resolved) no
     }
     policy.m_linux.m_nice = resolved.linux_nice;  // the level's own when the context left it AUTO
     return policy;
+}
+
+bool scheduled_above(const thl::core::ThreadState& realtime,
+                     const thl::core::ThreadState& normal) noexcept {
+#if defined(__linux__)
+    // SCHED_DEADLINE is 6 in the kernel's uapi; glibc's <sched.h> does not name it.
+    constexpr int k_sched_deadline = 6;
+    const auto rank = [](const thl::core::LinuxThreadState& state) noexcept {
+        if (state.m_policy == k_sched_deadline) { return 3; }
+        if (state.m_policy == SCHED_FIFO || state.m_policy == SCHED_RR) { return 2; }
+        return state.m_policy == SCHED_IDLE ? 0 : 1;
+    };
+    const thl::core::LinuxThreadState& high = realtime.m_linux;
+    const thl::core::LinuxThreadState& low = normal.m_linux;
+    if (rank(high) != rank(low)) { return rank(high) > rank(low); }
+    if (rank(high) == 2) { return high.m_fifo_priority > low.m_fifo_priority; }
+    return high.m_nice < low.m_nice;
+#else
+    return realtime.m_priority > normal.m_priority;
+#endif
 }
 #endif
 

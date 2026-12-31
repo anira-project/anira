@@ -158,14 +158,14 @@ typedef enum anira_dtype_code {
  * quantum above 1 on a data-dependent Time axis. Under an Async contract the
  * destination's extent on that axis is the job's capacity, every other axis checked at
  * submit: the runtime allocates the output, anira copies the produced elements into the
- * destination's front (packed in the produced shape, the rest untouched) and records the
+ * destination pitched (element [i, j] of the result is the destination's element [i, j],
+ * each row's produced elements at its front, the rest untouched) and records the
  * produced extent, and a result past the capacity fails the job with
  * ANIRA_ERROR_CAPACITY, the needed extent in the message, nothing truncated. ONNX
  * Runtime and LibTorch return such an output (the plan row's slot: ANIRA_EDGE_COPY,
  * ANIRA_MOVER_ANIRA); TensorFlow Lite, LiteRT, ExecuTorch and a registered engine refuse
- * the marker at prepare, ANIRA_ERROR_NOT_SUPPORTED naming the engine. In this
- * pre-release an Async contract is refused at prepare, and a Hard contract refuses every
- * Buffer spec.
+ * the marker at prepare, ANIRA_ERROR_NOT_SUPPORTED naming the engine. A Hard contract
+ * refuses every Buffer spec at prepare.
  */
 #define ANIRA_DATA_DEPENDENT ((int64_t)-2)
 
@@ -859,9 +859,17 @@ typedef enum anira_scheduling {
      */
     ANIRA_SCHEDULING_REALTIME = 1,
     /**
-     * On the normal threads, its value a nice value from -20 to 19: a weighted fair share as
-     * the kernel's fair class weighs nice (nice 0 weighs 1024, each step about 1.25 times
-     * less). An Async contract's only; a Hard contract refuses it (ANIRA_ERROR_CONFIG).
+     * On the normal threads, its value a nice value from -20 to 19: a weighted fair share of
+     * the threads' time as the kernel's fair class weighs nice (nice 0 weighs 1024, each step
+     * about 1.25 times less: nice 0 against nice 5 is about three to one). The handler that ran
+     * least for its weight goes next; one back from idle starts level with the others, never
+     * ahead for the time it was away. Where no thread serves NORMAL work alone (the normal
+     * threads ANIRA_THREADS_SHARED; the realtime threads ANIRA_THREADS_SHARED, under which
+     * every thread that serves NORMAL work serves REALTIME work too; or the normal threads 0
+     * with a host's threads of both classes and none of ANIRA_THREAD_NORMAL alone), NORMAL work
+     * runs on the threads that serve REALTIME work, behind it and within the Hard reserve, at
+     * their OS class. An Async contract's only; a Hard contract refuses it
+     * (ANIRA_ERROR_CONFIG).
      */
     ANIRA_SCHEDULING_NORMAL = 2,
     ANIRA_SCHEDULING_FORCE32 = 0x7fffffff
@@ -1187,7 +1195,8 @@ typedef enum anira_memory_kind {
  * other thread, so a Hard prepare logs a Warning (the latency is sized with the pickup
  * margin of the normal threads' idle wait, which counts an idle thread that wakes at
  * once). A normal SHARED saves threads (the normal group's default on WebAssembly) and
- * runs NORMAL work on the realtime threads, at the real-time OS class.
+ * runs NORMAL work on the realtime threads, at the real-time OS class, within the
+ * threads the Hard reserve leaves (anira_contract_async_set_policy).
  */
 #define ANIRA_THREADS_SHARED 0xfffffffeu
 
@@ -1306,6 +1315,28 @@ typedef enum anira_pad_policy {
     ANIRA_PAD_ZEROS = 1,  /**< Pad with zeros up to the next legal window. */
     ANIRA_PAD_POLICY_FORCE32 = 0x7fffffff
 } anira_pad_policy;
+
+/**
+ * @brief Where an Async job's declared state starts (anira_job_options_set_stream): a stateful
+ * model's State pairs, an engine's own state and the processor's reset.
+ */
+#ifdef __cplusplus
+typedef enum anira_job_stream : int32_t {
+#else
+typedef enum anira_job_stream {
+#endif
+    /**
+     * The job starts a stream (default): the declared state starts from zeros at its inference.
+     */
+    ANIRA_JOB_STREAM_NEW = 0,
+    /**
+     * The job continues the handler's stream: it runs with the declared state the stream's
+     * previous job left, a stateful model's jobs starting one at a time in submit order. The
+     * first job of a prepare continues nothing and starts from zeros.
+     */
+    ANIRA_JOB_STREAM_CONTINUE = 1,
+    ANIRA_JOB_STREAM_FORCE32 = 0x7fffffff
+} anira_job_stream;
 
 /**
  * @brief The ticket value that names no job; every failed submit writes it.

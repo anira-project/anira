@@ -26,8 +26,10 @@
 #include "../engines/Adapter.h"  // IWYU pragma: keep (the complete Loaded and Prepared)
 #include "../utils/Logger.h"
 #include "../utils/RtLatch.h"
+#include "../utils/StatusError.h"
 #include "ChunkStorage.h"
 #include "HardStream.h"  // IWYU pragma: keep (the complete Hard stream of m_hard_stream)
+#include "JobTable.h"    // IWYU pragma: keep (the complete job table of m_jobs)
 #include "TensorRun.h"
 
 namespace anira {
@@ -146,6 +148,17 @@ uint64_t SessionElement::stamp_state_epoch(uint32_t variant) noexcept ANIRA_NONB
 void SessionElement::stamp_slot(ThreadSafeStruct& chunk,
                                 uint32_t plan,
                                 PlanSlot* slot) noexcept ANIRA_NONBLOCKING {
+    // Counted before anything else can see the chunk: the slot is needed from here until
+    // whoever runs the chunk's inference is done with it, whatever path the chunk takes. On the
+    // driver thread this is inside the entry's read lease, so whoever takes the slot out of the
+    // table and waits for the leases (synchronize_plans) reads a count that has this chunk in it.
+    if (slot != nullptr) { slot->retain_chunk(); }
+    stamp_counted_slot(chunk, plan, slot);
+}
+
+void SessionElement::stamp_counted_slot(ThreadSafeStruct& chunk,
+                                        uint32_t plan,
+                                        PlanSlot* slot) noexcept ANIRA_NONBLOCKING {
     chunk.m_plan = plan;
     if (slot == nullptr) {
         chunk.m_slot = nullptr;
@@ -157,11 +170,6 @@ void SessionElement::stamp_slot(ThreadSafeStruct& chunk,
         chunk.m_state_alias = false;
         return;
     }
-    // Counted before anything else can see the chunk: the slot is needed from here until
-    // whoever runs the chunk's inference is done with it, whatever path the chunk takes. On the
-    // driver thread this is inside the entry's read lease, so whoever takes the slot out of the
-    // table and waits for the leases (synchronize_plans) reads a count that has this chunk in it.
-    slot->retain_chunk();
     chunk.m_slot = slot;
     chunk.m_variant = slot->m_variant;
     chunk.m_engine = slot->m_engine;
@@ -257,28 +265,48 @@ SessionElement::ThreadSafeStruct::ThreadSafeStruct(const std::vector<capi::Deriv
                                                    const std::vector<bool>& output_state,
                                                    ChunkStorage& storage,
                                                    size_t alignment) {
-    // The bytes of one slot's buffer, elements of the spec's dtype, rounded up to the alignment
-    // so that the next one starts on a boundary too; a State slot has none.
-    const auto bytes_of = [](const capi::DerivedSpec& spec) {
-        size_t elements = 1;
+    // The bytes of each slot's buffer, elements of the spec's dtype (none for a State slot), and
+    // where it starts: rounded up to the alignment, so that the next one starts on a boundary
+    // too. Every product and sum is checked: a block past the address space (an Async slot at a
+    // window_max of its order) is refused before anything is allocated, never wrapped into a
+    // smaller one.
+    const auto refuse = [](bool is_input, size_t slot, const capi::DerivedSpec& spec) {
+        std::string extents;
         for (const int64_t extent : spec.m_dims) {
-            elements *= extent > 0 ? static_cast<size_t>(extent) : 0U;
+            extents += (extents.empty() ? "" : ", ") + std::to_string(extent);
         }
-        return elements * tensor_run::dtype_size(spec.m_dtype);
-    };
-    const auto padded = [alignment](size_t bytes) {
-        return (bytes + alignment - 1) / alignment * alignment;
+        return StatusError(ANIRA_ERROR_CONFIG,
+                           std::string("a chunk's storage does not fit this address space: ") +
+                               (is_input ? "input" : "output") + " slot " + std::to_string(slot) +
+                               " holds [" + extents + "] elements of " +
+                               std::to_string(tensor_run::dtype_size(spec.m_dtype)) +
+                               " bytes beside the chunk's other slots; smaller extents (an Async "
+                               "contract's window_max, or the spec's window) bound it");
     };
     const auto stored = [](const std::vector<bool>& state, size_t slot) {
         return slot >= state.size() || !state[slot];
     };
     size_t total = 0;
-    for (size_t slot = 0; slot < inputs.size(); ++slot) {
-        if (stored(input_state, slot)) { total += padded(bytes_of(inputs[slot])); }
-    }
-    for (size_t slot = 0; slot < outputs.size(); ++slot) {
-        if (stored(output_state, slot)) { total += padded(bytes_of(outputs[slot])); }
-    }
+    const auto sizes_of = [&](bool is_input,
+                              const std::vector<capi::DerivedSpec>& specs,
+                              const std::vector<bool>& state) {
+        std::vector<size_t> bytes(specs.size(), 0);
+        for (size_t slot = 0; slot < specs.size(); ++slot) {
+            if (!stored(state, slot)) { continue; }
+            const std::optional<size_t> count =
+                tensor_run::bytes_of(specs[slot].m_dims, specs[slot].m_dtype);
+            const std::optional<size_t> padded =
+                count.has_value() ? tensor_run::padded(*count, alignment) : std::nullopt;
+            if (!padded.has_value() || *padded > SIZE_MAX - total) {
+                throw refuse(is_input, slot, specs[slot]);
+            }
+            total += *padded;
+            bytes[slot] = *count;
+        }
+        return bytes;
+    };
+    const std::vector<size_t> input_sizes = sizes_of(true, inputs, input_state);
+    const std::vector<size_t> output_sizes = sizes_of(false, outputs, output_state);
     // The storage zeroes the block and starts it on the boundary: every buffer starts at zeros,
     // on the chunk's alignment.
     m_block = ChunkBlock(storage, total, alignment);
@@ -288,6 +316,7 @@ SessionElement::ThreadSafeStruct::ThreadSafeStruct(const std::vector<capi::Deriv
     // binds it over its pair.
     const auto side = [&](const std::vector<capi::DerivedSpec>& specs,
                           const std::vector<bool>& state,
+                          const std::vector<size_t>& sizes,
                           std::vector<anira_tensor>& tensors,
                           std::vector<std::span<std::byte>>& buffers) {
         tensors.assign(specs.size(), anira_tensor{});
@@ -296,10 +325,10 @@ SessionElement::ThreadSafeStruct::ThreadSafeStruct(const std::vector<capi::Deriv
             const std::vector<int64_t>& dims = specs[slot].m_dims;
             std::byte* data = nullptr;
             if (stored(state, slot)) {
-                const size_t bytes = bytes_of(specs[slot]);
                 data = m_block.data() + offset;
-                buffers[slot] = std::span<std::byte>(data, bytes);
-                offset += padded(bytes);
+                buffers[slot] = std::span<std::byte>(data, sizes[slot]);
+                // Checked in sizes_of: the round-up fits, and so does the running sum.
+                offset += tensor_run::padded(sizes[slot], alignment).value_or(0);
             }
             anira_tensor_init_host(&tensors[slot],
                                    data,
@@ -308,8 +337,8 @@ SessionElement::ThreadSafeStruct::ThreadSafeStruct(const std::vector<capi::Deriv
                                    dims.data());
         }
     };
-    side(inputs, input_state, m_input_tensors, m_input_bytes);
-    side(outputs, output_state, m_output_tensors, m_output_bytes);
+    side(inputs, input_state, input_sizes, m_input_tensors, m_input_bytes);
+    side(outputs, output_state, output_sizes, m_output_tensors, m_output_bytes);
 }
 
 void SessionElement::ThreadSafeStruct::zero_inputs() noexcept {
@@ -425,7 +454,48 @@ bool SessionElement::inference_threads_run_own_executor() const noexcept {
 }
 
 bool SessionElement::one_chunk_at_a_time() const noexcept {
-    return m_hard_stream != nullptr && inference_threads_run_own_executor();
+    return (m_hard_stream != nullptr || m_jobs != nullptr) && inference_threads_run_own_executor();
+}
+
+void SessionElement::install_jobs(std::unique_ptr<scheduler::JobTable> jobs) {
+    assert(m_hard_stream == nullptr && "an Async session has no Hard stream");
+    jobs->add_plan_readers(m_plan_table);
+    m_jobs = std::move(jobs);
+}
+
+bool SessionElement::claim_job_chunk(uint32_t& entry) noexcept ANIRA_NONBLOCKING {
+    // The count first: a claim within it finds a free chunk in the pool below, whichever thread
+    // freed which one.
+    uint32_t free = m_free_job_chunks.load(std::memory_order::seq_cst);
+    do {
+        if (free == 0) { return false; }
+    } while (!m_free_job_chunks.compare_exchange_weak(free,
+                                                      free - 1,
+                                                      std::memory_order::seq_cst,
+                                                      std::memory_order::seq_cst));
+    for (;;) {
+        for (const std::shared_ptr<ThreadSafeStruct>& chunk : m_struct_pool) {
+            bool was_free = true;
+            if (chunk->m_free.compare_exchange_strong(was_free,
+                                                      false,
+                                                      std::memory_order::acquire,
+                                                      std::memory_order::relaxed)) {
+                entry = chunk->m_entry;
+                return true;
+            }
+        }
+        // The count said one is free: a releaser stores its chunk free before it counts it,
+        // so the scan finds one; another claimer that took the chunk this scan saw took it
+        // within its own count. Never reached with the counts as they are.
+    }
+}
+
+void SessionElement::release_job_chunk(uint32_t entry) noexcept ANIRA_NONBLOCKING {
+    // The chunk free before it counts (claim_job_chunk's scan relies on it), the count
+    // sequentially consistent: the look that follows (the run list's any_startable) and a pick
+    // see one another.
+    m_struct_pool[entry]->m_free.store(true, std::memory_order::release);
+    m_free_job_chunks.fetch_add(1, std::memory_order::seq_cst);
 }
 
 bool SessionElement::own_executor() const noexcept {
@@ -498,10 +568,15 @@ void SessionElement::prepare() {
 void SessionElement::prepare(const CustomLatencies& custom_latencies,
                              const RingDtypes& ring_dtypes) {
     // The Hard stream first: its latency sizes the pool (twice the steady-state bound) and its
-    // rings. A session without one
+    // rings. An Async session runs its table's parallel chunks. A session with neither part
     // runs one chunk per instance, the parallel inferences it is sized for.
-    m_num_structs = m_hard_stream != nullptr ? m_hard_stream->prepare(custom_latencies, ring_dtypes)
-                                             : m_num_instances;
+    if (m_hard_stream != nullptr) {
+        m_num_structs = m_hard_stream->prepare(custom_latencies, ring_dtypes);
+    } else if (m_jobs != nullptr) {
+        m_num_structs = m_jobs->parallel();
+    } else {
+        m_num_structs = m_num_instances;
+    }
 
     // Create the session's struct pool, each struct with its storage and the
     // descriptors of its tensors over it, and its position in the pool, the chunk's entry. A
@@ -542,6 +617,21 @@ void SessionElement::prepare(const CustomLatencies& custom_latencies,
             }
         }
     }
+    // An Async session's chunk holds every slot at its effective maximum (a Time axis the job
+    // sets), and nothing of a slot without storage (an unbounded Time axis, a data-dependent
+    // output, a Buffer input under the edge cost ANIRA_EDGE_ZERO_COPY: scheduler::JobSlot): one
+    // axis of extent 0. Every job shapes the descriptors it runs with.
+    if (m_jobs != nullptr) {
+        const auto storage_of = [](const std::vector<scheduler::JobSlot>& slots,
+                                   std::vector<capi::DerivedSpec>& specs) {
+            for (size_t slot = 0; slot < specs.size() && slot < slots.size(); ++slot) {
+                specs[slot].m_dims = slots[slot].has_storage() ? slots[slot].m_storage_dims
+                                                               : std::vector<int64_t>{0};
+            }
+        };
+        storage_of(m_jobs->form().m_inputs, inputs);
+        storage_of(m_jobs->form().m_outputs, outputs);
+    }
     for (size_t i = 0; i < m_num_structs; ++i) {
         m_struct_pool.emplace_back(std::make_shared<ThreadSafeStruct>(inputs,
                                                                       outputs,
@@ -552,6 +642,9 @@ void SessionElement::prepare(const CustomLatencies& custom_latencies,
         m_struct_pool.back()->m_entry = static_cast<uint32_t>(i);
         m_struct_pool.back()->m_anchor_hop = calls.m_largest;
     }
+    // Every chunk of an Async session's pool is free (claim_job_chunk).
+    m_free_job_chunks.store(m_jobs != nullptr ? static_cast<uint32_t>(m_num_structs) : 0U,
+                            std::memory_order::seq_cst);
 
     // The first inference of the new session is the first of a new stream: the engine of each
     // stateful plan resets before its own first one. The state epoch starts over with

@@ -79,10 +79,14 @@ void trampoline(const thl::Logger::LogRecord& record) {
     std::vector<std::shared_ptr<SinkEntry>> live;
     {
         const std::scoped_lock<std::mutex> lock(r.m_mutex);
+        // Room first: an entry counted in flight must reach `live`, whose loop below counts it
+        // out; a push that failed after the count would leave it raised, and the entry's
+        // removal would wait for it for good.
+        live.reserve(r.m_entries.size());
         for (const std::shared_ptr<SinkEntry>& entry : r.m_entries) {
             if (record.m_level <= entry->m_max_level) {
+                live.push_back(entry);  // within the room made above: no request
                 entry->m_in_flight.fetch_add(1, std::memory_order_acq_rel);
-                live.push_back(entry);
             }
         }
     }

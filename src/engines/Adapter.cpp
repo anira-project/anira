@@ -248,6 +248,9 @@ size_t CallSlot::deliver_data_dependent(const Memory& memory,
     }
     const int64_t capacity = memory.m_dims[axis];
     if (produced[axis] > capacity) {
+        // The extent the model made goes into the descriptor, for the caller to name it (an
+        // Async job's error, D4); nothing is copied.
+        descriptor.shape[axis] = produced[axis];
         throw StatusError(ANIRA_ERROR_CAPACITY,
                           where() + ": the model made " + std::to_string(produced[axis]) +
                               " along the data-dependent axis " + std::to_string(axis) +
@@ -255,14 +258,30 @@ size_t CallSlot::deliver_data_dependent(const Memory& memory,
                               " (it needs " + std::to_string(produced[axis]) +
                               "); nothing was copied");
     }
-    const size_t elements =
-        memory.m_elements / static_cast<size_t>(capacity) * static_cast<size_t>(produced[axis]);
-    const size_t bytes = elements * tensor_run::dtype_size(m_record->m_dtype);
-    if (bytes > 0) { std::memcpy(memory.m_data, data, bytes); }
+    // Pitched (#325, decided for M3-C): element [i, j, ...] of what the model made lands on
+    // element [i, j, ...] of the destination, which keeps its own extents and row pitch: each
+    // run of the axes from the marked one inward goes to the front of its row, one row per
+    // index of the axes outside it; what lies behind a row's produced elements is untouched.
+    size_t outer = 1;
+    for (size_t d = 0; d < axis; ++d) { outer *= static_cast<size_t>(memory.m_dims[d]); }
+    const size_t row_elements = memory.m_elements / outer;  // the capacity's row
+    const size_t produced_row =
+        row_elements / static_cast<size_t>(capacity) * static_cast<size_t>(produced[axis]);
+    const size_t element_size = tensor_run::dtype_size(m_record->m_dtype);
+    const size_t bytes = outer * produced_row * element_size;
+    if (produced_row > 0) {
+        for (size_t row = 0; row < outer; ++row) {
+            std::memcpy(
+                static_cast<std::byte*>(memory.m_data) + (row * row_elements * element_size),
+                static_cast<const std::byte*>(data) + (row * produced_row * element_size),
+                produced_row * element_size);
+        }
+    }
     descriptor.shape[axis] = produced[axis];
-    // Explicit row-major strides (host_packed takes them) follow the produced shape, so the
-    // descriptor describes the packed block at the front; all-zero ones say packed already.
-    bool explicit_strides = false;
+    // The descriptor describes the pitched block: the produced extent on the marked axis at the
+    // capacity's row-major strides, explicit where a row lies behind another (all-zero strides
+    // would read as packed at the produced extent) or where the call gave explicit ones.
+    bool explicit_strides = outer > 1;
     for (uint32_t d = 0; d < descriptor.ndim; ++d) {
         explicit_strides = explicit_strides || descriptor.strides[d] != 0;
     }
@@ -270,7 +289,7 @@ size_t CallSlot::deliver_data_dependent(const Memory& memory,
         int64_t stride = 1;
         for (uint32_t d = descriptor.ndim; d-- > 0;) {
             descriptor.strides[d] = stride;
-            stride *= descriptor.shape[d];
+            stride *= d == axis ? capacity : descriptor.shape[d];
         }
     }
     return bytes;
@@ -284,7 +303,15 @@ void warm_up_scratch(const TensorInfo& record,
     if (const std::optional<size_t> data_dependent = record.data_dependent_axis()) {
         dims[*data_dependent] = 1;  // a capacity of 1: the warm-up discards what lands there
     }
-    bytes.assign(checked_product(dims) * tensor_run::dtype_size(record.m_dtype), std::byte{0});
+    // The size checked: a template past the address space is refused, never a scratch smaller
+    // than the descriptor below says.
+    const std::optional<size_t> size = tensor_run::bytes_of(dims, record.m_dtype);
+    if (!size.has_value()) {
+        throw StatusError(ANIRA_ERROR_CONFIG,
+                          "the warm-up's scratch of a tensor at its template does not fit this "
+                          "address space");
+    }
+    bytes.assign(*size, std::byte{0});
     if (at_smallest && record.m_time.has_value() && record.time_varies()) {
         dims[record.m_time->m_index] = std::max<int64_t>(record.m_time->m_min, 1);
     }
