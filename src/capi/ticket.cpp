@@ -39,6 +39,7 @@
 #include "entry.h"
 #include "ext_registry.h"
 #include "handler.h"
+#include "handles.h"
 #include "selection.h"
 #include "wait_timeout.h"
 
@@ -625,7 +626,9 @@ void read_choice(JobChoice& choice, const anira_ext_header& header) noexcept ANI
 JobChoice job_choice(const anira_job_options* options) noexcept ANIRA_NONBLOCKING {
     JobChoice choice;
     if (options == nullptr) { return choice; }
-    for (const anira_ext_header* header : options->m_borrowed_ext) { read_choice(choice, *header); }
+    for (const anira::capi::BorrowedExt& borrowed : options->m_borrowed_ext) {
+        read_choice(choice, *borrowed.m_header);
+    }
     for (const anira::capi::ExtSlot& slot : options->m_json_ext.slots()) {
         // A known kind's payload starts with its record's header; an unknown kind has none.
         if (!slot.known()) {
@@ -682,7 +685,7 @@ std::optional<JobPlan> job_plan(const anira_handler& handler,
     if (!selected.has_value() || !choice.chooses()) { return selected; }
     if (choice.m_variant == ANIRA_VARIANT_ANY) { return std::nullopt; }
     const anira_plan_query query =
-        anira::capi::moved_query(anira::capi::plan_axes(selected->m_slot),
+        anira::capi::moved_query(anira::capi::plan_row(selected->m_slot),
                                  choice.m_variant.has_value() ? &*choice.m_variant : nullptr,
                                  choice.m_backend.has_value() ? &*choice.m_backend : nullptr);
     uint32_t plan = 0;

@@ -10,11 +10,13 @@
 #include <anira/abi/config.h>
 #include <anira/abi/context.h>
 #include <anira/abi/enums.h>
+#include <anira/abi/export.h>
 #include <anira/abi/status.h>
 #include <anira/abi/ticket.h>
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -190,6 +192,25 @@ struct JobBackendPayload {
     /// The header and the backend's ids over the payload's own strings.
     void fix_header() noexcept;
 };
+
+/// The two kinds a job's options carry that anira_handler_submit consumes itself (D13): the
+/// job's own variant (anira_ext_job_variant) and backend (anira_ext_job_backend), version 1.
+inline constexpr const char* k_job_variant = "job_variant";
+inline constexpr const char* k_job_backend = "job_backend";
+
+/// Whether an extension record is a version-1 record of `kind` (k_job_variant, k_job_backend).
+bool is_job_kind(const anira_ext_header& header, const char* kind) noexcept ANIRA_NONBLOCKING;
+
+/// The variant a "job_variant" record names, read within its struct_size; nothing for a record
+/// that ends before its variant.
+std::optional<uint32_t> job_variant_of(const anira_ext_header& header) noexcept ANIRA_NONBLOCKING;
+
+/// The backend a "job_backend" record names, read within its struct_size and the backend's own
+/// (as an anira_plan_query's backend is read), as anira_handler_set_backend accepts one
+/// (accepted_backend, backend_id.h); nothing for a record that ends before the backend's engine
+/// and provider, or for a backend against the pair rule.
+std::optional<anira_backend_id> job_backend_of(const anira_ext_header& header) noexcept
+    ANIRA_NONBLOCKING;
 
 /// The consumed-or-fail walk of section 1b over a model config (its specs, its entries, the
 /// config itself) and, when given, a context config and a contract: every slot must be a

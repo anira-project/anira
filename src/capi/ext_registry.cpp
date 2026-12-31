@@ -3,11 +3,13 @@
 #include <anira/abi/config.h>
 #include <anira/abi/context.h>
 #include <anira/abi/enums.h>
+#include <anira/abi/export.h>
 #include <anira/abi/handler.h>
 #include <anira/abi/status.h>
 #include <anira/abi/ticket.h>
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <memory>
@@ -22,9 +24,9 @@
 #include <vector>
 
 #include "../utils/ContentHash.h"
+#include "backend_id.h"
 #include "capi_internal.h"
 #include "handles.h"
-#include "selection.h"
 #include "validate.h"
 #include "words.h"
 
@@ -589,6 +591,31 @@ void JobBackendPayload::fix_header() noexcept {
     m_hdr.backend.struct_size = sizeof(anira_backend_id);
     m_hdr.backend.engine_id = m_engine_id.empty() ? nullptr : m_engine_id.c_str();
     m_hdr.backend.provider_id = m_provider_id.empty() ? nullptr : m_provider_id.c_str();
+}
+
+bool is_job_kind(const anira_ext_header& header, const char* kind) noexcept ANIRA_NONBLOCKING {
+    return header.version == 1 && header.kind != nullptr && std::strcmp(header.kind, kind) == 0;
+}
+
+std::optional<uint32_t> job_variant_of(const anira_ext_header& header) noexcept ANIRA_NONBLOCKING {
+    if (header.struct_size < offsetof(anira_ext_job_variant, variant) + sizeof(uint32_t)) {
+        return std::nullopt;
+    }
+    // The record is the caller's (or a parsed payload's), at least as long as the header says.
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast) the header heads its record
+    return reinterpret_cast<const anira_ext_job_variant&>(header).variant;
+}
+
+std::optional<anira_backend_id> job_backend_of(const anira_ext_header& header) noexcept
+    ANIRA_NONBLOCKING {
+    const size_t backend_at = offsetof(anira_ext_job_backend, backend);
+    if (header.struct_size < backend_at + k_backend_id_head) { return std::nullopt; }
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast) the header heads its record
+    const anira_backend_id& backend =
+        reinterpret_cast<const anira_ext_job_backend&>(header).backend;
+    // What both the record's and the backend's own sizes cover, as a plan query's backend.
+    return accepted_backend(backend,
+                            std::min<size_t>(header.struct_size - backend_at, backend.struct_size));
 }
 
 const ProviderOptionSet* ProviderOptionsPayload::find(anira_engine engine,

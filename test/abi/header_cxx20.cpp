@@ -700,8 +700,8 @@ int anira_header_cxx20_probe() {
         loaded.host_domain("x", ANIRA_DOMAIN_HOST);
         job.ext(anira::ext::Entry{.name = "forward"});
         job.ext(anira::ext::JobVariant{.variant = 1})
-            .ext(anira::ext::JobBackend{.engine = ANIRA_ENGINE_ONNXRUNTIME,
-                                        .provider = ANIRA_PROVIDER_CPU});
+            .ext(anira::ext::JobBackend{
+                .backend = {.engine = ANIRA_ENGINE_ONNXRUNTIME, .provider = ANIRA_PROVIDER_CPU}});
         const anira::ContractHandle minted(contract);
         checks += model.upgraded() || context.upgraded() || loaded.upgraded() ? 1 : 0;
         checks += minted.native() != nullptr ? 1 : 0;

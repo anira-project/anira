@@ -1480,14 +1480,17 @@ anira_status ANIRA_CALL anira_job_options_set_ext(anira_job_options* options,
     // Borrowed: one slot per kind, a second set of the same kind replaces the pointer, and the
     // kind's JSON form if one was set.
     bool replaced = false;
-    for (const anira_ext_header*& borrowed : options->m_borrowed_ext) {
-        if (std::strcmp(borrowed->kind, ext->kind) == 0) {
-            borrowed = ext;
+    for (anira::capi::BorrowedExt& borrowed : options->m_borrowed_ext) {
+        if (borrowed.m_kind == ext->kind) {
+            borrowed.m_header = ext;
             replaced = true;
             break;
         }
     }
-    if (!replaced) { options->m_borrowed_ext.push_back(ext); }
+    if (!replaced) {
+        options->m_borrowed_ext.push_back(
+            anira::capi::BorrowedExt{.m_kind = ext->kind, .m_header = ext});
+    }
     options->m_json_ext.erase(ext->kind);
     return ANIRA_OK;
 } catch (...) { return translate_exception(nullptr, __func__); }
@@ -1500,8 +1503,8 @@ anira_status ANIRA_CALL anira_job_options_set_ext_json(anira_job_options* option
     const anira_status status = set_ext_json(options->m_json_ext, kind, utf8, len, nullptr);
     // One slot per kind: the parsed form replaces the kind's borrowed record, if one was set.
     if (status == ANIRA_OK) {
-        std::erase_if(options->m_borrowed_ext, [kind](const anira_ext_header* borrowed) {
-            return std::strcmp(borrowed->kind, kind) == 0;
+        std::erase_if(options->m_borrowed_ext, [kind](const anira::capi::BorrowedExt& borrowed) {
+            return borrowed.m_kind == kind;
         });
     }
     return status;

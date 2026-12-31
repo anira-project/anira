@@ -1219,10 +1219,10 @@ TEST(AbiJobOptions, ScalarsAndBorrowedExtensions) {
     const anira_ext_entry second = ANIRA_EXT_ENTRY_INIT;
     EXPECT_EQ(anira_job_options_set_ext(options, &first.header), ANIRA_OK);
     EXPECT_EQ(options->m_borrowed_ext.size(), 1u);
-    EXPECT_EQ(options->m_borrowed_ext[0], &first.header) << "borrowed: pointer identity";
+    EXPECT_EQ(options->m_borrowed_ext[0].m_header, &first.header) << "borrowed: pointer identity";
     EXPECT_EQ(anira_job_options_set_ext(options, &second.header), ANIRA_OK);
     EXPECT_EQ(options->m_borrowed_ext.size(), 1u) << "a second set of the same kind replaces";
-    EXPECT_EQ(options->m_borrowed_ext[0], &second.header);
+    EXPECT_EQ(options->m_borrowed_ext[0].m_header, &second.header);
     const anira_ext_header short_header{.struct_size = 2, .version = 1, .kind = "entry"};
     EXPECT_EQ(anira_job_options_set_ext(options, &short_header), ANIRA_ERROR_INVALID_ARGUMENT);
     const std::string json = R"({"name": "decode"})";
