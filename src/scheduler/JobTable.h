@@ -20,6 +20,11 @@
  *   QUEUED / RUNNING --close of a job that borrows nothing--> the same state, CLOSED set; its end
  *   frees the slot (a detached ticket)
  *   QUEUED / RUNNING --cancel--> the same state, CANCEL set (read when a thread starts the job)
+ *   QUEUED / RUNNING --the control thread takes its reference off the ring (a prepare, a
+ *   destroy; a removal of its variant, of a job no window of which began) and skips its windows
+ *   left (end_unclaimed())--> ENDED (CANCELLED, or FAILED for a job its submit found failed, at a
+ *   removal), or FREE, generation + 1, for a ticket the host closed while it was pending: there
+ *   with no window of the job in flight, else behind the last one
  *
  * The free slots are a stack (a tagged head: a slot's index and a count that every change bumps,
  * so a slot popped and pushed back between a reader's two looks fails its compare-and-swap).
@@ -45,9 +50,10 @@
  * is unchanged; an end bumps the count, then posts the semaphore of every place marked asleep: one
  * of the two sees the other, all sequentially consistent, and no waiter takes another's post).
  * Behind the signal the job's on_end runs on the ending thread, an inference thread, with the
- * handler, the ticket and the status, from the pair its submit copied; a job a prepare or a destroy
- * cancels with no window of it in flight (queued, or between two windows) is not woken
- * (end_unclaimed()).
+ * handler, the ticket and the status, from the pair its submit copied; a job a prepare, a destroy
+ * or a removal of its variant cancels with no window of it in flight (queued, or between two
+ * windows) is not woken (end_unclaimed()): the control thread that ends it runs no function of the
+ * host's.
  *
  * The stream. A job takes its stream stamp when it starts (run(), stream_for()): a NEW job a new
  * stamp, which becomes the table's current one; a CONTINUE job the current one (a new one when
@@ -79,10 +85,11 @@
  * into the job's count of ended windows (acquire-release); the window that ends the last one ends
  * the job: DONE, FAILED (the first failure's error) or CANCELLED (a window skipped for a cancel or
  * a quiesce, cut()). A pick that finds the job cancelled or failed claims every window left at
- * once, each skipped. A quiesce (prepare, destroy) claims every window left of a job and skips
- * them: a job with a window in flight ends with that window's run, on its inference thread, its
- * on_end there; any other (queued, or started with no window in flight) ends at the quiesce,
- * without one (end_unclaimed).
+ * once, each skipped. A quiesce (prepare, destroy), and a removal of the variant of a job no
+ * window of which began (queued_plan), claims every window left of a job and skips them: a job
+ * with a window in flight ends with that window's run, on its inference thread, its on_end there;
+ * any other (queued, or started with no window in flight) ends at the call, without one
+ * (end_unclaimed).
  */
 #include <anira/abi/enums.h>
 #include <anira/abi/export.h>
@@ -331,6 +338,7 @@ enum class JobError : uint32_t {
     None = 0,
     Cancelled,            ///< the host's cancel (ANIRA_OK, "cancelled")
     Quiesced,             ///< a prepare or a destroy of the handler (ANIRA_ERROR_INVALID_STATE)
+    Removed,              ///< a removal of the job's variant (ANIRA_ERROR_NOT_FOUND)
     Phase,                ///< a processor hook or the engine failed: the phase and its status
     Capacity,             ///< a data-dependent output past its destination's capacity
     ExtensionUnconsumed,  ///< an extension of the job's options that nothing consumes
@@ -383,6 +391,10 @@ struct JobRecord {
     /// the stamp until its run gives it back: SessionElement::PlanSlot::retain_chunk) and the
     /// model whose instance its inference claims (null: the session's own executor).
     uint32_t m_plan = 0;
+    /// The job's stream (JobStream's epoch, #351), which a loss of the job names and its first
+    /// window's look for one compares. Written by the submitter, read by the job's windows and its
+    /// end.
+    uint32_t m_stream_epoch = 0;
     SessionElement::PlanSlot* m_plan_slot = nullptr;
     engine::Loaded* m_model = nullptr;
     /// Whether the job continues the handler's stream (ANIRA_JOB_STREAM_CONTINUE) or starts one:
@@ -395,6 +407,12 @@ struct JobRecord {
     /// that ends DONE.
     bool m_feeds_stream = false;
     std::atomic<bool> m_no_window{false};
+    /// The job's place in its stream for the host (anira_ticket_info.sequence, .discontinuity;
+    /// D9): the index of its first window in its stream (0 for a job that is its own stream),
+    /// written by the submitter; and whether the job reports a loss of its stream ahead of it,
+    /// written by its first window (false until then). Read by ticket_info and the job's windows.
+    std::atomic<uint32_t> m_sequence{0};
+    std::atomic<bool> m_discontinuity{false};
     /// The wake of the job's end (anira_job_options_set_on_end) and its user data: null for none.
     anira_job_end_fn m_on_end = nullptr;
     void* m_on_end_user_data = nullptr;
@@ -611,15 +629,26 @@ public:
                                                 uint32_t executor,
                                                 engine::StopSignal stop) noexcept;
 
-    /// Ends what no pick claimed of a job whose reference a quiesce popped off the session's ring
-    /// (a prepare or a destroy of the handler): every window left is claimed and skipped
-    /// (ANIRA_ERROR_INVALID_STATE). A job none of whose windows is in flight (none taken, or every
-    /// one taken already ended: a job of several windows between two) ends here, CANCELLED, its
-    /// count on its plan slot given back, without its on_end (its ticket goes stale with the call
-    /// that cancelled it, on whose thread no wake of the host's runs); a job with a window in
-    /// flight ends with the last of them, on its inference thread, its on_end there. Nothing for a
-    /// job of another generation.
-    void end_unclaimed(uint32_t slot, uint32_t generation) noexcept ANIRA_NONBLOCKING;
+    /**
+     * @brief Ends what no pick claimed of a job whose reference the control thread took off the
+     * session's ring: by a quiesce (a prepare or a destroy of the handler, `why` Quiesced) or by
+     * a removal of the job's variant (`why` Removed, of a job queued_plan() names)
+     *
+     * Every window left is claimed and skipped. A job none of whose windows is in flight (none
+     * taken, or every one taken already ended: a job of several windows between two) ends here,
+     * its count on its plan slot given back, without its on_end: the control thread runs no
+     * function of the host's, and the call that cancels the job is the host's own. A job with a
+     * window in flight ends with the last of them, on its inference thread, its on_end there.
+     *
+     * The cause. A quiesce's is ANIRA_ERROR_INVALID_STATE, a job's own where no window of it was
+     * taken (its ticket goes stale with the call). A removal's is ANIRA_ERROR_NOT_FOUND, but its
+     * ticket stays open, ended, until the host closes it, so the job's first cause stands, as its
+     * run would have ended it: one its submit found failed (an extension nothing consumes, a
+     * destination short of its windows) ends FAILED with its own error, and one the host cancelled
+     * CANCELLED with the host's ANIRA_OK. Behind a window taken before, a window's failure keeps
+     * its own. CANCELLED otherwise. Nothing for a job of another generation.
+     */
+    void end_unclaimed(uint32_t slot, uint32_t generation, JobError why) noexcept ANIRA_NONBLOCKING;
 
     /// Whether the job of `slot` and `generation` has a window no pick claimed yet (sequentially
     /// consistent, as the claims): false for a job whose last window a pick claimed (and pops) and
@@ -631,6 +660,14 @@ public:
     uint32_t windows_in_order(uint32_t slot,
                               const std::vector<std::shared_ptr<SessionElement::ThreadSafeStruct>>&
                                   pool) const noexcept ANIRA_NONBLOCKING;
+
+    /// The plan slot a queued job counts on (its submit's stamp), read by the control thread that
+    /// holds the session's ring (a withdrawal of the jobs of removed plans: the session is off its
+    /// run list, so no thread picks the job meanwhile, but a window a pick claimed before may
+    /// still begin behind the look); null when `slot` holds no queued job of `generation` (one a
+    /// window of which began runs on).
+    SessionElement::PlanSlot* queued_plan(uint32_t slot,
+                                          uint32_t generation) const noexcept ANIRA_NONBLOCKING;
 
     // ---- the host's entries -------------------------------------------------------------------
 

@@ -778,14 +778,132 @@ TEST(JobTable, TheDonePrefixAndAQuiesce) {
 
     // A quiesce: the windows left (2 and 3) end skipped; window 1 is not ended, so the job is
     // left to it.
-    table.end_unclaimed(slot, generation);
+    table.end_unclaimed(slot, generation, anira::scheduler::JobError::Quiesced);
     EXPECT_EQ(state_of(table, ticket), static_cast<uint32_t>(JobState::Queued));
     EXPECT_EQ(table.windows_in_order(slot, pool), 2U) << "the skipped windows end the prefix";
 
     // A job none of whose windows a pick claimed ends at the quiesce.
     const anira_ticket untouched = submit_windows(table, 3);
-    table.end_unclaimed(JobTable::slot_of(untouched), JobTable::generation_of(untouched));
+    table.end_unclaimed(JobTable::slot_of(untouched),
+                        JobTable::generation_of(untouched),
+                        anira::scheduler::JobError::Quiesced);
     EXPECT_EQ(state_of(table, untouched), static_cast<uint32_t>(JobState::Ended));
     EXPECT_EQ(table.record(JobTable::slot_of(untouched)).m_status.load(),
               static_cast<uint32_t>(ANIRA_TICKET_CANCELLED));
+}
+
+// The control thread's end of a job whose reference it took off the ring (end_unclaimed):
+// CANCELLED with the error of its cause, a quiesce's ANIRA_ERROR_INVALID_STATE or a removal's
+// ANIRA_ERROR_NOT_FOUND (#359), its ticket open and listed as ended, its slot freed at once where
+// the host closed it while pending; a job with a window a pick claimed is left to that window's
+// run, the cause set; nothing for a job every window of which a pick claimed or of another
+// generation. queued_plan reads a queued job's plan slot alone.
+TEST(JobTable, AControlThreadEndsAQueuedJobWithItsCause) {
+    using anira::scheduler::JobError;
+    JobTable table = table_of(4);
+    const auto chunk = chunk_of_nothing();
+    const anira_ticket quiesced = submit_windows(table, 1);
+    const anira_ticket removed = submit_windows(table, 1);
+    const anira_ticket detached = submit_windows(table, 1);
+    const anira_ticket running = submit_windows(table, 1);
+    const auto slot_of = [](anira_ticket ticket) { return JobTable::slot_of(ticket); };
+    const auto generation_of = [](anira_ticket ticket) { return JobTable::generation_of(ticket); };
+    EXPECT_EQ(table.queued_plan(slot_of(removed), generation_of(removed)), nullptr)
+        << "a job without a plan slot (a white-box submit)";
+    EXPECT_EQ(table.queued_plan(slot_of(removed), generation_of(removed) + 1), nullptr);
+    ASSERT_TRUE(table.claim_windows(slot_of(running), generation_of(running), *chunk).m_last);
+    ASSERT_EQ(table.start(slot_of(running), generation_of(running)), JobTable::Start::Run);
+
+    table.end_unclaimed(slot_of(quiesced), generation_of(quiesced), JobError::Quiesced);
+    table.end_unclaimed(slot_of(removed), generation_of(removed), JobError::Removed);
+    const auto error_of = [&table](anira_ticket ticket) {
+        return static_cast<JobError>(table.record(JobTable::slot_of(ticket)).m_error.load());
+    };
+    const auto status_of = [&table](anira_ticket ticket) {
+        return table.record(JobTable::slot_of(ticket)).m_error_status.load();
+    };
+    EXPECT_EQ(error_of(quiesced), JobError::Quiesced);
+    EXPECT_EQ(status_of(quiesced), ANIRA_ERROR_INVALID_STATE);
+    EXPECT_EQ(error_of(removed), JobError::Removed);
+    EXPECT_EQ(status_of(removed), ANIRA_ERROR_NOT_FOUND);
+    for (const anira_ticket ended : {quiesced, removed}) {
+        EXPECT_EQ(state_of(table, ended), static_cast<uint32_t>(JobState::Ended));
+        EXPECT_EQ(table.record(slot_of(ended)).m_status.load(), ANIRA_TICKET_CANCELLED);
+    }
+    std::array<anira_ticket, 4> listed{};
+    const JobTable::Ended found = table.ended(listed.data(), 4);
+    EXPECT_EQ(found.m_written, 2U);
+    EXPECT_EQ(listed[0], quiesced);
+    EXPECT_EQ(listed[1], removed);
+
+    ASSERT_EQ(table.close(detached), ANIRA_OK);
+    table.end_unclaimed(slot_of(detached), generation_of(detached), JobError::Removed);
+    EXPECT_EQ(state_of(table, detached), static_cast<uint32_t>(JobState::Free))
+        << "a ticket closed while pending frees at its end";
+
+    table.end_unclaimed(slot_of(running), generation_of(running), JobError::Removed);
+    EXPECT_EQ(state_of(table, running), static_cast<uint32_t>(JobState::Running))
+        << "a job whose windows a pick claimed is its threads'";
+    table.end_unclaimed(slot_of(removed), generation_of(removed), JobError::Quiesced);
+    EXPECT_EQ(error_of(removed), JobError::Removed) << "an ended job is not ended twice";
+    const JobTable::Counts counts = table.counts();
+    EXPECT_EQ(counts.m_cancelled, 3U);
+    EXPECT_EQ(counts.m_pending, 1U);
+    table.end(slot_of(running), ANIRA_TICKET_DONE);
+
+    // A job of two windows, the first claimed by a pick that did not begin it: the second ends
+    // skipped, the job is left to the first, the removal's cause set.
+    // A table of its own: a white-box submit writes no error, and a reused slot keeps the last.
+    JobTable fresh = table_of(1);
+    const anira_ticket claimed = submit_windows(fresh, 2);
+    ASSERT_EQ(fresh.claim_windows(slot_of(claimed), generation_of(claimed), *chunk).m_count, 1U);
+    fresh.end_unclaimed(slot_of(claimed), generation_of(claimed), JobError::Removed);
+    EXPECT_EQ(state_of(fresh, claimed), static_cast<uint32_t>(JobState::Queued));
+    EXPECT_FALSE(fresh.windows_left(slot_of(claimed), generation_of(claimed)));
+    const anira::scheduler::JobRecord& record = fresh.record(slot_of(claimed));
+    EXPECT_EQ(static_cast<JobError>(record.m_error.load()), JobError::Removed);
+    EXPECT_EQ(record.m_error_status.load(), ANIRA_ERROR_NOT_FOUND);
+}
+
+// A removal keeps a job's first cause, its ticket being open for the host to read (#359): a job
+// the host cancelled while it was queued ends CANCELLED with the host's ANIRA_OK, one its submit
+// found failed (an extension nothing consumes) FAILED with its own error, as the job's run would
+// have ended each; the removal's NOT_FOUND is the cause of the jobs it is the first to end. A
+// quiesce's tickets go stale with its call: it gives every queued job its own reason.
+TEST(JobTable, ARemovalKeepsAJobsFirstCause) {
+    using anira::scheduler::JobError;
+    JobTable table = table_of(4);
+    const anira_ticket cancelled = submit_windows(table, 1);
+    const anira_ticket failed = submit_windows(table, 1);
+    const anira_ticket quiesced = submit_windows(table, 1);
+    for (const anira_ticket ticket : {failed, quiesced}) {
+        anira::scheduler::JobRecord& record = table.record(JobTable::slot_of(ticket));
+        record.m_error_status.store(ANIRA_ERROR_EXTENSION_UNCONSUMED);
+        record.m_error.store(static_cast<uint32_t>(JobError::ExtensionUnconsumed));
+    }
+    ASSERT_EQ(table.cancel(cancelled), ANIRA_OK);
+    for (const anira_ticket ticket : {cancelled, failed}) {
+        table.end_unclaimed(JobTable::slot_of(ticket),
+                            JobTable::generation_of(ticket),
+                            JobError::Removed);
+    }
+    table.end_unclaimed(JobTable::slot_of(quiesced),
+                        JobTable::generation_of(quiesced),
+                        JobError::Quiesced);
+    const auto& cancelled_record = table.record(JobTable::slot_of(cancelled));
+    EXPECT_EQ(cancelled_record.m_status.load(), ANIRA_TICKET_CANCELLED);
+    EXPECT_EQ(static_cast<JobError>(cancelled_record.m_error.load()), JobError::Cancelled);
+    EXPECT_EQ(cancelled_record.m_error_status.load(), ANIRA_OK);
+    const auto& failed_record = table.record(JobTable::slot_of(failed));
+    EXPECT_EQ(failed_record.m_status.load(), ANIRA_TICKET_FAILED);
+    EXPECT_EQ(static_cast<JobError>(failed_record.m_error.load()), JobError::ExtensionUnconsumed);
+    EXPECT_EQ(failed_record.m_error_status.load(), ANIRA_ERROR_EXTENSION_UNCONSUMED);
+    const auto& quiesced_record = table.record(JobTable::slot_of(quiesced));
+    EXPECT_EQ(quiesced_record.m_status.load(), ANIRA_TICKET_CANCELLED);
+    EXPECT_EQ(static_cast<JobError>(quiesced_record.m_error.load()), JobError::Quiesced);
+    EXPECT_EQ(quiesced_record.m_error_status.load(), ANIRA_ERROR_INVALID_STATE);
+    const JobTable::Counts counts = table.counts();
+    EXPECT_EQ(counts.m_cancelled, 2U);
+    EXPECT_EQ(counts.m_failed, 1U);
+    EXPECT_EQ(counts.m_pending, 0U);
 }

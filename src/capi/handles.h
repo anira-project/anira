@@ -512,6 +512,18 @@ struct anira_context_config {
 #endif
 };
 
+namespace anira::capi {
+
+/// A record anira_job_options_set_ext borrowed, beside its kind's name, copied: a later set of a
+/// kind compares names and never reads a record the host may have let go since its submits
+/// returned.
+struct BorrowedExt {
+    std::string m_kind;
+    const anira_ext_header* m_header = nullptr;
+};
+
+}  // namespace anira::capi
+
 struct anira_job_options {
     std::vector<int64_t> m_head_trim;
     /// set_tail_flush; unset, the job's stream decides: a NEW job flushes, a CONTINUE one not.
@@ -521,9 +533,9 @@ struct anira_job_options {
     /// The wake of the end of every job submitted with these options (set_on_end).
     anira_job_end_fn m_on_end = nullptr;
     void* m_on_end_user_data = nullptr;
-    std::vector<const anira_ext_header*> m_borrowed_ext;  ///< set_ext: borrowed until submit
-                                                          ///< returns
-    anira::capi::ExtBag m_json_ext;                       ///< set_ext_json: owned
+    /// set_ext: the records, borrowed until every submit that reads them has returned.
+    std::vector<anira::capi::BorrowedExt> m_borrowed_ext;
+    anira::capi::ExtBag m_json_ext;  ///< set_ext_json: owned
 };
 
 // NOLINTEND(readability-identifier-naming)

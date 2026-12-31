@@ -2,6 +2,7 @@
 #include <anira/abi/context.h>
 #include <anira/abi/enums.h>
 #include <anira/abi/status.h>
+#include <anira/abi/ticket.h>
 #include <gtest/gtest.h>
 
 #include <array>
@@ -30,7 +31,7 @@ anira_ext_entry make_entry(const char* name) {
 
 TEST(AbiExtRegistry, RegistryRowsAndKinds) {
     const std::vector<anira::capi::ExtRow>& rows = anira::capi::ext_rows();
-    ASSERT_EQ(rows.size(), 2u);
+    ASSERT_EQ(rows.size(), 4u);
     EXPECT_STREQ(rows[0].m_kind, "entry");
     EXPECT_EQ(rows[0].m_version, 1u);
     EXPECT_EQ(rows[0].m_struct_size, sizeof(anira_ext_entry));
@@ -39,9 +40,105 @@ TEST(AbiExtRegistry, RegistryRowsAndKinds) {
     EXPECT_EQ(rows[1].m_version, 1u);
     EXPECT_EQ(rows[1].m_struct_size, sizeof(anira_ext_provider_options));
     EXPECT_NE(rows[1].m_from_json, nullptr) << "provider_options has a JSON form";
-    ASSERT_EQ(anira::capi::ext_kinds().size(), 2u);
+    EXPECT_STREQ(rows[2].m_kind, "job_variant");
+    EXPECT_EQ(rows[2].m_version, 1u);
+    EXPECT_EQ(rows[2].m_struct_size, sizeof(anira_ext_job_variant));
+    EXPECT_NE(rows[2].m_from_json, nullptr) << "job_variant has a JSON form";
+    EXPECT_STREQ(rows[3].m_kind, "job_backend");
+    EXPECT_EQ(rows[3].m_version, 1u);
+    EXPECT_EQ(rows[3].m_struct_size, sizeof(anira_ext_job_backend));
+    EXPECT_NE(rows[3].m_from_json, nullptr) << "job_backend has a JSON form";
+    ASSERT_EQ(anira::capi::ext_kinds().size(), 4u);
     EXPECT_STREQ(anira::capi::ext_kinds()[0], "entry");
     EXPECT_STREQ(anira::capi::ext_kinds()[1], "provider_options");
+    EXPECT_STREQ(anira::capi::ext_kinds()[2], "job_variant");
+    EXPECT_STREQ(anira::capi::ext_kinds()[3], "job_backend");
+}
+
+// The two kinds a job's options carry for the submit itself (D13): a C record is read within its
+// struct_size (a record that ends before its field, or a backend against the pair rule, is
+// refused at the set call naming the kind) and becomes a payload whose header points into
+// itself; the JSON twin spells a variant's index, and a backend as the two keys a model entry
+// spells it, each one optional (left out: any).
+TEST(AbiExtRegistry, JobVariantAndJobBackendRoundTripInCAndJson) {
+    anira_error err = ANIRA_ERROR_INIT;
+    ExtBag bag;
+    anira_ext_job_variant variant = ANIRA_EXT_JOB_VARIANT_INIT;
+    variant.variant = 3;
+    ASSERT_EQ(bag.set(&variant.header, &err), ANIRA_OK) << err.message;
+    const auto* chosen = bag.payload<anira::capi::JobVariantPayload>("job_variant");
+    ASSERT_NE(chosen, nullptr);
+    EXPECT_EQ(chosen->m_hdr.variant, 3u);
+    EXPECT_EQ(bag.find("job_variant")->to_json(), R"({"variant":3})");
+
+    std::string engine_id = "org.example.engine";  // the caller's strings may die after the call
+    anira_ext_job_backend backend = ANIRA_EXT_JOB_BACKEND_INIT;
+    backend.backend.engine = ANIRA_ENGINE_CUSTOM;
+    backend.backend.engine_id = engine_id.c_str();
+    backend.backend.provider = ANIRA_PROVIDER_CUSTOM;
+    backend.backend.provider_id = "com.example.npu";
+    ASSERT_EQ(bag.set(&backend.header, &err), ANIRA_OK) << err.message;
+    engine_id = "gone";
+    const auto* on = bag.payload<anira::capi::JobBackendPayload>("job_backend");
+    ASSERT_NE(on, nullptr);
+    EXPECT_STREQ(on->m_hdr.backend.engine_id, "org.example.engine");
+    EXPECT_STREQ(on->m_hdr.backend.provider_id, "com.example.npu");
+    EXPECT_EQ(bag.find("job_backend")->to_json(),
+              R"({"engine":"org.example.engine","provider":"com.example.npu"})");
+    const ExtBag copy = bag;  // NOLINT(performance-unnecessary-copy-initialization) the copy is the
+                              // test
+    const auto* copied = copy.payload<anira::capi::JobBackendPayload>("job_backend");
+    ASSERT_NE(copied, nullptr);
+    EXPECT_NE(copied->m_hdr.backend.engine_id, on->m_hdr.backend.engine_id);
+    EXPECT_STREQ(copied->m_hdr.backend.engine_id, "org.example.engine");
+
+    // The refusals of a C record, at the set call.
+    anira_ext_job_variant short_variant = ANIRA_EXT_JOB_VARIANT_INIT;
+    short_variant.header.struct_size = sizeof(anira_ext_header);
+    EXPECT_EQ(bag.set(&short_variant.header, &err), ANIRA_ERROR_INVALID_ARGUMENT);
+    EXPECT_NE(std::strstr(err.message, "job_variant"), nullptr) << err.message;
+    anira_ext_job_backend unpaired = ANIRA_EXT_JOB_BACKEND_INIT;
+    unpaired.backend.engine = ANIRA_ENGINE_CUSTOM;  // without its id
+    EXPECT_EQ(bag.set(&unpaired.header, &err), ANIRA_ERROR_INVALID_ARGUMENT);
+    EXPECT_NE(std::strstr(err.message, "pair rule"), nullptr) << err.message;
+
+    // The JSON twin: a backend's keys each optional, "cpu" a provider like any other.
+    ExtBag parsed;
+    ASSERT_EQ(parsed.set_json("job_variant", R"({"version": 1, "variant": 1})", &err), ANIRA_OK)
+        << err.message;
+    EXPECT_EQ(parsed.payload<anira::capi::JobVariantPayload>("job_variant")->m_hdr.variant, 1u);
+    ASSERT_EQ(
+        parsed.set_json("job_backend", R"({"engine": "onnxruntime", "provider": "cpu"})", &err),
+        ANIRA_OK)
+        << err.message;
+    const auto* cpu = parsed.payload<anira::capi::JobBackendPayload>("job_backend");
+    ASSERT_NE(cpu, nullptr);
+    EXPECT_EQ(cpu->m_hdr.backend.engine, static_cast<uint32_t>(ANIRA_ENGINE_ONNXRUNTIME));
+    EXPECT_EQ(cpu->m_hdr.backend.provider, static_cast<uint32_t>(ANIRA_PROVIDER_CPU));
+    EXPECT_EQ(cpu->m_hdr.backend.engine_id, nullptr);
+    EXPECT_EQ(cpu->m_hdr.backend.provider_id, nullptr);
+    ASSERT_EQ(parsed.set_json("job_backend", R"({"provider": "com.example.npu"})", &err), ANIRA_OK)
+        << err.message;
+    const auto* npu = parsed.payload<anira::capi::JobBackendPayload>("job_backend");
+    ASSERT_NE(npu, nullptr);
+    EXPECT_EQ(npu->m_hdr.backend.engine, static_cast<uint32_t>(ANIRA_ENGINE_NONE));
+    EXPECT_EQ(npu->m_hdr.backend.provider, static_cast<uint32_t>(ANIRA_PROVIDER_CUSTOM));
+    EXPECT_STREQ(npu->m_hdr.backend.provider_id, "com.example.npu");
+    EXPECT_EQ(parsed.find("job_backend")->to_json(), R"({"provider":"com.example.npu"})");
+    // The refusals name the key.
+    EXPECT_EQ(parsed.set_json("job_variant", R"({"variant": -1})", &err), ANIRA_ERROR_JSON);
+    EXPECT_NE(std::strstr(err.message, "job_variant.variant"), nullptr) << err.message;
+    EXPECT_EQ(parsed.set_json("job_variant", R"({"variant": 4294967295})", &err), ANIRA_ERROR_JSON)
+        << "ANIRA_VARIANT_ANY is no variant's index";
+    EXPECT_EQ(parsed.set_json("job_variant", R"({"variant": 1, "plan": 2})", &err),
+              ANIRA_ERROR_JSON);
+    EXPECT_NE(std::strstr(err.message, "job_variant.plan"), nullptr) << err.message;
+    EXPECT_EQ(parsed.set_json("job_backend", R"({"engine": "nobody"})", &err), ANIRA_ERROR_JSON);
+    EXPECT_NE(std::strstr(err.message, "job_backend.engine"), nullptr) << err.message;
+    EXPECT_EQ(parsed.set_json("job_backend", R"({"provider": "none"})", &err), ANIRA_ERROR_JSON);
+    EXPECT_NE(std::strstr(err.message, "job_backend.provider"), nullptr) << err.message;
+    EXPECT_EQ(parsed.set_json("job_variant", R"({"version": 2, "variant": 1})", &err),
+              ANIRA_ERROR_EXTENSION_VERSION);
 }
 
 // The "provider_options" kind: a C record of sets (each read within its struct_size at the

@@ -32,8 +32,11 @@
  * its job's record names, written before the job's publication; a frame is written again only
  * once every job that could read its position has ended (a job keeps its first window's start
  * less the slot's overlap). A NEW job's submit marks the stream ended (end_by_new(), an atomic
- * flag the next continued submit takes). Nothing here allocates after the constructor, nothing
- * locks.
+ * flag the next continued submit takes). A continued job with windows that ends cancelled or
+ * failed notes its loss (note_loss(), its ender's: the stream's epoch and the window behind the
+ * job's, one atomic word), and the first window of a job of that stream at or behind it takes
+ * the loss (take_loss(), its runner's: one compare-and-swap clears the word), so one job reports
+ * each loss and the stream goes on. Nothing here allocates after the constructor, nothing locks.
  */
 #include <anira/abi/export.h>
 #include <anira/abi/tensor.h>
@@ -68,6 +71,11 @@ public:
         int64_t m_origin = 0;      ///< where the stream began (zeros ahead of it)
         bool m_first_job = false;  ///< the stream's first job: its head trims apply
         bool m_flushes = false;    ///< its tail flush ends the stream
+        /// The index of the job's first window in its stream (anira_ticket_info.sequence), and
+        /// the stream the job belongs to (a number per stream since the prepare, never 0: a NEW
+        /// job's), which a loss of one of its jobs names (note_loss).
+        uint32_t m_sequence = 0;
+        uint32_t m_epoch = 0;
     };
 
     /**
@@ -109,6 +117,17 @@ public:
     void end_by_new() noexcept ANIRA_NONBLOCKING {
         m_ended_by_new.store(true, std::memory_order::relaxed);
     }
+    /// A continued job of stream `epoch` with windows ended CANCELLED or FAILED: the output of its
+    /// windows, up to the stream's window `end` (the index behind its last), is missing, and the
+    /// stream goes on (D9). The ender's (JobTable::end_job). One loss waits for its report at a
+    /// time: an unreported one of the same stream at or past `end` covers this one, and this one
+    /// replaces any other (an unreported loss of another stream is then not reported, and a job
+    /// between two losses of one stream reports neither).
+    void note_loss(uint32_t epoch, uint32_t end) noexcept ANIRA_NONBLOCKING;
+    /// Whether the first window of a job of stream `epoch` that starts at the stream's window
+    /// `sequence` reports the loss waiting (one taker per loss): a job at or behind the lost one's
+    /// windows, never one ahead of them. The job's runner's (JobTable::run_window).
+    bool take_loss(uint32_t epoch, uint32_t sequence) noexcept ANIRA_NONBLOCKING;
 
     /**
      * @brief The claimed submit's look at the stream ahead of its plan: ends it when a NEW job
@@ -225,6 +244,13 @@ private:
     bool m_open = false;
     std::atomic<bool> m_submitting{false};
     std::atomic<bool> m_ended_by_new{false};
+    /// The loss no job reported yet (note_loss, take_loss): its stream's epoch in the high 32 bits,
+    /// the stream's window behind the lost job's in the low; 0 for none (no stream's epoch is 0).
+    std::atomic<uint64_t> m_loss{0};
+    /// The open stream's epoch and the windows it planned (the next job's sequence). The claimed
+    /// submit's.
+    uint32_t m_epoch = 0;
+    uint32_t m_windows_planned = 0;
 };
 
 }  // namespace anira::scheduler

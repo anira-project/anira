@@ -5,6 +5,7 @@
 #include <anira/abi/log.h>
 #include <anira/abi/status.h>
 #include <anira/abi/tensor.h>
+#include <anira/abi/ticket.h>
 #include <anira/abi/version.h>
 #include <gtest/gtest.h>
 
@@ -1242,10 +1243,10 @@ TEST(AbiJobOptions, ScalarsAndBorrowedExtensions) {
     const anira_ext_entry second = ANIRA_EXT_ENTRY_INIT;
     EXPECT_EQ(anira_job_options_set_ext(options, &first.header), ANIRA_OK);
     EXPECT_EQ(options->m_borrowed_ext.size(), 1u);
-    EXPECT_EQ(options->m_borrowed_ext[0], &first.header) << "borrowed: pointer identity";
+    EXPECT_EQ(options->m_borrowed_ext[0].m_header, &first.header) << "borrowed: pointer identity";
     EXPECT_EQ(anira_job_options_set_ext(options, &second.header), ANIRA_OK);
     EXPECT_EQ(options->m_borrowed_ext.size(), 1u) << "a second set of the same kind replaces";
-    EXPECT_EQ(options->m_borrowed_ext[0], &second.header);
+    EXPECT_EQ(options->m_borrowed_ext[0].m_header, &second.header);
     const anira_ext_header short_header{.struct_size = 2, .version = 1, .kind = "entry"};
     EXPECT_EQ(anira_job_options_set_ext(options, &short_header), ANIRA_ERROR_INVALID_ARGUMENT);
     const std::string json = R"({"name": "decode"})";
@@ -1254,6 +1255,28 @@ TEST(AbiJobOptions, ScalarsAndBorrowedExtensions) {
     EXPECT_NE(options->m_json_ext.find("entry"), nullptr);
     anira_job_options_destroy(options);
     anira_job_options_destroy(nullptr);
+}
+
+// A record the options borrowed may be let go once the submits that read it have returned: a later
+// set of a kind, in either form, compares the names of the kinds the options copied and reads no
+// record set before. (Up to #358 set_ext read the kind of every record set earlier: under
+// AddressSanitizer, a heap-use-after-free.)
+TEST(AbiJobOptions, ALaterSetReadsNoRecordLetGoBefore) {
+    anira_job_options* options = nullptr;
+    ASSERT_EQ(anira_job_options_create(&options, nullptr), ANIRA_OK);
+    auto entry = std::make_unique<anira_ext_entry>();
+    *entry = ANIRA_EXT_ENTRY_INIT;
+    entry->name = "forward";
+    ASSERT_EQ(anira_job_options_set_ext(options, &entry->header), ANIRA_OK);
+    entry.reset();  // its submits have returned: the host lets the record go
+    const anira_ext_job_variant variant = ANIRA_EXT_JOB_VARIANT_INIT;
+    EXPECT_EQ(anira_job_options_set_ext(options, &variant.header), ANIRA_OK);
+    const std::string json = R"({"variant": 1})";
+    EXPECT_EQ(anira_job_options_set_ext_json(options, "job_variant", json.c_str(), json.size()),
+              ANIRA_OK);
+    ASSERT_EQ(options->m_borrowed_ext.size(), 1u) << "the kind set as JSON replaced its record";
+    EXPECT_EQ(options->m_borrowed_ext[0].m_kind, "entry");
+    anira_job_options_destroy(options);
 }
 
 // ---- enums at their full width --------------------------------------------------------------
@@ -1461,15 +1484,19 @@ TEST(AbiEnums, TheJobOptionsRefuseANegativeValue) {
 TEST(AbiExtKinds, ScalarEnumerationConvention) {
     uint32_t count = 0;
     EXPECT_EQ(anira_registered_ext_kinds(&count, nullptr), ANIRA_OK);
-    EXPECT_EQ(count, 2u) << "this pre-release registers two kinds: entry, provider_options";
-    std::array<const char*, 4> kinds{};
+    EXPECT_EQ(count, 4u)
+        << "this pre-release registers four kinds: entry, provider_options, job_variant, "
+           "job_backend";
+    std::array<const char*, 6> kinds{};
     count = 0;
     EXPECT_EQ(anira_registered_ext_kinds(&count, kinds.data()), ANIRA_INCOMPLETE) << "capacity 0";
-    EXPECT_EQ(count, 2u);
+    EXPECT_EQ(count, 4u);
     count = kinds.size();
     EXPECT_EQ(anira_registered_ext_kinds(&count, kinds.data()), ANIRA_OK);
-    EXPECT_EQ(count, 2u);
+    EXPECT_EQ(count, 4u);
     EXPECT_STREQ(kinds[0], "entry");
     EXPECT_STREQ(kinds[1], "provider_options");
+    EXPECT_STREQ(kinds[2], "job_variant");
+    EXPECT_STREQ(kinds[3], "job_backend");
     EXPECT_EQ(anira_registered_ext_kinds(nullptr, nullptr), ANIRA_ERROR_INVALID_ARGUMENT);
 }

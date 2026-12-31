@@ -1655,6 +1655,25 @@ typedef enum anira_phase {
 #define ANIRA_PREPARE_OWN_EXECUTOR 4u
 
 /**
+ * @brief anira_engine_ctx.flags bit (D32): a break comes ahead of the chunk in its stream,
+ * chunks between the one before it and this one having not run, which an engine that
+ * keeps state across calls may want to know of, to start it over. Under a Hard contract:
+ * hops a Hard session dropped under overload (no free chunk), or a chunk of it that
+ * found no room on the run list, failed its pre_process or found no room in its call's
+ * batch (those complete as zeros); a chunk that skips its inference after it was formed
+ * (a failed before_inference, a stop) is no break the next chunk carries, and one that
+ * carried the bit takes it along: no engine call sees that break, only the processor
+ * phases of the chunk that ran. Under an Async one: the first window of the continued
+ * job that reports a loss of its stream (anira_ticket_info.discontinuity: the first
+ * window behind a continued job of the stream that ended cancelled or failed); the
+ * stream goes on, the lost job's input its history, the declared state as the windows
+ * that ran left it. The sequence counts on across a break under Hard
+ * (anira_engine_ctx.sequence: dropped hops are no chunks) and skips the lost job's
+ * windows under Async. The processor's twin: anira_processor_continuity.
+ */
+#define ANIRA_ENGINE_CALL_DISCONTINUITY 2u
+
+/**
  * @brief anira_engine_ctx.flags bit: the call runs on the executor of the handler's own that
  * its prepare built (ANIRA_PREPARE_OWN_EXECUTOR at that prepare): no shared slot of the
  * loaded model was claimed, and instance is 0. An engine that keeps per-slot state

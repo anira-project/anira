@@ -1169,10 +1169,11 @@ struct JobOptions {
     /// its end, on the inference thread that ended it, with the handler, the ticket, the status
     /// and on_end_user_data. Real-time code (declare the function ANIRA_NONBLOCKING): the
     /// callback-safe entries alone, a control entry of the handler and the waits are refused from
-    /// inside it. A job a prepare or a destroy of the handler cancels while it is queued gets no
-    /// wake. nullptr, the default, is none; a function on WebAssembly makes the JobOptionsHandle
-    /// throw Error{ANIRA_ERROR_NOT_SUPPORTED}. The function and what on_end_user_data points to
-    /// stay valid until the handler's next prepare or its destroy returns.
+    /// inside it. A job a prepare, a destroy or a removal of its variant (remove_variant) cancels
+    /// while it is queued gets no wake. nullptr, the default, is none; a function on WebAssembly
+    /// makes the JobOptionsHandle throw Error{ANIRA_ERROR_NOT_SUPPORTED}. The function and what
+    /// on_end_user_data points to stay valid until the handler's next prepare or its destroy
+    /// returns.
     anira_job_end_fn on_end = nullptr;
     void* on_end_user_data = nullptr;
 };
@@ -2695,6 +2696,86 @@ struct PlanQuery {
 };
 // NOLINTEND(readability-identifier-naming)
 
+// ---- a job's own variant and backend (D13) -----------------------------------------------------
+
+// NOLINTBEGIN(readability-identifier-naming) the aggregates spell the C records' field names
+namespace ext {
+
+/// The "job_variant" kind, on a job's options (JobOptionsHandle::ext; anira_ext_job_variant):
+/// the variant the job runs on, whatever the handler's selection names. The submit resolves the
+/// job's plan as InferenceHandler::set_variant resolves the selection's: the plan of the variant
+/// on the backend selected at the submit (on the one a JobBackend beside it names instead), and
+/// the selection does not move. A variant without a plan there refuses the submit with
+/// ANIRA_ERROR_NOT_FOUND, and no ticket is made.
+struct JobVariant {
+    uint32_t variant = 0;  ///< the variant's index in the inference stage's list
+};
+
+/// The "job_backend" kind, on a job's options (JobOptionsHandle::ext; anira_ext_job_backend):
+/// the backend the job runs on, whatever the handler's selection names, as set_backend takes it
+/// (`{.backend = {.engine = ANIRA_ENGINE_ONNXRUNTIME}}`). The submit resolves the job's plan as
+/// InferenceHandler::set_backend resolves the selection's: the first plan of the variant selected
+/// at the submit (of the one a JobVariant beside it names instead) with every property the backend
+/// names, and the selection does not move. A backend without a plan for that variant refuses the
+/// submit with ANIRA_ERROR_NOT_FOUND, and no ticket is made. The ids are copied by
+/// JobOptionsHandle::ext.
+struct JobBackend {
+    PlanQuery::Backend backend{};
+};
+
+}  // namespace ext
+// NOLINTEND(readability-identifier-naming)
+
+namespace detail {
+
+template <>
+struct ExtTraits<ext::JobVariant> {
+    using Native = anira_ext_job_variant;
+
+    static Native mint(const ext::JobVariant& value) {
+        Native native = ANIRA_EXT_JOB_VARIANT_INIT;
+        native.variant = value.variant;
+        return native;
+    }
+};
+
+/// The C record of ext::JobBackend with copies of its two ids, so that the minted record stands
+/// on its own for as long as it lives (a job options handle keeps it).
+struct JobBackendNative : anira_ext_job_backend {
+    std::vector<std::string> m_ids;  ///< the ids, at stable addresses (reserved once)
+
+    JobBackendNative() = default;
+    ~JobBackendNative() = default;
+    /// A copy's ids would point into the source's strings; a move keeps the vector's buffer.
+    JobBackendNative(const JobBackendNative&) = delete;
+    JobBackendNative& operator=(const JobBackendNative&) = delete;
+    JobBackendNative(JobBackendNative&&) noexcept = default;
+    JobBackendNative& operator=(JobBackendNative&&) noexcept = default;
+};
+
+template <>
+struct ExtTraits<ext::JobBackend> {
+    using Native = JobBackendNative;
+
+    static Native mint(const ext::JobBackend& value) {
+        Native native;
+        static_cast<anira_ext_job_backend&>(native) = ANIRA_EXT_JOB_BACKEND_INIT;
+        native.m_ids.reserve(2);  // never grown afterwards: the pointers stay put
+        const auto keep = [&native](const char* id) -> const char* {
+            if (id == nullptr) { return nullptr; }
+            native.m_ids.emplace_back(id);
+            return native.m_ids.back().c_str();
+        };
+        native.backend.engine = static_cast<uint32_t>(value.backend.engine);
+        native.backend.provider = static_cast<uint32_t>(value.backend.provider);
+        native.backend.engine_id = keep(value.backend.engine_id);
+        native.backend.provider_id = keep(value.backend.provider_id);
+        return native;
+    }
+};
+
+}  // namespace detail
+
 /**
  * @brief A view of a handler's anira_plan_report (valid until its next prepare or destroy):
  * the rows copied into vectors through the stride-explicit enumerators. Plan 0 is the only
@@ -2899,6 +2980,21 @@ private:
 };
 
 /**
+ * @brief A chunk's continuity (D32), what an engine call and a processor's phases see of it:
+ * its index in its stream, modulo 2^32 (a Hard session's chunks since its prepare or reset, an
+ * Async job's window in its stream), and whether a break comes ahead of it (hops a Hard session
+ * dropped under overload, a chunk it completed as zeros at its formation; the first window of a
+ * continued job that reports a loss of its stream), at which a model that keeps state may start
+ * it over.
+ */
+// NOLINTBEGIN(readability-identifier-naming) the aggregate's fields are its API
+struct Continuity {
+    uint32_t sequence = 0;
+    bool discontinuity = false;
+};
+// NOLINTEND(readability-identifier-naming)
+
+/**
  * @brief What a phase callback of a Processor sees: a view of the anira_processor_ctx anira fills
  * on its own stack for the call, with the six context accessors of anira/abi/processor.h on it, one
  * C call per method. The tensors and the rings are not in the record: a processor asks per slot,
@@ -2948,6 +3044,14 @@ public:
     /// The ticket of the submitting job under an Async contract; ANIRA_TICKET_INVALID under a
     /// Hard one.
     anira_ticket ticket() const noexcept { return m_ctx->ticket; }
+    /// The chunk's continuity (anira_processor_continuity, D32; see Continuity): 0 and false in
+    /// a reset, which runs on no chunk.
+    Continuity continuity() const noexcept {
+        uint32_t sequence = 0;
+        anira_bool discontinuity = 0;
+        static_cast<void>(anira_processor_continuity(m_ctx, &sequence, &discontinuity));
+        return Continuity{.sequence = sequence, .discontinuity = discontinuity != 0U};
+    }
     /// The entry this chunk occupies, 0 .. anira_handler_num_entries() - 1: the same value in
     /// all four phases of the chunk, reused by a later chunk once this one has completed. The
     /// index of a per-chunk scratch a processor sized in its prepare (one slot per entry), so that
@@ -3629,8 +3733,15 @@ public:
     uint32_t entry() const noexcept { return m_ctx->entry; }
     /// ANIRA_TICKET_INVALID under a Hard contract; the job's ticket under an Async one.
     anira_ticket ticket() const noexcept { return m_ctx->ticket; }
-    /// Per-call flags: ANIRA_ENGINE_CALL_OWN_EXECUTOR for a call on the Prepared's own executor.
+    /// Per-call flags: ANIRA_ENGINE_CALL_OWN_EXECUTOR for a call on the Prepared's own executor,
+    /// ANIRA_ENGINE_CALL_DISCONTINUITY where a break comes ahead of the chunk.
     uint32_t flags() const noexcept { return m_ctx->flags; }
+    /// The chunk's continuity (D32): anira_engine_ctx::sequence and the
+    /// ANIRA_ENGINE_CALL_DISCONTINUITY bit of flags (see Continuity).
+    Continuity continuity() const noexcept {
+        return Continuity{.sequence = m_ctx->sequence,
+                          .discontinuity = (m_ctx->flags & ANIRA_ENGINE_CALL_DISCONTINUITY) != 0U};
+    }
     /// Whether ANIRA_ENGINE_CALL_OWN_EXECUTOR is set: the call runs on the executor the Prepared
     /// built as its own (PrepareInfo::own_executor at its prepare) and claimed no shared slot.
     /// (exclusive() in 3.0.0-alpha.3.)
@@ -5333,6 +5444,14 @@ public:
      * A model with a flexible window is the exception under either inline: its added plans need
      * ANIRA_ENGINE_FLAG_DYNAMIC_TIME and ANIRA_ENGINE_FLAG_REALTIME_SAFE, and a plan whose calls
      * cannot fit their period is refused.
+     *
+     * Beside an Async handler's jobs (prepared under an Async contract) the call builds the new
+     * plans as that prepare builds the handler's: the models load as the handler's own loads,
+     * each plan's binding of the jobs' slots is decided and checked, the engines' prepares see
+     * ANIRA_PREPARE_LIVE, and the jobs in flight run on, none waited for. No warm-up pass runs in
+     * this pre-release, as at an Async prepare: the new rows say ANIRA_RT_UNMEASURED. A job whose
+     * options choose the new variant (ext::JobVariant, ext::JobBackend) may be submitted from the
+     * call's return.
      * @throws Error with the status and the reason, and the handler as it was (nothing is
      * published, everything the call built is released): ANIRA_ERROR_CONFIG for a rule the
      * model breaks, a form other than the handler's (the message names the variant, the slot
@@ -5378,6 +5497,15 @@ public:
      * not change before the next prepare, also when the removed variant had the largest
      * internal latency. Read get_plan() again: a selection of one of the variant's plans that
      * raced the call was moved to the first ready plan.
+     *
+     * On an Async handler (prepared under an Async contract) every queued job of the variant
+     * ends ANIRA_TICKET_CANCELLED with ANIRA_ERROR_NOT_FOUND (Ticket::error: the variant was
+     * removed; a job's first cause stands: one the host had cancelled keeps its cancel, one whose
+     * extension nothing consumes ends FAILED) and leaves the run list without its on_end wake; its
+     * ticket stays open, listed by ended() and for_each_ended(), until it is closed. The call waits
+     * for the variant's running jobs alone, one inference each, never for its queued ones; the
+     * other variants' jobs keep their order and run, while the call waits too. A later job whose
+     * options choose the variant is refused at submit (ANIRA_ERROR_NOT_FOUND).
      * @throws Error with the handler as it was: ANIRA_ERROR_NOT_FOUND for an index that names
      * no variant of the handler, or one that was removed; ANIRA_ERROR_INVALID_STATE for the
      * last variant the handler has, for the variant of the selected plan (select a plan of

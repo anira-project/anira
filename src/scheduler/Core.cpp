@@ -25,6 +25,7 @@
 #include <new>
 #include <optional>
 #include <ranges>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -2077,6 +2078,8 @@ void Core::new_data_submitted(const std::shared_ptr<SessionElement>& session,
                 }
             }
             stream.owe_fills(dropped);
+            // A break ahead of the next chunk (D32): its engine and processor see the bit.
+            stream.m_discontinuity = true;
             static_cast<void>(session->m_rt->record_drop());
             ANIRA_LOG_RT_WARNING_ONCE(RtSite::NoFreeSlot,
                                       log_group::k_core,
@@ -2093,6 +2096,7 @@ void Core::new_data_submitted(const std::shared_ptr<SessionElement>& session,
             if (formed < stream.m_batch.size()) {
                 stream.m_batch[formed] = chunk;
             } else {
+                stream.m_discontinuity = true;  // its zeros: a break ahead of the next (D32)
                 session->complete_with_zeros(session->m_struct_pool[chunk->m_entry]);
             }
         }
@@ -2430,6 +2434,10 @@ SessionElement::ThreadSafeStruct* Core::pre_process(
             // plan's, from the chunk's copy.
             session->m_struct_pool[i]->m_state_epoch =
                 session->stamp_state_epoch(session->m_struct_pool[i]->m_variant);
+            // Its continuity (D32): its index in the stream and a break ahead of it.
+            session->m_struct_pool[i]->m_sequence = stream.m_chunk_sequence++;
+            session->m_struct_pool[i]->m_discontinuity =
+                std::exchange(stream.m_discontinuity, false);
             const anira_status formed =
                 session->m_processor.pre_process(*session->m_struct_pool[i]);
             // A reset inside the pre_process (a processor that calls anira_handler_reset, on this
@@ -2448,7 +2456,9 @@ SessionElement::ThreadSafeStruct* Core::pre_process(
                 // kept the input rings aligned) left no model input for this chunk: it keeps its
                 // struct and timestamp and completes as zeros at its stream position without
                 // being pushed, the path a ring without room takes, so exactly one chunk was
-                // consumed and exactly one (silent) chunk will be produced.
+                // consumed and exactly one (silent) chunk will be produced. Its zeros are a break
+                // ahead of the next chunk (D32).
+                if (formed != ANIRA_OK && !reset_inside) { stream.m_discontinuity = true; }
                 session->complete_with_zeros(session->m_struct_pool[i]);
             } else if (session->on_driver_thread()) {
                 // A session on the driver thread (inline or hybrid execution): the chunk stays
@@ -2502,6 +2512,11 @@ bool Core::push_chunk(const std::shared_ptr<SessionElement>& session,
                                 log_group::k_core,
                                 "A chunk found no room on its session's ring of the run list! "
                                 "Dropping the inference and zero-filling its output.");
+        // A break ahead of the next chunk (D32), as hops dropped under overload are (a stream's
+        // chunk; a warm-up's runs on no stream).
+        if (!chunk->m_timed && session->has_hard_stream()) {
+            session->hard_stream().m_discontinuity = true;
+        }
         session->complete_with_zeros(chunk);
         return false;
     }
@@ -2516,12 +2531,55 @@ bool Core::push_chunk(const std::shared_ptr<SessionElement>& session,
 
 bool Core::push_job(SessionElement& session,
                     const scheduler::ChunkRef& ref) noexcept ANIRA_NONBLOCKING {
-    if (!session.m_actor.push_shared(ref)) { return false; }
+    return session.m_actor.push_shared(ref);
+}
+
+void Core::post_job(const SessionElement& session) noexcept ANIRA_NONBLOCKING {
     // Behind the push (sequentially consistent, Actor::push_shared), its unit, whether the job
     // may start now or not (RunLists::post_for_job).
     existing_state().m_lists.post_for_job(session);
     scheduler::InferenceThread::notify_work();
+}
+
+namespace {
+
+/// What withdraw_jobs() asks of each queued job (Actor::withdraw): its table and the plans whose
+/// jobs leave.
+struct RemovedPlans {
+    scheduler::JobTable* m_table = nullptr;
+    std::span<const std::shared_ptr<SessionElement::PlanSlot>> m_plans;
+};
+
+/// Whether the job `ref` names, no window of which began, counts on one of the removed plans: then
+/// its windows end skipped, the job here (CANCELLED, the removal's error, its count given back, no
+/// wake) or behind a window a pick claimed before (JobTable::end_unclaimed), and it leaves the
+/// ring.
+bool withdraw_removed(void* context, const scheduler::ChunkRef& ref) noexcept {
+    const RemovedPlans& removed = *static_cast<const RemovedPlans*>(context);
+    if (!ref.job()) { return false; }
+    const SessionElement::PlanSlot* const plan =
+        removed.m_table->queued_plan(ref.m_entry, ref.generation());
+    if (plan == nullptr ||
+        std::ranges::none_of(removed.m_plans,
+                             [plan](const std::shared_ptr<SessionElement::PlanSlot>& slot) {
+                                 return slot.get() == plan;
+                             })) {
+        return false;
+    }
+    removed.m_table->end_unclaimed(ref.m_entry, ref.generation(), scheduler::JobError::Removed);
     return true;
+}
+
+}  // namespace
+
+uint32_t Core::withdraw_jobs(
+    SessionElement& session,
+    std::span<const std::shared_ptr<SessionElement::PlanSlot>> plans) noexcept {
+    RemovedPlans removed{.m_table = &session.jobs(), .m_plans = plans};
+    const uint32_t taken =
+        existing_state().m_lists.withdraw_jobs(session, &withdraw_removed, &removed);
+    scheduler::InferenceThread::notify_work();
+    return taken;
 }
 
 void Core::post_process(
@@ -2665,7 +2723,8 @@ anira_status Core::call_engine(const SessionElement& session,
 
     // The engine context of the chunk, on this stack for the duration of the call: the
     // struct's descriptor arrays in slot order (State tensors included), the chunk's entry,
-    // its ticket (an Async job's; none under the Hard contract), no per-call flags; the prepared
+    // its ticket (an Async job's; none under the Hard contract), its continuity (D32: its index
+    // in its stream, a break ahead of it as the one call flag anira sets here); the prepared
     // handle writes the loaded pointer, the claimed slot and the own-executor bit into its own
     // copy.
     anira_engine_ctx ctx{};
@@ -2674,7 +2733,9 @@ anira_status Core::call_engine(const SessionElement& session,
     ctx.num_inputs = static_cast<uint32_t>(chunk.m_input_tensors.size());
     ctx.num_outputs = static_cast<uint32_t>(chunk.m_output_tensors.size());
     ctx.ticket = chunk.m_ticket;
-    ctx.flags = 0;
+    // The chunk's continuity (D32): its index in its stream, a break ahead of it.
+    ctx.sequence = chunk.m_sequence;
+    ctx.flags = chunk.m_discontinuity ? ANIRA_ENGINE_CALL_DISCONTINUITY : 0U;
     ctx.inputs = chunk.m_input_tensors.data();
     ctx.outputs = chunk.m_output_tensors.data();
 
@@ -2827,6 +2888,9 @@ InferenceTimes Core::warm_up_inference(const std::shared_ptr<SessionElement>& se
     // (a hook the processor does not fill writes none, and a job that fails ahead of its
     // after_inference leaves that one as it was).
     chunk->m_timed = true;
+    // It runs on no stream: no index, no break (D32).
+    chunk->m_sequence = 0;
+    chunk->m_discontinuity = false;
     chunk->m_inference_ns = 0;
     chunk->m_before_inference_ns = 0;
     chunk->m_after_inference_ns = 0;
@@ -3244,7 +3308,9 @@ void Core::quiesce_session(const std::shared_ptr<SessionElement>& session) {
             // flight (none taken, or every one taken ended) ends CANCELLED here, its plan slot's
             // count given back, without its wake; one with a window in flight ends behind it, on
             // its inference thread (JobTable::end_unclaimed).
-            session->jobs().end_unclaimed(ref.m_entry, ref.generation());
+            session->jobs().end_unclaimed(ref.m_entry,
+                                          ref.generation(),
+                                          scheduler::JobError::Quiesced);
             continue;
         }
         if (ref.offer()) { scheduler::RunList::note_offer_dropped(); }

@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -20,6 +21,22 @@
 #include "TensorRun.h"
 
 namespace anira::scheduler {
+
+namespace {
+
+/// The epoch of the stream after `epoch`'s: 0 is no stream's (a NEW job's), so the count skips it
+/// where it wraps.
+uint32_t next_epoch(uint32_t epoch) noexcept ANIRA_NONBLOCKING {
+    return epoch == UINT32_MAX ? 1U : epoch + 1U;
+}
+
+/// Whether the stream window `at` is at or behind the stream window `from`, modulo 2^32: by their
+/// difference, which stays small between the jobs of a stream in flight at once.
+bool at_or_behind(uint32_t at, uint32_t from) noexcept ANIRA_NONBLOCKING {
+    return static_cast<int32_t>(at - from) >= 0;
+}
+
+}  // namespace
 
 JobStream::JobStream(const JobForm& form, uint32_t parallel, uint32_t max_tickets)
     : m_form(form)
@@ -101,6 +118,8 @@ JobStream::Fit JobStream::plan(int64_t extent,
     const capi::AnchorHops& hops = m_form.m_hops;
     out = Plan{};
     out.m_first_job = !m_open;
+    out.m_sequence = m_open ? m_windows_planned : 0U;
+    out.m_epoch = m_open ? m_epoch : next_epoch(m_epoch);
     out.m_flushes = flush;
     const int64_t first = m_open ? m_next : restart();
     out.m_origin = m_open ? m_origin : first;
@@ -152,6 +171,33 @@ JobStream::Fit JobStream::plan(int64_t extent,
         }
     }
     return Fit::Planned;
+}
+
+void JobStream::note_loss(uint32_t epoch, uint32_t end) noexcept ANIRA_NONBLOCKING {
+    const uint64_t loss = (static_cast<uint64_t>(epoch) << 32U) | end;
+    uint64_t waiting = m_loss.load(std::memory_order::relaxed);
+    for (;;) {
+        // An unreported loss of the same stream at or past this one's end covers it: the job that
+        // reports it is behind both.
+        if (waiting != 0 && static_cast<uint32_t>(waiting >> 32U) == epoch &&
+            at_or_behind(static_cast<uint32_t>(waiting), end)) {
+            return;
+        }
+        if (m_loss.compare_exchange_weak(waiting, loss, std::memory_order::relaxed)) { return; }
+    }
+}
+
+bool JobStream::take_loss(uint32_t epoch, uint32_t sequence) noexcept ANIRA_NONBLOCKING {
+    // Relaxed throughout: the word publishes itself alone. A stateful session's job reads it
+    // behind the lost job's end (the run list's hold orders the two, and a removal's end its
+    // session's return to its run list); in a stateless one the first window behind the lost
+    // job's that runs after the end takes it.
+    uint64_t waiting = m_loss.load(std::memory_order::relaxed);
+    while (waiting != 0 && static_cast<uint32_t>(waiting >> 32U) == epoch &&
+           at_or_behind(sequence, static_cast<uint32_t>(waiting))) {
+        if (m_loss.compare_exchange_weak(waiting, 0, std::memory_order::relaxed)) { return true; }
+    }
+    return false;
 }
 
 int64_t JobStream::restart() const noexcept ANIRA_NONBLOCKING {
@@ -220,7 +266,10 @@ void JobStream::commit(const Plan& plan,
     if (plan.m_first_job) {
         m_origin = plan.m_origin;
         m_open = true;
+        m_epoch = plan.m_epoch;
+        m_windows_planned = 0;
     }
+    m_windows_planned += plan.m_windows;
     m_end = plan.m_data_end;
     m_next = plan.m_windows_end;
     if (plan.m_windows > 0) {

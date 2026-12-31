@@ -123,6 +123,10 @@ struct ProcessorFrame {
     const std::vector<anira::scheduler::JobView>* m_output_views = nullptr;
     /// The latch a refused accessor records into (the session's); NULL records nothing.
     anira::RtLatch* m_rt = nullptr;
+    /// The chunk's continuity (anira_processor_continuity, D32): its index in its stream and
+    /// whether a break comes ahead of it; 0 and false in a reset, which runs on no chunk.
+    uint32_t m_sequence = 0;
+    bool m_discontinuity = false;
 };
 
 /// The processor the session of a C-created handler runs every chunk on: per phase it fills an

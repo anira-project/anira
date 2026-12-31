@@ -44,7 +44,9 @@ The engine (``Engine``) has the members of ``anira::Engine`` that a Worker can r
 
 The object ``load`` returns (``Engine.Loaded``) is one loaded model of the engine in one Worker:
 
-- ``process(ctx)`` runs once per inference of the model: ``engineTensors(env, ctx)`` gives the
+- ``process(ctx)`` runs once per inference of the model (``engineContinuity(env, ctx)`` gives the
+  chunk's index in its stream and whether a break comes ahead of it, for an engine that keeps
+  state across calls): ``engineTensors(env, ctx)`` gives the
   call's input and output tensors: ``elements``; ``dtype``, the tensor's ``anira_dtype`` (its spec's:
   a model of any dtype anira names reaches the engine in that dtype); ``data``, a typed array of
   that dtype over the tensor's data (``Float32Array`` for float32, ``Int16Array`` for int16,
