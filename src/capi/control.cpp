@@ -4026,6 +4026,7 @@ anira::scheduler::JobForm job_form(const anira_model_config& model,
     form.m_stage_inputs = processor != nullptr && processor->before_inference != nullptr;
     form.m_deadline_ms = contract.m_deadline_ms;
     form.m_deadline_orders = snapshot.m_scheduling.m_policy == ANIRA_SCHEDULING_REALTIME;
+    form.m_on_late = contract.m_on_late;
     const bool anchored = derived.m_has_anchor && derived.m_anchor_is_input &&
                           derived.m_anchor_index < model.m_inputs.size() &&
                           model.m_inputs[derived.m_anchor_index].m_role == ANIRA_ROLE_BUFFER;

@@ -1280,6 +1280,10 @@ anira_status ANIRA_CALL anira_handler_ticket_error(const anira_handler* handler,
             static_cast<long long>(record.m_error_capacity.load(std::memory_order::relaxed));
         const auto needed =
             static_cast<long long>(record.m_error_needed.load(std::memory_order::relaxed));
+        const double boundary_ms = record.m_error_boundary_ms.load(std::memory_order::relaxed);
+        const double deadline_ms = record.m_deadline_ms.load(std::memory_order::relaxed);
+        const uint32_t windows_done = record.m_windows_done.load(std::memory_order::relaxed);
+        const uint32_t windows = record.m_window_count.load(std::memory_order::relaxed);
         // NOLINTBEGIN(cppcoreguidelines-pro-type-vararg) the message is composed on the call
         switch (error) {
             case JobError::None: status = ANIRA_OK; break;
@@ -1291,6 +1295,17 @@ anira_status ANIRA_CALL anira_handler_ticket_error(const anira_handler* handler,
                               message.size(),
                               "cancelled: the handler was prepared again or destroyed before "
                               "all the job's windows ran");
+                break;
+            case JobError::Deadline:
+                std::snprintf(message.data(),
+                              message.size(),
+                              "the job's deadline cannot be met: ANIRA_LATE_DROP cancelled it at a "
+                              "chunk boundary %.3f ms past its deadline (%.3f ms on anira_now_ms), "
+                              "after %u of its %u windows ran",
+                              boundary_ms - deadline_ms,
+                              deadline_ms,
+                              windows_done,
+                              windows);
                 break;
             case JobError::Phase:
                 std::snprintf(message.data(),
