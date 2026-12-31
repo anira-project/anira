@@ -57,11 +57,16 @@ struct ChunkRef {
     /// session's pool for it before it takes it (SessionElement::claim_job_chunk).
     static constexpr uint32_t k_job = 1U << 30;
     static constexpr uint32_t k_generation_mask = 0xffffU;
+    /// An Async job of several windows (a Streamed job the ViewChunker cuts, #346): the reference
+    /// stays at its ring's head until a pick claims the job's last window
+    /// (scheduler::JobTable::claim_windows), so each window is one pick; that pick pops it.
+    static constexpr uint32_t k_windows = 1U << 29;
 
     bool offer() const noexcept { return (m_offer & k_offer) != 0; }
     uint32_t sequence() const noexcept { return m_offer & k_sequence_mask; }
     bool job() const noexcept { return (m_offer & k_job) != 0; }
     uint32_t generation() const noexcept { return m_offer & k_generation_mask; }
+    bool windows() const noexcept { return (m_offer & k_windows) != 0; }
 };
 
 /**

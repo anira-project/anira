@@ -3229,9 +3229,11 @@ void Core::quiesce_session(const std::shared_ptr<SessionElement>& session) {
     while (actor.peek(head, ref)) {
         if (!actor.pop(head)) { continue; }
         if (ref.job()) {
-            // An Async job nobody started: it ends CANCELLED (the handler is prepared again or
-            // destroyed), its plan slot's count given back.
-            session->jobs().end_unstarted(ref.m_entry, ref.generation());
+            // An Async job whose windows no pick claimed, every one or the rest of them: they end
+            // skipped (the handler is prepared again or destroyed), and a job none of whose
+            // windows was taken ends CANCELLED here, its plan slot's count given back; one with a
+            // window taken ends behind it, on its inference thread (JobTable::end_unclaimed).
+            session->jobs().end_unclaimed(ref.m_entry, ref.generation());
             continue;
         }
         if (ref.offer()) { scheduler::RunList::note_offer_dropped(); }

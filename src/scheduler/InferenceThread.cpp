@@ -769,6 +769,8 @@ void InferenceThread::run_job(const Taken& taken, bool looping) noexcept {
         counted = session.jobs().run(session,
                                      taken.m_ticket_slot,
                                      taken.m_job_generation,
+                                     taken.m_window,
+                                     taken.m_windows,
                                      chunk,
                                      executor,
                                      stop);

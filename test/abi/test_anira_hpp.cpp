@@ -3768,9 +3768,11 @@ TEST(AbiCxx, TheHandlerIsMoveOnlyAndPreparesFromEveryContractForm) {
     EXPECT_EQ(latencies[1], 0U) << "the Static output has no latency";
     EXPECT_EQ(handler.get_plan(), 0U);
 
-    const Thrown async = thrown_by([&] { static_cast<void>(handler.prepare(anira::Async{})); });
+    // A window_max below the Streamed anchor's window leaves a job no window (#346).
+    const Thrown async =
+        thrown_by([&] { static_cast<void>(handler.prepare(anira::Async{.window_max = 1})); });
     EXPECT_TRUE(async.m_thrown);
-    EXPECT_EQ(async.m_status, ANIRA_ERROR_NOT_SUPPORTED) << async.m_what;
+    EXPECT_EQ(async.m_status, ANIRA_ERROR_CONFIG) << async.m_what;
 
     anira::Pipeline no_engine;
     no_engine.add_inference(anira_test::stereo_gain_with_custom(), {custom_row()});

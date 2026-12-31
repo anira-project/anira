@@ -172,18 +172,20 @@ void expect_unprepared(anira_handler* handler) {
 // The contract rules through prepare
 // ============================================================================================
 
-// An Async job of this pre-release is one inference over Buffer, Static and State tensors: a
-// model with a Streamed tensor is refused at prepare, naming the tensor (jobs cut into windows
-// come later in M3).
-TEST(AbiPrepare, AnAsyncContractOverAStreamedModelIsNotSupported) {
+// An Async contract over a model with a Streamed tensor cuts its jobs into windows (#346); a
+// window_max below the anchor's smallest window leaves no window of a job to run: refused at
+// prepare, naming the anchor.
+TEST(AbiPrepare, AnAsyncWindowMaxBelowAStreamedAnchorsWindowIsRefused) {
     const Context context;
     const ModelConfig model = gain_with_custom();
     const std::vector<anira_backend_id> candidates = custom_candidates();
     Handler handler(context, model, candidates);
     anira_error err = ANIRA_ERROR_INIT;
-    EXPECT_EQ(handler.prepare(ContractHandle(anira::Async{}), &err), ANIRA_ERROR_NOT_SUPPORTED);
-    expect_contains(err.message, "is Streamed; in this pre-release an Async job carries Buffer");
+    EXPECT_EQ(handler.prepare(ContractHandle(anira::Async{.window_max = 1}), &err),
+              ANIRA_ERROR_CONFIG);
+    expect_contains(err.message, "is below the smallest window of the anchor");
     expect_unprepared(handler.m_handler);
+    EXPECT_EQ(handler.prepare(ContractHandle(anira::Async{}), &err), ANIRA_OK) << err.message;
 }
 
 // The create-time defaults (MEASURED, UNTIL_STABLE) prepare: the warm-up pass measures the
@@ -1545,7 +1547,7 @@ TEST(AbiPrepare, AFailedPrepareLeavesTheHandlerUnprepared) {
     anira_handler* h = handler.m_handler;
     run_waited_block(h, 1);
 
-    EXPECT_EQ(handler.prepare(ContractHandle(anira::Async{})), ANIRA_ERROR_NOT_SUPPORTED);
+    EXPECT_EQ(handler.prepare(ContractHandle(anira::Async{.window_max = 1})), ANIRA_ERROR_CONFIG);
     expect_unprepared(h);
     EXPECT_EQ(anira_handler_plan_report(h), nullptr);
     EXPECT_EQ(anira::Core::get_num_sessions(), 0);

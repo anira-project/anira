@@ -4158,6 +4158,36 @@ headers:
         doc: "Fills out with the model end of an output slot: the tensor the engine wrote, in the spec's shape, memory owned by anira in the slot's host domain. Available in ANIRA_PHASE_AFTER_INFERENCE for a tensor of every role, State included (there a State output is not yet captured: what the processor leaves in it is what the next inference is fed), and in ANIRA_PHASE_POST_PROCESS for a Streamed and a Static output (a State output was captured ahead of post_process and has no host end). Asking in pre_process or before_inference, or for a State output in post_process, is the processor's bug. A chunk that completed without an inference (dropped, failed) reads as zeros. The descriptor is built by this call and is not kept across calls, as for anira_processor_input_tensor."
         return_doc: "ANIRA_OK; ANIRA_ERROR_INVALID_STATE, recorded, in a phase that does not expose the model's outputs (pre_process, before_inference, reset) and for a State output in post_process; ANIRA_ERROR_INVALID_ARGUMENT under the refusals of anira_processor_input_tensor, against num_outputs."
       - kind: function
+        name: anira_processor_input_view
+        returns: anira_status
+        params:
+          - {type: const anira_processor_ctx*, name: ctx, doc: "The context the phase callback received."}
+          - {type: uint32_t, name: slot, doc: "The tensor's position in the model config's input list, below num_inputs."}
+          - {type: anira_tensor*, name: out, doc: "The caller's record, filled with a borrowed descriptor of the job's memory (release NULL): the host's dtype, its planes or its memory with the byte offset moved to the view's first element, its strides written out, the Time extent the window reads; an all-zero record whenever the status is not ANIRA_OK."}
+          - {type: int64_t*, name: offset, doc: "Receives the index along the model end's Time axis that the view's first element answers (above 0 for a window that starts ahead of the job's first element); 0 for a view without a Time axis and whenever the status is not ANIRA_OK. NULL when the caller does not need it."}
+        thread: inference-thread
+        callback_safe: true
+        nonblocking: true
+        status: promised
+        since: "0.5"
+        doc: "Fills out with the view of an input slot under an Async contract: the host end a processor's pre_process reads, the part of the job's tensor the chunk's window reads, in ANIRA_PHASE_PRE_PROCESS. A Streamed input's view is the window's span of the slot's stream (its overlap ahead of its hop) clipped to the job: a window that starts ahead of the job's first element (the zero history of a job's first window) has a view shorter than its model end, at offset above 0, and a window past the job's end (a tail flush) a view of a Time extent 0. A Buffer input's view, in a model without a Streamed tensor (one inference per job), is the job's whole tensor at offset 0 (shorter than its model end where ANIRA_PAD_ZEROS padded the job). The model end (anira_processor_input_tensor) is zeros outside the part the view fills when pre_process starts; the processor writes that part, in the spec's dtype, converting from the view's (anira_handler_submit takes a tensor of another dtype than the spec's for a slot with a view when the processor fills pre_process; anira never converts), and anira_processor_default_pre_process copies a view of the spec's dtype. A filled pre_process owns every slot with a view: none is bound in place, every one staged (anira_ticket_info.input_copies). A Static input, a State input and a Buffer input beside a Streamed tensor have no view: anira materialises them into every window ahead of pre_process. The descriptor is built by this call over the job's memory and is the processor's to read until the callback returns, never to write."
+        return_doc: "ANIRA_OK; ANIRA_ERROR_INVALID_STATE, recorded in anira_handler_rt_error with one latched record naming the entry, the slot and the phase, for a slot without a view, in a phase other than pre_process and under a Hard contract (whose host ends are rings: anira_processor_input_ring); ANIRA_ERROR_INVALID_ARGUMENT under the refusals of anira_processor_input_tensor."
+      - kind: function
+        name: anira_processor_output_view
+        returns: anira_status
+        params:
+          - {type: const anira_processor_ctx*, name: ctx, doc: "The context the phase callback received."}
+          - {type: uint32_t, name: slot, doc: "The tensor's position in the model config's output list, below num_outputs."}
+          - {type: anira_tensor*, name: out, doc: "The caller's record, filled with a borrowed descriptor of the job's destination (release NULL), as anira_processor_input_view fills one; an all-zero record whenever the status is not ANIRA_OK."}
+          - {type: int64_t*, name: offset, doc: "Receives the index along the model end's Time axis whose element the view's first element receives (an output's overlap ahead of its hop); 0 for a view without a Time axis and whenever the status is not ANIRA_OK. NULL when the caller does not need it."}
+        thread: inference-thread
+        callback_safe: true
+        nonblocking: true
+        status: promised
+        since: "0.5"
+        doc: "Fills out with the view of an output slot under an Async contract: the host end a processor's post_process writes, the part of the job's destination the chunk's window writes, in ANIRA_PHASE_POST_PROCESS. A Streamed output's view is the newest hop of its model end at the window's stream position, from the job's head trim on (anira_job_options_set_head_trim) and inside the destination: a window whose hop lies ahead of the trim or past the destination has a view of a Time extent 0, and the job's empty tensor is the view of an output it discards. A Buffer output's view, in a model without a Streamed tensor, is the whole destination at offset 0 (the model end's Time extent above it where ANIRA_PAD_ZEROS padded the job: the outputs trimmed back). The processor fills the view from the model end (anira_processor_output_tensor), converting to the view's dtype where it is not the spec's, and anira_processor_default_post_process copies a view of the spec's dtype. A filled post_process owns every slot with a view: none is bound in place. A Static output, a State output and a Buffer output beside a Streamed tensor have no view: anira captures them from the job's last window behind post_process."
+        return_doc: "ANIRA_OK; ANIRA_ERROR_INVALID_STATE, recorded, for a slot without a view, in a phase other than post_process and under a Hard contract (anira_processor_output_ring); ANIRA_ERROR_INVALID_ARGUMENT under the refusals of anira_processor_input_tensor, against num_outputs."
+      - kind: function
         name: anira_processor_engine
         returns: anira_status
         params:

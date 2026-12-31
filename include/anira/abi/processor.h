@@ -555,6 +555,88 @@ ANIRA_API anira_status ANIRA_CALL anira_processor_output_tensor(const anira_proc
                                                                 anira_tensor* out) ANIRA_NOEXCEPT ANIRA_NONBLOCKING;
 
 /**
+ * @brief Fills out with the view of an input slot under an Async contract: the host end a
+ * processor's pre_process reads, the part of the job's tensor the chunk's window reads,
+ * in ANIRA_PHASE_PRE_PROCESS. A Streamed input's view is the window's span of the slot's
+ * stream (its overlap ahead of its hop) clipped to the job: a window that starts ahead
+ * of the job's first element (the zero history of a job's first window) has a view
+ * shorter than its model end, at offset above 0, and a window past the job's end (a tail
+ * flush) a view of a Time extent 0. A Buffer input's view, in a model without a Streamed
+ * tensor (one inference per job), is the job's whole tensor at offset 0 (shorter than
+ * its model end where ANIRA_PAD_ZEROS padded the job). The model end
+ * (anira_processor_input_tensor) is zeros outside the part the view fills when
+ * pre_process starts; the processor writes that part, in the spec's dtype, converting
+ * from the view's (anira_handler_submit takes a tensor of another dtype than the spec's
+ * for a slot with a view when the processor fills pre_process; anira never converts),
+ * and anira_processor_default_pre_process copies a view of the spec's dtype. A filled
+ * pre_process owns every slot with a view: none is bound in place, every one staged
+ * (anira_ticket_info.input_copies). A Static input, a State input and a Buffer input
+ * beside a Streamed tensor have no view: anira materialises them into every window ahead
+ * of pre_process. The descriptor is built by this call over the job's memory and is the
+ * processor's to read until the callback returns, never to write.
+ * @param ctx The context the phase callback received.
+ * @param slot The tensor's position in the model config's input list, below num_inputs.
+ * @param out The caller's record, filled with a borrowed descriptor of the job's memory
+ *        (release NULL): the host's dtype, its planes or its memory with the byte offset
+ *        moved to the view's first element, its strides written out, the Time extent the
+ *        window reads; an all-zero record whenever the status is not ANIRA_OK.
+ * @param offset Receives the index along the model end's Time axis that the view's first
+ *        element answers (above 0 for a window that starts ahead of the job's first
+ *        element); 0 for a view without a Time axis and whenever the status is not
+ *        ANIRA_OK. NULL when the caller does not need it.
+ * @return ANIRA_OK; ANIRA_ERROR_INVALID_STATE, recorded in anira_handler_rt_error with one
+ *         latched record naming the entry, the slot and the phase, for a slot without a view,
+ *         in a phase other than pre_process and under a Hard contract (whose host ends are
+ *         rings: anira_processor_input_ring); ANIRA_ERROR_INVALID_ARGUMENT under the refusals
+ *         of anira_processor_input_tensor.
+ * @par Thread contract
+ * [inference-thread] [callback-safe] ANIRA_NONBLOCKING
+ * @since ABI 0.5
+ */
+ANIRA_API anira_status ANIRA_CALL anira_processor_input_view(const anira_processor_ctx* ctx,
+                                                             uint32_t slot,
+                                                             anira_tensor* out,
+                                                             int64_t* offset) ANIRA_NOEXCEPT ANIRA_NONBLOCKING;
+
+/**
+ * @brief Fills out with the view of an output slot under an Async contract: the host end a
+ * processor's post_process writes, the part of the job's destination the chunk's window
+ * writes, in ANIRA_PHASE_POST_PROCESS. A Streamed output's view is the newest hop of its
+ * model end at the window's stream position, from the job's head trim on
+ * (anira_job_options_set_head_trim) and inside the destination: a window whose hop lies
+ * ahead of the trim or past the destination has a view of a Time extent 0, and the job's
+ * empty tensor is the view of an output it discards. A Buffer output's view, in a model
+ * without a Streamed tensor, is the whole destination at offset 0 (the model end's Time
+ * extent above it where ANIRA_PAD_ZEROS padded the job: the outputs trimmed back). The
+ * processor fills the view from the model end (anira_processor_output_tensor),
+ * converting to the view's dtype where it is not the spec's, and
+ * anira_processor_default_post_process copies a view of the spec's dtype. A filled
+ * post_process owns every slot with a view: none is bound in place. A Static output, a
+ * State output and a Buffer output beside a Streamed tensor have no view: anira captures
+ * them from the job's last window behind post_process.
+ * @param ctx The context the phase callback received.
+ * @param slot The tensor's position in the model config's output list, below num_outputs.
+ * @param out The caller's record, filled with a borrowed descriptor of the job's destination
+ *        (release NULL), as anira_processor_input_view fills one; an all-zero record
+ *        whenever the status is not ANIRA_OK.
+ * @param offset Receives the index along the model end's Time axis whose element the view's
+ *        first element receives (an output's overlap ahead of its hop); 0 for a view
+ *        without a Time axis and whenever the status is not ANIRA_OK. NULL when the
+ *        caller does not need it.
+ * @return ANIRA_OK; ANIRA_ERROR_INVALID_STATE, recorded, for a slot without a view, in a phase
+ *         other than post_process and under a Hard contract (anira_processor_output_ring);
+ *         ANIRA_ERROR_INVALID_ARGUMENT under the refusals of anira_processor_input_tensor,
+ *         against num_outputs.
+ * @par Thread contract
+ * [inference-thread] [callback-safe] ANIRA_NONBLOCKING
+ * @since ABI 0.5
+ */
+ANIRA_API anira_status ANIRA_CALL anira_processor_output_view(const anira_processor_ctx* ctx,
+                                                              uint32_t slot,
+                                                              anira_tensor* out,
+                                                              int64_t* offset) ANIRA_NOEXCEPT ANIRA_NONBLOCKING;
+
+/**
  * @brief Fills the pair of the engine of the plan the chunk was submitted under (anira_engine's
  * pair rule): the value anira_processor_ctx.engine carries, and the id
  * anira_plan_info.engine_id carries for that plan, the reverse-URI id of a custom engine

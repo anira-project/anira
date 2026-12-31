@@ -172,6 +172,11 @@ struct Taken {
     bool m_job = false;
     uint32_t m_ticket_slot = 0;
     uint32_t m_job_generation = 0;
+    /// The job's windows the pick claimed (JobTable::claim_windows): the first and how many.
+    /// One window, the job's first, for a job of one window; more than one only where the pick
+    /// cut a cancelled or failed job (its windows from m_window on end without an inference).
+    uint32_t m_window = 0;
+    uint32_t m_windows = 1;
     /// The model whose instance the pick claimed (null: none claimed) and the instance.
     engine::Loaded* m_model = nullptr;
     uint32_t m_instance = 0;

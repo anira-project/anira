@@ -115,6 +115,12 @@ struct ProcessorFrame {
     /// The other side stays NULL, and its tensor accessor answers ANIRA_ERROR_INVALID_STATE.
     const std::vector<anira_tensor>* m_input_tensors = nullptr;
     const std::vector<anira_tensor>* m_output_tensors = nullptr;
+    /// An Async job's views of the window on the side the phase moves (scheduler::JobView, one per
+    /// slot, the chunk's): the inputs' in pre_process, the outputs' in post_process (#346). NULL
+    /// in every other phase and under a Hard contract, whose host ends are rings: a frame with
+    /// views has no ring to hand out, and the default bodies move the views instead.
+    const std::vector<anira::scheduler::JobView>* m_input_views = nullptr;
+    const std::vector<anira::scheduler::JobView>* m_output_views = nullptr;
     /// The latch a refused accessor records into (the session's); NULL records nothing.
     anira::RtLatch* m_rt = nullptr;
 };
@@ -209,10 +215,16 @@ public:
     anira_status pre_process(Chunk& chunk) noexcept;
     /// The processor's reset boundary of an Async job, on the inference thread that runs it,
     /// for a session whose jobs run one at a time (every job is a stream of its own: the
-    /// processor's reset runs ahead of the job's inference, when filled). An Async job runs no
-    /// pre_process in this pre-release: anira binds or stages its tensors itself
-    /// (scheduler::JobTable).
+    /// processor's reset runs ahead of the job's first window, when filled; the windows of one job
+    /// share its stamp).
     void begin_job(const Chunk& chunk) noexcept ANIRA_NONBLOCKING { reset_if_new_stream(chunk); }
+    /// The two host-end phases of an Async job's window (#346), on the inference thread that runs
+    /// it, over a frame that names the window's views (Chunk::m_input_views, m_output_views):
+    /// the processor's filled slot, or the default body, which moves each staged view into its
+    /// model end (pre_process) or each staged model end into its view (post_process). The status
+    /// of the phase, a failure recorded as for a Hard chunk's.
+    anira_status pre_process_job(Chunk& chunk) noexcept;
+    anira_status post_process_job(Chunk& chunk) noexcept;
     anira_status before_inference(Chunk& chunk) noexcept;
     anira_status after_inference(Chunk& chunk) noexcept;
     anira_status post_process(Chunk& chunk) noexcept;
