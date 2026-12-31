@@ -66,8 +66,9 @@ A job's tensors are host memory in the module's heap, in the spec's dtype (nothi
 * ``handler.allocateInput(slot)`` and ``handler.allocateOutput(slot)`` hand out the handler's own
   tensors, which always conform; ``handler.freeTensor(tensor)`` gives one back. They go with the
   handler's session: the next prepare that releases it (one refused before it touched the session
-  keeps them) and the destroy free them, and their ``data()`` throws from then on. Only the handler that made one may submit it; another handler's ``submit`` refuses it
-  with ``ANIRA_ERROR_INVALID_ARGUMENT``.
+  keeps them) and the destroy free them, and their ``data()`` throws from then on. Only the handler
+  that made one may submit it; another handler's ``submit`` refuses it with
+  ``ANIRA_ERROR_INVALID_ARGUMENT``.
 
 A job **borrows** its tensors until its ``done`` settles: a ``destroy()`` (or a ``freeTensor``)
 meanwhile is deferred until then, so the page may let go of a tensor right after the submit.
@@ -86,8 +87,9 @@ The :js:class:`Ticket` answers as ``anira::Ticket`` does:
 ``outputExtent(slot)``, ``outputReady(slot)``, ``inputReleased(slot)``
    What an output holds, whether it is written, whether anira reads an input no more.
 ``cancel()``
-   The job ends ``CANCELLED`` at its next chunk boundary (a running inference finishes); a
-   queued job runs none.
+   The job ends ``CANCELLED`` at its next chunk boundary: a running inference finishes, a queued
+   job runs none, and a job whose every inference has completed by then ends ``DONE`` all the
+   same (a Buffer job that has started runs its one inference).
 ``done``
    A Promise of the final status.
 ``userData``
@@ -152,18 +154,19 @@ and submit again:
           void done.then(() => inFlight.delete(done))
           break
         } catch (error) {
-          if (!(error instanceof AniraError) || error.status !== anira_status.ANIRA_ERROR_CAPACITY) {
-            throw error
-          }
+          const full =
+            error instanceof AniraError && error.status === anira_status.ANIRA_ERROR_CAPACITY
+          if (!full) throw error
           await Promise.race(inFlight)                    // one ends: the pump closed its ticket
         }
       }
     }
     await Promise.all(inFlight)
 
-``ticket.cancel()`` stops a pending job at its next chunk boundary (a running inference finishes;
-a queued job runs none), and its ``done`` resolves ``CANCELLED``; a job that has ended already is
-left as it ended.
+``ticket.cancel()`` stops a pending job at its next chunk boundary, and its ``done`` resolves
+``CANCELLED``: a running inference finishes, a queued job runs none, and a job whose every
+inference has completed by then (a Buffer job that has started) ends ``DONE`` all the same; a job
+that has ended already is left as it ended.
 
 A Frame Per Animation Frame
 ---------------------------
@@ -223,11 +226,11 @@ Threads
 A job runs on the context's inference Workers. An Async contract without a deadline resolves to
 ``NORMAL`` work, with one to ``REALTIME`` 50. On the web the normal threads default to
 ``'shared'``: the Workers that run REALTIME work run the NORMAL jobs too, a Hard stream's chunks
-first. Where the Hard handlers' parallel inferences cover every Worker (a Hard handler at its
-default instance count does), the scheduler warns that the Async work takes one anyway, and a live
-stream could miss while a job runs. A ``normalThreads`` count
-in the context's options gives NORMAL work Workers of its own; they start with the context, and
-:js:meth:`Context.ready` waits for them too.
+first. Where the Hard handlers' parallel inferences cover every Worker (a stateless model's Hard
+handler on the pool, whose default instance count is the Workers' count, does), the scheduler warns
+that the Async work takes one anyway, and a live stream could miss while a job runs. A
+``normalThreads`` count in the context's options gives NORMAL work Workers of its own; they start
+with the context, and :js:meth:`Context.ready` waits for them too.
 
 Where the Web Differs
 ---------------------

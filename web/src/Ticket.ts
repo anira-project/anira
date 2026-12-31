@@ -223,7 +223,8 @@ export class Ticket {
 
   /**
    * `anira_handler_ticket_cancel`: the job ends `ANIRA_TICKET_CANCELLED` at its next chunk
-   * boundary; a running inference finishes; an ended job is untouched. Returns the entry's
+   * boundary; a running inference finishes, and a job whose every inference has completed by
+   * then ends `ANIRA_TICKET_DONE` all the same; an ended job is untouched. Returns the entry's
    * status, as `anira::Ticket::cancel` does, never thrown: `ANIRA_OK` (also for an ended job),
    * `ANIRA_ERROR_TICKET_STALE` for a closed ticket and one whose table went.
    */
