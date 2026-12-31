@@ -991,10 +991,11 @@ private:
     JobStream* m_stream;
 };
 
-// What a continued job of a Streamed input anchor needs beside a NEW one's checks (D5, D30): a
-// stream (a bounded window: the rings), an edge cost other than ANIRA_EDGE_ZERO_COPY (its inputs
-// are copied), an extent on every Streamed input's ratio grid (each one's own extent whole) and
-// its Streamed inputs in their specs' dtypes (the rings'). `why` names what fails.
+// What a continued job of a Streamed input anchor needs beside a NEW one's checks (D5, D30): an
+// edge cost other than ANIRA_EDGE_ZERO_COPY (its inputs are copied), a stream (a bounded window:
+// the rings), an extent the rings take, on every Streamed input's ratio grid (each one's own
+// extent whole), and its Streamed inputs in their specs' dtypes (the rings'). `why` names what
+// fails.
 anira_status continued_status(const JobForm& form,
                               const JobStream* stream,
                               const anira_tensor* inputs,

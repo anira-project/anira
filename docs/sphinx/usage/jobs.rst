@@ -311,7 +311,8 @@ up to 768 elements. A host whose blocks are longer declares the longest, in anch
 (``anira::Async::host_block_max``; C ``anira_contract_async_set_host_block_max``;
 ``"host_block_max"`` in a contract file's ``"async"``), and the ring holds it beside the hops.
 Prepare refuses one where the handler has no ring (no Streamed input anchor, an unbounded
-effective window) and one at which the ring passes the address space.
+effective window, the edge cost ``ANIRA_EDGE_ZERO_COPY``, under which no continued job runs) and
+one at which the ring passes the address space.
 
 .. code-block:: cpp
 

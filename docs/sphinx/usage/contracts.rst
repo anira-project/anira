@@ -824,7 +824,8 @@ outlive the session (:ref:`usage-jobs`).
   ``std::nullopt``, the default, declares none (the C value 0, a key left out in a file): a
   continued job then holds up to ``2 * parallel + 1`` hops. The C setter refuses a negative value
   and one above 2^53 - 1 (``ANIRA_ERROR_INVALID_ARGUMENT``); C++ and TypeScript refuse a value not
-  above 0 as well (none has one spelling there), and a file refuses 0 (``ANIRA_ERROR_JSON``).
+  above 0 as well (none has one spelling there), and a file refuses 0 too (none is the key
+  left out there), each with ``ANIRA_ERROR_JSON``.
   Prepare refuses one where the handler has no ring to size (no Streamed input anchor, an
   unbounded effective window, the edge cost ``ANIRA_EDGE_ZERO_COPY``) and one at which the ring
   passes the address space (``ANIRA_ERROR_CONFIG``).

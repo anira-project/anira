@@ -3164,18 +3164,27 @@ TEST(AbiJobStream, AHostBlockMaximumLetsLongerBlocksFeedTheStream) {
     const Rig rig(context, filter_model(260, 4), block_contract(1024));
     ASSERT_EQ(rig.m_status, ANIRA_OK) << rig.m_handler.m_err.message;
     {
-        // Up to 3 hops and the block maximum: 768 + 1024 = 1792 elements, one more refused.
+        // Up to 3 hops and the block maximum: 768 + 1024 = 1792 elements, one more refused (a
+        // stream of its own that flushes, so the next stream starts afresh).
         Aligned<float> longest(1793);
         Aligned<float> sink(1793 + 256);
-        const Continued along;
+        const Continued flushed(true);
         anira_status status = ANIRA_OK;
         EXPECT_EQ(submit(rig.get(),
                          host(longest.data(), {1, 1793}),
                          host(sink.data(), {1, 1793 + 256}),
-                         along.m_options,
+                         flushed.m_options,
                          &status),
                   ANIRA_TICKET_INVALID);
         EXPECT_EQ(status, ANIRA_ERROR_CONFIG) << "past 3 hops and the declared block";
+        const anira_ticket fits = submit(rig.get(),
+                                         host(longest.data(), {1, 1792}),
+                                         host(sink.data(), {1, 1792 + 256}),
+                                         flushed.m_options,
+                                         &status);
+        EXPECT_EQ(status, ANIRA_OK) << "3 hops and the declared block";
+        EXPECT_EQ(wait_ended(rig.get(), fits), ANIRA_TICKET_DONE);
+        anira_handler_ticket_close(rig.get(), fits);
     }
     const Channels oracle = run_new(rig.get(), x, false, 0);
     const ContinuedRun run =
@@ -3187,7 +3196,8 @@ TEST(AbiJobStream, AHostBlockMaximumLetsLongerBlocksFeedTheStream) {
 }
 
 // The host's block maximum sizes the stream's ring: prepare refuses one where the handler has
-// none (an unbounded effective window, a generator's output anchor) and one at which the ring
+// none (an unbounded effective window, a generator's output anchor, a model without a Streamed
+// tensor, the edge cost ANIRA_EDGE_ZERO_COPY) and one at which the ring
 // passes the address space, ANIRA_ERROR_CONFIG naming host_block_max.
 TEST(AbiJobStream, PrepareRefusesAHostBlockMaximumWithoutARingToSize) {
     const Context context;
