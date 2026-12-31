@@ -343,6 +343,41 @@ TEST(AbiCxxJobs, ARefusedPrepareAndAVisitLetGoOfTheJobsOnce) {
     EXPECT_EQ(releases.load(), 4);
 }
 
+// The handler's records tell jobs apart by a serial of their submit, not by the ticket value alone,
+// which repeats once a slot's 16-bit generation wraps: a close that carries another record's
+// serial (an old Ticket whose value a later job's ticket repeats) is stale without a C close, and
+// the later job stays open. White-box, on the keeper itself (detail::JobKeeper), which stands in
+// for a wrap 65535 jobs long.
+TEST(AbiCxxJobs, ARecordIsMatchedByItsSubmitsSerialNotTheTicketValueAlone) {
+    anira::Context context = realtime_context();
+    JobRig rig(context);
+    anira::detail::JobKeeper keeper;
+    keeper.attach(rig.m_handler.native());
+    Row in;
+    Row out;
+    const std::array<anira::Tensor, 1> inputs{in.tensor()};
+    const std::array<anira::Tensor, 1> outputs{out.tensor()};
+    anira_ticket ticket = ANIRA_TICKET_INVALID;
+    uint64_t first = 0;
+    ASSERT_EQ(keeper.submit(inputs, outputs, nullptr, -1.0, nullptr, ticket, first), ANIRA_OK);
+    ASSERT_EQ(anira_handler_ticket_wait(rig.m_handler.native(), ticket, ANIRA_WAIT_FOREVER),
+              ANIRA_TICKET_DONE);
+    uint64_t second = 0;
+    anira_ticket later = ANIRA_TICKET_INVALID;
+    ASSERT_EQ(keeper.submit(inputs, outputs, nullptr, -1.0, nullptr, later, second), ANIRA_OK);
+    EXPECT_NE(second, first);
+    ASSERT_EQ(anira_handler_ticket_wait(rig.m_handler.native(), later, ANIRA_WAIT_FOREVER),
+              ANIRA_TICKET_DONE);
+    EXPECT_EQ(keeper.close(later, first), ANIRA_ERROR_TICKET_STALE)
+        << "the later job's value, the first job's serial: no close";
+    EXPECT_EQ(rig.m_handler.job_counts().open, 2U) << "both jobs open still";
+    EXPECT_EQ(keeper.close(later, second), ANIRA_OK);
+    EXPECT_EQ(keeper.close(ticket, first), ANIRA_OK);
+    EXPECT_EQ(keeper.close(ticket, first), ANIRA_ERROR_TICKET_STALE) << "the record is gone";
+    EXPECT_EQ(rig.m_handler.job_counts().open, 0U);
+    keeper.forget_all();
+}
+
 // One Ticket reused for job after job at max_tickets 1: submit closes the job its `out` named
 // before it claims a ticket, so every submit finds the slot free.
 TEST(AbiCxxJobs, OneTicketReusedSubmitsJobAfterJobAtOneTicket) {

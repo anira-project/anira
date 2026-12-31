@@ -146,8 +146,8 @@ submit on: the handler calls the release once, behind the job's end and the clos
 so such a tensor goes into one submit, and the host calls its release on none of them
 (:ref:`usage-tensors`). A tensor without one is borrowed, as every host tensor of a Hard call is.
 A Ticket of a dropped table, or of a destroyed handler, answers ``ANIRA_ERROR_TICKET_STALE`` and
-holds nothing; a Ticket that ``submit`` handed out closes its job once, so an old Ticket never
-closes a later job that took its slot.
+holds nothing; a Ticket that ``submit`` handed out closes its job once (the handler's record of it
+carries a serial of the submit), so an old Ticket never closes a later job that took its slot.
 
 **Prepare and destroy.** A prepare of the handler, and its destroy, end every job outstanding: a
 queued one ``ANIRA_TICKET_CANCELLED`` (``ANIRA_ERROR_INVALID_STATE``) **without a wake**, a
@@ -291,12 +291,13 @@ Threads
 
 ``submit``, ``for_each_ended``, ``allocate_*``, ``free_tensor``, ``prepare`` and the destructor are
 main-thread calls (they may allocate and lock), and so are a ``Ticket``'s ``close()``, its
-destructor and its move assignment, which take the handler's lock of its job records, and
-``wait_ended``, which closes the detached jobs that ended before it waits. ``Ticket``'s ``status``,
+destructor and its move assignment, which take the handler's lock of its job records.
+``wait_ended`` and ``ticket.wait()`` block on any thread; ``wait_ended`` first closes the detached
+jobs that ended, under the same lock. ``Ticket``'s ``status``,
 ``info``, ``error``, ``user_data``, ``input_released``, ``output_ready``, ``output_extent`` and
 ``cancel``, and the handler's ``ended``, are nonblocking, thread-safe and callback-safe: a
 real-time thread may call them, and so may an ``on_end`` wake; ``job_counts`` is nonblocking and
-thread-safe. ``ticket.wait()`` blocks. One Ticket object is one thread's at a time while one of
+thread-safe. One Ticket object is one thread's at a time while one of
 them closes or moves it, and no call runs beside a prepare or the destroy of the handler. A
 real-time thread that submits calls ``anira_handler_submit`` itself, which is nonblocking; the C++
 ``submit`` keeps a record per job for the releases and the detaching, under a lock.

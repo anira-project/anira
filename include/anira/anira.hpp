@@ -4545,13 +4545,15 @@ public:
 
     /// anira_handler_submit, and the job's record behind it: the place reserved and the tensors
     /// with a release copied before the C call, so that nothing can fail behind a submit that
-    /// took the job.
+    /// took the job. `serial` receives the record's serial, which no other record of the keeper
+    /// ever has (a ticket value repeats once its slot's 16-bit generation wraps).
     anira_status submit(std::span<const Tensor> inputs,
                         std::span<const Tensor> outputs,
                         const anira_job_options* options,
                         double deadline_ms,
                         void* job_user_data,
-                        anira_ticket& out) {
+                        anira_ticket& out,
+                        uint64_t& serial) {
         std::vector<Tensor> owned;
         for (const std::span<const Tensor> side : {inputs, outputs}) {
             for (const Tensor& tensor : side) {
@@ -4570,7 +4572,11 @@ public:
                                                          job_user_data,
                                                          &out);
         if (status == ANIRA_OK) {
-            m_jobs.push_back(Job{.m_ticket = out, .m_owned = std::move(owned), .m_detached = false});
+            serial = ++m_last_serial;
+            m_jobs.push_back(Job{.m_ticket = out,
+                                 .m_serial = serial,
+                                 .m_owned = std::move(owned),
+                                 .m_detached = false});
         }
         return status;
     }
@@ -4582,19 +4588,21 @@ public:
      * borrows host memory, which is detached (closed by reap() once it ended);
      * ANIRA_ERROR_TICKET_STALE for a ticket that names no open job any more (a prepare or a
      * destroy ended it, or another Ticket closed it), whose releases were called then; the C
-     * close's refusals otherwise. A `recorded` ticket (one submit handed out) whose record is gone
-     * is stale without a C close: its value may name another job once the slot's 16-bit
-     * generation wrapped. The releases are called behind the keeper's lock: a release may block,
-     * or close a Ticket of this handler itself.
+     * close's refusals otherwise. A ticket of a record (`serial` not 0: submit's) whose record is
+     * gone, or is another job's, is stale without a C close: its value may name another job once
+     * the slot's 16-bit generation wrapped, and the serial tells the jobs apart. The releases are
+     * called behind the keeper's lock: a release may block, or close a Ticket of this handler
+     * itself.
      */
-    anira_status close(anira_ticket ticket, bool recorded) noexcept {
+    anira_status close(anira_ticket ticket, uint64_t serial) noexcept {
         std::vector<Tensor> releasing;
         anira_status status = ANIRA_ERROR_TICKET_STALE;
         {
             const std::scoped_lock lock(m_mutex);
             anira_handler* const native = handler();
             const auto job = find(ticket);
-            if (native == nullptr || (recorded && job == m_jobs.end())) {
+            const bool ours = job != m_jobs.end() && job->m_serial == serial;
+            if (native == nullptr || (serial != 0 && !ours) || (serial == 0 && job != m_jobs.end())) {
                 return ANIRA_ERROR_TICKET_STALE;
             }
             status = gone_is_stale(anira_handler_ticket_close(native, ticket));
@@ -4612,17 +4620,17 @@ public:
         return status;
     }
 
-    /// What the keeper holds of `ticket`'s job: whether it has a record (a submit's), and whether
-    /// its Ticket detached it.
+    /// What the keeper holds of `ticket`'s job: its record's serial (0: none, a job submitted
+    /// through the C entry), and whether its Ticket detached it.
     struct Held {
-        bool m_recorded = false;
+        uint64_t m_serial = 0;
         bool m_detached = false;
     };
     Held held(anira_ticket ticket) noexcept {
         const std::scoped_lock lock(m_mutex);
         const auto job = find(ticket);
         return job == m_jobs.end() ? Held{}
-                                   : Held{.m_recorded = true, .m_detached = job->m_detached};
+                                   : Held{.m_serial = job->m_serial, .m_detached = job->m_detached};
     }
 
     /// Closes every detached ticket whose job has ended, its releases called (behind the lock,
@@ -4696,6 +4704,7 @@ public:
 private:
     struct Job {
         anira_ticket m_ticket = ANIRA_TICKET_INVALID;
+        uint64_t m_serial = 0;  ///< the submit's, from 1; no two records share one
         std::vector<Tensor> m_owned;  ///< the job's tensors that carry a release
         bool m_detached = false;      ///< its Ticket closed it while it was pending
     };
@@ -4725,6 +4734,7 @@ private:
     std::atomic<anira_handler*> m_handler{nullptr};
     std::mutex m_mutex;
     std::vector<Job> m_jobs;
+    uint64_t m_last_serial = 0;
 };
 
 }  // namespace detail
@@ -4747,10 +4757,13 @@ private:
  * ANIRA_TICKET_CANCELLED without a wake, and drops the table: every Ticket of it answers stale
  * from then on (its accessors and close() ANIRA_ERROR_TICKET_STALE, status() and wait()
  * ANIRA_TICKET_FAILED) and holds nothing (the handler called the releases). A Ticket may outlive
- * its InferenceHandler. A Ticket that submit handed out closes its job once: once a visit of
- * InferenceHandler::for_each_ended, a prepare or the destroy closed or dropped it, its close is
- * stale without a C call, so a ticket value reused after the slot's generation wrapped is never
- * closed by an old Ticket.
+ * its InferenceHandler. A Ticket of a job submit took closes that job once: the handler's record of
+ * it carries a serial of the submit, which the Ticket holds too, and once a visit of
+ * InferenceHandler::for_each_ended, a prepare or the destroy closed or dropped the record, the
+ * Ticket's close is stale without a C call; so a ticket value reused after the slot's 16-bit
+ * generation wrapped is never closed by an old Ticket. (A visit's Ticket of a job submitted
+ * through the C entry has the C ticket's aliasing: kept across 65535 reuses of its slot, its
+ * value names the slot's job again.)
  *
  * The accessors, cancel() and status() are the [thread-safe] [callback-safe] C entries:
  * noexcept and nonblocking, each returning the C status and filling an out-parameter. wait() is
@@ -4769,14 +4782,14 @@ public:
     Ticket(Ticket&& other) noexcept
         : m_jobs(std::move(other.m_jobs))
         , m_ticket(std::exchange(other.m_ticket, ANIRA_TICKET_INVALID))
-        , m_recorded(std::exchange(other.m_recorded, false)) {}
+        , m_serial(std::exchange(other.m_serial, 0)) {}
     /// Closes the job this Ticket named, then takes the other's.
     Ticket& operator=(Ticket&& other) noexcept {
         if (this != &other) {
             static_cast<void>(close());
             m_jobs = std::move(other.m_jobs);
             m_ticket = std::exchange(other.m_ticket, ANIRA_TICKET_INVALID);
-            m_recorded = std::exchange(other.m_recorded, false);
+            m_serial = std::exchange(other.m_serial, 0);
         }
         return *this;
     }
@@ -4869,18 +4882,19 @@ public:
             m_ticket = ANIRA_TICKET_INVALID;
             return ANIRA_ERROR_TICKET_STALE;
         }
-        const anira_status status = m_jobs->close(m_ticket, m_recorded);
+        const anira_status status = m_jobs->close(m_ticket, m_serial);
         m_jobs.reset();
         m_ticket = ANIRA_TICKET_INVALID;
-        m_recorded = false;
+        m_serial = 0;
         return status;
     }
 
 private:
     friend class InferenceHandler;
-    /// `recorded`: the keeper holds a record of the job (submit's), which the close checks.
-    Ticket(std::shared_ptr<detail::JobKeeper> jobs, anira_ticket ticket, bool recorded) noexcept
-        : m_jobs(std::move(jobs)), m_ticket(ticket), m_recorded(recorded) {}
+    /// `serial`: the serial of the keeper's record of the job (submit's), which the close
+    /// checks; 0 for a job submitted through the C entry, which has none.
+    Ticket(std::shared_ptr<detail::JobKeeper> jobs, anira_ticket ticket, uint64_t serial) noexcept
+        : m_jobs(std::move(jobs)), m_ticket(ticket), m_serial(serial) {}
 
     anira_handler* handler() const noexcept ANIRA_NONBLOCKING {
         return m_jobs != nullptr ? m_jobs->handler() : nullptr;
@@ -4888,7 +4902,7 @@ private:
 
     std::shared_ptr<detail::JobKeeper> m_jobs;
     anira_ticket m_ticket = ANIRA_TICKET_INVALID;
-    bool m_recorded = false;
+    uint64_t m_serial = 0;
 };
 
 /**
@@ -4946,7 +4960,8 @@ private:
  * (BLOCKING, the native default), or polling with the backoff (SPIN_BACKOFF, WebAssembly's).
  *
  * Every member is [main-thread] except: ended and job_counts, which are [thread-safe] and
- * nonblocking (ended [callback-safe] too); wait_ended ([any-thread, blocking]); the Hard entries,
+ * nonblocking (ended [callback-safe] too); wait_ended ([any-thread, blocking]; it closes the
+ * detached jobs that ended first, under the lock of the job records); the Hard entries,
  * the Static pair, reset and get_available_samples, which are the driver thread's
  * ([driver-thread], nonblocking); rt_error,
  * set_plan, set_variant, set_backend, get_plan, get_driver_ratio, get_execution, get_scheduling,
@@ -4997,7 +5012,8 @@ public:
     /// and the releases of their jobs' tensors are called behind the prepare, a refused one's too
     /// (a prepare refused before it touched the session, as one called from inside a callback,
     /// keeps every job and every record).
-    /// @throws Error with the status and the reason; the handler is unprepared after a refusal.
+    /// @throws Error with the status and the reason; the handler is unprepared after a refusal,
+    /// but for one refused before it touched the session, which leaves the handler as it was.
     PlanReport prepare(const ContractHandle& contract) {
         anira_error err{};
         const anira_status status = anira_handler_prepare(m_handler, contract.native(), &err);
@@ -5324,7 +5340,8 @@ public:
      * one: the handler calls it once, behind the job's end and the close of its ticket, so such
      * a tensor goes into one submit and the caller calls its release on none of them; a borrowed
      * tensor's memory stays valid until the job has ended. The job `out` named before is closed
-     * first, as by its move assignment (it takes no ticket the new job could have); `out` names
+     * first, as by its move assignment (an ended one's slot is free for the new job; a pending one
+     * is detached and keeps its slot until it ends); `out` names
      * the new job, or no job on a refusal, and on a refusal every tensor stays the caller's.
      * Closes the detached tickets whose jobs ended first. Not real-time: it takes the handler's
      * lock of its job records and may allocate (a host's audio thread submits through the C
@@ -5342,13 +5359,15 @@ public:
         if (m_jobs == nullptr) { return ANIRA_ERROR_INVALID_ARGUMENT; }
         m_jobs->reap();
         anira_ticket ticket = ANIRA_TICKET_INVALID;
+        uint64_t serial = 0;
         const anira_status status = m_jobs->submit(inputs,
                                                    outputs,
                                                    options != nullptr ? options->native() : nullptr,
                                                    deadline_ms,
                                                    job_user_data,
-                                                   ticket);
-        if (status == ANIRA_OK) { out = Ticket(m_jobs, ticket, true); }
+                                                   ticket,
+                                                   serial);
+        if (status == ANIRA_OK) { out = Ticket(m_jobs, ticket, serial); }
         return status;
     }
 
@@ -5395,7 +5414,7 @@ public:
         for (const anira_ticket ticket : tickets) {
             const detail::JobKeeper::Held held = m_jobs->held(ticket);
             if (held.m_detached) { continue; }
-            Ticket visit(m_jobs, ticket, held.m_recorded);
+            Ticket visit(m_jobs, ticket, held.m_serial);
             std::invoke(fn, visit);
             ++visited;
         }
