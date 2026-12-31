@@ -1401,7 +1401,7 @@ TEST(AbiJobs, ADestroyEndsTheQueuedJobsAndWaitsForTheRunningOne) {
     std::atomic<bool> opened_before_destroyed{false};
     {
         // Declared ahead of the handler, so it joins after the handler's destroy returned.
-        std::jthread opener;
+        anira_test::JoiningThread opener;
         Handler handler(context, identity_model(), candidates, {}, rig.m_engine.engine());
         ASSERT_EQ(handler.prepare(async_contract(1, 8)), ANIRA_OK) << handler.m_err.message;
         rig.m_engine.m_open.store(false);
@@ -1413,7 +1413,7 @@ TEST(AbiJobs, ADestroyEndsTheQueuedJobsAndWaitsForTheRunningOne) {
         }
         ASSERT_TRUE(rig.m_engine.wait_entered(1));
         // The gate opens a while into the destroy: the destroy waits for the running job.
-        opener = std::jthread([&] {
+        opener = anira_test::JoiningThread([&] {
             std::this_thread::sleep_for(std::chrono::milliseconds(50));
             opened_before_destroyed.store(!destroyed.load());
             rig.m_engine.m_open.store(true);
@@ -2045,7 +2045,7 @@ TEST(AbiJobs, APrepareAndADestroyEndTheQueuedJobsWithoutAWake) {
         AlignedFloats in(16);
         std::vector<std::unique_ptr<AlignedFloats>> outs;
         outs.reserve(3);
-        std::jthread opener;
+        anira_test::JoiningThread opener;
         Handler handler(context, identity_model(), candidates, {}, rig.m_engine.engine());
         ASSERT_EQ(handler.prepare(contract), ANIRA_OK) << handler.m_err.message;
         anira_job_options* options = options_waking(wakes);
@@ -2062,7 +2062,7 @@ TEST(AbiJobs, APrepareAndADestroyEndTheQueuedJobsWithoutAWake) {
         }
         anira_job_options_destroy(options);
         ASSERT_TRUE(rig.m_engine.wait_entered(1));
-        opener = std::jthread([&] {
+        opener = anira_test::JoiningThread([&] {
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
             rig.m_engine.m_open.store(true);
         });

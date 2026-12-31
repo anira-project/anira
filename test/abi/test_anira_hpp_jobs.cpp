@@ -282,7 +282,7 @@ TEST(AbiCxxJobs, TheHandlerCallsATensorsReleaseOnceItsJobEndedAndItsTicketClosed
         ASSERT_EQ(
             submit(rig.m_handler, releasing(in, releases), releasing(outs.at(2), releases), ticket),
             ANIRA_OK);
-        std::jthread opener([&] {
+        anira_test::JoiningThread opener([&] {
             std::this_thread::sleep_for(std::chrono::milliseconds(30));
             rig.m_engine.m_open.store(true);
         });
@@ -499,7 +499,7 @@ TEST(AbiCxxJobs, JobOptionsCarryTheStreamAndTheWake) {
     ASSERT_EQ(submit(rig.m_handler, in.tensor(), outs.at(1).tensor(), running, &options), ANIRA_OK);
     ASSERT_TRUE(wait_until([&] { return rig.m_engine.m_in_process.load() == 1; }));
     ASSERT_EQ(submit(rig.m_handler, in.tensor(), outs.at(2).tensor(), queued, &options), ANIRA_OK);
-    const std::jthread opener([&] {
+    const anira_test::JoiningThread opener([&] {
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
         rig.m_engine.m_open.store(true);
     });
