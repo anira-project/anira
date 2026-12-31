@@ -968,6 +968,19 @@ bool still(const OpenTicket& open, anira_ticket ticket) noexcept ANIRA_NONBLOCKI
     return open.m_table->still_open(ticket, word);
 }
 
+// Microseconds per millisecond, for a time printed as milliseconds by integer conversions.
+constexpr long long k_us_per_ms = 1000;
+
+// A time of a ticket's error message in whole microseconds (`up`: rounded up, else to the
+// nearest), clamped to [0, 9e15] (past every clock reading, inside long long), so that the
+// conversion is defined for whatever a record holds: a deadline a host gave as a far-future
+// sentinel, or a read that the accessor's second look discards.
+long long whole_microseconds(double ms, bool up) noexcept ANIRA_NONBLOCKING {
+    constexpr double k_most_us = 9.0e15;
+    const double us = std::clamp(ms * static_cast<double>(k_us_per_ms), 0.0, k_most_us);
+    return std::llround(up ? std::ceil(us) : us);
+}
+
 // The words of a phase in a ticket's error.
 const char* failed_phase(uint32_t phase) noexcept ANIRA_NONBLOCKING {
     switch (static_cast<anira_phase>(phase)) {
@@ -1280,16 +1293,8 @@ anira_status ANIRA_CALL anira_handler_ticket_error(const anira_handler* handler,
             static_cast<long long>(record.m_error_capacity.load(std::memory_order::relaxed));
         const auto needed =
             static_cast<long long>(record.m_error_needed.load(std::memory_order::relaxed));
-        // Deadline: how far past the deadline the boundary came and the deadline, in whole
-        // microseconds (both are never negative for a drop: a deadline is, and its boundary lies
-        // past it).
         const double boundary_ms = record.m_error_boundary_ms.load(std::memory_order::relaxed);
         const double deadline_ms = record.m_deadline_ms.load(std::memory_order::relaxed);
-        constexpr double k_us_per_ms = 1000.0;
-        const auto late_us = static_cast<long long>(
-            std::llround(std::max(boundary_ms - deadline_ms, 0.0) * k_us_per_ms));
-        const auto deadline_us =
-            static_cast<long long>(std::llround(std::max(deadline_ms, 0.0) * k_us_per_ms));
         const uint32_t windows_done = record.m_windows_done.load(std::memory_order::relaxed);
         const uint32_t windows = record.m_window_count.load(std::memory_order::relaxed);
         // NOLINTBEGIN(cppcoreguidelines-pro-type-vararg) the message is composed on the call
@@ -1304,22 +1309,27 @@ anira_status ANIRA_CALL anira_handler_ticket_error(const anira_handler* handler,
                               "cancelled: the handler was prepared again or destroyed before "
                               "all the job's windows ran");
                 break;
-            case JobError::Deadline:
-                // The times in whole microseconds, printed as milliseconds by integer conversions
-                // alone: a floating-point conversion may lock or allocate in some C libraries
-                // (gdtoa's Balloc on Apple platforms and Android), which this entry must not.
+            case JobError::Deadline: {
+                // How far past the deadline the boundary came (rounded up: never "0.000 ms past")
+                // and the deadline, in whole microseconds printed as milliseconds by integer
+                // conversions alone: a floating-point conversion may lock or allocate in some C
+                // libraries (gdtoa's Balloc on Apple platforms and Android), which this entry
+                // must not.
+                const long long late_us = whole_microseconds(boundary_ms - deadline_ms, true);
+                const long long deadline_us = whole_microseconds(deadline_ms, false);
                 std::snprintf(message.data(),
                               message.size(),
                               "the job's deadline cannot be met: ANIRA_LATE_DROP cancelled it at a "
                               "chunk boundary %lld.%03lld ms past its deadline (%lld.%03lld ms on "
                               "anira_now_ms), after %u of its %u windows ran",
-                              late_us / 1000,
-                              late_us % 1000,
-                              deadline_us / 1000,
-                              deadline_us % 1000,
+                              late_us / k_us_per_ms,
+                              late_us % k_us_per_ms,
+                              deadline_us / k_us_per_ms,
+                              deadline_us % k_us_per_ms,
                               windows_done,
                               windows);
                 break;
+            }
             case JobError::Phase:
                 std::snprintf(message.data(),
                               message.size(),
