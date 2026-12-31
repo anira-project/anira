@@ -6,6 +6,7 @@
 // list of ended tickets, the end signal of the waits, and the job stream's stamps.
 // The C entries over it: test/abi/test_Jobs.cpp.
 
+#include <anira/abi/core.h>
 #include <anira/abi/enums.h>
 #include <anira/abi/status.h>
 #include <anira/abi/tensor.h>
@@ -749,6 +750,33 @@ TEST(JobTable, ACancelledJobsWindowsLeftAreClaimedAtOnce) {
     EXPECT_EQ(cut.m_first, 1U);
     EXPECT_EQ(cut.m_count, 4U);
     EXPECT_TRUE(cut.m_last);
+}
+
+// Under ANIRA_LATE_DROP a claim that finds the job past its deadline claims every window left at
+// once (each skipped by its run, #354); a job within its deadline, one without one, and every job
+// under ANIRA_LATE_FINISH have their windows claimed one at a time.
+TEST(JobTable, ADroppedJobsWindowsLeftAreClaimedAtOnce) {
+    for (const anira_late_policy on_late : {ANIRA_LATE_DROP, ANIRA_LATE_FINISH}) {
+        SCOPED_TRACE(on_late);
+        JobTable table(JobForm{.m_on_late = on_late}, 1, 4, 1);
+        const auto chunk = chunk_of_nothing();
+        for (const double deadline : {-1.0, anira_now_ms() + 60000.0, 0.0}) {
+            SCOPED_TRACE(deadline);
+            const anira_ticket ticket = submit_windows(table, 4);
+            const uint32_t slot = JobTable::slot_of(ticket);
+            const uint32_t generation = JobTable::generation_of(ticket);
+            // The first window claimed within the job's time; then its deadline is `deadline`.
+            table.record(slot).m_deadline_ms.store(-1.0);
+            EXPECT_EQ(table.claim_windows(slot, generation, *chunk).m_count, 1U);
+            table.record(slot).m_deadline_ms.store(deadline);
+            const anira::scheduler::WindowClaim next =
+                table.claim_windows(slot, generation, *chunk);
+            const bool dropped = on_late == ANIRA_LATE_DROP && deadline == 0.0;
+            EXPECT_EQ(next.m_first, 1U);
+            EXPECT_EQ(next.m_count, dropped ? 3U : 1U);
+            EXPECT_EQ(next.m_last, dropped);
+        }
+    }
 }
 
 // The done prefix of a running job: the windows claimed, at most the smallest window a chunk

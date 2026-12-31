@@ -285,6 +285,7 @@ anira_add_test_binary(test_abi WHITE_BOX
 	abi/test_Tensor.cpp
 	abi/test_Compat.cpp
 	abi/test_Jobs.cpp
+	abi/test_JobDeadlines.cpp
 	abi/test_JobWindows.cpp
 	abi/test_anira_hpp_jobs.cpp
 )
