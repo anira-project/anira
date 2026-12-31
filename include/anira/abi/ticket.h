@@ -47,8 +47,9 @@
  * for the running ones to end (their on_end on their inference threads) and drops the table,
  * and a ticket of it answers stale from then on (the next prepare's table starts past every
  * generation the dropped one handed out): a host reaps what it wants of its jobs before it
- * prepares the handler again. The jobs run on the inference threads, from the run list of their
- * class: a REALTIME Async handler's jobs on the threads that serve REALTIME work, by its
+ * prepares the handler again, and one that waits for a wake per job stops waiting for the jobs
+ * still queued, which get none. The jobs run on the inference threads, from the run list of
+ * their class: a REALTIME Async handler's jobs on the threads that serve REALTIME work, by its
  * priority, then by their deadlines (earliest first, a job without one last); a NORMAL one's on
  * the normal threads, in a weighted fair share among the NORMAL handlers by their nice values
  * (nice 0 against nice 5 about three to one of the threads' time; a deadline orders nothing). A
@@ -214,10 +215,13 @@ typedef void (ANIRA_CALL* anira_job_end_fn)(anira_handler* handler,
  * pair is copied into the job's record at its submit, so the options may change
  * afterwards. The wake runs behind the job's end, so a host that saw the end by a look
  * or a wait may find it still running: fn and what user_data points to stay valid until
- * the handler's next prepare or its destroy returns, which wait for every running job.
- * Natively only: on WebAssembly no thread of the page may run it (a parked Worker's
- * realm is not the host's), and a host there looks with anira_handler_ended or waits on
- * its own schedule.
+ * the handler's next prepare or its destroy returns, which wait for every running job. A
+ * job a prepare or a destroy of the handler cancels while it is queued gets no wake, and
+ * its ticket answers ANIRA_ERROR_TICKET_STALE behind that call: a host that waits for a
+ * wake per job it submitted stops waiting for the jobs still queued before it prepares
+ * the handler again or destroys it. Natively only: on WebAssembly no thread of the page
+ * may run it (a parked Worker's realm is not the host's), and a host there looks with
+ * anira_handler_ended or waits on its own schedule.
  * @param options The options.
  * @param fn The wake, or NULL for none (default).
  * @param user_data Handed to fn as it is; never read by anira.
@@ -256,11 +260,15 @@ ANIRA_API anira_status ANIRA_CALL anira_job_options_set_on_end(anira_job_options
  * follower's own spec, else the job is refused. A tensor that conforms binds in place
  * where the plan binds the slot in place, every other one is staged (see the header);
  * under an unbounded effective maximum anira stages nothing of the job's size, and a
- * tensor that would be staged, or a job off the grid, is refused. A refusal returns at
- * once and leaves no ticket; every one but ANIRA_ERROR_CAPACITY is recorded in
- * anira_handler_rt_error and logged once through the real-time queue, naming the slot,
- * while ANIRA_ERROR_CAPACITY is back-pressure, counted as refused
- * (anira_handler_job_counts) and not recorded.
+ * tensor that would be staged, or a job off the grid, is refused. A job whose options
+ * carry an extension nothing consumes is no refusal: the submit hands out its ticket,
+ * and the job ends ANIRA_TICKET_FAILED at its start, without an inference, on the
+ * inference thread that would have run it (ANIRA_ERROR_EXTENSION_UNCONSUMED,
+ * anira_handler_ticket_error), its wake there too. A refusal returns at once and leaves
+ * no ticket; every one but ANIRA_ERROR_CAPACITY is recorded in anira_handler_rt_error
+ * and logged once through the real-time queue, naming the slot, while
+ * ANIRA_ERROR_CAPACITY is back-pressure, counted as refused (anira_handler_job_counts)
+ * and not recorded.
  * @param handler A handler prepared under an Async contract.
  * @param inputs One tensor per slot of the model config's input list (see the header): a Buffer
  *        input's whole tensor, a Static input's value or the empty tensor, the empty
@@ -284,8 +292,9 @@ ANIRA_API anira_status ANIRA_CALL anira_job_options_set_on_end(anira_job_options
  * @param num_outputs The length of outputs: the number of tensors of the model config's output
  *        list, State tensors included.
  * @param options The job's options, or NULL for the defaults (ANIRA_PAD_REJECT); read during
- *        the call. An extension on them that nothing consumes fails the job
- *        (anira_job_options_set_ext).
+ *        the call. An extension on them that nothing consumes fails the job, never the
+ *        submit: the ticket is handed out, and the job ends ANIRA_TICKET_FAILED at its
+ *        start (anira_job_options_set_ext).
  * @param deadline_ms The job's absolute deadline in anira_now_ms; negative for the contract's
  *        relative deadline from now (anira_contract_async_set_deadline), or none
  *        without one. It orders the job among its handler's priority's jobs

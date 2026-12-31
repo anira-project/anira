@@ -3550,8 +3550,14 @@ export class AniraBindings {
 
   /**
    * Creates job options with the defaults: no head trim, tail flush on, ANIRA_PAD_REJECT
-   * for a job whose extent is no legal window. Build once, reuse across submits; never
-   * mutate concurrently with a submit that reads it.
+   * for a job whose extent is no legal window, ANIRA_JOB_STREAM_NEW, no wake
+   * (anira_job_options_set_on_end). Build once, reuse across submits; never mutate
+   * concurrently with a submit that reads it. An extension set on them
+   * (anira_job_options_set_ext, _set_ext_json) that nothing consumes is no refusal of the
+   * submit: the submit hands out the ticket, and the job ends ANIRA_TICKET_FAILED at its
+   * start, without an inference, on the inference thread that would have run it
+   * (anira_handler_ticket_error: ANIRA_ERROR_EXTENSION_UNCONSUMED); until then its ticket
+   * is pending, as every job's is.
    *
    * @returns What the entry writes to out. A failed status throws an AniraError with the
    *   entry's message.
@@ -8188,9 +8194,12 @@ export class AniraBindings {
    * afterwards. The wake runs behind the job's end, so a host that saw the end by a look
    * or a wait may find it still running: fn and what user_data points to stay valid until
    * the handler's next prepare or its destroy returns, which wait for every running job.
-   * Natively only: on WebAssembly no thread of the page may run it (a parked Worker's
-   * realm is not the host's), and a host there looks with anira_handler_ended or waits on
-   * its own schedule.
+   * A job a prepare or a destroy of the handler cancels while it is queued gets no wake,
+   * and its ticket answers ANIRA_ERROR_TICKET_STALE behind that call: a host that waits
+   * for a wake per job it submitted stops waiting for the jobs still queued before it
+   * prepares the handler again or destroys it. Natively only: on WebAssembly no thread of
+   * the page may run it (a parked Worker's realm is not the host's), and a host there
+   * looks with anira_handler_ended or waits on its own schedule.
    *
    * @param options The options.
    * @param fn The wake, or NULL for none (default).
@@ -8234,11 +8243,15 @@ export class AniraBindings {
    * window of the follower's own spec, else the job is refused. A tensor that conforms
    * binds in place where the plan binds the slot in place, every other one is staged (see
    * the header); under an unbounded effective maximum anira stages nothing of the job's
-   * size, and a tensor that would be staged, or a job off the grid, is refused. A refusal
-   * returns at once and leaves no ticket; every one but ANIRA_ERROR_CAPACITY is recorded
-   * in anira_handler_rt_error and logged once through the real-time queue, naming the
-   * slot, while ANIRA_ERROR_CAPACITY is back-pressure, counted as refused
-   * (anira_handler_job_counts) and not recorded.
+   * size, and a tensor that would be staged, or a job off the grid, is refused. A job
+   * whose options carry an extension nothing consumes is no refusal: the submit hands out
+   * its ticket, and the job ends ANIRA_TICKET_FAILED at its start, without an inference,
+   * on the inference thread that would have run it (ANIRA_ERROR_EXTENSION_UNCONSUMED,
+   * anira_handler_ticket_error), its wake there too. A refusal returns at once and leaves
+   * no ticket; every one but ANIRA_ERROR_CAPACITY is recorded in anira_handler_rt_error
+   * and logged once through the real-time queue, naming the slot, while
+   * ANIRA_ERROR_CAPACITY is back-pressure, counted as refused (anira_handler_job_counts)
+   * and not recorded.
    *
    * @param handler A handler prepared under an Async contract.
    * @param inputs One tensor per slot of the model config's input list (see the header):
@@ -8262,7 +8275,8 @@ export class AniraBindings {
    * @param num_outputs The length of outputs: the number of tensors of the model config's
    *   output list, State tensors included.
    * @param options The job's options, or NULL for the defaults (ANIRA_PAD_REJECT); read
-   *   during the call. An extension on them that nothing consumes fails the job
+   *   during the call. An extension on them that nothing consumes fails the job, never the
+   *   submit: the ticket is handed out, and the job ends ANIRA_TICKET_FAILED at its start
    *   (anira_job_options_set_ext).
    * @param deadline_ms The job's absolute deadline in anira_now_ms; negative for the
    *   contract's relative deadline from now (anira_contract_async_set_deadline), or none

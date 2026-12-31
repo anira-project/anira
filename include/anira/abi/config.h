@@ -2163,8 +2163,14 @@ ANIRA_API void ANIRA_CALL anira_model_config_destroy(anira_model_config* config)
 
 /**
  * @brief Creates job options with the defaults: no head trim, tail flush on, ANIRA_PAD_REJECT
- * for a job whose extent is no legal window. Build once, reuse across submits; never
- * mutate concurrently with a submit that reads it.
+ * for a job whose extent is no legal window, ANIRA_JOB_STREAM_NEW, no wake
+ * (anira_job_options_set_on_end). Build once, reuse across submits; never mutate
+ * concurrently with a submit that reads it. An extension set on them
+ * (anira_job_options_set_ext, _set_ext_json) that nothing consumes is no refusal of the
+ * submit: the submit hands out the ticket, and the job ends ANIRA_TICKET_FAILED at its
+ * start, without an inference, on the inference thread that would have run it
+ * (anira_handler_ticket_error: ANIRA_ERROR_EXTENSION_UNCONSUMED); until then its ticket
+ * is pending, as every job's is.
  * @param out Receives the handle on success.
  * @param err Nullable.
  * @return ANIRA_OK, or ANIRA_ERROR_INVALID_ARGUMENT for a NULL out.
