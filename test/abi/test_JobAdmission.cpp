@@ -530,7 +530,8 @@ TEST(AbiJobAdmission, TheWarmUpRunsOnTheThreadsOfTheHandlersClass) {
     for (const Context::Groups groups :
          {Context::Groups{.m_realtime = 0, .m_normal = 1},
           Context::Groups{.m_realtime = 1, .m_normal = ANIRA_THREADS_SHARED}}) {
-        SCOPED_TRACE(groups.m_normal);
+        SCOPED_TRACE(groups.m_normal == ANIRA_THREADS_SHARED ? "normal threads SHARED"
+                                                             : "normal threads of their own");
         // The core's thread groups are its first context's, and its fair share's floor its own.
         ASSERT_TRUE(anira_test::fresh_core());
         const Context context(groups);

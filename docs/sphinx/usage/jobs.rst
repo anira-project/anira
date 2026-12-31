@@ -304,8 +304,9 @@ work (``ANIRA_ERROR_INVALID_STATE`` at once without one), and on WebAssembly ``a
 context.ready()`` first, as every measuring prepare does; it waits as long as an inference
 takes, with no time limit. On the web ``ready()`` awaits the Workers of the group that runs
 REALTIME work: a NORMAL handler's pass on normal Workers of their own finds them outside their
-loops at its first prepare, and fails; prepare it again once they run, or give it a REALTIME
-class.
+loops at its first prepare, and fails, and no promise awaits those Workers yet. On the web, give a
+handler with a contract deadline the REALTIME class, or the normal group
+``ANIRA_THREADS_SHARED``.
 
 .. code-block:: cpp
 
