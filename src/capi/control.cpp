@@ -4549,46 +4549,54 @@ std::string dynamic_form_text(const anira::scheduler::JobForm& form,
 }
 #endif
 
+// The call that warms an Async handler's plans up under a contract deadline: its prepare, whose
+// pass calls the processor's inference hooks, or an add, whose build's pass calls none.
+enum class WarmUpCall : uint8_t { Prepare, Add };
+
+// The entry a record or an error of the call names.
+const char* entry_of(WarmUpCall call) noexcept {
+    return call == WarmUpCall::Prepare ? "anira_handler_prepare" : "anira_handler_add_variant";
+}
+
 // Whether the plans of an Async handler's form get a figure under a contract deadline: a
 // fixed-shape form's do (JobForm::fixed_shape); a dynamic form's get none, their rows stay
-// ANIRA_RT_UNMEASURED, a Warning of `entry` says why (the contract asked for a deadline verdict,
+// ANIRA_RT_UNMEASURED, a Warning of `call` says why (the contract asked for a deadline verdict,
 // and the rows give none), and their jobs are cancelled at chunk boundaries alone.
-bool job_form_measured(const anira_handler& handler,
-                       const anira::scheduler::JobForm& form,
-                       [[maybe_unused]] const char* entry) {
+bool fixed_shape_or_warn(const anira_handler& handler,
+                         const anira::scheduler::JobForm& form,
+                         [[maybe_unused]] WarmUpCall call) {
     if (form.fixed_shape()) { return true; }
     ANIRA_LOG_WARNING(
         anira::log_group::k_capi,
         "%s: Async: no warm-up, no figure: the plans are dynamic (%s), so their rows stay "
         "unmeasured against the contract's deadline and ANIRA_LATE_DROP cancels their jobs at "
         "chunk boundaries alone, never at admission",
-        entry,
+        entry_of(call),
         dynamic_form_text(form, handler.m_pipeline.m_variants[handler.m_pipeline.first_variant()])
             .c_str());
     return false;
 }
 
 // The warm-up of an Async handler's plans under a contract deadline (D17): each plan of `shared`
-// (a fixed-shape form's, job_form_measured) gets its figure (measure_job_plan, the pass on the
+// (a fixed-shape form's, fixed_shape_or_warn) gets its figure (measure_job_plan, the pass on the
 // session's ring), within the clock's range (a test may stand one of its own in for the measured
 // one; the index keeps the measured one); its row in `plans` says it (set_job_measurement), and so
 // does its row in `report`, from `first` on (the handler's index of the session's plan 0), with an
 // Info record, or a Warning where the verdict is marginal or not real-time (the call never fails
 // for slowness); its slot keeps it for admission (SessionElement::PlanSlot::m_figure_ms, which a
-// submit copies into its job). `with_hooks`: whether the session's pass calls the processor's
-// inference hooks. A prepare's does. An add's build does not: its figure is the engine's
-// pass plus what the hooks took at the prepare (add_hook_estimate, as the Hard add's), the
-// times the playing jobs pay, and a failure names the plan by its index in the handler's
-// table beside the build's. `entry` names the call.
+// submit copies into its job). A prepare's pass calls the processor's inference hooks. An add's
+// build calls none: its figure is the engine's pass plus what the hooks took at the prepare
+// (add_hook_estimate, as the Hard add's), the times the playing jobs pay, and a failure names the
+// plan by its index in the handler's table beside the build's.
 void warm_up_job_plans(anira_handler& handler,
                        const std::shared_ptr<anira::SessionElement>& shared,
                        std::span<anira::capi::Plan> plans,
                        size_t first,
                        anira_plan_report& report,
-                       [[maybe_unused]] const char* entry,
-                       bool with_hooks,
+                       WarmUpCall call,
                        double deadline_ms,
                        uint32_t parallel) {
+    const bool with_hooks = call == WarmUpCall::Prepare;
     anira::SessionElement& session = *shared;
     // The scratch of a slot no job stages, on the boundary every plan's engine needs.
     size_t alignment = alignof(std::max_align_t);
@@ -4614,7 +4622,7 @@ void warm_up_job_plans(anira_handler& handler,
             // The pass names the plan by its index in the build's session; a caller knows it
             // by its index in the handler's table.
             throw StatusError(failure.status(),
-                              std::string(entry) + ": the warm-up of the new plan " +
+                              std::string(entry_of(call)) + ": the warm-up of the new plan " +
                                   std::to_string(first + plan) + " (plan " + std::to_string(plan) +
                                   " of the call's own session): " + failure.what());
         }
@@ -4628,7 +4636,7 @@ void warm_up_job_plans(anira_handler& handler,
         session.m_plans[plan]->m_figure_ms = row.measured_ms;
 #ifdef ENABLE_LOGGING
         const std::string subject =
-            std::string(entry) + ": plan " + std::to_string(first + plan) + " (" +
+            std::string(entry_of(call)) + ": plan " + std::to_string(first + plan) + " (" +
             anira::capi::engine_label(static_cast<anira_engine>(row.engine),
                                       row.engine_id != nullptr ? row.engine_id : "") +
             ", " +
@@ -4638,8 +4646,7 @@ void warm_up_job_plans(anira_handler& handler,
         const char* const source = measurement.m_source == PlanMeasurement::Source::Reused
                                        ? "the model's figure from an earlier pass"
                                        : "warm-up on the threads of the handler's class";
-        const char* const call =
-            std::string_view(entry) == "anira_handler_prepare" ? "prepare" : "add";
+        const char* const call_noun = call == WarmUpCall::Prepare ? "prepare" : "add";
         if (row.rt_verdict == ANIRA_RT_COMFORTABLE) {
             ANIRA_LOG_INFO(anira::log_group::k_capi,
                            "%s: Async: one window takes %.3f ms (%s, %u inferences), %.2f of the "
@@ -4664,7 +4671,7 @@ void warm_up_job_plans(anira_handler& handler,
                               row.rt_factor,
                               deadline_ms,
                               rt_verdict_word(row.rt_verdict),
-                              call,
+                              call_noun,
                               row.rt_parallel);
         }
 #endif
@@ -4673,23 +4680,21 @@ void warm_up_job_plans(anira_handler& handler,
 
 // The warm-up pass of an Async prepare under a contract deadline (D17, #355): every plan of a
 // fixed-shape form gets its figure, its row and its slot's figure (warm_up_job_plans, with the
-// processor's inference hooks); a dynamic form's plans get none (job_form_measured). The pass
+// processor's inference hooks); a dynamic form's plans get none (fixed_shape_or_warn). The pass
 // feeds the declared state: both buffers of every pair start the stream at zeros again behind it.
 // `report` is the prepare's, built.
 void measure_job_plans(anira_handler& handler,
                        anira_plan_report& report,
                        double deadline_ms,
                        uint32_t parallel) {
-    static constexpr const char* k_entry = "anira_handler_prepare";
     const std::shared_ptr<anira::SessionElement>& shared = handler.m_jobs->shared_session();
-    if (!job_form_measured(handler, shared->jobs().form(), k_entry)) { return; }
+    if (!fixed_shape_or_warn(handler, shared->jobs().form(), WarmUpCall::Prepare)) { return; }
     warm_up_job_plans(handler,
                       shared,
                       handler.m_plans,
                       0,
                       report,
-                      k_entry,
-                      /*with_hooks=*/true,
+                      WarmUpCall::Prepare,
                       deadline_ms,
                       parallel);
     // The pass fed the declared state: both buffers of every pair start the stream at zeros
@@ -6256,7 +6261,8 @@ size_t add_variant_async(anira_handler& handler, const anira_model_config& added
     // contract's host domains, so nothing of the playing stream moves. A pass that fails fails
     // the call, and the build goes with its scope (Core::release_session).
     const anira::capi::AsyncContract& async = *contract.asynchronous();
-    const bool measured = async.m_deadline_ms >= 0.0 && job_form_measured(handler, form, k_entry);
+    const bool measured =
+        async.m_deadline_ms >= 0.0 && fixed_shape_or_warn(handler, form, WarmUpCall::Add);
     if (measured) {
         set_state_domains(build.m_ports.m_inputs, host_domains);
         built.m_priority = live.m_priority;
@@ -6274,8 +6280,7 @@ size_t add_variant_async(anira_handler& handler, const anira_model_config& added
                           plans,
                           first_index,
                           *report,
-                          k_entry,
-                          /*with_hooks=*/false,
+                          WarmUpCall::Add,
                           async.m_deadline_ms,
                           live.jobs().parallel());
         // A warm-up inference's count on its plan slot goes back behind its model's instance,
