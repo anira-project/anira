@@ -1205,6 +1205,84 @@ TEST(AbiJobWindows, APrepareBesideARunningWindowEndsTheJob) {
     anira_handler_ticket_close(rig.get(), again);
 }
 
+/// What the view accessors answered in a phase (the first call's statuses).
+struct Answers {
+    std::atomic<int> m_input_view{1};
+    std::atomic<int> m_static_view{1};
+    std::atomic<int> m_ring{1};
+};
+
+anira_status ANIRA_CALL ask_views(const anira_processor_ctx* ctx,
+                                  void* /*prepared*/,
+                                  void* user_data) noexcept {
+    auto& answers = *static_cast<Answers*>(user_data);
+    anira_tensor view{};
+    int64_t offset = 0;
+    answers.m_input_view.store(anira_processor_input_view(ctx, 0, &view, &offset));
+    if (ctx->num_inputs > 1) {
+        answers.m_static_view.store(anira_processor_input_view(ctx, 1, &view, &offset));
+    }
+    anira_ring* ring = nullptr;
+    answers.m_ring.store(anira_processor_input_ring(ctx, 0, &ring));
+    return anira_processor_default_pre_process(ctx);
+}
+
+// A view exists under an Async contract for a Streamed slot, never for a Static one, and a ring
+// never; under a Hard contract the host end is the ring, and a view is no answer (each refusal
+// ANIRA_ERROR_INVALID_STATE, recorded).
+TEST(AbiJobWindows, AViewIsAnAsyncWindowsAndARingAHardChunks) {
+    const Context context;
+    Answers answers;
+    anira_processor_desc desc = ANIRA_PROCESSOR_DESC_INIT;
+    desc.user_data = &answers;
+    desc.pre_process = &ask_views;
+    desc.realtime_phases = ANIRA_PHASE_BIT(ANIRA_PHASE_PRE_PROCESS);
+    ModelConfig model = filter_model(32, 0);
+    model.input(anira_test::static_tensor("gain", {1}));
+    FilterEngine engine;
+    const std::vector<anira_backend_id> candidates = custom_candidates();
+    Handler handler(context, model, candidates, std::span(&desc, 1), engine.engine());
+    ASSERT_EQ(handler.prepare(async_contract()), ANIRA_OK) << handler.m_err.message;
+    Aligned<float> in(64);
+    Aligned<float> gain(1);
+    Aligned<float> out(64);
+    const std::array<anira_tensor, 2> inputs{host(in.data(), {1, 64}), host(gain.data(), {1})};
+    const anira_tensor output = host(out.data(), {1, 64});
+    anira_ticket ticket = ANIRA_TICKET_INVALID;
+    ASSERT_EQ(anira_handler_submit(handler.m_handler,
+                                   inputs.data(),
+                                   2,
+                                   &output,
+                                   1,
+                                   nullptr,
+                                   -1.0,
+                                   nullptr,
+                                   &ticket),
+              ANIRA_OK);
+    ASSERT_EQ(wait_ended(handler.m_handler, ticket), ANIRA_TICKET_DONE);
+    anira_handler_ticket_close(handler.m_handler, ticket);
+    EXPECT_EQ(answers.m_input_view.load(), ANIRA_OK);
+    EXPECT_EQ(answers.m_static_view.load(), ANIRA_ERROR_INVALID_STATE);
+    EXPECT_EQ(answers.m_ring.load(), ANIRA_ERROR_INVALID_STATE);
+
+    // The same pipeline under a Hard contract: the ring answers, the view does not.
+    anira::Hard hard{.host_block_min = 32.0, .host_block_max = 32.0, .host_rate = 48000.0};
+    hard.execution = ANIRA_EXECUTION_WORKER;
+    ASSERT_EQ(handler.prepare(ContractHandle(hard)), ANIRA_OK) << handler.m_err.message;
+    const std::array<anira_tensor, 2> block{host(in.data(), {1, 32}), host(gain.data(), {1})};
+    const std::array<anira_tensor, 2> sink{host(out.data(), {1, 32}), empty_tensor()};
+    ASSERT_EQ(anira_handler_process_multi_wait(handler.m_handler,
+                                               block.data(),
+                                               2,
+                                               sink.data(),
+                                               1,
+                                               nullptr,
+                                               ANIRA_WAIT_FOREVER),
+              ANIRA_OK);
+    EXPECT_EQ(answers.m_input_view.load(), ANIRA_ERROR_INVALID_STATE);
+    EXPECT_EQ(answers.m_ring.load(), ANIRA_OK);
+}
+
 // ============================================================================================
 // The real-time contract
 // ============================================================================================
