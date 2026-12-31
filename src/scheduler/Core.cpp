@@ -2892,12 +2892,18 @@ InferenceTimes Core::warm_up_inference(const std::shared_ptr<SessionElement>& se
 
 namespace {
 
-/// Whether a thread inside its loop takes work of `work_class` (ANIRA_THREAD_REALTIME or
-/// ANIRA_THREAD_NORMAL): one that takes that class's work, alone or beside the other's.
-bool loop_serves(uint32_t work_class) noexcept {
-    return work_class == ANIRA_THREAD_REALTIME
-               ? scheduler::InferenceThread::any_loop_active()
-               : scheduler::InferenceThread::get_num_normal_loops() > 0;
+/// Whether a thread inside its loop will take work of `work_class` (ANIRA_THREAD_REALTIME or
+/// ANIRA_THREAD_NORMAL), by the route its units take now (RunLists::route): REALTIME units, and
+/// NORMAL ones while they ride there (normal_on_realtime()), on the REALTIME semaphore, whose
+/// threads in their loops take them; NORMAL units otherwise on the NORMAL semaphore, whose
+/// threads (those that take NORMAL work alone) in their loops take them. Loop counts alone: on
+/// WebAssembly a Worker that started but has not entered its loop cannot enter it while this
+/// thread, the page's main thread, waits.
+bool loop_serves(scheduler::RunLists& lists, uint32_t work_class) noexcept {
+    if (work_class == ANIRA_THREAD_REALTIME || lists.normal_on_realtime()) {
+        return scheduler::InferenceThread::get_num_loop_active() > 0;
+    }
+    return scheduler::InferenceThread::get_num_normal_only_loops() > 0;
 }
 
 }  // namespace
@@ -2910,7 +2916,7 @@ WarmupFigure Core::warm_up_job_plan(const std::shared_ptr<SessionElement>& sessi
     }
     // The pass's inferences are taken as jobs are: some thread that serves the session's class
     // must be inside its loop.
-    if (!loop_serves(session->m_work_class)) {
+    if (!loop_serves(existing_state().m_lists, session->m_work_class)) {
         const char* const group = session->m_work_class == ANIRA_THREAD_REALTIME
                                       ? "REALTIME work (ANIRA_THREAD_REALTIME)"
                                       : "NORMAL work (ANIRA_THREAD_NORMAL)";
@@ -2962,7 +2968,7 @@ InferenceTimes Core::warm_up_job(const std::shared_ptr<SessionElement>& session,
     detail::Backoff backoff;
     while (!jobs.warm_up_ended()) {
         // The reference stays the session's: its quiesce pops it unrun.
-        if (!loop_serves(session->m_work_class)) {
+        if (!loop_serves(existing_state().m_lists, session->m_work_class)) {
             throw StatusError(ANIRA_ERROR_INVALID_STATE,
                               "the warm-up inference of plan " + std::to_string(plan) +
                                   " lost its inference threads: none that serves the handler's "

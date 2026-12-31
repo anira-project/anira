@@ -346,11 +346,13 @@ public:
     static unsigned int get_num_loops();
 
     /**
-     * @brief Number of threads inside run_loop() right now that take NORMAL work (alone, or
-     * beside REALTIME work), on every platform: a NORMAL Async handler's warm-up pass asks it
-     * whether a thread will take its inference (Core::warm_up_job_plan).
+     * @brief Number of threads inside run_loop() right now that take NORMAL work alone (they
+     * sleep on the NORMAL list's semaphore), on every platform: while NORMAL units go to that
+     * semaphore (RunLists::route), a NORMAL Async handler's warm-up pass asks it whether a thread
+     * will take its inference (Core::warm_up_job_plan); while they ride on the REALTIME
+     * semaphore, get_num_loop_active() answers.
      */
-    static unsigned int get_num_normal_loops();
+    static unsigned int get_num_normal_only_loops();
 
     /**
      * @brief How often an idle thread of the process waited for work, by strategy (test seams)

@@ -4548,8 +4548,8 @@ void measure_job_plans(anira_handler& handler,
                               "%s: Async: one window takes %.3f ms (%s, %u inferences), %.2f of "
                               "the contract's deadline %.3f ms: %s; the prepare stands, and a job "
                               "of n windows takes about ceil(n / %u) times that: under "
-                              "ANIRA_LATE_DROP admission cancels a job whose estimate ends past "
-                              "its deadline, under ANIRA_LATE_FINISH it ends LATE",
+                              "ANIRA_LATE_DROP admission cancels a job whose projected end lies "
+                              "past its deadline, under ANIRA_LATE_FINISH it ends LATE",
                               subject.c_str(),
                               row.measured_ms,
                               source,
@@ -4750,8 +4750,8 @@ void prepare_async_handler(anira_handler& handler, const anira_contract& contrac
     prepare_user_code(handler, session, info, processor, *handler.m_pp);
 
     // Under a contract deadline the warm-up pass (D17): each fixed-shape plan's figure, its row's
-    // deadline verdict, and the figure admission estimates its jobs by. Prepare never fails for
-    // slowness; a failed inference, or no thread of the handler's class, fails it.
+    // deadline verdict, and the figure admission projects its jobs' ends by. Prepare never fails
+    // for slowness; a failed inference, or no thread that takes the handler's class, fails it.
     if (prepared_async.m_deadline_ms >= 0.0) {
         measure_job_plans(handler, report, prepared_async.m_deadline_ms, parallel);
     }
