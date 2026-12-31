@@ -840,10 +840,10 @@ typedef enum anira_late_policy {
      * ends past the deadline has no boundary left and ends ANIRA_TICKET_LATE. And at admission:
      * when a thread is about to start a job's first window, a job whose plan has a figure (one
      * window's inference, measured by the warm-up of a prepare under a contract deadline:
-     * anira_plan_info.measured_ms) is cancelled if now + figure * ceil(windows / parallel) lies
-     * past its deadline, ANIRA_TICKET_CANCELLED with ANIRA_ERROR_DEADLINE, no window run. A
-     * plan without a figure (a dynamic one, whose jobs set their extents, or a contract without
-     * a deadline) is cancelled at boundaries only.
+     * anira_plan_info.measured_ms) is cancelled if its projected end, now + figure *
+     * ceil(windows / parallel), lies past its deadline, ANIRA_TICKET_CANCELLED with
+     * ANIRA_ERROR_DEADLINE, no window run. A plan without a figure (a dynamic one, whose jobs
+     * set their extents, or a contract without a deadline) is cancelled at boundaries only.
      */
     ANIRA_LATE_DROP = 1,
     ANIRA_LATE_POLICY_FORCE32 = 0x7fffffff

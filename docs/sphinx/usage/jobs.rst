@@ -256,11 +256,12 @@ things:
   boundary left: it completes, ``LATE``.
 - **Under ANIRA_LATE_DROP it also decides admission**, where the job's plan has a figure (the
   warm-up's, below). When a thread is about to start the job's first window, the job is cancelled
-  if *now + figure × ⌈windows / parallel⌉* lies past its deadline: the figure is one window's
-  inference, and a job of *n* windows runs them ``parallel`` at a time. It ends ``CANCELLED`` without
-  running a window, and ``ticket.error()`` answers ``ANIRA_ERROR_DEADLINE`` with the numbers: its
-  windows, ``parallel``, the rounds of the figure they take, the figure, how far past the deadline
-  that estimate ends, and the deadline. A plan without a figure is cancelled at boundaries only.
+  if its **projected end**, *now + figure × ⌈windows / parallel⌉*, lies past its deadline: the
+  figure is one window's inference, and a job of *n* windows runs them ``parallel`` at a time. It
+  ends ``CANCELLED`` without running a window, and ``ticket.error()`` answers
+  ``ANIRA_ERROR_DEADLINE`` with the numbers: its windows, ``parallel``, the rounds of the figure
+  they take, the figure, how far past the deadline its projected end lies, and the deadline. A plan
+  without a figure is cancelled at boundaries only.
 
 ``job_counts()`` counts the ends (``done``, ``late``, ``cancelled``), and the wake (``on_end``) runs
 with the status on the inference thread that ended the job.
@@ -296,11 +297,11 @@ the inference alone, as Hard's does: the processor's two inference hooks and the
 
 The prepare never fails for slowness: a deadline one window cannot meet prepares, its rows say
 ``ANIRA_RT_NOT_REALTIME``, and the log says so at Warning. A **dynamic** plan, whose jobs set their
-extents, gets no figure: its rows stay ``ANIRA_RT_UNMEASURED`` (a record at Info says why), and its
+extents, gets no figure: its rows stay ``ANIRA_RT_UNMEASURED`` (a Warning says why), and its
 jobs are cancelled at chunk boundaries only, never at admission. Without a contract deadline
-nothing is measured. The pass needs a running thread of the handler's class
+nothing is measured. The pass needs a running thread that takes the handler's class of work
 (``ANIRA_ERROR_INVALID_STATE`` without one), and on WebAssembly ``await context.ready()`` first, as
-every measuring prepare does.
+every measuring prepare does; it waits as long as an inference takes, with no time limit.
 
 .. code-block:: cpp
 

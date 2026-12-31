@@ -1073,7 +1073,12 @@ ANIRA_API void ANIRA_CALL anira_handler_destroy(anira_handler* handler) ANIRA_NO
  * unbounded, for a data-dependent output, for a State slot, and for a Buffer input under
  * the edge cost ANIRA_EDGE_ZERO_COPY, which no job can stage), prepares the registered
  * engines and the processor, and puts the handler's session on the run list by its
- * scheduling class; it runs no warm-up pass in this pre-release. It refuses there:
+ * scheduling class. Under a contract deadline it then warms each fixed-shape plan up on
+ * the thread group that runs the handler's class (anira_contract_async_set_deadline: the
+ * row's figure and its verdict; never a refusal for slowness, and no time limit on an
+ * inference), and fails with ANIRA_ERROR_INVALID_STATE when no thread that takes the
+ * handler's class of work is inside its loop (or every one left it while the pass
+ * waits), and with ANIRA_ERROR_ENGINE when a warm-up inference fails. It refuses there:
  * beside a Streamed anchor a Buffer tensor with a Time axis the job sets and a
  * data-dependent output (ANIRA_ERROR_NOT_SUPPORTED in this pre-release, naming the
  * tensor: a job of several windows feeds a Buffer input whole to every window and takes
