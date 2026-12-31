@@ -146,12 +146,15 @@ inline anira_status ANIRA_CALL factor_edge(void* /*loaded*/,
     return ANIRA_OK;
 }
 
+/// The engine under `id`, serving `providers` beside the CPU path, with the descriptor's `flags`
+/// (per-call lengths by default, which a Buffer job's flexible window needs).
 inline anira_custom_engine* make_factor_engine(FactorEngine& engine,
                                                const char* id,
-                                               std::span<const char* const> providers = {}) {
+                                               std::span<const char* const> providers = {},
+                                               uint32_t flags = ANIRA_ENGINE_FLAG_DYNAMIC_TIME) {
     anira_engine_desc desc = ANIRA_ENGINE_DESC_INIT;
     desc.user_data = &engine;
-    desc.flags = ANIRA_ENGINE_FLAG_DYNAMIC_TIME;
+    desc.flags = flags;
     desc.load = factor_load;
     desc.unload = factor_unload;
     desc.process = factor_process;

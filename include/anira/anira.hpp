@@ -5352,6 +5352,14 @@ public:
      * A model with a flexible window is the exception under either inline: its added plans need
      * ANIRA_ENGINE_FLAG_DYNAMIC_TIME and ANIRA_ENGINE_FLAG_REALTIME_SAFE, and a plan whose calls
      * cannot fit their period is refused.
+     *
+     * Beside an Async handler's jobs (prepared under an Async contract) the call builds the new
+     * plans as that prepare builds the handler's: the models load as the handler's own loads,
+     * each plan's binding of the jobs' slots is decided and checked, the engines' prepares see
+     * ANIRA_PREPARE_LIVE, and the jobs in flight run on, none waited for. No warm-up pass runs in
+     * this pre-release, as at an Async prepare: the new rows say ANIRA_RT_UNMEASURED. A job whose
+     * options choose the new variant (ext::JobVariant, ext::JobBackend) may be submitted from the
+     * call's return.
      * @throws Error with the status and the reason, and the handler as it was (nothing is
      * published, everything the call built is released): ANIRA_ERROR_CONFIG for a rule the
      * model breaks, a form other than the handler's (the message names the variant, the slot
@@ -5397,6 +5405,14 @@ public:
      * not change before the next prepare, also when the removed variant had the largest
      * internal latency. Read get_plan() again: a selection of one of the variant's plans that
      * raced the call was moved to the first ready plan.
+     *
+     * On an Async handler (prepared under an Async contract) every queued job of the variant
+     * ends ANIRA_TICKET_CANCELLED with ANIRA_ERROR_NOT_FOUND (Ticket::error: the variant was
+     * removed) and leaves the run list without its on_end wake; its ticket stays open, listed by
+     * ended() and for_each_ended(), until it is closed. The call waits for the variant's running
+     * jobs alone, one inference each, never for its queued ones; the other variants' jobs keep
+     * their order and run, while the call waits too. A later job whose options choose the variant
+     * is refused at submit (ANIRA_ERROR_NOT_FOUND).
      * @throws Error with the handler as it was: ANIRA_ERROR_NOT_FOUND for an index that names
      * no variant of the handler, or one that was removed; ANIRA_ERROR_INVALID_STATE for the
      * last variant the handler has, for the variant of the selected plan (select a plan of

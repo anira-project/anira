@@ -127,8 +127,8 @@ bool Actor::pop(uint64_t head) noexcept ANIRA_NONBLOCKING {
 }
 
 uint32_t Actor::withdraw(Withdrawn withdrawn, void* context) noexcept {
-    // A single-producer ring has no sequences to wait on: an Async session's ring alone.
-    assert(m_multi_producer && "withdraw() takes jobs off an Async session's ring");
+    // A single-producer ring (a Hard session's) has no sequences to wait on and no jobs: nothing
+    // to withdraw.
     if (!m_multi_producer) { return 0; }
     // The one consumer: the head moves only here until the session is back on its list.
     const uint64_t head = m_head.load(std::memory_order::seq_cst);

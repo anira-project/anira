@@ -307,6 +307,15 @@ TEST(Actor, AWithdrawalKeepsTheOtherReferencesInOrderAcrossTheWrap) {
     EXPECT_EQ(odd.m_asked, (std::vector<uint32_t>{2, 4}));
     EXPECT_EQ(pop_all(actor), (std::vector<uint32_t>{2, 4}));
     EXPECT_EQ(actor.withdraw(&OddEntries::withdrawn, &odd), 0U) << "an empty ring";
+
+    // A single-producer ring (a Hard session's) has no jobs to withdraw: nothing is asked.
+    Actor hard;
+    hard.prepare(4, 80, false);
+    ASSERT_TRUE(hard.push(ChunkRef{.m_entry = 1}));
+    odd.m_asked.clear();
+    EXPECT_EQ(hard.withdraw(&OddEntries::withdrawn, &odd), 0U);
+    EXPECT_TRUE(odd.m_asked.empty());
+    EXPECT_EQ(pop_all(hard), (std::vector<uint32_t>{1}));
 }
 
 // Producers push while the ring's one consumer withdraws (an Async session's control thread, the

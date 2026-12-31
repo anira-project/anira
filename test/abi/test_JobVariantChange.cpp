@@ -47,7 +47,10 @@ constexpr int k_removed_factor = 3;
 /// variant 1 a gain of 3 (plan 1).
 class Rig {
 public:
-    Rig(uint32_t parallel, uint32_t max_tickets) : m_context(2) {
+    Rig(uint32_t parallel,
+        uint32_t max_tickets,
+        anira_scheduling policy = ANIRA_SCHEDULING_REALTIME)
+        : m_context(2) {
         anira_error err = ANIRA_ERROR_INIT;
         EXPECT_EQ(anira_pipeline_create(&m_pipeline, &err), ANIRA_OK) << err.message;
         anira_custom_engine* const engine = make_factor_engine(m_engine, k_engine);
@@ -71,7 +74,8 @@ public:
         anira::Async async;
         async.parallel = parallel;
         async.max_tickets = max_tickets;
-        async.scheduling = anira::Scheduling{.policy = ANIRA_SCHEDULING_REALTIME, .value = 50};
+        async.scheduling = anira::Scheduling{.policy = policy,
+                                             .value = policy == ANIRA_SCHEDULING_REALTIME ? 50 : 0};
         const anira::ContractHandle contract(async);
         m_status = anira_handler_prepare(m_handler, contract.native(), &err);
         m_message = err.message;
@@ -375,6 +379,49 @@ TEST(AbiJobVariantChange, OtherVariantsJobsRunWhileTheRemovalWaits) {
     EXPECT_EQ(rig.m_engine.calls_of(k_removed_factor), 2) << "the two held inferences alone";
 }
 
+// A NORMAL handler's removal (its jobs on the NORMAL run list, in its fair share) alike: the
+// backlog ends while the removal waits for the one running inference, and the other variant's job
+// runs behind it.
+TEST(AbiJobVariantChange, ANormalHandlersRemovalEndsItsBacklogAndWaitsForOneInference) {
+    constexpr int k_backlog = 10;
+    Rig rig(/*parallel=*/1, /*max_tickets=*/16, ANIRA_SCHEDULING_NORMAL);
+    ASSERT_EQ(rig.m_status, ANIRA_OK) << rig.m_message;
+    const Options removed_variant(1U);
+    const Options selected;
+    rig.m_engine.m_gate_open.store(false);
+    rig.m_engine.m_gated_factor.store(k_removed_factor);
+    Job running;
+    ASSERT_EQ(submit(rig.h(), running, removed_variant), ANIRA_OK);
+    ASSERT_TRUE(eventually([&] { return rig.m_engine.m_at_gate.load() == 1; }));
+    std::vector<std::unique_ptr<Job>> backlog;
+    for (int i = 0; i < k_backlog; ++i) {
+        backlog.push_back(std::make_unique<Job>());
+        ASSERT_EQ(submit(rig.h(), *backlog.back(), removed_variant), ANIRA_OK);
+    }
+    Job other;
+    ASSERT_EQ(submit(rig.h(), other, selected), ANIRA_OK);
+    std::atomic<bool> returned{false};
+    std::thread remover([&] {
+        EXPECT_EQ(anira_handler_remove_variant(rig.h(), 1, nullptr), ANIRA_OK);
+        returned.store(true);
+    });
+    EXPECT_TRUE(eventually([&] {
+        return std::ranges::all_of(backlog, [&](const std::unique_ptr<Job>& job) {
+            return anira_handler_ticket_status(rig.h(), job->m_ticket) == ANIRA_TICKET_CANCELLED;
+        });
+    })) << "the removal did not end the backlog";
+    EXPECT_FALSE(returned.load()) << "the removal returned before the running inference ended";
+    rig.m_engine.m_gate_open.store(true);
+    remover.join();
+    EXPECT_EQ(wait_ended(rig.h(), running.m_ticket), ANIRA_TICKET_DONE);
+    EXPECT_EQ(wait_ended(rig.h(), other.m_ticket), ANIRA_TICKET_DONE);
+    EXPECT_EQ(other.factor(), 2.0F);
+    EXPECT_EQ(rig.m_engine.calls_of(k_removed_factor), 1);
+    for (const std::unique_ptr<Job>& job : backlog) {
+        EXPECT_EQ(error_of(rig.h(), job->m_ticket).status, ANIRA_ERROR_NOT_FOUND);
+    }
+}
+
 // A removal refuses the selected plan's variant on an Async handler as on a Hard one, and its own
 // last variant; a removal with no job of the variant in flight leaves the other jobs as they were.
 TEST(AbiJobVariantChange, ARemovalRefusesTheSelectedVariantAndTheLastOne) {
@@ -606,4 +653,58 @@ TEST(AbiJobVariantChange, ARefusedAddLeavesTheHandlerAndItsJobsAsTheyWere) {
     EXPECT_EQ(anira_handler_add_variant(rig.h(), next.native(), &variant, &err), ANIRA_OK)
         << err.message;
     EXPECT_EQ(variant, 2U) << "the refused variant took no index";
+}
+
+// An add's refusal under a flexible Buffer window: a variant whose only plan runs on an engine
+// without per-call lengths (ANIRA_ENGINE_FLAG_DYNAMIC_TIME) is refused with
+// ANIRA_ERROR_NOT_SUPPORTED, as at prepare, before anything joins the handler; its jobs run on.
+TEST(AbiJobVariantChange, AnAddWhoseEngineLacksPerCallLengthsIsRefused) {
+    static constexpr const char* k_fixed_engine = "org.example.job_factors_fixed";
+    FactorEngine engine;
+    FactorEngine fixed;
+    const anira_test::Context context(2);
+    anira_pipeline* pipeline = nullptr;
+    anira_error err = ANIRA_ERROR_INIT;
+    ASSERT_EQ(anira_pipeline_create(&pipeline, &err), ANIRA_OK) << err.message;
+    anira_custom_engine* const dynamic_engine = make_factor_engine(engine, k_engine);
+    anira_custom_engine* const fixed_engine = make_factor_engine(fixed, k_fixed_engine, {}, 0U);
+    anira_test::add_engine(pipeline, dynamic_engine);
+    anira_test::add_engine(pipeline, fixed_engine);
+    anira_custom_engine_destroy(dynamic_engine);
+    anira_custom_engine_destroy(fixed_engine);
+    const anira::ModelConfig first = factor_model("2");
+    const std::array<const anira_model_config*, 1> variants{first.native()};
+    ASSERT_EQ(anira_pipeline_add_inference(pipeline, variants.data(), 1, nullptr, 0, &err),
+              ANIRA_OK)
+        << err.message;
+    anira_handler* handler = nullptr;
+    ASSERT_EQ(anira_handler_create(context.m_context, pipeline, &handler, &err), ANIRA_OK)
+        << err.message;
+    anira::Async async;
+    async.parallel = 1;
+    async.scheduling = anira::Scheduling{.policy = ANIRA_SCHEDULING_REALTIME, .value = 50};
+    const anira::ContractHandle contract(async);
+    ASSERT_EQ(anira_handler_prepare(handler, contract.native(), &err), ANIRA_OK) << err.message;
+    const anira_plan_report* before = anira_handler_plan_report(handler);
+
+    anira::ModelConfig on_fixed;
+    on_fixed.add_model_path(k_fixed_engine, "5");
+    on_fixed.input(anira_test::job_factors::buffer_tensor("in", true));
+    on_fixed.output(anira_test::job_factors::buffer_tensor("out", false));
+    on_fixed.max_instances(2);
+    uint32_t variant = 99;
+    EXPECT_EQ(anira_handler_add_variant(handler, on_fixed.native(), &variant, &err),
+              ANIRA_ERROR_NOT_SUPPORTED);
+    EXPECT_NE(std::string(err.message).find("DYNAMIC_TIME"), std::string::npos) << err.message;
+    EXPECT_EQ(variant, 99U);
+    EXPECT_EQ(anira_handler_plan_report(handler), before) << "nothing was published";
+    EXPECT_EQ(fixed.m_prepares.load(), 0) << "nothing was built";
+    const Options selected;
+    Job job;
+    ASSERT_EQ(submit(handler, job, selected), ANIRA_OK);
+    EXPECT_EQ(wait_ended(handler, job.m_ticket), ANIRA_TICKET_DONE);
+    EXPECT_EQ(job.factor(), 2.0F);
+    EXPECT_EQ(anira_handler_ticket_close(handler, job.m_ticket), ANIRA_OK);
+    anira_handler_destroy(handler);
+    anira_pipeline_destroy(pipeline);
 }

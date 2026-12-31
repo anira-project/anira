@@ -8767,8 +8767,9 @@ export class AniraBindings {
    *   sets needs one (its Time extent at most the slot's effective maximum, unbounded
    *   taking any).
    * @param out Receives the tensor: host memory of anira's, zeroed, packed, on the
-   *   largest buffer alignment of the handler's plans, the spec's dtype, the shape; its
-   *   release, manager_ctx and acquire empty.
+   *   boundary the handler's chunks start on (the largest buffer alignment of its plans at
+   *   the prepare; a plan anira_handler_add_variant adds needs none coarser), the spec's
+   *   dtype, the shape; its release, manager_ctx and acquire empty.
    * @returns ANIRA_OK; ANIRA_ERROR_INVALID_ARGUMENT for a NULL handler or out, a slot out
    *   of range, a NULL shape with ndim above 0; ANIRA_ERROR_NOT_PREPARED;
    *   ANIRA_ERROR_WRONG_CONTRACT; ANIRA_ERROR_NOT_SUPPORTED for a domain other than
