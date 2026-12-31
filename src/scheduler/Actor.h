@@ -57,11 +57,24 @@ struct ChunkRef {
     /// session's pool for it before it takes it (SessionElement::claim_job_chunk).
     static constexpr uint32_t k_job = 1U << 30;
     static constexpr uint32_t k_generation_mask = 0xffffU;
+    /// An Async job of several windows (a Streamed job the ViewChunker cuts, #346): the reference
+    /// stays at its ring's head until a pick claims the job's last window
+    /// (scheduler::JobTable::claim_windows), so each window is one pick; that pick pops it.
+    static constexpr uint32_t k_several_windows = 1U << 29;
 
     bool offer() const noexcept { return (m_offer & k_offer) != 0; }
     uint32_t sequence() const noexcept { return m_offer & k_sequence_mask; }
     bool job() const noexcept { return (m_offer & k_job) != 0; }
     uint32_t generation() const noexcept { return m_offer & k_generation_mask; }
+    bool several_windows() const noexcept { return (m_offer & k_several_windows) != 0; }
+};
+
+/// What a pick claimed of the job a reference names (scheduler::JobTable::claim_windows): the
+/// first window and how many; one window, the job's first and last, for a job of one window.
+struct WindowClaim {
+    uint32_t m_first = 0;  ///< the first window claimed
+    uint32_t m_count = 0;  ///< how many (0: none left, or the reference is stale)
+    bool m_last = false;   ///< the claim took the job's last window: its taker pops the ring
 };
 
 /**
@@ -133,6 +146,15 @@ public:
 
     /// Consumer: takes the entry at `head` (peek()'s); false when another consumer took it.
     bool pop(uint64_t head) noexcept ANIRA_NONBLOCKING;
+
+    /// Consumer: whether `head` (peek()'s) is still the ring's head, which proves the entry peek()
+    /// read there whole without a pop: the producer of the slot's next lap writes it only behind a
+    /// pop of `head` (an acquire fence ahead of the head's load, against push_shared()'s release
+    /// fence ahead of the entry's stores: a read of a later lap's entry reads the head moved). For
+    /// a reference that stays at the head while several picks take it (ChunkRef::several_windows),
+    /// which only a ring of several producers (an Async session's) holds: push() has no such fence,
+    /// and peek() reads no sequence there.
+    bool still_head(uint64_t head) const noexcept ANIRA_NONBLOCKING;
 
     /// Whether the ring holds no chunk (sequentially consistent: the run list's posts pair it
     /// with the hold and the instances).

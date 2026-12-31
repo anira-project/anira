@@ -641,6 +641,11 @@ void SessionElement::prepare(const CustomLatencies& custom_latencies,
                                                                       alignment));
         m_struct_pool.back()->m_entry = static_cast<uint32_t>(i);
         m_struct_pool.back()->m_anchor_hop = calls.m_largest;
+        // An Async chunk's views, one per slot (JobTable::run fills them per window).
+        if (m_jobs != nullptr) {
+            m_struct_pool.back()->m_input_views.resize(inputs.size());
+            m_struct_pool.back()->m_output_views.resize(outputs.size());
+        }
     }
     // Every chunk of an Async session's pool is free (claim_job_chunk).
     m_free_job_chunks.store(m_jobs != nullptr ? static_cast<uint32_t>(m_num_structs) : 0U,

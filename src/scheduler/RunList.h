@@ -60,7 +60,11 @@
  *   instance, and the look posts nothing; that pick owes its unit instead (below);
  * - by a submit, for its job, always (RunLists::post_for_job): a pick may take the job between
  *   its push and this post, holding a unit that stood for another chunk, which this unit then
- *   stands for; a job that may not start now makes it a spurious one;
+ *   stands for; a job that may not start now makes it a spurious one. A job of several windows
+ *   (ChunkRef::k_several_windows, #346) is one reference that stays at its ring's head until
+ *   the pick of its last window pops it: the pick that takes an earlier window owes the next
+ *   window's unit where that window may start now (take()), and a next window that may not start
+ *   yet gets its unit from the look of whoever gives back what it waits for (below);
  * - by a thread behind every chunk it took, once it gave back what the pick took (the instance,
  *   the hold), when a chunk may start now that it finds anywhere on the list (any_startable(),
  *   release-then-look): the chunk its release or let-go made startable, and one whose unit its
@@ -172,6 +176,10 @@ struct Taken {
     bool m_job = false;
     uint32_t m_ticket_slot = 0;
     uint32_t m_job_generation = 0;
+    /// The job's windows the pick claimed (JobTable::claim_windows): one window, the job's
+    /// first, for a job of one window; more than one only where the pick cut a cancelled or
+    /// failed job (its windows from the first on end without an inference).
+    WindowClaim m_window_claim{.m_first = 0, .m_count = 1, .m_last = true};
     /// The model whose instance the pick claimed (null: none claimed) and the instance.
     engine::Loaded* m_model = nullptr;
     uint32_t m_instance = 0;

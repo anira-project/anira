@@ -26,6 +26,7 @@
 #include "Actor.h"
 #include "ChunkStorage.h"
 #include "CompletionWord.h"
+#include "JobView.h"
 
 namespace anira {
 
@@ -601,6 +602,18 @@ public:
         // the fields above.
         std::vector<anira_tensor> m_input_tensors;
         std::vector<anira_tensor> m_output_tensors;
+        // An Async chunk's views of the window it runs (#346): one per slot of either side, sized
+        // at the session's prepare (empty for a session without a job table), filled by the job's
+        // run (scheduler::JobTable::run) ahead of the phases that read them. Fields of the thread
+        // that holds the chunk.
+        std::vector<scheduler::JobView> m_input_views;
+        std::vector<scheduler::JobView> m_output_views;
+        // The window of a job of several windows the chunk runs, as its pick claimed it: the
+        // ticket << 32 | the window, k_no_job_window while none. Stored by the pick ahead of its
+        // claim and cleared by the run behind the window's end, so that anira_handler_ticket_info
+        // reads every window claimed and not ended in some chunk of the pool (the done prefix).
+        static constexpr uint64_t k_no_job_window = UINT64_MAX;
+        std::atomic<uint64_t> m_job_window{k_no_job_window};
 
     private:
         /// The one block of the chunk's buffers, from its storage, on the chunk's alignment.

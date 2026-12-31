@@ -183,6 +183,57 @@ stream position. A failed ``pre_process`` is not submitted; a failed hook skips 
 the model outputs (the State outputs are not captured, so the state keeps its last good value); after
 a failed ``post_process`` anira tops every Streamed output up to the hop with zeros.
 
+.. _usage-processing-async:
+
+Under an Async contract: views
+------------------------------
+
+An Async job has no rings: a chunk is one window of the job (:ref:`usage-async-windows`), and all
+four phases run on the inference thread that runs it. Its host ends are **views** of the job's
+memory, handed out by ``anira_processor_input_view`` in ``pre_process`` and
+``anira_processor_output_view`` in ``post_process`` (C++ ``ctx.input_view(slot, view, offset)`` and
+``ctx.output_view(slot, view, offset)``); a ring asked for there is ``ANIRA_ERROR_INVALID_STATE``.
+
+- An input's view is the part of the job's tensor the window reads: a Streamed slot's window (its
+  overlap ahead of its hop) clipped to the job, or a Buffer slot's whole tensor in a model without a
+  Streamed tensor. ``offset`` is the index along the model end's Time axis that the view's first
+  element answers: above 0 for a job's first window, whose history lies ahead of the job. The model
+  end is zeros outside the view's part when ``pre_process`` starts.
+- An output's view is the part of the job's destination the window writes: the newest hop of a
+  Streamed slot's model end at the window's stream position, past the job's head trim and inside the
+  destination (possibly empty: a Time extent of 0), or a Buffer slot's whole destination.
+- A view carries the host's own memory and dtype, its strides written out; it is borrowed for the
+  callback. A Static slot, a State slot and a Buffer slot beside a Streamed tensor have no view: anira
+  materialises them into every window and captures them from the job's last one.
+
+The default bodies copy each view into its model end (``pre_process``) and back (``post_process``),
+a window the engine reads or writes in place excepted. A processor that fills ``pre_process``
+(``post_process``) owns every slot with a view on that side: none of them is bound in place, every
+window is staged (``anira_ticket_info``'s copies count it), and a job's tensor of such a slot may
+carry another dtype than the spec's: the processor converts, anira never does, and the default body
+returns ``ANIRA_ERROR_CONFIG`` for a view of another dtype, touching nothing.
+
+.. code-block:: c
+
+    /* pre_process of an int16 host stream into a float model: the view into the model end */
+    static anira_status ANIRA_CALL to_float(const anira_processor_ctx* ctx, void* prepared,
+                                            void* user_data) {
+        anira_tensor view, model;
+        int64_t offset = 0;
+        anira_processor_input_view(ctx, 0, &view, &offset);
+        anira_processor_input_tensor(ctx, 0, &model);
+        const int16_t* x = (const int16_t*) ((const char*) view.handle.host.ptr + view.byte_offset);
+        float* y = anira_tensor_data_f32(&model);
+        for (int64_t i = 0; i < view.shape[1]; ++i) {  /* a [1, T] view: one run */
+            y[offset + i] = (float) x[i] / 32768.0f;
+        }
+        return ANIRA_OK;
+    }
+
+A stateless model's windows may run on several threads at once, each window's phases with its own
+``entry``; a stateful model's run one at a time, in order, and its processor's ``reset`` runs ahead
+of a NEW job's first window.
+
 .. _processor-promise:
 
 The real-time promise

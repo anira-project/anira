@@ -63,7 +63,8 @@ directory decides the binary (``test/CMakeLists.txt``).
 - The exhaustive searches of ``test_scheduler`` (``test/scheduler/test_UnitProtocol.cpp``,
   ``test/scheduler/test_HardShares.cpp``, #342) reach every small state of the units' protocol of
   the two run lists (thread objects of each kind made and destroyed, Async jobs of both classes, a
-  session whose jobs run one at a time, and in two more worlds a Hard session's chunks beside them,
+  session whose jobs run one at a time, jobs of two windows that stay at their ring's head between
+  their picks (#346, in the Async world), and in two more worlds a Hard session's chunks beside them,
   pushed by its driver, on an instance or one at a time; picks, races of two and three picks
   through the pick seam, and inside a pick at each seam point a thread object made or destroyed, a
   Hard place, a job submitted or a chunk pushed, or another thread's pick and the end of what it
@@ -197,7 +198,8 @@ Three sanitizer presets gate the merge queue; each reproduces locally:
    alone; that function is ``ANIRA_NONBLOCKING``, so an inference hook runs in a real-time context
    on an inference thread too, and a promised phase stays checked there). Prepare refuses an
    unpromised phase the driver thread would run, so the phases that run unpromised are
-   ``before_inference`` and ``after_inference`` under worker execution, on an inference thread; on
+   ``before_inference`` and ``after_inference`` under worker execution, and under an Async contract
+   ``pre_process`` and ``post_process`` as well (a job's windows), each on an inference thread; on
    the driver thread every phase is checked. Everything else stays checked. The compile-time half is
    ``anira_abi_rt_contract`` (``test/abi/test_rt_contract.c``) under ``-Werror=function-effects``: a
    nonblocking body calls only ``ANIRA_NONBLOCKING`` entries, and a function converted to a

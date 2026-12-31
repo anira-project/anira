@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cassert>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -16,6 +17,7 @@
 #include "../utils/AtomicMax.h"
 #include "../utils/RealtimeSanitizer.h"
 #include "Actor.h"
+#include "JobTable.h"
 #include "Reserve.h"
 #include "SessionElement.h"
 
@@ -55,8 +57,10 @@ bool offer_is_open(const SessionElement& session, const ChunkRef& ref) noexcept 
 /// for an Async job while every chunk of its session's pool runs one (the thread that gives one
 /// back looks at the list behind its release), none for an Async job while the Hard reserve
 /// (`reserve`, when the job would run on a thread that serves REALTIME work) leaves no place
-/// (likewise), and none while every instance of the head's model is busy (likewise). An offer's
-/// own check (offer_is_open) is the caller's.
+/// (likewise), none while every instance of the head's model is busy (likewise), and none for a
+/// job of several windows whose last window a pick claimed and has not popped yet (that pick's
+/// look behind its pop reads the head behind it). An offer's own check (offer_is_open) is the
+/// caller's.
 bool head_may_start(const SessionElement& session,
                     uint64_t& head,
                     ChunkRef& ref,
@@ -64,15 +68,19 @@ bool head_may_start(const SessionElement& session,
     const Actor& actor = session.m_actor;
     if (actor.one_at_a_time() && actor.held()) { return false; }
     if (!actor.peek(head, ref)) { return false; }
+    if (ref.several_windows() && !session.jobs().windows_left(ref.m_entry, ref.generation())) {
+        return false;
+    }
     if (ref.job() && session.free_job_chunks() == 0) { return false; }
     if (ref.job() && reserve != nullptr && !reserve->may_take()) { return false; }
     return ref.m_model == nullptr || ref.m_model->free_instances() > 0;
 }
 
-/// What a pick took for an Async job (ChunkRef::job): the ticket's slot and generation beside the
-/// chunk the pick claimed for it.
+/// What a pick took for an Async job (ChunkRef::job): the ticket's slot and generation and the
+/// windows it claimed beside the chunk the pick claimed for it.
 Taken taken_job(SessionElement* session,
                 const ChunkRef& ref,
+                const WindowClaim& windows,
                 uint32_t chunk,
                 engine::Loaded* model,
                 uint32_t instance,
@@ -83,10 +91,22 @@ Taken taken_job(SessionElement* session,
                  .m_job = true,
                  .m_ticket_slot = ref.m_entry,
                  .m_job_generation = ref.generation(),
+                 .m_window_claim = windows,
                  .m_model = model,
                  .m_instance = instance,
                  .m_held = held,
                  .m_owed = owed};
+}
+
+/// The windows a pick claims of the job at a ring's head, on the chunk of the pool it claimed for
+/// it: the next one of a job of several (ChunkRef::k_several_windows, JobTable::claim_windows), the
+/// one window of every other job. A claim of none takes nothing (the job's last window went to
+/// another pick, which pops it).
+WindowClaim claim_windows(SessionElement& session, const ChunkRef& ref, uint32_t chunk) noexcept {
+    if (!ref.several_windows()) { return WindowClaim{.m_first = 0, .m_count = 1, .m_last = true}; }
+    return session.jobs().claim_windows(ref.m_entry,
+                                        ref.generation(),
+                                        *session.m_struct_pool[chunk]);
 }
 
 #ifdef ANIRA_TEST_SEAMS
@@ -468,12 +488,27 @@ bool RunList::take(Reader reader, Taken& out, Reserve* reserve) noexcept {
                 owes = true;
                 continue;
             }
+            // A job's next window (this thread alone claims windows of the held session, so one
+            // is left: the scan read the job at the head); the claim of its last one pops it.
+            WindowClaim windows{.m_first = 0, .m_count = 1, .m_last = true};
+            if (chosen_ref.job()) {
+                windows = claim_windows(*chosen, chosen_ref, job_chunk);
+                if (windows.m_count == 0) {
+                    // No window left (anira's own bug: no other pick claims windows of a held
+                    // session): let go as behind FoundEmpty, and owe for the chunk of the pool.
+                    if (reserve != nullptr) { reserve->release(); }
+                    chosen->release_job_chunk(job_chunk);
+                    actor.let_go();
+                    owes = true;
+                    continue;
+                }
+            }
             chosen->m_active_inferences->fetch_add(1, std::memory_order::seq_cst);
-            static_cast<void>(actor.pop(chosen_head));
+            if (windows.m_last) { static_cast<void>(actor.pop(chosen_head)); }
             charge_released(nullptr);
             owe_for_others(startable);
             if (chosen_ref.job()) {
-                out = taken_job(chosen, chosen_ref, job_chunk, nullptr, 0, true, owed());
+                out = taken_job(chosen, chosen_ref, windows, job_chunk, nullptr, 0, true, owed());
                 out.m_reserved = reserve != nullptr;
                 out.m_owed_across = owed_across();
                 return true;
@@ -538,7 +573,27 @@ bool RunList::take(Reader reader, Taken& out, Reserve* reserve) noexcept {
         // In flight before the pop, inside this read section: a release that takes the session
         // out of the list waits for the section, then for the count.
         chosen->m_active_inferences->fetch_add(1, std::memory_order::seq_cst);
-        bool taken = actor.pop(chosen_head);
+        // A job's window (claim_windows): its last one pops the job, an earlier one leaves it at
+        // the head for the next pick. A job of several windows is claimed behind a second look at
+        // the head (Actor::still_head): its claim of an earlier window pops nothing, so only that
+        // look proves the scan read the head's reference whole (its job, its model). A head moved
+        // on, or a claim of none (the last window went to another pick, which pops the job), lost
+        // its race: taken nothing, as behind a lost pop.
+        WindowClaim windows{.m_first = 0, .m_count = 1, .m_last = true};
+        if (chosen_ref.several_windows() && !actor.still_head(chosen_head)) {
+            windows.m_count = 0;
+        } else if (chosen_ref.job()) {
+            windows = claim_windows(*chosen, chosen_ref, job_chunk);
+        }
+        bool taken = windows.m_count > 0;
+        if (taken && windows.m_last) {
+            // Of a job of several windows only the claimer of its last one pops it, and its read
+            // was the head's (still_head), so its pop holds; every other reference goes to the
+            // pick whose pop wins.
+            const bool popped = actor.pop(chosen_head);
+            assert(popped || !chosen_ref.several_windows());
+            taken = popped || chosen_ref.several_windows();
+        }
 #ifdef ANIRA_TEST_SEAMS
         if (taken && chosen_ref.offer()) { pick_seam(PickSeamPoint::OfferPopped); }
 #endif
@@ -571,10 +626,18 @@ bool RunList::take(Reader reader, Taken& out, Reserve* reserve) noexcept {
         // claimed but not yet published (Actor::peek). Either way this pick owes one.
         uint64_t next_head = 0;
         ChunkRef next;
-        if (actor.peek(next_head, next) && (next.job() || next.m_model != chosen_ref.m_model) &&
-            (next.m_model == nullptr || next.m_model->free_instances() > 0) &&
-            (!next.job() || chosen->free_job_chunks() > 0) &&
-            (!next.job() || reserve == nullptr || reserve->may_take())) {
+        if (!windows.m_last) {
+            // A job of several windows stays at the head behind an earlier window's claim: its
+            // next window may start now (a chunk of the pool free, a place of the reserve, an
+            // instance of its model), and its submit posted one unit for the job, which this pick
+            // consumed. This pick owes the next window's (#346); a next window that may not start
+            // yet gets its unit from the look of whoever gives back what it waits for (finish_job).
+            if (head_may_start(*chosen, next_head, next, reserve)) { owes = true; }
+        } else if (actor.peek(next_head, next) &&
+                   (next.job() || next.m_model != chosen_ref.m_model) &&
+                   (next.m_model == nullptr || next.m_model->free_instances() > 0) &&
+                   (!next.job() || chosen->free_job_chunks() > 0) &&
+                   (!next.job() || reserve == nullptr || reserve->may_take())) {
             owes = true;
         }
         charge_released(chosen_ref.m_model);
@@ -582,6 +645,7 @@ bool RunList::take(Reader reader, Taken& out, Reserve* reserve) noexcept {
         if (chosen_ref.job()) {
             out = taken_job(chosen,
                             chosen_ref,
+                            windows,
                             job_chunk,
                             chosen_ref.m_model,
                             instance,

@@ -2182,11 +2182,19 @@ ANIRA_API anira_status ANIRA_CALL anira_job_options_create(anira_job_options** o
                                                            anira_error* err) ANIRA_NOEXCEPT;
 
 /**
- * @brief Per-output head trim of an Async job's outputs.
+ * @brief Per-output head trim of an Async job's outputs: a Streamed output's destination holds
+ * its stream from the trim on (the job's stream position of the trim is the
+ * destination's first element), for each output in its own elements; a trim on an output
+ * of another role changes nothing. Without a tail flush
+ * (anira_job_options_set_tail_flush) the destination's tail past what the job's windows
+ * wrote is zeros, and anira_handler_submit refuses a trim past the job's stream
+ * (ANIRA_ERROR_CONFIG: it would drop every element the job makes). Default: no trim, the
+ * raw stream (the model's own latency as leading elements).
  * @param options The options.
- * @param count Number of trims, one per output.
- * @param trims Elements to drop at the head of each output; -1 = that output's latency
- *        (input-aligned). Copied.
+ * @param count Number of trims: 0 for none, else one per output of the handler's model
+ *        (anira_handler_submit refuses another count for a job with a Streamed tensor).
+ * @param trims Elements to drop at the head of each output; -1 = that output's own latency (its
+ *        spec's, anira_tensor_spec_set_latency: the output input-aligned). Copied.
  * @return ANIRA_OK, or ANIRA_ERROR_INVALID_ARGUMENT for a NULL trims with count > 0, or a value
  *         below -1.
  * @par Thread contract
@@ -2199,7 +2207,13 @@ ANIRA_API anira_status ANIRA_CALL anira_job_options_set_head_trim(anira_job_opti
 
 /**
  * @brief ViewChunker reassembly semantics: whether the tail of a job is flushed through the
- * model.
+ * model. On, a job's stream runs past its end on zeros for as many elements of the
+ * anchor as the largest head trim of a Streamed output with a destination takes
+ * (anira_job_options_set_head_trim; by that output's time ratio, rounded up), so that
+ * every trimmed destination is complete: with a trim of -1 the output input-aligned, the
+ * model's latency flushed out. Off, the stream runs the job's own extent, and a trimmed
+ * destination's tail past it is zeros. A trim of 0 (the default) flushes nothing either
+ * way.
  * @param options The options.
  * @param tail_flush Default true.
  * @return ANIRA_OK.
@@ -2217,7 +2231,13 @@ ANIRA_API anira_status ANIRA_CALL anira_job_options_set_tail_flush(anira_job_opt
  * submit, ANIRA_PAD_ZEROS pads it with zeros up to the next legal window (staged), its
  * outputs trimmed back by their ratios (anira_handler_submit refuses it,
  * ANIRA_ERROR_CONFIG, over a data-dependent output with a Time axis the job sets, which
- * the engine writes at the padded window).
+ * the engine writes at the padded window). For a job of a model with a Streamed tensor
+ * this option decides on the job's extent alone: a job whose extent fits the largest
+ * legal anchor hop and is no legal hop itself is refused under ANIRA_PAD_REJECT and runs
+ * under ANIRA_PAD_ZEROS; the tail flush's zeros never make a job of a legal extent
+ * illegal (a stream that fits the largest window runs in one shot at the next legal hop
+ * at or above it), and a fixed window, and the last window of a longer job, always run
+ * the stream's zeros past its end.
  * @param options The options.
  * @param policy REJECT (default) or ZEROS.
  * @return ANIRA_OK, or ANIRA_ERROR_INVALID_ARGUMENT for an unknown policy.
@@ -2242,8 +2262,8 @@ ANIRA_API anira_status ANIRA_CALL anira_job_options_set_pad(anira_job_options* o
  * stream over. A CONTINUE job whose plan differs from its stream's previous job's (a
  * selection changed between their submits) carries the declared state; the new plan's
  * engine starts its own state over. In this pre-release a stream carries the declared
- * state alone: a job has no Streamed slot, so no window spans two jobs
- * (anira_ticket_info.sequence and discontinuity stay 0).
+ * state alone: a job's windows span its own stretch, with zero history before it, so no
+ * window spans two jobs (anira_ticket_info.sequence and discontinuity stay 0).
  * @param options The options.
  * @param stream ANIRA_JOB_STREAM_NEW (default) or ANIRA_JOB_STREAM_CONTINUE.
  * @return ANIRA_OK, or ANIRA_ERROR_INVALID_ARGUMENT for a NULL options or an unknown value.

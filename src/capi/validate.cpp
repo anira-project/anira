@@ -651,15 +651,13 @@ constexpr int64_t k_open = std::numeric_limits<int64_t>::max();  // a range with
 
 // a * b and a + b of non-negative operands; a result past int64_t is a window no host runs.
 int64_t product(int64_t a, int64_t b, const anira_tensor_spec& spec) {
-    if (a != 0 && b > k_open / a) { config_error(at(spec) + "the window and time ratio overflow"); }
-    return a * b;
+    const std::optional<int64_t> result = checked_product(a, b);
+    if (!result.has_value()) { config_error(at(spec) + "the window and time ratio overflow"); }
+    return *result;
 }
 int64_t sum(int64_t a, int64_t b, const anira_tensor_spec& spec) {
     if (b > k_open - a) { config_error(at(spec) + "the window and time ratio overflow"); }
     return a + b;
-}
-int64_t ceil_div(int64_t a, int64_t b) {
-    return a / b + (a % b != 0 ? 1 : 0);
 }
 
 // a * b modulo m for 0 <= a, b < m, without a product past 64 bits (doubling: every partial sum
@@ -1310,18 +1308,16 @@ CallAnchorHops call_anchor_hops(const Derived& derived, const HardContract& hard
         anira::LatencyCalculator::rationalize(hard.m_host_block_max);
     const int64_t brought = (block.m_numerator / block.m_denominator) +
                             (block.m_numerator % block.m_denominator != 0 ? 1 : 0);
-    const int64_t bound = std::min(hops.m_last, held_by_call(hops.m_first, brought));
-    calls.m_largest = hops.m_first + ((bound - hops.m_first) / hops.m_step * hops.m_step);
+    calls.m_largest = hops.at_or_below(held_by_call(hops.m_first, brought));
     calls.m_step = calls.varies() ? hops.m_step : 0;
     return calls;
 }
 
 int64_t CallAnchorHops::next_hop(int64_t available) const noexcept {
-    if (m_smallest <= 0 || available < m_smallest) { return 0; }
-    if (!varies()) { return m_smallest; }
-    // The legal anchor hops are m_smallest + i * m_step: the largest of them at or below both.
-    const int64_t bound = std::min(available, m_largest);
-    return m_smallest + ((bound - m_smallest) / m_step * m_step);
+    // The legal anchor hops are m_smallest + i * m_step up to m_largest: the largest of them at or
+    // below what is available (AnchorHops' one round-down).
+    return AnchorHops{.m_first = m_smallest, .m_step = m_step, .m_last = m_largest}.at_or_below(
+        available);
 }
 
 int64_t CallAnchorHops::windows_over(int64_t available, int64_t at_most) const noexcept {

@@ -756,11 +756,11 @@ Async
 -----
 
 An **Async** contract is for jobs without a real-time deadline, the offline posture: a host hands
-anira a whole job and collects it by its ticket. In this pre-release a job is one inference: its
-tensors are Buffer tensors (the whole tensor of the inference, a token sequence, an image, a clip)
-and Static ones, and a model with a Streamed tensor is refused at prepare (jobs cut into windows
-come later in M3). The C entries are ``anira/abi/ticket.h``'s; the C++ ``Ticket`` and the jobs guide
-follow.
+anira a whole job and collects it by its ticket. A job of a model without a Streamed tensor is one
+inference: its Buffer tensors are the whole tensors of the inference (a token sequence, an image, a
+clip) beside its Static ones. A job of a model with a Streamed tensor is a whole stretch of the
+stream, an audio file through a streaming effect, cut into windows (:ref:`usage-async-windows`).
+The C entries are ``anira/abi/ticket.h``'s; the C++ ``Ticket`` and the jobs guide follow.
 
 .. code-block:: c
 
@@ -836,16 +836,18 @@ learns of an end by looking, by waiting, or by an optional wake:
   waits. What it is for is to wake someone: a CLAP plugin's ``host->request_callback()``, whose
   main-thread callback then calls ``anira_handler_ended`` and closes. A wake may still run when a
   look or a wait already saw its job's end: ``fn`` and what ``user_data`` points to stay valid until
-  the handler's next prepare or its destroy returns. A job a prepare or a destroy cancels while it
-  is queued gets no wake (below). On WebAssembly ``set_on_end`` answers
+  the handler's next prepare or its destroy returns. A job a prepare or a destroy cancels with no
+  window of it in flight gets no wake (below). On WebAssembly ``set_on_end`` answers
   ``ANIRA_ERROR_NOT_SUPPORTED``.
 
-A prepare or a destroy of the handler ends its queued jobs ``ANIRA_TICKET_CANCELLED`` (with
-``ANIRA_ERROR_INVALID_STATE``) without their wake, waits for the running ones to end (their wakes
-run on their inference threads before the call returns), and drops the ticket table: the tickets
-do not outlive the session, and every one answers ``ANIRA_ERROR_TICKET_STALE`` after it. A host
-reaps what it wants before it prepares the handler again, and one that waits for a wake per job it
-submitted stops waiting for the jobs still queued, which get none.
+A prepare or a destroy of the handler ends its jobs with no window in flight (queued, or a
+Streamed job between two of its windows) ``ANIRA_TICKET_CANCELLED`` (with
+``ANIRA_ERROR_INVALID_STATE``) without their wake, waits for the ones with a window in flight to end
+(``CANCELLED`` too, their wakes on their inference threads before the call returns), and drops the
+ticket table: the tickets do not outlive the session, and every one answers
+``ANIRA_ERROR_TICKET_STALE`` after it. A host reaps what it wants before it prepares the handler
+again, and one that waits for a wake per job it submitted stops waiting, once the call returns,
+for the jobs it has seen no wake of.
 
 An extension on a job's options that nothing consumes (``anira_job_options_set_ext``) fails the job,
 never the submit: ``anira_handler_submit`` answers ``ANIRA_OK`` with the ticket, and the job ends
@@ -861,7 +863,52 @@ previous job left, the stream being the jobs from the latest ``NEW`` one on, in 
 start. The choice is taken when a job starts, so a job cancelled before it ran, or one that failed
 before its inference, leaves the stream as it was; the first job of a prepare continues nothing.
 Without declared state the option changes nothing. In this pre-release a stream carries the
-declared state alone: no job has a Streamed slot, so no window spans two jobs.
+declared state alone: a job's windows span its own stretch, so no window spans two jobs.
+
+.. _usage-async-windows:
+
+Streamed jobs: windows
+~~~~~~~~~~~~~~~~~~~~~~
+
+A job of a model with a Streamed tensor is a complete stretch of its stream: zero history before
+its first element, zeros past its last. Every Streamed input is the stretch (never empty), every
+Streamed output its destination or the empty tensor, each the anchor's extent by its time ratio,
+rounded up (an analyser's output of one element per hop holds one per hop the job starts, the last
+over the stream's tail and the zeros past it); a generator's anchor is its Streamed output, whose
+destination sets the job's extent, and an analyser's Static output holds its last window's value. A
+Buffer tensor beside a Streamed anchor is anira's, as a Static one: fed whole to every window, an
+output taken from the last. anira cuts the stretch into windows:
+
+- Every window but the last advances the anchor by the **largest legal hop** whose window (the hop
+  plus the anchor's overlap) fits the effective maximum: the spec's window on its quantum's grid,
+  capped by the contract's ``window_max``. The last window takes the next legal hop at or above what
+  is left, the stream's zeros behind it. A fixed window cuts every job at its hop.
+- A job whose stream fits one such window runs **in one shot**, at the next legal hop at or above
+  it. The job option ``pad`` decides on the job's extent: one that is no legal hop is refused under
+  ``ANIRA_PAD_REJECT`` (the default) and padded with zeros under ``ANIRA_PAD_ZEROS``. The tail
+  flush's zeros never make a job of a legal extent illegal.
+- **Head trim** (``anira_job_options_set_head_trim``): a Streamed output's destination holds its
+  stream from the trim on; -1 drops the output's own latency (its spec's), so the output is aligned
+  with the input. **Tail flush** (``anira_job_options_set_tail_flush``, on by default) runs the
+  stream past the job's end until every trimmed destination is complete; without it a trimmed
+  destination's tail is zeros, and a trim past the job's stream is refused. No trim and no flush
+  give the raw stream, which a Hard handler of the same model delivers after its buffering latency.
+- The windows of a job run in order: up to ``parallel`` at once for a stateless model, one at a time
+  for a stateful one. ``anira_ticket_info`` counts them (``chunks``), those that ran
+  (``chunks_done``) and the done prefix (``chunks_in_order``: the destination is final up to it). A
+  cancel stops a job at its next window; the windows before it are written.
+
+Each window is a **view** of the job's memory: in place where the plan binds the slot in place, the
+tensor is packed, the window lies inside the job (an output's hop inside its destination, past the
+trim, without an output overlap) and starts on the plan's boundary, and the window is one run of the
+memory (``[1, T]``, an interleaved ``[T, C]``); otherwise staged, and counted per window. The first
+window of an input with an overlap is staged (its history is zeros), and so is every window of a
+planar or a channel-major ``[C, T]`` tensor. Under an unbounded ``window_max`` every job is one window
+bound in place (pass-through: no overlap, no latency, no flush, no padding, no trim), and under the
+edge cost ``ANIRA_EDGE_ZERO_COPY`` a job with a window that would be staged is refused at submit (and
+a model whose every job would stage one at prepare: an input with an overlap). A processor's
+``pre_process`` and ``post_process`` run under an Async contract too, on the inference thread, and
+read the views (:ref:`usage-processing-async`).
 
 .. code-block:: cpp
 
