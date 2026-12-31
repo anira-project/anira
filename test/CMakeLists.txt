@@ -286,6 +286,7 @@ anira_add_test_binary(test_abi WHITE_BOX
 	abi/test_Compat.cpp
 	abi/test_Jobs.cpp
 	abi/test_JobWindows.cpp
+	abi/test_anira_hpp_jobs.cpp
 )
 # capi_internal.h (the firewall probe), the generated tables under src/capi/ and the C handler's
 # body (handler_support.h).
