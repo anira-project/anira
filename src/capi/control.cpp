@@ -4993,6 +4993,18 @@ void refuse_reentry(const anira_handler& handler, const char* entry) {
 
 // ==== the variants of a handler ===============================================================
 
+// The session a prepared handler plays: a Hard handler's (its manager's), an Async handler's (its
+// job session's). A session exists exactly while the handler is prepared (unprepare releases it).
+const std::shared_ptr<anira::SessionElement>& live_session(const anira_handler& handler) noexcept {
+    return handler.m_manager != nullptr ? handler.m_manager->shared_session()
+                                        : handler.m_jobs->shared_session();
+}
+
+// Whether the handler is prepared: it has a session (live_session()).
+bool has_session(const anira_handler& handler) noexcept {
+    return handler.m_manager != nullptr || handler.m_jobs != nullptr;
+}
+
 // A variant that joins the handler's inference stage, for the length of the call that adds it:
 // the model as the last variant of the pipeline copy, so that everything that reads a variant
 // by its index reads the new one as it reads the others, and the default candidate set grown
@@ -5688,7 +5700,7 @@ StagedRemoval stage_removal(anira_handler& handler, const std::vector<uint32_t>&
     for (const uint32_t plan : plans) {
         staged.m_rows->m_rows[plan].state = static_cast<uint32_t>(ANIRA_PLAN_REMOVED);
     }
-    staged.m_table = handler.m_manager->session().stage_plans({}, plans);
+    staged.m_table = live_session(handler)->stage_plans({}, plans);
     staged.m_taken.reserve(plans.size());
     handler.m_reports.reserve(handler.m_reports.size() + 1);
     handler.m_pipeline.m_removed.reserve(handler.m_pipeline.m_removed.size() + 1);
@@ -5699,6 +5711,14 @@ StagedRemoval stage_removal(anira_handler& handler, const std::vector<uint32_t>&
 struct MovedSelection {
     uint32_t m_from = 0;  ///< the removed plan a selection entry had stored
     uint32_t m_to = 0;    ///< the first ready plan
+};
+
+/// What finish_removal did that its caller logs (a log record allocates).
+struct Removal {
+    /// The selection step 2 moved, if it moved one.
+    std::optional<MovedSelection> m_moved;
+    /// An Async handler's queued jobs of the variant that step 4 ended.
+    uint32_t m_withdrawn = 0;
 };
 
 // The part of a removal from a prepared handler that cannot be refused any more, in the order
@@ -5713,31 +5733,39 @@ struct MovedSelection {
 //    stands. The table still has the plans: a chunk the driver thread formed on one of them
 //    in between is a chunk in flight like any other.
 // 3. The session's table without the plans (their entries stay, empty: the indices are the
-//    session's for its life), and the wait for the leases of the driver thread's entries
-//    (synchronize_plans): no entry that could still stamp one of the plans is running.
-// 4. The wait for the chunks stamped with one of the plans to leave the inference threads
+//    session's for its life), and the wait for the leases of the driver thread's entries and of
+//    an Async handler's submits (synchronize_plans): no entry that could still stamp one of the
+//    plans is running, and every job a submit stamped with one is on the session's ring (a
+//    submit pushes inside its lease) or taken by a thread.
+// 4. An Async handler's queued jobs of the plans end CANCELLED with ANIRA_ERROR_NOT_FOUND, off
+//    the ring, their counts on the plans' slots given back, without their on_end: the control
+//    thread runs no function of the host's, as at a prepare or a destroy, and the call that
+//    cancels them is the host's own; their tickets stay open, ended, for the host to reap. The
+//    other jobs keep their order (Core::withdraw_jobs). So the wait below is for the jobs a
+//    thread took before, one inference each, never for the backlog.
+// 5. The wait for the chunks stamped with one of the plans to leave the inference threads
 //    (Core::wait_until_unused, then the run list's grace period, behind which no pick reads a
 //    ring entry that named one of the plans' models). Such chunks are
 //    delivered as every chunk is: their results are in their structs, whose slot nothing on
-//    the driver thread reads.
-// 5. The release, on this thread: the prepared handle of each plan goes back (a registered
+//    the driver thread reads; a job taken before runs to its end.
+// 6. The release, on this thread: the prepared handle of each plan goes back (a registered
 //    engine's unprepare), then its loaded model, which the pool forgets when no plan of any
 //    registered session holds it any more and which dies here then (the engine's unload); a
 //    model another handler, or another variant, still runs stays loaded.
-// 6. The variant leaves the pipeline copy (forget_variant).
+// 7. The variant leaves the pipeline copy (forget_variant).
 //
 // noexcept, and it is: behind the first publication there is no way back, so nothing in here
 // allocates (an engine's unprepare and unload are the engine's own code). Both versions it
 // publishes and the room for the slots it takes and for the two lists it appends to are
 // `staged`'s (stage_removal); a publication is thl::RCU::commit(), which swaps the pointer and
 // retires the old version into room its stage made. `plans` are the dense indices of the
-// variant's plans, `report` the new report, complete. The answer is the selection step 2
-// moved, if it moved one: the caller logs it, since a log record allocates.
-std::optional<MovedSelection> finish_removal(anira_handler& handler,
-                                             size_t variant,
-                                             const std::vector<uint32_t>& plans,
-                                             std::unique_ptr<anira_plan_report> report,
-                                             StagedRemoval&& staged) noexcept {
+// variant's plans, `report` the new report, complete. The answer is what the caller logs, since a
+// log record allocates: the selection step 2 moved, if it moved one, and the jobs step 4 ended.
+Removal finish_removal(anira_handler& handler,
+                       size_t variant,
+                       const std::vector<uint32_t>& plans,
+                       std::unique_ptr<anira_plan_report> report,
+                       StagedRemoval&& staged) noexcept {
     const ProbedScope scope(handler, anira::capi::AllocationScope::Commit);
     for (const uint32_t plan : plans) {
         handler.m_plans[plan].m_info.state = static_cast<uint32_t>(ANIRA_PLAN_REMOVED);
@@ -5755,24 +5783,26 @@ std::optional<MovedSelection> finish_removal(anira_handler& handler,
     }
     // At most one of the plans is the selection, and behind the synchronize no entry selects
     // one of them again.
-    std::optional<MovedSelection> moved;
+    Removal removal;
     for (const uint32_t plan : plans) {
         uint32_t expected = plan;
         if (handler.m_selected_plan.compare_exchange_strong(expected,
                                                             first_ready,
                                                             std::memory_order_relaxed,
                                                             std::memory_order_relaxed)) {
-            moved = MovedSelection{.m_from = plan, .m_to = first_ready};
+            removal.m_moved = MovedSelection{.m_from = plan, .m_to = first_ready};
         }
     }
 
-    const std::shared_ptr<anira::SessionElement>& session = handler.m_manager->shared_session();
+    const std::shared_ptr<anira::SessionElement>& session = live_session(handler);
     std::vector<std::shared_ptr<anira::SessionElement::PlanSlot>>& taken = staged.m_taken;
     for (const uint32_t plan : plans) {
         taken.push_back(anira::Core::take_plan_slot(session, plan));
     }
     session->commit_plans(std::move(staged.m_table));
     session->synchronize_plans();
+
+    if (session->has_jobs()) { removal.m_withdrawn = anira::Core::withdraw_jobs(*session, taken); }
 
     for (std::shared_ptr<anira::SessionElement::PlanSlot>& slot : taken) {
         if (slot == nullptr) { continue; }
@@ -5785,7 +5815,7 @@ std::optional<MovedSelection> finish_removal(anira_handler& handler,
         loaded.reset();
     }
     forget_variant(handler, variant);
-    return moved;
+    return removal;
 }
 
 // anira_handler_remove_variant on a prepared handler: the refusals, the new report and what
@@ -5815,16 +5845,30 @@ void remove_variant_live(anira_handler& handler, size_t variant) {
     }
     // The last thing that can fail: what the removal publishes and the room it writes into.
     StagedRemoval staged = stage_removal(handler, plans);
-    [[maybe_unused]] const std::optional<MovedSelection> moved =
+    [[maybe_unused]] const Removal removal =
         finish_removal(handler, variant, plans, std::move(report), std::move(staged));
-    if (moved.has_value()) {
+    if (removal.m_moved.has_value()) {
         ANIRA_LOG_WARNING(anira::log_group::k_capi,
                           "anira_handler_remove_variant: plan %u of variants[%zu] was "
                           "selected while the variant was being removed; the selection "
                           "moves to plan %u, the first ready plan",
-                          static_cast<unsigned int>(moved->m_from),
+                          static_cast<unsigned int>(removal.m_moved->m_from),
                           variant,
-                          static_cast<unsigned int>(moved->m_to));
+                          static_cast<unsigned int>(removal.m_moved->m_to));
+    }
+    if (handler.m_jobs != nullptr) {
+        ANIRA_LOG_INFO(anira::log_group::k_capi,
+                       "anira_handler_remove_variant: variants[%zu] removed with its %zu plan%s "
+                       "and %u queued job%s, ended ANIRA_TICKET_CANCELLED with "
+                       "ANIRA_ERROR_NOT_FOUND; the handler has %zu variant%s",
+                       variant,
+                       plans.size(),
+                       plans.size() == 1 ? "" : "s",
+                       static_cast<unsigned int>(removal.m_withdrawn),
+                       removal.m_withdrawn == 1 ? "" : "s",
+                       handler.m_pipeline.num_variants(),
+                       handler.m_pipeline.num_variants() == 1 ? "" : "s");
+        return;
     }
     ANIRA_LOG_INFO(anira::log_group::k_capi,
                    "anira_handler_remove_variant: variants[%zu] removed with its %zu plan%s; "
@@ -6608,8 +6652,7 @@ anira_status ANIRA_CALL anira_handler_remove_variant(anira_handler* handler,
                        "handler: NULL handler");
     refuse_reentry(*handler, __func__);
     const ControlScope control(*handler);
-    refuse_async_variant_change(*handler);
-    if (handler->m_manager != nullptr) {
+    if (has_session(*handler)) {
         remove_variant_live(*handler, variant);
     } else {
         remove_variant_unprepared(*handler, variant);

@@ -1,9 +1,10 @@
 #ifndef ANIRA_TEST_ABI_JOB_FACTORS_H
 #define ANIRA_TEST_ABI_JOB_FACTORS_H
-// A rig for a job's own variant or backend (#358), shared by the C cases (test_JobSelection.cpp)
-// and the C++ ones (test_anira_hpp_jobs.cpp): a registered C engine whose every plan writes a
-// factor of its own (the number its entry's path spells, 16 times that on a custom provider), a
-// Buffer job's model over it, and its candidates.
+// A rig for a job's own variant or backend (#358), shared by the C cases (test_JobSelection.cpp,
+// test_JobVariantChange.cpp) and the C++ ones (test_anira_hpp_jobs.cpp): a registered C engine
+// whose every plan writes a factor of its own (the number its entry's path spells, 16 times that
+// on a custom provider), with a gate on one factor's calls and a count of each factor's, a Buffer
+// job's model over it, and its candidates.
 #include <anira/abi/config.h>
 #include <anira/abi/context.h>
 #include <anira/abi/engine.h>
@@ -18,12 +19,14 @@
 #include <anira/anira.hpp>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <memory>
 #include <span>
 #include <string_view>
+#include <thread>
 
 #include "handler_support.h"
 
@@ -43,12 +46,23 @@ inline constexpr int64_t k_window_max = 4096;
 
 /// A registered C engine whose loaded model is a gain: output 0 is input 0 times a factor, the
 /// number the entry's path spells ("2" is 2) times k_npu_factor on the provider k_npu, so every
-/// plan of the table writes a factor of its own. Per-call lengths (a Buffer job's extent).
+/// plan of the table writes a factor of its own. Per-call lengths (a Buffer job's extent). A call
+/// of the gated factor counts itself at the gate and waits while the gate is closed (a test that
+/// closes it knows when a job of that factor's plans is running); every call counts its factor.
 struct FactorEngine {
     struct Loaded {
         float m_factor = 1.0F;
     };
     std::atomic<int> m_calls{0};
+    /// The factor whose calls wait at the gate; 0 for none.
+    std::atomic<int> m_gated_factor{0};
+    std::atomic<bool> m_gate_open{true};
+    std::atomic<int> m_at_gate{0};
+    /// The calls per factor, for the factors below the array's size.
+    std::array<std::atomic<int>, 128> m_calls_of{};
+
+    /// The calls of `factor`'s plans so far.
+    int calls_of(int factor) const { return m_calls_of.at(static_cast<size_t>(factor)).load(); }
 };
 
 inline anira_status ANIRA_CALL factor_load(const anira_engine_load_info* info,
@@ -77,10 +91,21 @@ inline anira_status ANIRA_CALL factor_process(const anira_engine_ctx* ctx,
     const float* in = anira_tensor_data_f32(&ctx->inputs[0]);
     float* out = anira_tensor_data_f32(&ctx->outputs[0]);
     if (in == nullptr || out == nullptr) { return ANIRA_ERROR_INVALID_ARGUMENT; }
+    FactorEngine& engine = *static_cast<FactorEngine*>(user_data);
+    const auto factor = static_cast<int>(loaded->m_factor);
+    if (factor != 0 && factor == engine.m_gated_factor.load()) {
+        engine.m_at_gate.fetch_add(1);
+        while (!engine.m_gate_open.load()) {
+            std::this_thread::sleep_for(std::chrono::microseconds(100));
+        }
+    }
     const size_t count =
         std::min(anira_test::elements_of(ctx->inputs[0]), anira_test::elements_of(ctx->outputs[0]));
     for (size_t i = 0; i < count; ++i) { out[i] = in[i] * loaded->m_factor; }
-    static_cast<FactorEngine*>(user_data)->m_calls.fetch_add(1);
+    if (factor >= 0 && static_cast<size_t>(factor) < engine.m_calls_of.size()) {
+        engine.m_calls_of.at(static_cast<size_t>(factor)).fetch_add(1);
+    }
+    engine.m_calls.fetch_add(1);
     return ANIRA_OK;
 }
 

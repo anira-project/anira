@@ -579,9 +579,11 @@ TEST(AbiJobs, TheEntriesOfTheOtherContractAreRefused) {
         anira_handler_submit(unprepared.m_handler, &io, 1, &io, 1, nullptr, -1.0, nullptr, &ticket),
         ANIRA_ERROR_NOT_PREPARED);
     EXPECT_EQ(anira_handler_ticket_close(unprepared.m_handler, 0x10000U), ANIRA_ERROR_NOT_PREPARED);
-    // The variants of a prepared Async handler change while it is unprepared alone.
+    // A prepared Async handler's variant is removed with its jobs in flight (#359,
+    // test_JobVariantChange.cpp), but never its last one; a variant joins it while it is
+    // unprepared alone.
     anira_error err = ANIRA_ERROR_INIT;
-    EXPECT_EQ(anira_handler_remove_variant(handler.get(), 0, &err), ANIRA_ERROR_NOT_SUPPORTED);
+    EXPECT_EQ(anira_handler_remove_variant(handler.get(), 0, &err), ANIRA_ERROR_INVALID_STATE);
     const ModelConfig other = identity_model();
     uint32_t variant = 0;
     EXPECT_EQ(anira_handler_add_variant(handler.get(), other.native(), &variant, &err),

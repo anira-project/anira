@@ -1155,10 +1155,11 @@ struct JobOptions {
     /// its end, on the inference thread that ended it, with the handler, the ticket, the status
     /// and on_end_user_data. Real-time code (declare the function ANIRA_NONBLOCKING): the
     /// callback-safe entries alone, a control entry of the handler and the waits are refused from
-    /// inside it. A job a prepare or a destroy of the handler cancels while it is queued gets no
-    /// wake. nullptr, the default, is none; a function on WebAssembly makes the JobOptionsHandle
-    /// throw Error{ANIRA_ERROR_NOT_SUPPORTED}. The function and what on_end_user_data points to
-    /// stay valid until the handler's next prepare or its destroy returns.
+    /// inside it. A job a prepare, a destroy or a removal of its variant (remove_variant) cancels
+    /// while it is queued gets no wake. nullptr, the default, is none; a function on WebAssembly
+    /// makes the JobOptionsHandle throw Error{ANIRA_ERROR_NOT_SUPPORTED}. The function and what
+    /// on_end_user_data points to stay valid until the handler's next prepare or its destroy
+    /// returns.
     anira_job_end_fn on_end = nullptr;
     void* on_end_user_data = nullptr;
 };

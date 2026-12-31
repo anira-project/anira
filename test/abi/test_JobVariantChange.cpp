@@ -1,0 +1,427 @@
+// The variants of a prepared Async handler change with jobs in flight (#359, D13):
+// anira_handler_remove_variant ends the variant's queued jobs CANCELLED with
+// ANIRA_ERROR_NOT_FOUND, takes them off the run list without their on_end, and waits for its
+// running jobs alone (one inference each), never for the backlog; the other variants' jobs keep
+// their order and run.
+#include <anira/abi/config.h>
+#include <anira/abi/context.h>
+#include <anira/abi/enums.h>
+#include <anira/abi/export.h>
+#include <anira/abi/handler.h>
+#include <anira/abi/status.h>
+#include <anira/abi/tensor.h>
+#include <anira/abi/ticket.h>
+#include <gtest/gtest.h>
+
+#include <algorithm>
+#include <anira/anira.hpp>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <optional>
+#include <string>
+#include <thread>
+#include <utility>
+#include <vector>
+
+#include "handler_support.h"
+#include "job_factors.h"
+
+namespace {
+
+using anira_test::job_factors::candidate;
+using anira_test::job_factors::factor_model;
+using anira_test::job_factors::FactorEngine;
+using anira_test::job_factors::k_engine;
+using anira_test::job_factors::make_factor_engine;
+
+constexpr int64_t k_n = 16;
+/// The gain of variant 1, the one the tests remove.
+constexpr int k_removed_factor = 3;
+
+/// A handler prepared under an Async contract (REALTIME 50, `parallel`, `max_tickets`) over two
+/// variants of one form on k_engine's CPU path: variant 0 a gain of 2 (plan 0, the selection),
+/// variant 1 a gain of 3 (plan 1).
+class Rig {
+public:
+    Rig(uint32_t parallel, uint32_t max_tickets) : m_context(2) {
+        anira_error err = ANIRA_ERROR_INIT;
+        EXPECT_EQ(anira_pipeline_create(&m_pipeline, &err), ANIRA_OK) << err.message;
+        anira_custom_engine* const engine = make_factor_engine(m_engine, k_engine);
+        anira_test::add_engine(m_pipeline, engine);
+        anira_custom_engine_destroy(engine);
+        const anira::ModelConfig variant0 = factor_model("2");
+        const anira::ModelConfig variant1 = factor_model("3");
+        const std::array<const anira_model_config*, 2> variants{variant0.native(),
+                                                                variant1.native()};
+        const std::array<anira_backend_id, 1> candidates{candidate(k_engine)};
+        EXPECT_EQ(anira_pipeline_add_inference(m_pipeline,
+                                               variants.data(),
+                                               static_cast<uint32_t>(variants.size()),
+                                               candidates.data(),
+                                               static_cast<uint32_t>(candidates.size()),
+                                               &err),
+                  ANIRA_OK)
+            << err.message;
+        EXPECT_EQ(anira_handler_create(m_context.m_context, m_pipeline, &m_handler, &err), ANIRA_OK)
+            << err.message;
+        anira::Async async;
+        async.parallel = parallel;
+        async.max_tickets = max_tickets;
+        async.scheduling = anira::Scheduling{.policy = ANIRA_SCHEDULING_REALTIME, .value = 50};
+        const anira::ContractHandle contract(async);
+        m_status = anira_handler_prepare(m_handler, contract.native(), &err);
+        m_message = err.message;
+    }
+    ~Rig() {
+        // A test that failed with the gate closed leaves a job waiting at it.
+        m_engine.m_gate_open.store(true);
+        anira_handler_destroy(m_handler);
+        anira_pipeline_destroy(m_pipeline);
+    }
+    Rig(const Rig&) = delete;
+    Rig& operator=(const Rig&) = delete;
+    Rig(Rig&&) = delete;
+    Rig& operator=(Rig&&) = delete;
+
+    anira_handler* h() const noexcept { return m_handler; }
+
+    FactorEngine m_engine;  ///< before the handler, which dies first
+    anira_status m_status = ANIRA_OK;
+    std::string m_message;
+
+private:
+    anira_test::Context m_context;
+    anira_pipeline* m_pipeline = nullptr;
+    anira_handler* m_handler = nullptr;
+};
+
+/// What the on_end wakes saw: the calls per ticket slot.
+struct Wakes {
+    std::array<std::atomic<int>, 128> m_of_slot{};
+    std::atomic<int> m_calls{0};
+};
+
+void ANIRA_CALL count_wake(anira_handler* /*handler*/,
+                           anira_ticket ticket,
+                           anira_ticket_status /*status*/,
+                           void* user_data) ANIRA_NONBLOCKING {
+    auto& wakes = *static_cast<Wakes*>(user_data);
+    const uint32_t slot = ticket & 0xffffU;
+    if (slot < wakes.m_of_slot.size()) { wakes.m_of_slot.at(slot).fetch_add(1); }
+    wakes.m_calls.fetch_add(1);
+}
+
+/// A job's options, destroyed with the object: the variant it chooses (none: the selection's), and
+/// a wake that counts into `wakes` (none for NULL). The options borrow the extension's record,
+/// which the object holds.
+class Options {
+public:
+    explicit Options(std::optional<uint32_t> variant = std::nullopt, Wakes* wakes = nullptr) {
+        EXPECT_EQ(anira_job_options_create(&m_options, nullptr), ANIRA_OK);
+        if (variant.has_value()) {
+            m_variant.variant = *variant;
+            EXPECT_EQ(anira_job_options_set_ext(m_options, &m_variant.header), ANIRA_OK);
+        }
+        if (wakes != nullptr) {
+            EXPECT_EQ(anira_job_options_set_on_end(m_options, count_wake, wakes), ANIRA_OK);
+        }
+    }
+    ~Options() { anira_job_options_destroy(m_options); }
+    Options(const Options&) = delete;
+    Options& operator=(const Options&) = delete;
+    Options(Options&&) = delete;
+    Options& operator=(Options&&) = delete;
+
+    const anira_job_options* get() const noexcept { return m_options; }
+
+private:
+    anira_ext_job_variant m_variant = ANIRA_EXT_JOB_VARIANT_INIT;
+    anira_job_options* m_options = nullptr;
+};
+
+/// One job's host memory and ticket: the job borrows the memory until it ends.
+struct Job {
+    std::array<float, k_n> m_in{};
+    std::array<float, k_n> m_out{};
+    anira_ticket m_ticket = ANIRA_TICKET_INVALID;
+    anira_status m_status = ANIRA_ERROR_INTERNAL;
+
+    /// The factor the output holds (-1, its fill, where the job wrote nothing).
+    float factor() const { return m_out[0]; }
+};
+
+/// A packed host tensor [1, n] over `data`.
+anira_tensor row(float* data, int64_t n) {
+    anira_tensor tensor{};
+    const std::array<int64_t, 2> shape{1, n};
+    anira_tensor_init_host(&tensor, data, ANIRA_DTYPE_F32, 2, shape.data());
+    return tensor;
+}
+
+/// Submits `job` (ones in, -1 out) through `options`; the submit's status.
+anira_status submit(anira_handler* handler, Job& job, const Options& options) {
+    job.m_in.fill(1.0F);
+    job.m_out.fill(-1.0F);
+    const anira_tensor input = row(job.m_in.data(), k_n);
+    const anira_tensor output = row(job.m_out.data(), k_n);
+    job.m_status = anira_handler_submit(handler,
+                                        &input,
+                                        1,
+                                        &output,
+                                        1,
+                                        options.get(),
+                                        -1.0,
+                                        nullptr,
+                                        &job.m_ticket);
+    return job.m_status;
+}
+
+/// Waits for a ticket's job to end; its status. A job still pending after 10 s (a test that
+/// failed) is cancelled and waited for without a bound before ANIRA_TICKET_PENDING is answered, so
+/// the caller's buffers outlive it.
+anira_ticket_status wait_ended(anira_handler* handler, anira_ticket ticket) {
+    const anira_ticket_status status = anira_handler_ticket_wait(handler, ticket, 10000.0);
+    if (status != ANIRA_TICKET_PENDING) { return status; }
+    static_cast<void>(anira_handler_ticket_cancel(handler, ticket));
+    static_cast<void>(anira_handler_ticket_wait(handler, ticket, ANIRA_WAIT_FOREVER));
+    return ANIRA_TICKET_PENDING;
+}
+
+/// Waits up to 10 s for `done()`.
+template <class Done>
+bool eventually(Done&& done) {
+    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (!done()) {
+        if (std::chrono::steady_clock::now() >= until) { return done(); }
+        std::this_thread::sleep_for(std::chrono::microseconds(200));
+    }
+    return true;
+}
+
+/// A ticket's error: its status and its message.
+anira_error error_of(const anira_handler* handler, anira_ticket ticket) {
+    anira_error error = ANIRA_ERROR_INIT;
+    EXPECT_EQ(anira_handler_ticket_error(handler, ticket, &error), ANIRA_OK);
+    return error;
+}
+
+anira_job_counts counts_of(const anira_handler* handler) {
+    anira_job_counts counts = ANIRA_JOB_COUNTS_INIT;
+    EXPECT_EQ(anira_handler_job_counts(handler, &counts), ANIRA_OK);
+    return counts;
+}
+
+}  // namespace
+
+// The acceptance of #359: a removal with a backlog of 50 jobs of the variant returns after the one
+// inference of it that runs, the 50 ended CANCELLED with ANIRA_ERROR_NOT_FOUND while it waits for
+// that one, without their on_end; the other variant's jobs queued among them keep their order and
+// run; a later job of the variant is refused at submit (ANIRA_ERROR_NOT_FOUND, no ticket).
+TEST(AbiJobVariantChange, ARemovalWithABacklogOfFiftyReturnsAfterOneInference) {
+    constexpr int k_backlog = 50;
+    constexpr int k_others = 5;
+    Rig rig(/*parallel=*/1, /*max_tickets=*/64);
+    ASSERT_EQ(rig.m_status, ANIRA_OK) << rig.m_message;
+    Wakes wakes;
+    const Options removed_variant(1U, &wakes);
+    const Options selected(std::nullopt, &wakes);
+
+    // One job of variant 1 runs, held at the gate; the backlog queues behind it, with a job of
+    // variant 0 after every tenth.
+    rig.m_engine.m_gate_open.store(false);
+    rig.m_engine.m_gated_factor.store(k_removed_factor);
+    Job running;
+    ASSERT_EQ(submit(rig.h(), running, removed_variant), ANIRA_OK);
+    ASSERT_TRUE(eventually([&] { return rig.m_engine.m_at_gate.load() == 1; }));
+    std::vector<std::unique_ptr<Job>> backlog;
+    std::vector<std::unique_ptr<Job>> others;
+    std::vector<anira_ticket> expected_ends;
+    for (int i = 0; i < k_backlog; ++i) {
+        backlog.push_back(std::make_unique<Job>());
+        ASSERT_EQ(submit(rig.h(), *backlog.back(), removed_variant), ANIRA_OK);
+        expected_ends.push_back(backlog.back()->m_ticket);
+        if (i % 10 == 9) {
+            others.push_back(std::make_unique<Job>());
+            ASSERT_EQ(submit(rig.h(), *others.back(), selected), ANIRA_OK);
+        }
+    }
+    expected_ends.push_back(running.m_ticket);
+    for (const std::unique_ptr<Job>& other : others) { expected_ends.push_back(other->m_ticket); }
+
+    std::atomic<bool> returned{false};
+    anira_status removal = ANIRA_ERROR_INTERNAL;
+    std::thread remover([&] {
+        anira_error err = ANIRA_ERROR_INIT;
+        removal = anira_handler_remove_variant(rig.h(), 1, &err);
+        returned.store(true);
+    });
+    // The backlog ends while the removal waits for the running inference.
+    EXPECT_TRUE(eventually([&] {
+        return std::ranges::all_of(backlog, [&](const std::unique_ptr<Job>& job) {
+            return anira_handler_ticket_status(rig.h(), job->m_ticket) != ANIRA_TICKET_PENDING;
+        });
+    })) << "the removal did not end the backlog";
+    EXPECT_FALSE(returned.load()) << "the removal returned before the running inference ended";
+    EXPECT_EQ(anira_handler_ticket_status(rig.h(), running.m_ticket), ANIRA_TICKET_PENDING);
+    rig.m_engine.m_gate_open.store(true);
+    remover.join();
+    EXPECT_EQ(removal, ANIRA_OK);
+
+    EXPECT_EQ(wait_ended(rig.h(), running.m_ticket), ANIRA_TICKET_DONE);
+    EXPECT_EQ(running.factor(), static_cast<float>(k_removed_factor)) << "it ran to its end";
+    EXPECT_EQ(rig.m_engine.calls_of(k_removed_factor), 1) << "one inference of the variant";
+    for (const std::unique_ptr<Job>& job : backlog) {
+        EXPECT_EQ(anira_handler_ticket_status(rig.h(), job->m_ticket), ANIRA_TICKET_CANCELLED);
+        const anira_error error = error_of(rig.h(), job->m_ticket);
+        EXPECT_EQ(error.status, ANIRA_ERROR_NOT_FOUND);
+        EXPECT_NE(std::string(error.message).find("was removed"), std::string::npos)
+            << error.message;
+        EXPECT_EQ(job->factor(), -1.0F) << "a cancelled job writes nothing";
+        EXPECT_EQ(wakes.m_of_slot.at(job->m_ticket & 0xffffU).load(), 0)
+            << "a job the removal cancels is not woken";
+    }
+    for (const std::unique_ptr<Job>& other : others) {
+        EXPECT_EQ(wait_ended(rig.h(), other->m_ticket), ANIRA_TICKET_DONE);
+        EXPECT_EQ(other->factor(), 2.0F);
+    }
+    EXPECT_TRUE(eventually([&] { return wakes.m_calls.load() == 1 + k_others; }))
+        << "the running job and the other variant's are woken";
+    EXPECT_EQ(wakes.m_of_slot.at(running.m_ticket & 0xffffU).load(), 1);
+
+    // The ends: the backlog in submit order, while the removal waited, then the running job, then
+    // the other variant's jobs in submit order.
+    std::vector<anira_ticket> ended(expected_ends.size() + 1);
+    auto count = static_cast<uint32_t>(ended.size());
+    ASSERT_EQ(anira_handler_ended(rig.h(), ended.data(), &count), ANIRA_OK);
+    ended.resize(count);
+    EXPECT_EQ(ended, expected_ends);
+
+    const anira_job_counts counts = counts_of(rig.h());
+    EXPECT_EQ(counts.cancelled, static_cast<uint32_t>(k_backlog));
+    EXPECT_EQ(counts.done, static_cast<uint32_t>(1 + k_others));
+    EXPECT_EQ(counts.pending, 0U);
+
+    Job later;
+    EXPECT_EQ(submit(rig.h(), later, removed_variant), ANIRA_ERROR_NOT_FOUND);
+    EXPECT_EQ(later.m_ticket, ANIRA_TICKET_INVALID);
+    Job plain;
+    ASSERT_EQ(submit(rig.h(), plain, selected), ANIRA_OK);
+    EXPECT_EQ(wait_ended(rig.h(), plain.m_ticket), ANIRA_TICKET_DONE);
+    EXPECT_EQ(plain.factor(), 2.0F);
+    for (const anira_ticket ticket : ended) {
+        EXPECT_EQ(anira_handler_ticket_close(rig.h(), ticket), ANIRA_OK);
+    }
+    EXPECT_EQ(anira_handler_ticket_close(rig.h(), plain.m_ticket), ANIRA_OK);
+}
+
+// A removal refuses the selected plan's variant on an Async handler as on a Hard one, and its own
+// last variant; a removal with no job of the variant in flight leaves the other jobs as they were.
+TEST(AbiJobVariantChange, ARemovalRefusesTheSelectedVariantAndTheLastOne) {
+    const Rig rig(/*parallel=*/2, /*max_tickets=*/8);
+    ASSERT_EQ(rig.m_status, ANIRA_OK) << rig.m_message;
+    anira_error err = ANIRA_ERROR_INIT;
+    EXPECT_EQ(anira_handler_remove_variant(rig.h(), 0, &err), ANIRA_ERROR_INVALID_STATE);
+    EXPECT_NE(std::string(err.message).find("selected plan"), std::string::npos) << err.message;
+    const Options selected;
+    Job before;
+    ASSERT_EQ(submit(rig.h(), before, selected), ANIRA_OK);
+    EXPECT_EQ(anira_handler_remove_variant(rig.h(), 1, &err), ANIRA_OK) << err.message;
+    EXPECT_EQ(wait_ended(rig.h(), before.m_ticket), ANIRA_TICKET_DONE);
+    EXPECT_EQ(before.factor(), 2.0F);
+    EXPECT_EQ(anira_handler_remove_variant(rig.h(), 0, &err), ANIRA_ERROR_INVALID_STATE)
+        << "the last variant";
+    EXPECT_EQ(anira_handler_remove_variant(rig.h(), 1, &err), ANIRA_ERROR_NOT_FOUND);
+    EXPECT_EQ(anira_handler_ticket_close(rig.h(), before.m_ticket), ANIRA_OK);
+}
+
+// Submitting threads keep submitting jobs of both variants while the variant is removed: every
+// job of the removed variant either ran (DONE, its gain) or ended CANCELLED with
+// ANIRA_ERROR_NOT_FOUND, or its submit was refused with ANIRA_ERROR_NOT_FOUND, never once the
+// removal returned; every job of the other variant ran; nothing is left pending. A submit stamps,
+// publishes and pushes its job inside its lease on the plan table, so the removal, which waits for
+// the leases, finds every job of the variant on the run list (ThreadSanitizer's case).
+TEST(AbiJobVariantChange, SubmittersBesideARemovalLeaveNoJobBehind) {
+    constexpr int k_submitters = 3;
+    constexpr size_t k_in_flight = 12;
+    Rig rig(/*parallel=*/2, /*max_tickets=*/64);
+    ASSERT_EQ(rig.m_status, ANIRA_OK) << rig.m_message;
+    const Options removed_variant(1U);
+    const Options selected;
+    std::atomic<bool> removed{false};
+    std::atomic<bool> stop{false};
+    std::atomic<int> taken_after{0};
+    std::atomic<int> wrong{0};
+    std::atomic<int> ran_removed{0};
+    std::atomic<int> cancelled_removed{0};
+    std::atomic<int> ran_selected{0};
+    std::atomic<int> submitted{0};
+    const auto reap = [&](Job& job, bool of_removed) {
+        const anira_ticket_status status = wait_ended(rig.h(), job.m_ticket);
+        if (status == ANIRA_TICKET_DONE) {
+            const float expected = of_removed ? static_cast<float>(k_removed_factor) : 2.0F;
+            if (job.factor() != expected) { wrong.fetch_add(1); }
+            (of_removed ? ran_removed : ran_selected).fetch_add(1);
+        } else if (status == ANIRA_TICKET_CANCELLED && of_removed &&
+                   error_of(rig.h(), job.m_ticket).status == ANIRA_ERROR_NOT_FOUND) {
+            cancelled_removed.fetch_add(1);
+        } else {
+            wrong.fetch_add(1);
+        }
+        EXPECT_EQ(anira_handler_ticket_close(rig.h(), job.m_ticket), ANIRA_OK);
+    };
+    std::vector<std::thread> submitters;
+    submitters.reserve(k_submitters);
+    for (int submitter = 0; submitter < k_submitters; ++submitter) {
+        submitters.emplace_back([&, submitter] {
+            struct InFlight {
+                std::unique_ptr<Job> m_job;
+                bool m_of_removed = false;
+            };
+            std::vector<InFlight> in_flight;
+            uint32_t n = 0;
+            while (!stop.load()) {
+                if (in_flight.size() == k_in_flight) {
+                    reap(*in_flight.front().m_job, in_flight.front().m_of_removed);
+                    in_flight.erase(in_flight.begin());
+                }
+                const bool of_removed = (n++ + static_cast<uint32_t>(submitter)) % 2 == 0;
+                auto job = std::make_unique<Job>();
+                const bool removed_before = removed.load();
+                const anira_status status =
+                    submit(rig.h(), *job, of_removed ? removed_variant : selected);
+                if (status == ANIRA_ERROR_CAPACITY) { continue; }
+                if (status == ANIRA_ERROR_NOT_FOUND && of_removed) { continue; }
+                if (status != ANIRA_OK) {
+                    wrong.fetch_add(1);
+                    continue;
+                }
+                if (of_removed && removed_before) { taken_after.fetch_add(1); }
+                submitted.fetch_add(1);
+                in_flight.push_back({std::move(job), of_removed});
+            }
+            for (InFlight& job : in_flight) { reap(*job.m_job, job.m_of_removed); }
+        });
+    }
+    ASSERT_TRUE(eventually([&] { return submitted.load() >= 200; }));
+    anira_error err = ANIRA_ERROR_INIT;
+    EXPECT_EQ(anira_handler_remove_variant(rig.h(), 1, &err), ANIRA_OK) << err.message;
+    removed.store(true);
+    const int at_removal = submitted.load();
+    EXPECT_TRUE(eventually([&] { return submitted.load() >= at_removal + 200; }));
+    stop.store(true);
+    for (std::thread& submitter : submitters) { submitter.join(); }
+    EXPECT_EQ(wrong.load(), 0);
+    EXPECT_EQ(taken_after.load(), 0) << "a job of the variant was taken after its removal";
+    EXPECT_EQ(ran_removed.load() + cancelled_removed.load() + ran_selected.load(),
+              submitted.load());
+    EXPECT_GT(ran_selected.load(), 0);
+    const anira_job_counts counts = counts_of(rig.h());
+    EXPECT_EQ(counts.pending, 0U);
+    EXPECT_EQ(counts.open, 0U);
+    RecordProperty("ran_removed", ran_removed.load());
+    RecordProperty("cancelled_removed", cancelled_removed.load());
+}

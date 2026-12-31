@@ -277,8 +277,8 @@ TEST(AbiJobSelection, APlanOnACustomProviderKeepsItsNameUnderAnEdgeCost) {
 
 // A session's plan table read as rows (white-box): a slot as a ready row of its variant and
 // backend, an entry a removal emptied (NULL) as a removed row, which no query matches, so the
-// resolver passes it over. A prepared Async handler meets no such entry in this pre-release (its
-// variants change while it is unprepared alone); a live removal (#359) leaves one.
+// resolver passes it over: what a submit reads behind a removal of a variant from a prepared Async
+// handler (#359, test_JobVariantChange.cpp).
 TEST(AbiJobSelection, AnEmptiedEntryOfThePlanTableReadsAsARemovedRow) {
     const anira_plan_info removed = anira::capi::plan_row(nullptr);
     EXPECT_EQ(removed.state, static_cast<uint32_t>(ANIRA_PLAN_REMOVED));

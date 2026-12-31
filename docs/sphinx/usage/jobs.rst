@@ -134,7 +134,8 @@ The host learns of an end in one of three ways:
   look and close, but a control entry of the handler and the waits are refused from inside it. What
   it is for is to wake a thread of the host's. ``on_end`` and its user data stay valid until the
   handler's next prepare or its destroy returns. On WebAssembly there is none
-  (``ANIRA_ERROR_NOT_SUPPORTED``).
+  (``ANIRA_ERROR_NOT_SUPPORTED``). A job that a prepare, a destroy or a removal of its variant
+  cancels while it is queued gets none (:ref:`usage-job-variants`).
 
 A ``Ticket`` closes in its destructor, and never cancels or waits there. Closing a ticket whose
 job is still pending **detaches** the job: it runs on, and the handler closes its ticket once it
@@ -245,6 +246,44 @@ lock, no allocation, on any thread. A submit that finds all eight held answers
 ``ANIRA_ERROR_CAPACITY`` (counted as refused, not recorded), as rare as eight submits on one handler
 at one instant; it submits again. (``InferenceHandler::submit`` keeps its job records under a lock
 of its own, so its submitters reach the C entry one at a time.)
+
+.. _usage-job-variants:
+
+Removing a variant with jobs in flight
+--------------------------------------
+
+``remove_variant`` (:ref:`usage-variant-set`) takes a variant out of a prepared Async handler
+while its jobs run, and never waits for a backlog of them:
+
+- Every **queued** job of the variant ends ``ANIRA_TICKET_CANCELLED`` with
+  ``ANIRA_ERROR_NOT_FOUND`` (``ticket.error()``: the variant was removed) and leaves the run list
+  at once, **without a wake**: ``on_end`` runs on an inference thread, and these jobs end on the
+  thread that removes, inside the host's own call, as at a prepare or a destroy. Their tickets stay
+  open, listed by ``handler.ended()`` in submit order, until the host closes them: a host that
+  waits for a wake per job reaps the variant's jobs behind the removal's return.
+- A **running** job of the variant runs to its end (its wake runs as usual): the call waits for
+  those alone, one inference each, then gives the variant's models back.
+- The **other** variants' jobs stay queued in their order and run, while the call waits too.
+- From the removal on, a job whose options choose the variant (``ext::JobVariant``,
+  ``ext::JobBackend``, :ref:`usage-job-plan`) is refused at submit with ``ANIRA_ERROR_NOT_FOUND``
+  and no ticket. The variant of the selected plan is not removed (``ANIRA_ERROR_INVALID_STATE``:
+  select another first), so a job without a choice always has a plan.
+
+.. code-block:: cpp
+
+    handler.set_variant(0);                 // the selection leaves variant 1
+    handler.remove_variant(1);              // its queued jobs end CANCELLED / NOT_FOUND now
+    handler.for_each_ended([](anira::Ticket& ticket) {   // reap them: no wake came
+        anira_error error = ANIRA_ERROR_INIT;
+        if (ticket.error(error) == ANIRA_OK && error.status == ANIRA_ERROR_NOT_FOUND) {
+            // the variant was removed while the job was queued
+        }
+    });
+
+In C: ``anira_handler_remove_variant(handler, 1, &err)``, then ``anira_handler_ended`` and
+``anira_handler_ticket_close``. A submit stamps its job inside its lease on the handler's plan
+table, so the removal, which waits for the leases first (a few stores each), finds every job of the
+variant on the run list.
 
 Four hosts
 ----------

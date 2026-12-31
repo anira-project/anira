@@ -7,7 +7,8 @@
 //   the last part     asks for no memory, counted between the two calls of the handler's probe
 //                     (anira_handler::m_allocation_probe): for an add, also with a read lease
 //                     out on either published table, and for a removal, also when it finds its
-//                     variant selected by an entry that raced it;
+//                     variant selected by an entry that raced it, and on an Async handler with
+//                     jobs of the variant queued (the withdrawal of #359);
 //   a failed call     with each allocation of the call failing in turn, the entry returns
 //                     ANIRA_ERROR_OUT_OF_MEMORY and its last part never started; what a host and
 //                     the handler's other threads read is as before the call (the report object,
@@ -49,6 +50,7 @@
 #include <anira/abi/processor.h>
 #include <anira/abi/status.h>
 #include <anira/abi/tensor.h>
+#include <anira/abi/ticket.h>
 #include <gtest/gtest.h>
 
 #include <algorithm>
@@ -130,6 +132,9 @@ struct GainEngine {
     std::atomic<int> m_unloads{0};
     std::atomic<int> m_prepares{0};
     std::atomic<int> m_unprepares{0};
+    /// While set, an inference counts itself in m_held and waits (a job held in the engine).
+    std::atomic<bool> m_hold{false};
+    std::atomic<int> m_held{0};
 };
 
 anira_status ANIRA_CALL gain_load(const anira_engine_load_info* info,
@@ -163,10 +168,15 @@ void ANIRA_CALL gain_unprepare(void* /*prepared*/, void* user_data) {
     static_cast<GainEngine*>(user_data)->m_unprepares.fetch_add(1);
 }
 
-anira_status ANIRA_CALL gain_process(const anira_engine_ctx* ctx,
-                                     void* prepared,
-                                     void* /*user_data*/) {
+anira_status ANIRA_CALL gain_process(const anira_engine_ctx* ctx, void* prepared, void* user_data) {
     if (prepared == nullptr) { return ANIRA_ERROR_INTERNAL; }
+    GainEngine& engine = *static_cast<GainEngine*>(user_data);
+    if (engine.m_hold.load()) {
+        engine.m_held.fetch_add(1);
+        while (engine.m_hold.load()) {
+            std::this_thread::sleep_for(std::chrono::microseconds(100));
+        }
+    }
     const float gain = *static_cast<const float*>(prepared);
     const float* in = anira_tensor_data_f32(&ctx->inputs[0]);
     float* out = anira_tensor_data_f32(&ctx->outputs[0]);
@@ -206,6 +216,24 @@ anira::ModelConfig gain_model(const char* factor, const char* engine = k_engine)
     return model;
 }
 
+/// An Async job's model over one entry of k_engine whose path spells its factor: a Buffer
+/// tensor [1, k_hop] on either side ("in", "out"), each a fixed window of k_hop samples (the engine
+/// has no per-call lengths).
+anira::ModelConfig gain_job_model(const char* factor) {
+    const auto hop = static_cast<int64_t>(k_hop);
+    const auto buffer = [hop](const char* name) {
+        anira::TensorSpec spec(name, ANIRA_DTYPE_F32, ANIRA_ROLE_BUFFER);
+        spec.axis(0, ANIRA_AXIS_ANY, 1).axis(1, ANIRA_AXIS_TIME, ANIRA_DYNAMIC).window(hop, hop, 0);
+        return spec;
+    };
+    anira::ModelConfig model;
+    model.add_model_path(k_engine, factor);
+    model.input(buffer("in"));
+    model.output(buffer("out"));
+    model.max_instances(2);
+    return model;
+}
+
 // ---- the rig ---------------------------------------------------------------------------------
 
 /// What a rig's contract and engines are beyond the defaults: the contract's execution and
@@ -215,6 +243,9 @@ struct RigOptions {
     anira_execution m_execution = ANIRA_EXECUTION_WORKER;
     double m_driver_ratio = 0.0;
     uint32_t m_engine_flags = 0;
+    /// An Async contract instead (REALTIME 50, parallel 1, max_tickets 16), over job models
+    /// (gain_job_model).
+    bool m_async = false;
 };
 
 /// A context, a pipeline with the engine (under k_engine and k_unpromised_engine) and an
@@ -265,15 +296,26 @@ public:
         }
         EXPECT_EQ(anira_handler_create(m_context.m_context, m_pipeline, &m_handler, &err), ANIRA_OK)
             << err.message;
-        anira::ContractHandle contract = anira_test::explicit_contract(static_cast<uint32_t>(k_hop),
-                                                                       k_rate,
-                                                                       ANIRA_MISS_ZEROS,
-                                                                       options.m_driver_ratio,
-                                                                       k_budget_ms,
-                                                                       k_warmup);
-        contract.hard_execution(options.m_execution);
-        EXPECT_EQ(anira_handler_prepare(m_handler, contract.native(), &err), ANIRA_OK)
-            << err.message;
+        if (options.m_async) {
+            anira::Async async;
+            async.parallel = 1;
+            async.max_tickets = 16;
+            async.scheduling = anira::Scheduling{.policy = ANIRA_SCHEDULING_REALTIME, .value = 50};
+            const anira::ContractHandle contract(async);
+            EXPECT_EQ(anira_handler_prepare(m_handler, contract.native(), &err), ANIRA_OK)
+                << err.message;
+        } else {
+            anira::ContractHandle contract =
+                anira_test::explicit_contract(static_cast<uint32_t>(k_hop),
+                                              k_rate,
+                                              ANIRA_MISS_ZEROS,
+                                              options.m_driver_ratio,
+                                              k_budget_ms,
+                                              k_warmup);
+            contract.hard_execution(options.m_execution);
+            EXPECT_EQ(anira_handler_prepare(m_handler, contract.native(), &err), ANIRA_OK)
+                << err.message;
+        }
         if (m_handler != nullptr) { m_handler->m_allocation_probe = probe; }
         t_commit = CommitCount{};
     }
@@ -644,6 +686,75 @@ TEST(VariantSetAllocation, TheTailOfARemovalThatMovesASelectionAllocatesNothing)
     EXPECT_EQ(counted.m_commits, 1U);
     EXPECT_EQ(counted.m_requests, 0U) << "the tail of a removal that moved a selection asked "
                                          "for memory";
+}
+
+// Nor does it on an Async handler with jobs of the variant in flight (#359): one held in the
+// engine, three queued behind it, which the tail ends CANCELLED and takes off the run list (the
+// session set aside for a grace period, the ring compacted, the session back with its unit) while
+// it waits for the held one. The removal runs on a thread of its own, whose requests are the ones
+// counted.
+TEST(VariantSetAllocation, TheTailOfAnAsyncRemovalWithJobsQueuedAllocatesNothing) {
+    ASSERT_TRUE(anira_test::fresh_core());
+    const anira::ModelConfig two = gain_job_model("2");
+    const anira::ModelConfig three = gain_job_model("3");
+    Rig rig({&two, &three}, ANIRA_LOG_ERROR, nullptr, RigOptions{.m_async = true});
+
+    anira_ext_job_variant choice = ANIRA_EXT_JOB_VARIANT_INIT;
+    choice.variant = 1;
+    anira_job_options* options = nullptr;
+    ASSERT_EQ(anira_job_options_create(&options, nullptr), ANIRA_OK);
+    ASSERT_EQ(anira_job_options_set_ext(options, &choice.header), ANIRA_OK);
+    struct Job {
+        std::array<float, k_hop> m_in{};
+        std::array<float, k_hop> m_out{};
+        anira_ticket m_ticket = ANIRA_TICKET_INVALID;
+    };
+    std::array<Job, 4> jobs{};
+    rig.m_engine.m_hold.store(true);
+    for (Job& job : jobs) {
+        const std::array<int64_t, 2> shape{1, static_cast<int64_t>(k_hop)};
+        anira_tensor in{};
+        anira_tensor out{};
+        anira_tensor_init_host(&in, job.m_in.data(), ANIRA_DTYPE_F32, 2, shape.data());
+        anira_tensor_init_host(&out, job.m_out.data(), ANIRA_DTYPE_F32, 2, shape.data());
+        ASSERT_EQ(
+            anira_handler_submit(rig.h(), &in, 1, &out, 1, options, -1.0, nullptr, &job.m_ticket),
+            ANIRA_OK);
+        if (&job == jobs.data()) {
+            const auto until =
+                std::chrono::steady_clock::now() + std::chrono::seconds(anira_test::k_wait_s);
+            while (rig.m_engine.m_held.load() == 0 && std::chrono::steady_clock::now() < until) {
+                std::this_thread::sleep_for(std::chrono::microseconds(50));
+            }
+            ASSERT_EQ(rig.m_engine.m_held.load(), 1) << "the first job never reached the engine";
+        }
+    }
+
+    anira_status status = ANIRA_ERROR_INTERNAL;
+    CommitCount counted;
+    std::thread remover([&] {
+        t_commit = CommitCount{};
+        status = anira_handler_remove_variant(rig.h(), 1, nullptr);
+        counted = t_commit;
+    });
+    const auto until =
+        std::chrono::steady_clock::now() + std::chrono::seconds(anira_test::k_wait_s);
+    while (anira_handler_ticket_status(rig.h(), jobs.back().m_ticket) == ANIRA_TICKET_PENDING &&
+           std::chrono::steady_clock::now() < until) {
+        std::this_thread::sleep_for(std::chrono::microseconds(50));
+    }
+    rig.m_engine.m_hold.store(false);
+    remover.join();
+    EXPECT_EQ(status, ANIRA_OK);
+    EXPECT_EQ(anira_handler_ticket_wait(rig.h(), jobs.front().m_ticket, ANIRA_WAIT_FOREVER),
+              ANIRA_TICKET_DONE);
+    for (size_t i = 1; i < jobs.size(); ++i) {
+        EXPECT_EQ(anira_handler_ticket_status(rig.h(), jobs.at(i).m_ticket),
+                  ANIRA_TICKET_CANCELLED);
+    }
+    EXPECT_EQ(counted.m_commits, 1U);
+    EXPECT_EQ(counted.m_requests, 0U) << "the tail of an Async removal asked for memory";
+    anira_job_options_destroy(options);
 }
 
 // ---- the driver thread beside the calls ------------------------------------------------------
