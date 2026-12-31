@@ -2786,6 +2786,44 @@ TEST(AbiJobStream, SubmitRefusesWhatAContinuedJobCannotBe) {
     }
 }
 
+// A continued stream's head trim and tail flush are checked at submit as a NEW job's are: a flush
+// that runs the stream past int64, or past 2^32 - 1 windows, and a trim that starts a destination
+// past int64 are ANIRA_ERROR_CONFIG, no ticket, the stream unchanged.
+TEST(AbiJobStream, SubmitRefusesATrimOrAFlushPastWhatAStreamHolds) {
+    const Context context;
+    const Rig rig(context, filter_model(16, 4), async_contract(1));
+    ASSERT_EQ(rig.m_status, ANIRA_OK) << rig.m_handler.m_err.message;
+    const Channels x = signal_of(1, 24);
+    const std::vector<float> want = filtered(x.front(), 4);
+    Aligned<float> in(24);
+    Aligned<float> out(64);
+    pack(x, 0, 24, false, in.data());
+    const auto status_of = [&](const Continued& options) {
+        anira_status status = ANIRA_OK;
+        const anira_ticket ticket = submit(rig.get(),
+                                           host(in.data(), {1, 24}),
+                                           host(out.data(), {1, 64}),
+                                           options.m_options,
+                                           &status);
+        if (ticket != ANIRA_TICKET_INVALID) {
+            EXPECT_EQ(wait_ended(rig.get(), ticket), ANIRA_TICKET_DONE);
+            anira_handler_ticket_close(rig.get(), ticket);
+        }
+        return status;
+    };
+    EXPECT_EQ(status_of(Continued(true, INT64_MAX)), ANIRA_ERROR_CONFIG) << "a flush past int64";
+    EXPECT_EQ(status_of(Continued(true, int64_t{1} << 40)), ANIRA_ERROR_CONFIG)
+        << "a flush of 2^40 / 12 windows";
+    // A flushed stream: the next one begins at 24, where a trim of int64 starts no destination.
+    EXPECT_EQ(status_of(Continued(true)), ANIRA_OK);
+    EXPECT_EQ(status_of(Continued({}, INT64_MAX)), ANIRA_ERROR_CONFIG)
+        << "a destination past int64";
+    // Nothing of the refused jobs stayed: a stream starts with zero history.
+    std::fill_n(out.data(), 64, -1.0F);
+    EXPECT_EQ(status_of(Continued(true)), ANIRA_OK);
+    for (size_t t = 0; t < 24; ++t) { ASSERT_EQ(out[t], want[t]) << "frame " << t; }
+}
+
 // Continued submits from two threads at once: one feeds the stream at a time, the other is
 // refused ANIRA_ERROR_CONCURRENT_CALL (or, the ring full, ANIRA_ERROR_CAPACITY), no ticket;
 // every accepted job ends DONE.

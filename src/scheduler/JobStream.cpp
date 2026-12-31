@@ -60,34 +60,27 @@ bool JobStream::streams(const JobForm& form) noexcept {
            form.m_hops.m_last > 0;
 }
 
-bool JobStream::plan(int64_t extent,
-                     bool flush,
-                     int64_t flush_extent,
-                     Plan& out) const noexcept ANIRA_NONBLOCKING {
+JobStream::Fit JobStream::plan(int64_t extent,
+                               bool flush,
+                               int64_t flush_extent,
+                               Plan& out) const noexcept ANIRA_NONBLOCKING {
     const capi::AnchorHops& hops = m_form.m_hops;
     out = Plan{};
     out.m_first_job = !m_open;
-    out.m_origin = m_open ? m_origin : m_next;
-    out.m_first = m_next;
-    // A stream that starts begins at the next window's start (what an ended one carried is
-    // dropped: no window of it reads past its windows' end).
-    out.m_data_end = (m_open ? m_end : m_next) + extent;
     out.m_flushes = flush;
-    // The rings keep what a job on the list may read, from its first window's start less the
-    // slot's overlap (the next window's start for an empty list): the job's elements behind.
-    if (m_tail - m_head >= m_jobs.size()) { return false; }
-    const int64_t kept = m_head != m_tail ? m_jobs[m_head % m_jobs.size()].m_first : m_next;
-    for (const Ring& ring : m_rings) {
-        if (ring.m_frames == 0) { continue; }
-        if (at(ring, out.m_data_end) - (at(ring, kept) - ring.m_overlap) > ring.m_frames) {
-            return false;
-        }
-    }
+    const int64_t first = m_open ? m_next : restart();
+    out.m_origin = m_open ? m_origin : first;
+    out.m_first = first;
+    const int64_t begin = m_open ? m_end : first;
+    // Positions stay within int64 with a window's margin: a flush past that (a head trim near
+    // int64) is never plannable.
+    const int64_t room = INT64_MAX - (2 * hops.m_last) - begin;
+    if (extent > room || flush_extent > room - extent) { return Fit::Never; }
+    out.m_data_end = begin + extent;
     // The windows the stream completes: the largest hop while it holds one, then the largest
     // legal hop the rest holds, the rest carried; a flush runs the rest and the flush as a NEW
     // job runs its stretch (window_plan), its last window over zeros.
-    const int64_t data = out.m_data_end - m_next;
-    const int64_t available = data + (flush ? flush_extent : 0);
+    const int64_t available = out.m_data_end - first + (flush ? flush_extent : 0);
     int64_t windows = 0;
     if (!hops.varies()) {
         windows = flush ? capi::ceil_div(available, hops.m_first) : available / hops.m_first;
@@ -108,12 +101,28 @@ bool JobStream::plan(int64_t extent,
             if (full == 0) { out.m_full_hop = last; }
         }
     }
-    if (std::cmp_greater(windows, UINT32_MAX)) { return false; }
+    if (std::cmp_greater(windows, UINT32_MAX)) { return Fit::Never; }
     out.m_windows = static_cast<uint32_t>(windows);
-    const int64_t windows_end =
-        windows == 0 ? m_next : m_next + ((windows - 1) * out.m_full_hop) + out.m_last_hop;
-    out.m_stream_end = std::min(windows_end, out.m_data_end + (flush ? flush_extent : 0));
-    return true;
+    out.m_windows_end =
+        windows == 0 ? first : first + ((windows - 1) * out.m_full_hop) + out.m_last_hop;
+    out.m_stream_end = std::min(out.m_windows_end, out.m_data_end + (flush ? flush_extent : 0));
+    // A job with windows joins the list of the jobs that may read a ring.
+    if (windows > 0 && m_tail - m_head >= m_jobs.size()) { return Fit::Full; }
+    // The rings keep what a job on the list may read, from its first window's start less the
+    // slot's overlap (the job's own first window's for an empty list): the job's elements behind.
+    const int64_t kept = m_head != m_tail ? m_jobs[m_head % m_jobs.size()].m_first : first;
+    for (const Ring& ring : m_rings) {
+        if (ring.m_frames == 0) { continue; }
+        if (at(ring, out.m_data_end) - (at(ring, kept) - ring.m_overlap) > ring.m_frames) {
+            return Fit::Full;
+        }
+    }
+    return Fit::Planned;
+}
+
+int64_t JobStream::restart() const noexcept ANIRA_NONBLOCKING {
+    const int64_t grid = m_form.m_hops.m_first;
+    return capi::ceil_div(m_end, grid) * grid;
 }
 
 anira_tensor JobStream::region(const Ring& ring,
@@ -172,16 +181,13 @@ void JobStream::commit(const Plan& plan,
         m_open = true;
     }
     m_end = plan.m_data_end;
-    m_next = plan.m_windows == 0
-                 ? plan.m_first
-                 : plan.m_first + ((static_cast<int64_t>(plan.m_windows) - 1) * plan.m_full_hop) +
-                       plan.m_last_hop;
+    m_next = plan.m_windows_end;
     if (plan.m_windows > 0) {
         m_jobs[m_tail % m_jobs.size()] =
             Entry{.m_slot = slot, .m_generation = generation, .m_first = plan.m_first};
         ++m_tail;
     }
-    // A flush ends the stream: the next continued job starts one at the next window's start.
+    // A flush ends the stream: the next continued job starts one (restart()).
     if (plan.m_flushes) { m_open = false; }
 }
 

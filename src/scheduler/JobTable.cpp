@@ -326,7 +326,9 @@ std::optional<uint32_t> JobTable::claim() noexcept ANIRA_NONBLOCKING {
     }
     JobRecord& record = m_records[top];
     const uint32_t generation = generation_of_word(record.m_word.load(std::memory_order::relaxed));
-    record.m_word.store(word_of(generation, JobState::Claimed), std::memory_order::relaxed);
+    // Release: a look at the word that reads Claimed (JobTable::job_ended, the stream's) sees
+    // what the record's earlier job did before its slot came free (the free stack's acquire).
+    record.m_word.store(word_of(generation, JobState::Claimed), std::memory_order::release);
     // The writer's side of an accessor's two looks (a seqlock's): the claimer's writes of the
     // record's fields come behind this fence, so an accessor of the record's earlier ticket that
     // read one of them, and then its acquire fence, finds the word changed at its second look.
@@ -352,7 +354,8 @@ void JobTable::publish(uint32_t slot) noexcept ANIRA_NONBLOCKING {
 void JobTable::give_back(uint32_t slot) noexcept ANIRA_NONBLOCKING {
     JobRecord& record = m_records[slot];
     const uint32_t generation = generation_of_word(record.m_word.load(std::memory_order::relaxed));
-    record.m_word.store(word_of(generation, JobState::Free), std::memory_order::relaxed);
+    // Release, as claim()'s store: a look that reads Free sees what came before the claim.
+    record.m_word.store(word_of(generation, JobState::Free), std::memory_order::release);
     push_free(slot);
 }
 

@@ -1042,9 +1042,27 @@ int64_t stream_trim(const JobSlot& slot,
     return first ? trim_of(options, slot, o) : stream.trim(o);
 }
 
+// Whether the head trims a continued job starts its stream with hold in int64 where its
+// destinations start (destination_origin: the stream's origin by each output's ratio plus its
+// trim); `slot` names the first that does not.
+bool stream_trims_fit(const JobForm& form,
+                      int64_t origin,
+                      const anira_job_options* options,
+                      uint32_t& slot) noexcept ANIRA_NONBLOCKING {
+    for (size_t o = 0; o < form.m_outputs.size(); ++o) {
+        const JobSlot& output = form.m_outputs[o];
+        if (!output.streamed()) { continue; }
+        if (trim_of(options, output, o) > INT64_MAX - output.at_anchor(origin)) {
+            slot = static_cast<uint32_t>(o);
+            return false;
+        }
+    }
+    return true;
+}
+
 // The anchor elements a continued job's tail flush runs past the stream's data: the largest head
 // trim of the stream's Streamed outputs that have a destination, in the anchor's elements
-// (window_plan's rule).
+// (window_plan's rule); -1 for a trim whose anchor elements pass int64.
 int64_t stream_flush(const JobForm& form,
                      const JobStream& stream,
                      const anira_tensor* outputs,
@@ -1054,8 +1072,9 @@ int64_t stream_flush(const JobForm& form,
     for (size_t o = 0; o < form.m_outputs.size(); ++o) {
         const JobSlot& slot = form.m_outputs[o];
         if (!slot.streamed() || anira::scheduler::job_tensor::is_empty(outputs[o])) { continue; }
-        const int64_t trim = stream_trim(slot, o, stream, options, first);
-        flush = std::max({flush, slot.anchor_elements(trim), int64_t{0}});
+        const int64_t elements = slot.anchor_elements(stream_trim(slot, o, stream, options, first));
+        if (elements < 0) { return -1; }
+        flush = std::max(flush, elements);
     }
     return flush;
 }
@@ -1303,11 +1322,31 @@ anira_status ANIRA_CALL anira_handler_submit(anira_handler* handler,
         stream->release([&table](uint32_t slot, uint32_t generation) noexcept {
             return table.job_ended(slot, generation);
         });
+        // The head trims of a stream its job starts: its destinations start within int64.
+        uint32_t trimmed = 0;
+        if (stream->starts() && !stream_trims_fit(form, stream->next_origin(), options, trimmed)) {
+            return refuse(*handler,
+                          ANIRA_ERROR_CONFIG,
+                          false,
+                          trimmed,
+                          "the head trim starts the continued stream's destination past int64");
+        }
         // A continued job flushes the stream's tail where it asks for it (its default: none).
         const bool flush = options->m_tail_flush.value_or(false);
         const int64_t flush_extent =
             flush ? stream_flush(form, *stream, outputs, options, stream->starts()) : 0;
-        if (!stream->plan(windows.m_extent, flush, flush_extent, stream_plan)) {
+        const JobStream::Fit fit =
+            flush_extent < 0 ? JobStream::Fit::Never
+                             : stream->plan(windows.m_extent, flush, flush_extent, stream_plan);
+        if (fit == JobStream::Fit::Never) {
+            return refuse(*handler,
+                          ANIRA_ERROR_CONFIG,
+                          true,
+                          static_cast<uint32_t>(form.m_anchor.value_or(0)),
+                          "the continued job's tail flush (the stream's largest head trim) runs "
+                          "its stream past int64, or past 2^32 - 1 windows");
+        }
+        if (fit == JobStream::Fit::Full) {
             // The rings keep what the jobs ahead may read: back-pressure, as a full table is.
             table.refuse();
             return ANIRA_ERROR_CAPACITY;

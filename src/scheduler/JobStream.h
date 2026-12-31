@@ -55,11 +55,12 @@ class JobStream {
 public:
     /// The windows a continued job's submit planned, in the anchor's stream positions.
     struct Plan {
-        uint32_t m_windows = 0;  ///< how many (0: the job completes none)
-        int64_t m_first = 0;     ///< where the first starts
-        int64_t m_full_hop = 0;  ///< the hop of every one but the last
-        int64_t m_last_hop = 0;  ///< the last one's
-        int64_t m_data_end = 0;  ///< the end of the stream's elements, the job's included
+        uint32_t m_windows = 0;     ///< how many (0: the job completes none)
+        int64_t m_first = 0;        ///< where the first starts
+        int64_t m_full_hop = 0;     ///< the hop of every one but the last
+        int64_t m_last_hop = 0;     ///< the last one's
+        int64_t m_data_end = 0;     ///< the end of the stream's elements, the job's included
+        int64_t m_windows_end = 0;  ///< where the last ends (m_first for none): the next's start
         /// The end of what the windows make: their end, at most the data's and the flush's.
         int64_t m_stream_end = 0;
         int64_t m_origin = 0;      ///< where the stream began (zeros ahead of it)
@@ -125,6 +126,14 @@ public:
 
     /// Whether the next continued job starts a stream. The claimed submit's, behind release().
     bool starts() const noexcept ANIRA_NONBLOCKING { return !m_open; }
+    /// Where the stream the next continued job joins began (or begins, one it starts). The
+    /// claimed submit's, behind release().
+    int64_t next_origin() const noexcept ANIRA_NONBLOCKING { return m_open ? m_origin : restart(); }
+
+    /// What plan() found: the job planned; the rings full behind what the jobs ahead read
+    /// (ANIRA_ERROR_CAPACITY: back-pressure); never plannable (ANIRA_ERROR_CONFIG: its flush
+    /// passes int64, or its windows 2^32 - 1).
+    enum class Fit : uint8_t { Planned, Full, Never };
 
     /**
      * @brief Plans a continued job of `extent` anchor elements (the claimed submit's, behind
@@ -134,12 +143,12 @@ public:
      * runs past the stream's data (the largest head trim of the stream, in the anchor's
      * elements). Nothing changes: commit() moves the cursors once the job is on the run list.
      *
-     * @return false when the inputs do not fit (ANIRA_ERROR_CAPACITY)
+     * @return Fit::Planned, or why not (Fit)
      */
-    bool plan(int64_t extent,
-              bool flush,
-              int64_t flush_extent,
-              Plan& out) const noexcept ANIRA_NONBLOCKING;
+    Fit plan(int64_t extent,
+             bool flush,
+             int64_t flush_extent,
+             Plan& out) const noexcept ANIRA_NONBLOCKING;
 
     /// Copies input slot `i`'s `tensor` (the job's stretch) into its ring from the anchor's
     /// stream position `begin` on (the plan's data end less the job's extent). The claimed
@@ -188,6 +197,11 @@ private:
     static anira_tensor region(const Ring& ring,
                                int64_t frame,
                                int64_t count) noexcept ANIRA_NONBLOCKING;
+    /// Where a stream that starts begins: the end of the stream before it, its data's, on the
+    /// anchor's smallest hop's grid (every Streamed slot's ratio denominator divides each legal
+    /// hop). No window of a stream before it reads there: its reads end at its data's end, the
+    /// zero windows of its flush aside.
+    int64_t restart() const noexcept ANIRA_NONBLOCKING;
     /// A slot's positions at the anchor's stream position `anchor`.
     static int64_t at(const Ring& ring, int64_t anchor) noexcept ANIRA_NONBLOCKING {
         return (anchor / ring.m_ratio_den) * ring.m_ratio_num;
