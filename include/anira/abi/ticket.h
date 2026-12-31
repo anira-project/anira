@@ -210,11 +210,14 @@ typedef struct anira_ticket_info {
      * session, whose jobs start one at a time in submit order, the stream's next job with
      * windows. Its first window carries ANIRA_ENGINE_CALL_DISCONTINUITY, and its sequence
      * counts the lost windows. In a stateless session, whose windows run in parallel, a later
-     * job may report it, and losses close together are reported once (of two streams' losses,
-     * the last one noted). A continued job that completes no window loses nothing (its input is
-     * the next window's), and a NEW job or a tail flush between the loss and the next continued
-     * job ends the lost stream: nothing is reported. Read while the job is pending, it may
-     * still turn 1 at its first window; 0 otherwise.
+     * job may report it. Losses close together are reported once, by a job behind the last: two
+     * lost jobs of a stream with none reported between (in a row, or two a removal of a variant
+     * ended with a job of another variant between, which then reports nothing), and of two
+     * streams' losses the last one noted alone. A continued job that completes no window loses
+     * nothing (its input is the next window's). A loss whose stream ended before a job behind
+     * it is not reported: the lost job flushed its tail, or a NEW job came between it and the
+     * next continued job (a job that flushes the stream behind a loss is behind it, and reports
+     * it). Read while the job is pending, it may still turn 1 at its first window; 0 otherwise.
      */
     uint32_t discontinuity;
 } anira_ticket_info;

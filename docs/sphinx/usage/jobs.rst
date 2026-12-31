@@ -331,10 +331,12 @@ The declared state carries on as the windows that ran left it. One job reports e
 the job of the stream behind the lost one, on the run list already (the analyser's case with jobs
 in flight) or submitted later; in a stateful session, whose jobs start one at a time in submit
 order, the stream's next job with windows. In a stateless session, whose windows run in parallel,
-a later job may report it, and losses close together are reported once. Its ``sequence`` counts
-the lost windows, so the gap says how many are missing. A job that completes no window loses
-nothing (its input is the next window's), and a ``NEW`` job or a tail flush between the loss and
-the next continued job ends the lost stream: nothing is reported. Engines and processors see the
+a later job may report it. Losses close together are reported once, by a job behind the last (two
+lost jobs in a row, say). Its ``sequence`` counts the lost windows, so the gap says how many are
+missing. A job that completes no window loses nothing (its input is the next window's). A loss
+whose stream ended before a job behind it is not reported: the lost job flushed its tail, or a
+``NEW`` job came between it and the next continued job (a job that flushes behind a loss reports
+it, as any job behind it does). Engines and processors see the
 same inside each chunk: ``anira_engine_ctx.sequence`` and the ``ANIRA_ENGINE_CALL_DISCONTINUITY``
 bit of its flags (``anira::EngineContext::continuity()``), and ``anira_processor_continuity``
 (``anira::ProcessorContext::continuity()``), for a stateful engine or processor that starts its own
@@ -421,8 +423,8 @@ keeps running the selected plan.
   open, listed by ``handler.ended()`` in submit order, until the host closes them: a host that
   waits for a wake per job reaps the variant's jobs behind the removal's return.
 - A **running** job of the variant runs to its end (its wake runs as usual): the call waits for
-  those alone, one inference each (a Streamed job's windows left to its last), then gives the
-  variant's models back.
+  those alone, each to its end (one inference, or a Streamed job's windows left, which may be
+  many), then gives the variant's models back.
 - The **other** variants' jobs stay queued in their order and run, while the call waits too.
 - From the removal on, a job whose options choose the variant (``ext::JobVariant``,
   ``ext::JobBackend``, :ref:`usage-job-plan`) is refused at submit with ``ANIRA_ERROR_NOT_FOUND``
