@@ -1504,6 +1504,11 @@ TEST(AbiJobAdmission, AnAddsPassRunsBesideThePlayingJobs) {
         EXPECT_EQ(held_out[0], in[0] * 2.0F);
         EXPECT_EQ(queued_out[0], in[0] * 2.0F);
         EXPECT_EQ(anira::Core::get_num_sessions(), sessions) << "the build's session went";
+        const anira_job_counts counts = counts_of(rig.get());
+        EXPECT_EQ(counts.submitted, 2U) << "the pass's inferences are no jobs of the handler";
+        EXPECT_EQ(counts.done, 2U);
+        EXPECT_EQ(counts.pending, 0U);
+        EXPECT_EQ(counts.open, 2U);
         anira_handler_ticket_close(rig.get(), held);
         anira_handler_ticket_close(rig.get(), queued);
     }
@@ -1552,3 +1557,96 @@ TEST(AbiJobAdmission, AnAddWithoutAThreadOfTheClassFailsAndLeavesTheHandler) {
     }
     anira_inference_thread_destroy(host);
 }
+
+// An add whose model the handler's own pass measured with its processor's inference hooks reuses
+// that figure, hooks and all (ANIRA_WARMUP_OUTCOME_REUSED, ANIRA_HOOK_SOURCE_REUSED), as the Hard
+// add asks the handler's own key first: another handler of the same processor measured the model
+// at its prepare, and the add runs no inference of it.
+TEST(AbiJobAdmission, AnAddReusesTheHandlersOwnFigureWithTheHooks) {
+    ASSERT_TRUE(anira_test::fresh_core());
+    const anira_processor_desc processor =
+        anira_test::spinning_processor("org.example.job_admission_reused_hooks");
+    const Context context(k_one_each);
+    const ContractHandle contract = contract_of(ANIRA_LATE_DROP, std::chrono::seconds(60));
+    AddRig rig(context, contract, /*streamed=*/true, &processor);
+    ASSERT_EQ(rig.m_status, ANIRA_OK) << rig.m_message;
+    const ModelConfig five = rig.model_of("5");
+    FactorEngine engine;
+    anira_custom_engine* const custom =
+        anira_test::job_factors::make_factor_engine(engine, anira_test::job_factors::k_engine);
+    const std::array<anira_backend_id, 1> candidates{
+        anira_test::job_factors::candidate(anira_test::job_factors::k_engine)};
+    const std::array<anira_processor_desc, 1> processors{processor};
+    Handler measuring(context, five, candidates, processors, custom);
+    anira_custom_engine_destroy(custom);
+    ASSERT_EQ(measuring.prepare(contract), ANIRA_OK) << measuring.m_err.message;
+    ASSERT_GE(engine.calls_of(5), 1) << "the other handler's prepare measured the model";
+    const int measured_calls = engine.calls_of(5);
+    uint32_t variant = 0;
+    ASSERT_EQ(rig.add("5", variant), ANIRA_OK) << rig.m_message;
+    EXPECT_EQ(rig.m_engine.calls_of(5), 0) << "the add reused the figure";
+    EXPECT_EQ(engine.calls_of(5), measured_calls);
+    const anira_plan_info added = rig.row(1);
+    EXPECT_EQ(added.warmup_outcome, static_cast<uint32_t>(ANIRA_WARMUP_OUTCOME_REUSED));
+    EXPECT_EQ(added.hook_source, static_cast<uint32_t>(ANIRA_HOOK_SOURCE_REUSED));
+    EXPECT_GE(added.before_inference_ms, static_cast<double>(anira_test::k_spin_before_ms));
+}
+
+// An add whose warm-up inference fails fails with ANIRA_ERROR_ENGINE, naming the new plan, and
+// leaves the handler as it was: the report's one row, the core's sessions as before, a job of the
+// playing variant runs; the same add goes through once the engine runs.
+TEST(AbiJobAdmission, AnAddWhoseWarmUpInferenceFailsLeavesTheHandler) {
+    const Context context(k_one_each);
+    AddRig rig(context, contract_of(ANIRA_LATE_DROP, std::chrono::seconds(60)));
+    ASSERT_EQ(rig.m_status, ANIRA_OK) << rig.m_message;
+    const int sessions = anira::Core::get_num_sessions();
+    rig.m_engine.m_failing_factor.store(5);
+    uint32_t variant = 0;
+    EXPECT_EQ(rig.add("5", variant), ANIRA_ERROR_ENGINE);
+    EXPECT_NE(rig.m_message.find("the warm-up of the new plan 1 (plan 0 of the call's own "
+                                 "session)"),
+              std::string::npos)
+        << rig.m_message;
+    uint32_t rows = 0;
+    const anira_plan_report* report = anira_handler_plan_report(rig.get());
+    ASSERT_NE(report, nullptr);
+    EXPECT_EQ(anira_plan_report_plans(report, sizeof(anira_plan_info), &rows, nullptr), ANIRA_OK);
+    EXPECT_EQ(rows, 1U) << "the handler as it was";
+    EXPECT_EQ(anira::Core::get_num_sessions(), sessions) << "the build's session went";
+    const Options streamed(/*streamed=*/true);
+    AlignedFloats in(k_hop);
+    fill_input(in);
+    AlignedFloats out(k_hop, -1.0F);
+    const anira_ticket ticket = submit(rig.get(), in.row(), out.row(), -1.0, streamed.get());
+    ASSERT_EQ(wait_ended(rig.get(), ticket), ANIRA_TICKET_DONE);
+    EXPECT_EQ(out[0], in[0] * 2.0F);
+    anira_handler_ticket_close(rig.get(), ticket);
+    rig.m_engine.m_failing_factor.store(0);
+    ASSERT_EQ(rig.add("5", variant), ANIRA_OK) << rig.m_message;
+    EXPECT_EQ(variant, 1U);
+}
+
+#ifdef ENABLE_LOGGING
+// The add says at Warning what its rows say, as the prepare does: a new plan one window of which
+// takes the deadline or more (the figure stood in), and a dynamic form whose plans get no figure.
+TEST(AbiJobAdmission, TheAddWarnsOfAnInfeasibleDeadlineAndOfADynamicForm) {
+    anira_test::RecordCollector collector;
+    const FigureSeam seam(10000.0);
+    const Context context(k_one_each, ANIRA_LOG_WARNING);
+    AddRig slow(context, contract_of(ANIRA_LATE_DROP, std::chrono::seconds(5)));
+    ASSERT_EQ(slow.m_status, ANIRA_OK) << slow.m_message;
+    AddRig dynamic(context,
+                   contract_of(ANIRA_LATE_DROP, std::chrono::seconds(60)),
+                   /*streamed=*/false);
+    ASSERT_EQ(dynamic.m_status, ANIRA_OK) << dynamic.m_message;
+    uint32_t variant = 0;
+    ASSERT_EQ(slow.add("5", variant), ANIRA_OK) << slow.m_message;
+    ASSERT_EQ(dynamic.add("5", variant), ANIRA_OK) << dynamic.m_message;
+    anira_drain_log();
+    EXPECT_TRUE(collector.wait_for("anira_handler_add_variant: plan 1", "native"));
+    EXPECT_TRUE(collector.wait_for("not real-time; the add stands", "native"));
+    EXPECT_TRUE(collector.wait_for(
+        "anira_handler_add_variant: Async: no warm-up, no figure: the plans are dynamic",
+        "native"));
+}
+#endif

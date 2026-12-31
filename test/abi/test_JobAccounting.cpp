@@ -689,6 +689,11 @@ TEST(AbiJobAccounting, UnderDropABoundaryCancels) {
         rig.m_engine.m_release.store(true);
         EXPECT_EQ(jobs.wait(0), ANIRA_TICKET_CANCELLED);
         EXPECT_EQ(jobs.wait(1), ANIRA_TICKET_CANCELLED);
+        anira_ticket_info info = ANIRA_TICKET_INFO_INIT;
+        EXPECT_EQ(anira_handler_ticket_info(rig.get(), jobs.ticket(0), &info), ANIRA_OK);
+        EXPECT_EQ(info.chunks_done, 2U) << "2 of its 5 windows ran";
+        EXPECT_EQ(anira_handler_ticket_info(rig.get(), jobs.ticket(1), &info), ANIRA_OK);
+        EXPECT_EQ(info.chunks_done, 0U) << "cancelled at its start";
         jobs.expect_counts("cancelled at a window's boundary and at the start");
 
         rig.m_engine.hold_next();
@@ -796,8 +801,9 @@ TEST(AbiJobAccounting, AdmissionCancels) {
 
 // The host's cancel, a window's failure and an extension nothing consumes, both classes: a job of
 // 4 windows cancelled while its window 0 runs (the window finishes, the rest skipped) and a job
-// cancelled while queued are cancelled; a job whose inference fails and one whose options carry
-// an extension nothing consumes are failed; a plain one is done.
+// cancelled while queued are cancelled; a job whose inference fails, a job of 4 windows whose
+// window 1 fails (the rest skipped) and one whose options carry an extension nothing consumes
+// are failed, each counted once; a plain one is done.
 TEST(AbiJobAccounting, CancelsAndFailures) {
     constexpr size_t k_windows = 4;
     for (const anira_scheduling policy : k_classes) {
@@ -808,7 +814,7 @@ TEST(AbiJobAccounting, CancelsAndFailures) {
         Ledger jobs(rig.get());
         const JobKind streamed{.m_streamed = true};
         AlignedFloats in(k_windows * k_hop, 0.5F);
-        AlignedFloats out(5 * k_windows * k_hop);
+        AlignedFloats out(6 * k_windows * k_hop);
 
         rig.m_engine.hold_next();
         ASSERT_EQ(jobs.submit(in.row(), out.row_at(0, k_windows * k_hop), -1.0, streamed),
@@ -848,6 +854,23 @@ TEST(AbiJobAccounting, CancelsAndFailures) {
                   ANIRA_OK);
         EXPECT_EQ(jobs.wait(4), ANIRA_TICKET_DONE);
         jobs.expect_counts("failed twice, then done");
+
+        // Window 1 of a job of 4 fails: the job ends FAILED behind it, the windows after it
+        // skipped, counted once.
+        rig.m_engine.hold_ahead(1);
+        ASSERT_EQ(jobs.submit(in.row(),
+                              out.row_at(5 * k_windows * k_hop, k_windows * k_hop),
+                              -1.0,
+                              streamed),
+                  ANIRA_OK);
+        ASSERT_TRUE(rig.m_engine.wait_held()) << "window 1 runs";
+        rig.m_engine.m_fail_next.store(ANIRA_ERROR_ENGINE);
+        jobs.expect_counts("window 1 held");
+        rig.m_engine.m_release.store(true);
+        EXPECT_EQ(jobs.wait(5), ANIRA_TICKET_FAILED);
+        EXPECT_EQ(anira_handler_ticket_info(rig.get(), jobs.ticket(5), &info), ANIRA_OK);
+        EXPECT_EQ(info.chunks_done, 1U) << "window 0 alone ran to its end";
+        jobs.expect_counts("a later window failed");
         jobs.close_all();
         jobs.expect_counts("closed");
     }
