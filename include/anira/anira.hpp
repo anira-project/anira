@@ -1108,7 +1108,7 @@ struct Async {
     /// class: ANIRA_LATE_FINISH, the default, runs it to its end, which judges it DONE or LATE;
     /// ANIRA_LATE_DROP cancels it at its first chunk boundary past the deadline (CANCELLED with
     /// ANIRA_ERROR_DEADLINE; a job whose last window ends past it is LATE). Admission (a cancel
-    /// before the first chunk by the plan's measured time) comes later in this pre-release.
+    /// before the first window by the plan's measured time) comes later in this pre-release.
     anira_late_policy on_late = ANIRA_LATE_FINISH;
     /// The most inferences of the handler that run at once (anira_contract_async_set_policy, the
     /// contract file's "parallel"): 0, the default, is auto, the instance count of the load the

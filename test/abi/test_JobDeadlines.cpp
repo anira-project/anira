@@ -21,6 +21,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -118,9 +119,10 @@ ContractHandle contract_of(anira_late_policy on_late,
 
 /// The pass-through that holds some of its calls: the call of index m_hold (counted from 0 over
 /// every call of the engine; -1 holds none), or with m_hold_later every call from it on, waits
-/// inside the engine until m_release; every other call passes. A held call then fails as
-/// GateEngine's m_fail_next says, or runs. Each call takes a stamp of a clock every engine shares
-/// (the order across handlers).
+/// inside the engine until m_release, or until release_one() let it go (the held calls in the
+/// order they were held); every other call passes. A call then fails as GateEngine's
+/// m_fail_next says, or runs (GateEngine::process's body, behind this gate instead of m_open).
+/// Each call takes a stamp of a clock every engine shares (the order across handlers).
 class HoldingGate : public GateEngine {
 public:
     HoldingGate() { m_flags = ANIRA_ENGINE_FLAG_DYNAMIC_TIME; }
@@ -137,8 +139,8 @@ public:
         }
         const int hold = m_hold.load();
         if (hold >= 0 && (index == hold || (m_hold_later.load() && index > hold))) {
-            m_held.fetch_add(1);
-            while (!m_release.load()) {
+            const int order = m_held.fetch_add(1);
+            while (!m_release.load() && m_let_go.load() <= order) {
                 std::this_thread::sleep_for(std::chrono::microseconds(100));
             }
         }
@@ -162,14 +164,19 @@ public:
     /// hold: the earlier one released).
     void hold(int index, bool later = false) {
         m_held.store(0);
+        m_let_go.store(0);
         m_release.store(false);
         m_hold_later.store(later);
         m_hold.store(index);
     }
 
+    /// Lets the held call that was held first, of those still held, go on.
+    void release_one() { m_let_go.fetch_add(1); }
+
     std::atomic<int> m_hold{-1};
     std::atomic<bool> m_hold_later{false};
     std::atomic<int> m_held{0};
+    std::atomic<int> m_let_go{0};  ///< the held calls let go one at a time (release_one())
     std::atomic<bool> m_release{false};
     std::atomic<int> m_entered{0};
     std::array<std::atomic<uint32_t>, 16> m_stamps{};
@@ -548,6 +555,22 @@ TEST(AbiJobDeadlines, UnderDropAJobCancelledAfterKOfNWindowsWritesKWindows) {
         const std::string message(error.message);
         EXPECT_NE(message.find("the job's deadline cannot be met"), std::string::npos) << message;
         EXPECT_NE(message.find("after 2 of its 5 windows ran"), std::string::npos) << message;
+        // The numbers: the deadline as the submit gave it, to the microsecond, and how far past
+        // it the boundary came: at least the millisecond sleep_past() waits beyond it.
+        const auto deadline_us = std::llround(deadline * 1000.0);
+        const std::string deadline_text = std::to_string(deadline_us / 1000) + "." +
+                                          std::string(deadline_us % 1000 < 100 ? "0" : "") +
+                                          std::string(deadline_us % 1000 < 10 ? "0" : "") +
+                                          std::to_string(deadline_us % 1000) +
+                                          " ms on anira_now_ms)";
+        EXPECT_NE(message.find(deadline_text), std::string::npos)
+            << message << " / " << deadline_text;
+        const std::string boundary_word = "chunk boundary ";
+        const size_t late_at = message.find(boundary_word);
+        ASSERT_NE(late_at, std::string::npos) << message;
+        const double late_ms = std::stod(message.substr(late_at + boundary_word.size()));
+        EXPECT_GE(late_ms, 1.0) << message;
+        EXPECT_LT(late_ms, 10000.0) << message;
 
         const anira_job_counts counts = counts_of(rig.get());
         EXPECT_EQ(counts.cancelled, 1U);
@@ -667,7 +690,7 @@ TEST(AbiJobDeadlines, UnderDropAJobWithinItsDeadlineOrWithoutOneIsDone) {
 namespace {
 
 /// What a DROP job ended with: its status, its ticket's error and info, the engine's calls.
-struct HeldPastTheDeadline {
+struct JobEnd {
     anira_ticket_status m_status = ANIRA_TICKET_PENDING;
     anira_error m_error = ANIRA_ERROR_INIT;
     anira_ticket_info m_info = ANIRA_TICKET_INFO_INIT;
@@ -678,12 +701,15 @@ struct HeldPastTheDeadline {
 /// until the job's deadline has passed, `inside(rig, ticket)` running while it is held; then the
 /// window goes on and the job ends.
 template <class Inside>
-HeldPastTheDeadline hold_window_one_past_the_deadline(uint32_t windows, Inside&& inside) {
-    HeldPastTheDeadline result;
+JobEnd hold_window_one_past_the_deadline(uint32_t windows, Inside&& inside) {
+    JobEnd result;
     const size_t length = static_cast<size_t>(k_hop) * windows;
     const Context context(1);
     Rig rig(context, stream_model(), contract_of(ANIRA_LATE_DROP));
-    EXPECT_EQ(rig.m_status, ANIRA_OK) << rig.m_handler.m_err.message;
+    if (rig.m_status != ANIRA_OK) {
+        ADD_FAILURE() << "prepare: " << rig.m_handler.m_err.message;
+        return result;
+    }
     AlignedFloats in(length);
     fill_input(in);
     AlignedFloats out(length, -1.0F);
@@ -692,7 +718,10 @@ HeldPastTheDeadline hold_window_one_past_the_deadline(uint32_t windows, Inside&&
     rig.m_engine.hold(1);
     const double deadline = anira_now_ms() + 1500.0;
     const anira_ticket ticket = submit(rig.get(), in.row(), out.row(), deadline, options.get());
-    EXPECT_TRUE(rig.m_engine.wait_held());
+    if (ticket == ANIRA_TICKET_INVALID || !rig.m_engine.wait_held()) {
+        ADD_FAILURE() << "window 1 was never held";
+        return result;
+    }
     EXPECT_LT(anira_now_ms(), deadline) << "window 1 began before the deadline";
     inside(rig, ticket);
     sleep_past(deadline);
@@ -711,7 +740,7 @@ HeldPastTheDeadline hold_window_one_past_the_deadline(uint32_t windows, Inside&&
 // boundary reads the cancel first, and the job ends CANCELLED with ANIRA_OK ("cancelled"), not
 // ANIRA_ERROR_DEADLINE; the windows before it written.
 TEST(AbiJobDeadlines, AHostCancelBeforeABoundaryPastTheDeadlineIsTheReason) {
-    const HeldPastTheDeadline held =
+    const JobEnd held =
         hold_window_one_past_the_deadline(5, [](const Rig& rig, anira_ticket ticket) {
             EXPECT_EQ(anira_handler_ticket_cancel(rig.get(), ticket), ANIRA_OK);
         });
@@ -726,10 +755,9 @@ TEST(AbiJobDeadlines, AHostCancelBeforeABoundaryPastTheDeadlineIsTheReason) {
 // the failure names the job's error first, the boundary finds it named, and the job ends FAILED
 // with the engine's status, the window before the failed one written.
 TEST(AbiJobDeadlines, AFailureBeforeABoundaryPastTheDeadlineIsTheReason) {
-    const HeldPastTheDeadline held =
-        hold_window_one_past_the_deadline(5, [](Rig& rig, anira_ticket /*ticket*/) {
-            rig.m_engine.m_fail_next.store(ANIRA_ERROR_ENGINE);  // the held window 1 fails
-        });
+    const JobEnd held = hold_window_one_past_the_deadline(5, [](Rig& rig, anira_ticket /*ticket*/) {
+        rig.m_engine.m_fail_next.store(ANIRA_ERROR_ENGINE);  // the held window 1 fails
+    });
     EXPECT_EQ(held.m_status, ANIRA_TICKET_FAILED);
     EXPECT_EQ(held.m_error.status, ANIRA_ERROR_ENGINE);
     EXPECT_EQ(held.m_info.chunks_done, 1U);
@@ -737,9 +765,9 @@ TEST(AbiJobDeadlines, AFailureBeforeABoundaryPastTheDeadlineIsTheReason) {
     EXPECT_EQ(held.m_calls, 2);
 }
 
-// A host's cancel of a job whose every window has begun comes at no boundary: the job completes,
-// and past its deadline it ends LATE, its outputs written.
-TEST(AbiJobDeadlines, ACancelledJobWhoseEveryWindowRanIsLatePastItsDeadline) {
+// A host's cancel of a job whose one inference (a job without a Streamed tensor) has begun comes
+// at no boundary: the job completes, and past its deadline it ends LATE, its outputs written.
+TEST(AbiJobDeadlines, ACancelledJobWhoseInferenceRanIsLatePastItsDeadline) {
     const Context context(1);
     Rig rig(context, buffer_model(), contract_of(ANIRA_LATE_FINISH));
     ASSERT_EQ(rig.m_status, ANIRA_OK) << rig.m_handler.m_err.message;
@@ -766,7 +794,10 @@ TEST(AbiJobDeadlines, ACancelledJobWhoseEveryWindowRanIsLatePastItsDeadline) {
 // Under DROP the windows of a stateless job that run at once (parallel 2, two threads, two
 // instances) finish when the deadline passes while they run, and the next boundary drops the job.
 // Window 0 runs, the next two (windows 1 and 2, whichever thread runs which) are held until past
-// the deadline, and windows 3 to 5 end without an inference: one end, one wake.
+// the deadline; then one of them goes on, its thread's next claim cuts windows 3 to 5 (they end
+// without an inference) while the other still runs, and that one, let go last, ends the job: one
+// end, one wake. (Two windows that reach one boundary at once are not forced here: the CAS of the
+// job's error decides between them.)
 TEST(AbiJobDeadlines, UnderDropTheRunningWindowsOfAParallelJobFinish) {
     constexpr uint32_t k_windows = 6;
     constexpr size_t k_length = static_cast<size_t>(k_hop) * k_windows;
@@ -786,7 +817,18 @@ TEST(AbiJobDeadlines, UnderDropTheRunningWindowsOfAParallelJobFinish) {
     ASSERT_TRUE(rig.m_engine.wait_held(2)) << "two windows run at once";
     ASSERT_LT(anira_now_ms(), deadline) << "both began before the deadline";
     sleep_past(deadline);
-    rig.m_engine.m_release.store(true);
+    // One window goes on; its thread's next claim, past the deadline, cuts the windows left. The
+    // job waits for the window still held.
+    rig.m_engine.release_one();
+    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (rig.m_engine.m_calls.load() < 2 && std::chrono::steady_clock::now() < until) {
+        std::this_thread::sleep_for(std::chrono::microseconds(100));
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));  // the cut behind it
+    EXPECT_EQ(anira_handler_ticket_status(rig.get(), ticket), ANIRA_TICKET_PENDING)
+        << "a window still runs";
+    EXPECT_EQ(wake.m_calls.load(), 0);
+    rig.m_engine.release_one();
     ASSERT_EQ(wait_ended(rig.get(), ticket), ANIRA_TICKET_CANCELLED);
     const anira_ticket_info info = info_of(rig.get(), ticket);
     EXPECT_EQ(info.chunks_done, 3U);
