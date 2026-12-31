@@ -860,6 +860,58 @@ TEST(AbiJobWindows, AGeneratorFillsItsDestination) {
     anira_handler_ticket_close(handler.m_handler, ticket);
 }
 
+// Under ANIRA_EDGE_ZERO_COPY a generator's destination binds in place where every window lies
+// inside the part its job writes (up to the stream's end, less the trim) or wholly outside it: a
+// trim of one hop without a flush over 96 elements runs in place, its last hop's place zeros; over
+// 100 the last window would cross the written part's end (68), which stages it: refused.
+TEST(AbiJobWindows, ZeroCopyTakesTheWrittenPartOfAGeneratorsDestination) {
+    const Context context;
+    Generator engine;
+    ModelConfig model = custom_model(1);
+    model.input(anira_test::static_tensor("value", {1}));
+    model.output(stream("out", 1, 32, 32, 0));
+    const std::vector<anira_backend_id> candidates = custom_candidates();
+    Handler handler(context, model, candidates, {}, engine.engine());
+    ASSERT_EQ(handler.prepare(async_contract(0, {}, ANIRA_EDGE_ZERO_COPY)), ANIRA_OK)
+        << handler.m_err.message;
+    Aligned<float> value(1);
+    value[0] = 0.25F;
+    Aligned<float> out(128);
+    std::fill_n(out.data(), 128, -1.0F);
+    const anira_tensor in = host(value.data(), {1});
+    const Options trimmed(32, false);
+    const anira_tensor fits = host(out.data(), {1, 96});
+    anira_ticket ticket = ANIRA_TICKET_INVALID;
+    ASSERT_EQ(anira_handler_submit(handler.m_handler,
+                                   &in,
+                                   1,
+                                   &fits,
+                                   1,
+                                   trimmed.m_options,
+                                   -1.0,
+                                   nullptr,
+                                   &ticket),
+              ANIRA_OK);
+    ASSERT_EQ(wait_ended(handler.m_handler, ticket), ANIRA_TICKET_DONE);
+    EXPECT_EQ(info_of(handler.m_handler, ticket).output_copies, 0U);
+    for (size_t n = 0; n < 64; ++n) { ASSERT_EQ(out[n], 0.25F) << "sample " << n; }
+    for (size_t n = 64; n < 96; ++n) { ASSERT_EQ(out[n], 0.0F) << "sample " << n; }
+    EXPECT_EQ(out[96], -1.0F) << "nothing past the destination";
+    anira_handler_ticket_close(handler.m_handler, ticket);
+
+    const anira_tensor crosses = host(out.data(), {1, 100});
+    EXPECT_EQ(anira_handler_submit(handler.m_handler,
+                                   &in,
+                                   1,
+                                   &crosses,
+                                   1,
+                                   trimmed.m_options,
+                                   -1.0,
+                                   nullptr,
+                                   &ticket),
+              ANIRA_ERROR_CONFIG);
+}
+
 /// The analyser's engine: output 0 (a Static [1]) is the sum of input 0's window.
 class Analyser : public GateEngine {
 public:

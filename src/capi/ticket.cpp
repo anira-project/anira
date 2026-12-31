@@ -529,7 +529,8 @@ anira_status window_plan(const JobForm& form,
     for (const std::vector<JobSlot>* side : {&form.m_inputs, &form.m_outputs}) {
         for (const JobSlot& slot : *side) {
             if (!slot.streamed()) { continue; }
-            if (end / slot.m_ratio_den > (INT64_MAX - slot.m_overlap) / slot.m_ratio_num) {
+            if (end / slot.m_ratio_den > (INT64_MAX - slot.m_overlap) / slot.m_ratio_num ||
+                slot.at_anchor_rounded_up(stream) < 0) {
                 why = "the job's windows run a Streamed tensor past int64 by its time ratio";
                 return ANIRA_ERROR_CONFIG;
             }
@@ -601,7 +602,7 @@ bool every_window_in_place(const JobSlot& slot,
     // (its elements past the stream are zeros, JobTable::run_window), whichever comes first: the
     // stream's end by the slot's ratio, rounded up, at most `produced`.
     const int64_t stream_end =
-        std::clamp<int64_t>(slot.at_anchor_rounded_up(plan.m_stream), 0, produced);
+        std::min(slot.at_anchor_rounded_up(plan.m_stream), produced);  // counted: window_plan
     const int64_t end = trim >= stream_end - extent ? stream_end : trim + extent;
     // A slot without storage (an unbounded window) has every window inside the destination.
     if (!slot.has_storage()) { return aligned && trim == 0 && produced <= end; }
@@ -748,7 +749,9 @@ anira_status streamed_side_status(anira_handler& handler,
         }
         // The anchor's extent by the tensor's ratio, rounded up (an analyser's output of one
         // element per hop holds one per hop the job starts, the last over the tail's zeros).
-        const int64_t expected = is_anchor ? extent : slot.at_anchor_rounded_up(extent);
+        const int64_t expected = is_anchor    ? extent
+                                 : extent < 0 ? -1
+                                              : slot.at_anchor_rounded_up(extent);
         const char* why = "";
         const anira_status status = streamed_status(tensor,
                                                     slot,

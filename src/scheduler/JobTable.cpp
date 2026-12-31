@@ -750,7 +750,7 @@ int64_t written_extent(const JobSlot& form,
                        size_t o,
                        int64_t extent) noexcept {
     const int64_t stream_end = form.at_anchor_rounded_up(record.m_stream_extent);
-    if (stream_end < 0) { return extent; }
+    assert(stream_end >= 0 && "submit counts the stream's end (window_plan)");
     return std::clamp<int64_t>(stream_end - record.m_trim[o], 0, extent);
 }
 
@@ -1193,8 +1193,9 @@ bool JobTable::run_window(SessionElement& session,
             view.m_present = true;
             view.m_offset = form.m_overlap;
             if (job_tensor::is_empty(host)) {
-                // A discarded output: its view is the empty tensor the job passed.
+                // A discarded output: its view is the empty tensor the job passed, offset 0.
                 view.m_tensor = host;
+                view.m_offset = 0;
                 bound = storage_end(model_end, storage, form, window_extent) && bound;
                 continue;
             }
